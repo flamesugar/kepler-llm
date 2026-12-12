@@ -82,11 +82,12 @@ int main(int argc, char **argv) {
         if (!ok) { rt_free(rt); return 1; }
     }
 
-    if (!rt_gpu_active(rt)) { printf("  SKIP (CPU path has no snapshot support)\n"); rt_free(rt); return 0; }
-    int kvb = kv_bits();
+    const int cpu = !rt_gpu_active(rt);
+    int kvb = cpu ? 0 : kv_bits();
     const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
     int kki = ke ? atoi(ke) : 1, vvi = ve ? atoi(ve) : 1;
-    printf("  kv=%s\n", (kki == 3 && vvi == 3) ? "q6"
+    printf("  plan=%s kv=%s\n", cpu ? "cpu" : "gpu",
+                       cpu ? "f32" : (kki == 3 && vvi == 3) ? "q6"
                        : kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4");
 
     int V = rt_n_vocab(rt);
@@ -129,7 +130,7 @@ int main(int argc, char **argv) {
         if (rt_prefill(rt, ids + h, T)) { fprintf(stderr, "prefill T2 failed\n"); return 1; }
         memcpy(b, rt_logits(rt), (size_t)V * 4);
 
-        double need = kvb == 0 ? 0.999999 : 0.9999;
+        double need = (cpu || kvb == 0) ? 0.999999 : 0.9999;
 
         // Disk round-trip: the file must reproduce the in-memory snapshot.
         char tmp[] = "/tmp/kepler-snap-XXXXXX";

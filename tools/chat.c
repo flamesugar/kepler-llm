@@ -607,16 +607,205 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
     else fprintf(stderr, "%s\n", msg);
 }
 
-static int feed_text(Runtime *rt, const char *text, int *ntok, double *ms) {
+// ---- cross-session prefix cache -------------------------------------------
+//
+// The system block (system prompt + tool schemas) is identical for every new
+// conversation in the same mode. Its KV state is saved once, content-addressed
+// by model, ctx and the exact prefix bytes, so the next process restores it
+// instead of re-encoding several hundred tokens. This is the chat counterpart
+// of serve's --prefix-cache; unlike the journal snapshot it is shared between
+// sessions and is safe to delete at any time.
+
+static char g_pfx_dir[PATH_MAX];
+static int g_pfx_ready;
+
+static int pfx_mkdirs(const char *dir) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static const char *pfx_dir(void) {
+    if (g_pfx_ready) return g_pfx_dir[0] ? g_pfx_dir : NULL;
+    g_pfx_ready = 1;
+    const char *on = getenv("KLLM_CHAT_PREFIX");
+    if (on && (*on == '0' || *on == 'n' || *on == 'N')) return NULL;
+    const char *d = getenv("KLLM_CHAT_PREFIX_DIR");
+    if (d && *d) {
+        snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s", d);
+    } else {
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && *xdg) {
+            if (snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/kepler/prefix", xdg)
+                >= (int)sizeof g_pfx_dir) g_pfx_dir[0] = 0;
+        } else if (home && *home) {
+            if (snprintf(g_pfx_dir, sizeof g_pfx_dir,
+                         "%s/.cache/kepler/prefix", home)
+                >= (int)sizeof g_pfx_dir) g_pfx_dir[0] = 0;
+        }
+    }
+    if (!g_pfx_dir[0] || pfx_mkdirs(g_pfx_dir) != 0) { g_pfx_dir[0] = 0; return NULL; }
+    return g_pfx_dir;
+}
+
+// Byte offset where the first user turn starts: everything before it is the
+// system block shared by every conversation with these tools.
+static int pfx_cut(const char *text) {
+    if (!text || !*text) return 0;
+    const char *hit = !strncmp(text, "<|im_start|>", 12)
+                          ? strstr(text, "<|im_start|>user\n")
+                          : strstr(text, "user: ");
+    return hit && hit > text ? (int)(hit - text) : 0;
+}
+
+// Leading tokens of `ids` that belong to the prefix. Encoding the bytes alone
+// can differ from the full render at the seam; the common part is what is
+// guaranteed to be identical for the next conversation too.
+static int pfx_tokens(Runtime *rt, const char *text, int cut,
+                      const int *ids, int n) {
+    char *pre = malloc((size_t)cut + 1);
+    int *pi = malloc(sizeof(int) * (size_t)n);
+    if (!pre || !pi) { free(pre); free(pi); return 0; }
+    memcpy(pre, text, (size_t)cut);
+    pre[cut] = 0;
+    int sn = rt_encode(rt, pre, pi, n);
+    free(pre);
+    if (sn <= 0) { free(pi); return 0; }
+    int l = 0;
+    while (l < sn && l < n && pi[l] == ids[l]) l++;
+    free(pi);
+    return l;
+}
+
+static uint64_t pfx_fnv(uint64_t h, const void *p, size_t n) {
+    const unsigned char *s = p;
+    for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+static void pfx_path(const Chat *c, const char *text, int cut, char *out, size_t cap) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    const char *mf = c->model ? c->model : "";
+    h = pfx_fnv(h, mf, strlen(mf));
+    int ctx = rt_n_ctx(c->rt);
+    h = pfx_fnv(h, &ctx, sizeof ctx);
+    h = pfx_fnv(h, text, (size_t)cut);
+    snprintf(out, cap, "%s/pfx-%016llx.kv", pfx_dir(),
+             (unsigned long long)h);
+}
+
+// Keep the cache directory bounded: snapshots are tens of megabytes each.
+static void pfx_prune(int keep) {
+    const char *dir = pfx_dir();
+    if (!dir) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct { char name[NAME_MAX + 1]; time_t mt; } *v = NULL;
+    int n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, "pfx-", 4) != 0) continue;
+        char p[PATH_MAX];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            void *nv = realloc(v, (size_t)nc * sizeof *v);
+            if (!nv) break;
+            v = nv; cap = nc;
+        }
+        snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
+        v[n].mt = st.st_mtime;
+        n++;
+    }
+    closedir(d);
+    while (n > keep) {
+        int oldest = 0;
+        for (int i = 1; i < n; i++) if (v[i].mt < v[oldest].mt) oldest = i;
+        char p[PATH_MAX];
+        snprintf(p, sizeof p, "%s/%s", dir, v[oldest].name);
+        unlink(p);
+        v[oldest] = v[--n];
+    }
+    free(v);
+}
+
+// Restore the shared system block, or prefill it once and save it. Returns the
+// number of prompt tokens saved by a restore, 0 when the caller must prefill
+// normally, or -1 on a hard prefill error.
+static int pfx_feed(Chat *c, const char *text, int *ids, int n, int *ptok) {
+    Runtime *rt = c->rt;
+    const char *dir = pfx_dir();
+    if (!dir || c->rem || c->started || rt_pos(rt) != 0) return 0;
+    int cut = pfx_cut(text);
+    if (cut <= 0) return 0;
+    int plen = pfx_tokens(rt, text, cut, ids, n);
+    if (plen <= 0) return 0;
+    char path[PATH_MAX];
+    pfx_path(c, text, cut, path, sizeof path);
+    const int dbg = getenv("KLLM_DBG_PREFIX") != NULL;
+
+    int cached = 0;
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        RtSnap *s = rt_snapshot_load(rt, path);
+        if (s) {
+            int ml = rt_snapshot_match(s, ids, n);
+            if (ml >= plen && rt_restore(rt, s) == 0) cached = ml;
+            rt_snapshot_free(s);
+        }
+        if (!cached) remove(path);   // stale or from another build
+    }
+    if (cached > 0) {
+        if (rt_prefill(rt, ids + cached, n - cached)) return -1;
+        if (dbg) chat_log("[prefix: restored %d/%d tokens]\n", cached, n);
+        *ptok = n - cached;
+        return 1;
+    }
+    if (plen >= n) {
+        if (rt_prefill(rt, ids, n)) return -1;
+        *ptok = n;
+        return 1;
+    }
+    if (rt_prefill(rt, ids, plen)) return -1;
+    RtSnap *s = rt_snapshot(rt);
+    if (s) {
+        if (rt_snapshot_save(s, path) == 0) {
+            const char *k = getenv("KLLM_CHAT_PREFIX_KEEP");
+            pfx_prune(k && *k ? atoi(k) : 16);
+            if (dbg) chat_log("[prefix: saved %d tokens]\n", plen);
+        }
+        rt_snapshot_free(s);
+    }
+    if (rt_prefill(rt, ids + plen, n - plen)) return -1;
+    *ptok = n;
+    return 1;
+}
+
+static int feed_text(Chat *c, const char *text, int *ntok, double *ms) {
+    Runtime *rt = c->rt;
     int nctx = rt_n_ctx(rt);
     int *ids = malloc(sizeof(int) * (size_t)nctx);
     if (!ids) return -1;
     int n = rt_encode(rt, text, ids, nctx);
     if (n < 0) { free(ids); return -1; }
     double t0 = now_ms();
-    if (rt_prefill(rt, ids, n)) { free(ids); return -1; }
+    int used = pfx_feed(c, text, ids, n, ntok);
+    if (used < 0) { free(ids); return -1; }
+    if (used == 0) {
+        if (rt_prefill(rt, ids, n)) { free(ids); return -1; }
+        *ntok = n;
+    }
     *ms = kllm_dt_ms(t0);
-    *ntok = n;
     free(ids);
     return 0;
 }
@@ -736,7 +925,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
                     int *ptok, double *pms, int *gtok, double *gms, double *ttfb) {
     double t_all = now_ms();             // Enter -> first token, includes prefill
     *shown = 0;
-    if (feed_text(c->rt, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
+    if (feed_text(c, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
     Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
     int gen = 0;

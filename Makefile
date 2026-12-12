@@ -483,10 +483,12 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_tool_guard
 	$(PY) tests/test_chat_compact.py "$(MODEL)"
 	$(PY) tests/test_chat_snapshot.py "$(MODEL)"
+	$(PY) tests/test_chat_prefix.py "$(MODEL)"
 	KLLM_MODEL="$(MODEL)" ./tests/test_config
 	./tests/test_sampler
 	./tests/test_embed "$(MODEL)"
 	./tests/test_snapshot "$(MODEL)"
+	KLLM_CPU=1 ./tests/test_snapshot "$(MODEL)"
 	KLLM_KV_K=3 KLLM_KV_V=1 ./tests/test_snapshot "$(MODEL)"
 	./tests/test_sessions "$(MODEL)"
 	./tests/test_kl_api "$(MODEL)"

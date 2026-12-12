@@ -574,6 +574,16 @@ static void snap_sizes(const Runtime *rt, int n, size_t *rec, size_t *kv,
     size_t sb, cb;
     snap_layer_sizes(m, &sb, &cb);
     *rec = *kv = *crec = *ckv = 0;
+    if (!g) {
+        // Pure CPU: every layer lives in QwState, so all of it is "CPU
+        // prefix" state from the snapshot's point of view.
+        for (int il = 0; il < m->hp.n_layer; il++) {
+            size_t cr, ck;
+            *crec += qw_state_layer_bytes(m, il, n, &cr, &ck);
+            *ckv += ck;
+        }
+        return;
+    }
     for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer; il++) {
         if (m->layers[il].is_recr) *rec += sb + cb;
         else {
@@ -701,18 +711,23 @@ fail:
 }
 
 RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
-    if (!rt || !path || !rt->g || !rt->g->full_ready) return NULL;
+    if (!rt || !path) return NULL;
+    if (rt->g && !rt->g->full_ready) return NULL;
+    if (!rt->g && !rt->st) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     SnapHdr h;
     if (fread(&h, sizeof h, 1, f) != 1) { fclose(f); return NULL; }
     const QwModel *m = &rt->mdl->m;
+    const int plan_il0 = rt->g ? rt->g->il0 : -1;
+    const int plan_k = rt->g ? rt->g->kv_ktype : 0;
+    const int plan_v = rt->g ? rt->g->kv_vtype : 0;
     size_t rec = 0, kv = 0, crec = 0, ckv = 0;
     int ok = memcmp(h.magic, SNAP_MAGIC, 8) == 0 &&
              h.version == SNAP_VERSION && h.hdr_bytes == sizeof h &&
              h.fp == snap_fingerprint(rt) &&
-             h.il0 == rt->g->il0 &&
-             h.kv_ktype == rt->g->kv_ktype && h.kv_vtype == rt->g->kv_vtype &&
+             h.il0 == plan_il0 &&
+             h.kv_ktype == plan_k && h.kv_vtype == plan_v &&
              h.n > 0 && h.n <= rt->n_ctx &&
              h.n_vocab == m->hp.n_vocab && h.n_embd == m->hp.n_embd &&
              h.n_layer == m->hp.n_layer &&
@@ -779,16 +794,20 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
 }
 
 RtSnap *rt_snapshot(Runtime *rt) {
-    if (!rt || !rt->g || !rt->g->full_ready || rt->pos <= 0) return NULL;
+    if (!rt || rt->pos <= 0) return NULL;
+    if (rt->g && !rt->g->full_ready) return NULL;
+    if (!rt->g && !rt->st) return NULL;
     QwModel *m = &rt->mdl->m;
     QwGpu *g = rt->g;
     RtSnap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = rt->pos;
-    s->il0 = g->il0;
+    // il0 == -1 marks a pure-CPU snapshot; GPU snapshots always have il0 >= 0,
+    // so the two formats can never be restored into the wrong plan.
+    s->il0 = g ? g->il0 : -1;
     s->fp = snap_fingerprint(rt);
-    s->kv_ktype = g->kv_ktype;
-    s->kv_vtype = g->kv_vtype;
+    s->kv_ktype = g ? g->kv_ktype : 0;
+    s->kv_vtype = g ? g->kv_vtype : 0;
     s->n_vocab = m->hp.n_vocab;
     s->n_embd = m->hp.n_embd;
     s->n_layer = m->hp.n_layer;
@@ -811,6 +830,18 @@ RtSnap *rt_snapshot(Runtime *rt) {
         return NULL;
     }
     memcpy(s->hist, rt->hist, (size_t)s->n * sizeof(int));
+
+    if (!g) {
+        memcpy(s->logits, rt->logits, s->logits_bytes);
+        unsigned char *p = s->crec, *q = s->ckv;
+        for (int il = 0; il < m->hp.n_layer; il++) {
+            size_t cr, ck;
+            qw_state_layer_bytes(m, il, s->n, &cr, &ck);
+            qw_state_copy_out(rt->st, m, il, s->n, cr ? p : NULL, ck ? q : NULL);
+            p += cr; q += ck;
+        }
+        return s;
+    }
 
     int bad = 0;
     bad |= gpu_mem_d2h(s->logits, g->d_logits, s->logits_bytes);
@@ -849,13 +880,31 @@ RtSnap *rt_snapshot(Runtime *rt) {
 }
 
 int rt_restore(Runtime *rt, const RtSnap *s) {
-    if (!rt || !s || !rt->g || s->n <= 0 || s->n > rt->n_ctx) return -1;
+    if (!rt || !s || s->n <= 0 || s->n > rt->n_ctx) return -1;
+    if (rt->g && !rt->g->full_ready) return -1;
+    if (!rt->g && !rt->st) return -1;
     QwModel *m = &rt->mdl->m;
     QwGpu *g = rt->g;
-    if (s->il0 != g->il0) return -1;
-    if (s->kv_ktype != g->kv_ktype || s->kv_vtype != g->kv_vtype) return -1;
+    const int plan_il0 = g ? g->il0 : -1;
+    if (s->il0 != plan_il0) return -1;
+    if (s->kv_ktype != (g ? g->kv_ktype : 0) ||
+        s->kv_vtype != (g ? g->kv_vtype : 0)) return -1;
     if (s->fp != snap_fingerprint(rt)) return -1;
     if (!s->logits || s->logits_bytes != (size_t)m->hp.n_vocab * 4) return -1;
+    if (!g) {
+        memcpy(rt->logits, s->logits, s->logits_bytes);
+        const unsigned char *p = s->crec;
+        const unsigned char *q = s->ckv;
+        for (int il = 0; il < m->hp.n_layer; il++) {
+            size_t cr, ck;
+            qw_state_layer_bytes(m, il, s->n, &cr, &ck);
+            qw_state_copy_in(rt->st, m, il, s->n, cr ? p : NULL, ck ? q : NULL);
+            p += cr; q += ck;
+        }
+        rt->pos = rt->n_hist = s->n;
+        memcpy(rt->hist, s->hist, (size_t)s->n * sizeof(int));
+        return 0;
+    }
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
     int bad = 0;
     bad |= gpu_mem_h2d(g->d_logits, s->logits, s->logits_bytes);
