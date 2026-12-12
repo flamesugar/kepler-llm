@@ -206,20 +206,29 @@ KLLM_CPU=1 kepler chat <model.gguf>
 the 470 driver accepts. For a newer card, rebuild with, for example,
 `make SM=61` (or `KLLM_SM=61 make`). `make lint` shows which kernel fails.
 
-**Driver 470 does not build on kernel 6.15 or newer.** The stock 470 package
-predates those kernels, so `dkms` fails on renamed/removed kernel APIs. Use the
-community patch sets (Fedora/Debian packaging by Joan Bruguera Mico and Andreas
-Beckmann) and build the module with DKMS:
+**Driver 470 does not build on kernel 6.8 or newer.** The official 470.256.02
+`.run` file predates those kernels, so `dkms` fails on renamed or removed
+kernel APIs. Use a patched source tree. The ready installer with DKMS support
+is [nvidia-470-modern-linux](https://github.com/semenchikpaha/nvidia-470-modern-linux):
 
 ```sh
-sudo dkms add nvidia/470.256.02
-sudo dkms build nvidia/470.256.02 -k "$(uname -r)"
-sudo dkms install nvidia/470.256.02 -k "$(uname -r)"
+git clone --depth=1 https://github.com/semenchikpaha/nvidia-470-modern-linux.git
+cd nvidia-470-modern-linux
+./install.sh            # asks for sudo
 ```
 
-This is the setup used for the reference machine (Ubuntu 26.04, kernel 7.x). The
-patch sets are in the Fedora/Debian driver packaging; the easier path is still
-an older LTS whose 470 package matches its kernel.
+It wraps [`joanbm/nvidia-470xx-linux-mainline`](https://github.com/joanbm/nvidia-470xx-linux-mainline),
+which downloads NVIDIA 470.256.02, applies the per-kernel patches and installs
+the module with DKMS. The manual equivalent:
+
+```sh
+git clone https://github.com/joanbm/nvidia-470xx-linux-mainline.git
+cd nvidia-470xx-linux-mainline && ./install --dkms
+```
+
+On Debian/Ubuntu, `nvidia-tesla-470-driver` from Sid already carries the
+patches; on Fedora, `akmod-nvidia-470xx` from RPM Fusion does. This is the
+setup used for the reference machine (Ubuntu 26.04, kernel 7.x).
 
 **`nvidia-smi` works, but CUDA fails with error 802.** Some Kepler cards
 (GTX 770 and similar early GK104 boards) hit a known false-positive in the 470
