@@ -151,7 +151,7 @@ typedef struct {
 
     // snapshot of the KV/recurrent state next to the journal, so a later
     // /resume can skip most of the prefill
-    int snap_off;                // disabled by env, CPU-only or write errors
+    int snap_off;                // disabled by env, reset/compaction or write errors
     int snap_fail;               // consecutive failed saves
     int turn_no, snap_turn;      // completed turns vs. the last saved snapshot
 } Chat;

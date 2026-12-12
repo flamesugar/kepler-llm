@@ -66,7 +66,7 @@ int      rt_stable_prompt_tokens(Runtime *rt, const char *text, const int *ids, 
 // the first `pos` tokens, recurrent (GDN/conv) state, history. Used to keep a
 // shared prompt header hot across independent requests.
 typedef struct RtSnap RtSnap;
-RtSnap  *rt_snapshot(Runtime *rt);           // NULL on CPU-only/OOM/empty
+RtSnap  *rt_snapshot(Runtime *rt);           // NULL on OOM/empty history
 void     rt_snapshot_free(RtSnap *s);
 int      rt_snapshot_len(const RtSnap *s);
 size_t   rt_snapshot_bytes(const RtSnap *s);
