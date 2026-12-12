@@ -458,6 +458,10 @@ MCP-серверы, автосжатие контекста, сериализа�
 | `KLLM_BODY_TIMEOUT=N` | сколько всего секунд даётся на чтение тела HTTP (120) |
 | `KLLM_HEAD_Q4=1` | Q4_0-копия tied LM-головы (opt-in, −137 МБ VRAM) |
 | `KLLM_DIET_Q4=ffn_down,...` | Q4_0 для перечисленных тензоров только на GPU (по умолчанию выкл.) |
+| `KLLM_CHAT_PREFIX=0` | выключить общий кэш system+tools между чат-сессиями |
+| `KLLM_CHAT_PREFIX_DIR=DIR` | каталог кэша префикса (по умолчанию `~/.cache/kepler/prefix`) |
+| `KLLM_CHAT_SNAP=0` | не писать KV-снимок рядом с журналом (`/resume`) |
+| `KLLM_CHAT_SNAP_EVERY=N` | ходов между снимками (по умолчанию 4) |
 
 ## Python
 

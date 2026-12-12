@@ -458,6 +458,10 @@ its own port and model.
 | `KLLM_BODY_TIMEOUT=N` | total seconds allowed to read an HTTP body (default 120) |
 | `KLLM_HEAD_Q4=1` | Q4_0 copy of the tied LM head (opt-in, −137 MB VRAM) |
 | `KLLM_DIET_Q4=ffn_down,...` | Q4_0 for the listed tensors on the GPU only (off by default) |
+| `KLLM_CHAT_PREFIX=0` | disable the shared system+tools cache between chat sessions |
+| `KLLM_CHAT_PREFIX_DIR=DIR` | prefix cache directory (default `~/.cache/kepler/prefix`) |
+| `KLLM_CHAT_SNAP=0` | do not write the KV snapshot next to the journal (`/resume`) |
+| `KLLM_CHAT_SNAP_EVERY=N` | turns between snapshots (default 4) |
 
 ## Python
 
