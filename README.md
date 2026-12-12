@@ -138,6 +138,28 @@ Makefile спрашивает compute capability устройства `KLLM_DEVI
 умолчанию 0) через `libcuda` и откатывается на `sm_30`. Для новой карты можно явно указать `make SM=61`
 (или `KLLM_SM=61 make`).
 
+### Драйвер на новом ядре
+
+Официальный NVIDIA 470.256.02 не собирается на ядрах новее 6.8, а это
+последняя ветка с поддержкой Kepler. Сначала нужен патченый драйвер:
+готовый установщик с DKMS и патчами для 6.8 – 7.4 живёт отдельно —
+[nvidia-470-modern-linux](https://github.com/semenchikpaha/nvidia-470-modern-linux).
+
+Драйвер и движок ставятся двумя командами (между ними — перезагрузка):
+
+```sh
+# 1. драйвер: патчи, сборка, DKMS; спросит sudo
+git clone --depth=1 https://github.com/semenchikpaha/nvidia-470-modern-linux.git \
+  && cd nvidia-470-modern-linux && ./install.sh
+
+# 2. после reboot — движок
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
+```
+
+На Debian/Ubuntu вместо шага 1 можно взять `nvidia-tesla-470-driver` из
+Sid, на Fedora — `akmod-nvidia-470xx` из RPM Fusion. Secure Boot, X11 и
+остальные подробности — в README установщика.
+
 ### Одной командой (готовый архив или сборка)
 
 ```sh

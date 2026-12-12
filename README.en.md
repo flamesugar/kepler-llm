@@ -140,6 +140,28 @@ Makefile asks `libcuda` for its compute capability (device `KLLM_DEVICE`,
 default 0) and falls back to `sm_30`.
 Override with `make SM=61` (or `KLLM_SM=61 make`) for a newer card.
 
+### Driver on a modern kernel
+
+The official NVIDIA 470.256.02 installer no longer builds on kernels newer
+than 6.8, and 470 is the last branch that supports Kepler. Install a patched
+driver first; a ready DKMS installer with patches for 6.8 – 7.4 lives here:
+[nvidia-470-modern-linux](https://github.com/semenchikpaha/nvidia-470-modern-linux).
+
+Driver and engine, two commands (reboot in between):
+
+```sh
+# 1. driver: patches, build, DKMS; asks for sudo
+git clone --depth=1 https://github.com/semenchikpaha/nvidia-470-modern-linux.git \
+  && cd nvidia-470-modern-linux && ./install.sh
+
+# 2. after reboot — the engine
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
+```
+
+On Debian/Ubuntu use `nvidia-tesla-470-driver` from Sid instead of step 1;
+on Fedora, `akmod-nvidia-470xx` from RPM Fusion. Secure Boot, X11/Wayland
+and troubleshooting notes are in the installer's README.
+
 ### One command (prebuilt or source)
 
 ```sh
