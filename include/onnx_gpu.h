@@ -57,5 +57,9 @@ int og_conv1d(unsigned long long o, unsigned long long a, unsigned long long w,
               int pad);
 int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
                int rows, int cols);
+// Gather along one axis; indices are 1-D or scalar, int32 or int64.
+int og_gather(unsigned long long o, unsigned long long a,
+              unsigned long long idx, int outer, int axis_dim, int inner,
+              int K, int total, int esize, int i64);
 
 #endif

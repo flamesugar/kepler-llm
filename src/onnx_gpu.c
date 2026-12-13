@@ -24,6 +24,7 @@ static void *fn_dq_scan, *fn_dq_finish, *fn_dq_quant;
 static void *fn_tr[4];             // 1,2,4,8-byte elements
 static void *fn_conv1d;
 static void *fn_softmax, *fn_logsoftmax;
+static void *fn_gather;
 static unsigned long long dq_scratch;   // two f32: [mn, mx]
 static int inited;
 
@@ -41,7 +42,7 @@ int og_init(void) {
         "cast_i32_bool", "cast_u8_bool",
         "dq_scan", "dq_finish", "dq_quant",
         "tr_1", "tr_2", "tr_4", "tr_8", "conv1d",
-        "softmax_last", "logsoftmax_last",
+        "softmax_last", "logsoftmax_last", "gather",
     };
     static void *ptrs[] = {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3], &fn_mm_f32,
@@ -53,7 +54,7 @@ int og_init(void) {
         &fn_cast_i32_bool, &fn_cast_u8_bool,
         &fn_dq_scan, &fn_dq_finish, &fn_dq_quant,
         &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d,
-        &fn_softmax, &fn_logsoftmax,
+        &fn_softmax, &fn_logsoftmax, &fn_gather,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/onnx.ptx", kllm_kernels_dir());
@@ -83,7 +84,7 @@ typedef struct DBlk {
 
 static DBlk *pool;
 static size_t pool_bytes, live_bytes;
-#define POOL_MIN   (256u << 10)
+#define POOL_MIN   (4u << 10)
 #define POOL_CAP   (192u << 20)
 
 size_t og_dev_bytes(void) { return live_bytes + pool_bytes; }
@@ -170,10 +171,11 @@ int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
              int azp, int bscalar, int per_col, int a_u, int b_u) {
     int idx = (a_u ? 0 : 2) | (b_u ? 0 : 1);
     unsigned gx = (unsigned)((N + 1023) / 1024);   // 256 threads * 4 columns
+    unsigned gy = (unsigned)((M + 1) / 2);         // kernel owns two rows
     int flags = per_col ? 1 : 0;
     void *args[] = { &o, &a, &b, &bz, &M, &K, &N, &batch, &astride, &bstride,
                      &ostride, &azp, &bscalar, &flags };
-    return gpu_kernel_launch(fn_mm_i8[idx], gx, (unsigned)M, (unsigned)batch,
+    return gpu_kernel_launch(fn_mm_i8[idx], gx, gy, (unsigned)batch,
                              256, 1, 1, 0, args);
 }
 
@@ -281,4 +283,13 @@ int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
     void *args[] = { &o, &a, &rows, &cols };
     return gpu_kernel_launch(log_softmax ? fn_logsoftmax : fn_softmax,
                              (unsigned)rows, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_gather(unsigned long long o, unsigned long long a,
+              unsigned long long idx, int outer, int axis_dim, int inner,
+              int K, int total, int esize, int i64) {
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &a, &idx, &outer, &axis_dim, &inner, &K, &total,
+                     &esize, &i64 };
+    return gpu_kernel_launch(fn_gather, gx, 1, 1, 256, 1, 1, 0, args);
 }

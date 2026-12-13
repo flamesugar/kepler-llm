@@ -52,14 +52,14 @@ def hdr_regs(ints=32, i64=16, f32=16, preds=8):
 def TILE4_COMMON(kernel, sign_a, sign_b):
     """Batched MatMulInteger: A[batch,M,K] x B[K,N] or B[batch,K,N].
 
-    Each thread owns 4 output columns and walks K four rows at a time. B is
-    loaded as one 32-bit word per k (N and the column offset are multiples of
-    4), so the inner loop is 4 loads + 20 byte extracts + 16 mads with 16
-    independent accumulators -- enough ILP to hide the load latency that made
-    the naive scalar loop ~30x slower than the card can go.
+    Each thread owns four output columns of two consecutive rows. B is loaded
+    once as a 32-bit word per k and reused for both rows, which halves the
+    weight traffic that dominates on a small card; the two rows also give the
+    scheduler twice the independent work per load. Eight accumulators keep the
+    inner loop free of dependencies, and the int32 sums stay exact.
     """
-    af = "s32" if sign_a else "u32"
-    bf = "s32" if sign_b else "u32"
+    af = "s8" if sign_a else "u8"
+    bsh = "shr.s32" if sign_b else "shr.u32"
     e(f".visible .entry {kernel}(")
     e("    .param .u64 o_ptr,")
     e("    .param .u64 a_ptr,")
@@ -77,120 +77,148 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
     e("    .param .u32 flags")
     e(")")
     e("{")
-    hdr_regs(ints=72, i64=20, f32=4, preds=12)
+    hdr_regs(ints=80, i64=16, f32=4, preds=12)
     e("    ld.param.u32 %r6, [K];")
     e("    ld.param.u32 %r7, [N];")
     e("    ld.param.s32 %r8, [azp];")
     e("    ld.param.s32 %r9, [bscalar];")
     e("    ld.param.u32 %r10, [flags];")
-    # j0 = (ctaid.x*256 + tid)*4, row = ctaid.y, batch = ctaid.z
+    # j0 = (ctaid.x*256 + tid)*4, i0 = 2*ctaid.y, batch = ctaid.z
     e("    mov.u32 %r0, %ctaid.x;")
     e("    mov.u32 %r1, %tid.x;")
     e("    mad.lo.u32 %r0, %r0, 256, %r1;")
     e("    shl.b32 %r3, %r0, 2;")
     e("    mov.u32 %r4, %ctaid.y;")
+    e("    shl.b32 %r4, %r4, 1;")
     e("    mov.u32 %r11, %ctaid.z;")
     # N is a multiple of 4 and j0 is a multiple of 4, so a thread either owns
-    # exactly four valid columns or none at all. Drop the empty threads before
-    # the vector loads can run past the row.
+    # exactly four valid columns or none at all.
     e("    setp.ge.u32 %p0, %r3, %r7;")
     e("    @%p0 ret;")
+    # i1 = i0 + 1; the second row is optional for odd M.
+    e("    add.u32 %r5, %r4, 1;")
+    e("    ld.param.u32 %r12, [M];")
+    e("    setp.lt.u32 %p6, %r5, %r12;")
+    e("    selp.u32 %r12, %r5, %r4, %p6;")             # clamped i1
     e("    ld.param.u64 %rd1, [a_ptr];")
     e("    ld.param.u64 %rd2, [b_ptr];")
     e("    ld.param.u64 %rd0, [o_ptr];")
-    # a row = a + bz*astride + i*K
-    e("    ld.param.u32 %r12, [astride];")
-    e("    mad.lo.u32 %r13, %r11, %r12, 0;")
-    e("    cvt.u64.u32 %rd3, %r4;")
+    # a row bases: a + bz*astride + i*K
+    e("    ld.param.u32 %r13, [astride];")
+    e("    mad.lo.u32 %r14, %r11, %r13, 0;")
     e("    cvt.u64.u32 %rd4, %r6;")
+    e("    cvt.u64.u32 %rd3, %r4;")
     e("    mul.lo.u64 %rd3, %rd3, %rd4;")
-    e("    cvt.u64.u32 %rd9, %r13;")
+    e("    cvt.u64.u32 %rd9, %r14;")
     e("    add.u64 %rd3, %rd3, %rd9;")
     e("    add.u64 %rd3, %rd3, %rd1;")
-    # b row = b + bz*bstride + j0
-    e("    ld.param.u32 %r14, [bstride];")
-    e("    mad.lo.u32 %r15, %r11, %r14, 0;")
+    e("    cvt.u64.u32 %rd12, %r12;")
+    e("    mul.lo.u64 %rd12, %rd12, %rd4;")
+    e("    add.u64 %rd12, %rd12, %rd9;")
+    e("    add.u64 %rd12, %rd12, %rd1;")
+    # b base: b + bz*bstride + j0
+    e("    ld.param.u32 %r15, [bstride];")
+    e("    mad.lo.u32 %r16, %r11, %r15, 0;")
     e("    cvt.u64.u32 %rd5, %r3;")
-    e("    cvt.u64.u32 %rd9, %r15;")
+    e("    cvt.u64.u32 %rd9, %r16;")
     e("    add.u64 %rd5, %rd5, %rd9;")
     e("    add.u64 %rd5, %rd5, %rd2;")
-    e("    cvt.u64.u32 %rd6, %r7;")             # N byte stride
-    # output byte address = o + ((bz*ostride + i*N + j0) << 2)
-    e("    ld.param.u32 %r16, [ostride];")
-    e("    mad.lo.u32 %r17, %r11, %r16, 0;")
-    e("    cvt.u64.u32 %rd7, %r4;")
+    e("    cvt.u64.u32 %rd6, %r7;")              # row byte stride
+    # output bases: o + ((bz*ostride + i*N + j0) << 2)
+    e("    ld.param.u32 %r17, [ostride];")
+    e("    mad.lo.u32 %r18, %r11, %r17, 0;")
     e("    cvt.u64.u32 %rd8, %r7;")
+    e("    cvt.u64.u32 %rd7, %r4;")
     e("    mul.lo.u64 %rd7, %rd7, %rd8;")
-    e("    cvt.u64.u32 %rd8, %r3;")
-    e("    add.u64 %rd7, %rd7, %rd8;")
-    e("    cvt.u64.u32 %rd8, %r17;")
-    e("    add.u64 %rd7, %rd7, %rd8;")
+    e("    cvt.u64.u32 %rd9, %r3;")
+    e("    add.u64 %rd7, %rd7, %rd9;")
+    e("    cvt.u64.u32 %rd9, %r18;")
+    e("    add.u64 %rd7, %rd7, %rd9;")
     e("    shl.b64 %rd7, %rd7, 2;")
     e("    add.u64 %rd7, %rd7, %rd0;")
+    e("    cvt.u64.u32 %rd13, %r5;")
+    e("    mul.lo.u64 %rd13, %rd13, %rd8;")
+    e("    cvt.u64.u32 %rd9, %r3;")
+    e("    add.u64 %rd13, %rd13, %rd9;")
+    e("    cvt.u64.u32 %rd9, %r18;")
+    e("    add.u64 %rd13, %rd13, %rd9;")
+    e("    shl.b64 %rd13, %rd13, 2;")
+    e("    add.u64 %rd13, %rd13, %rd0;")
     for q in range(4):
-        e(f"    add.u32 %r{18+q}, %r3, {q};")
-        e(f"    setp.lt.u32 %p{q+1}, %r{18+q}, %r7;")
-    # accumulators acc[d][q] = r40 + d*4 + q (r18..r27 hold control values)
-    for q in range(16):
+        e(f"    add.u32 %r{19+q}, %r3, {q};")
+        e(f"    setp.lt.u32 %p{q+1}, %r{19+q}, %r7;")
+    # acc0[q] = r40+q, acc1[q] = r44+q; sums per row r24/r25
+    for q in range(8):
         e(f"    mov.s32 %r{40+q}, 0;")
-    e("    mov.s32 %r24, 0;")                    # sum(a - azp)
-    e("    mov.u32 %r25, 0;")                    # k
-    e("    and.b32 %r26, %r6, 3;")
-    e("    sub.u32 %r27, %r6, %r26;")            # K & ~3
+    e("    mov.s32 %r24, 0;")
+    e("    mov.s32 %r25, 0;")
+    e("    mov.u32 %r26, 0;")
+    e("    and.b32 %r27, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r27;")                 # K & ~3
     e("MM4:")
-    e("    setp.ge.u32 %p0, %r25, %r27;")
+    e("    setp.ge.u32 %p0, %r26, %r27;")
     e("    @%p0 bra MMTAIL;")
     for d in range(4):
-        e(f"    ld.global.{'s8' if sign_a else 'u8'} %r{58+d}, [%rd3];")
+        e(f"    ld.global.{af} %r{58+d}, [%rd3];")
         e("    add.u64 %rd3, %rd3, 1;")
+        e(f"    ld.global.{af} %r{62+d}, [%rd12];")
+        e("    add.u64 %rd12, %rd12, 1;")
     for d in range(4):
         e(f"    ld.global.u32 %r{32+d}, [%rd5];")
         e("    add.u64 %rd5, %rd5, %rd6;")
-    bsh = "shr.s32" if sign_b else "shr.u32"
     for d in range(4):
         e(f"    mov.s32 %r56, %r{58+d};")
         e("    sub.s32 %r56, %r56, %r8;")
         e("    add.s32 %r24, %r24, %r56;")
+        e(f"    mov.s32 %r66, %r{62+d};")
+        e("    sub.s32 %r66, %r66, %r8;")
+        e("    add.s32 %r25, %r25, %r66;")
         for q in range(4):
             e(f"    shl.b32 %r57, %r{32+d}, {24 - q*8};")
             e(f"    {bsh} %r57, %r57, 24;")
-            e(f"    mad.lo.s32 %r{40+d*4+q}, %r56, %r57, %r{40+d*4+q};")
-    e("    add.u32 %r25, %r25, 4;")
+            e(f"    mad.lo.s32 %r{40+q}, %r56, %r57, %r{40+q};")
+            e(f"    mad.lo.s32 %r{44+q}, %r66, %r57, %r{44+q};")
+    e("    add.u32 %r26, %r26, 4;")
     e("    bra MM4;")
     e("MMTAIL:")
-    e("    setp.ge.u32 %p0, %r25, %r6;")
+    e("    setp.ge.u32 %p0, %r26, %r6;")
     e("    @%p0 bra MMDONE;")
-    e(f"    ld.global.{ 's8' if sign_a else 'u8'} %r56, [%rd3];")
+    e(f"    ld.global.{af} %r58, [%rd3];")
     e("    add.u64 %rd3, %rd3, 1;")
-    e("    sub.s32 %r56, %r56, %r8;")
+    e(f"    ld.global.{af} %r62, [%rd12];")
+    e("    add.u64 %rd12, %rd12, 1;")
+    e("    sub.s32 %r56, %r58, %r8;")
     e("    add.s32 %r24, %r24, %r56;")
+    e("    sub.s32 %r66, %r62, %r8;")
+    e("    add.s32 %r25, %r25, %r66;")
     for q in range(4):
         e(f"    mov.s32 %r{32+q}, 0;")
         if q:
             e(f"    add.u64 %rd9, %rd5, {q};")
-            e(f"    @%p{q+1} ld.global.{'s8' if sign_b else 'u8'} %r{32+q}, [%rd9];")
+            e(f"    @%p{q+1} ld.global.{af} %r{32+q}, [%rd9];")
         else:
-            e(f"    @%p1 ld.global.{'s8' if sign_b else 'u8'} %r32, [%rd5];")
+            e(f"    @%p1 ld.global.{af} %r32, [%rd5];")
         e(f"    mad.lo.s32 %r{40+q}, %r56, %r{32+q}, %r{40+q};")
+        e(f"    mad.lo.s32 %r{44+q}, %r66, %r{32+q}, %r{44+q};")
     e("    add.u64 %rd5, %rd5, %rd6;")
-    e("    add.u32 %r25, %r25, 1;")
+    e("    add.u32 %r26, %r26, 1;")
     e("    bra MMTAIL;")
     e("MMDONE:")
-    for q in range(4):
-        e(f"    add.s32 %r{40+q}, %r{40+q}, %r{44+q};")
-        e(f"    add.s32 %r{40+q}, %r{40+q}, %r{48+q};")
-        e(f"    add.s32 %r{40+q}, %r{40+q}, %r{52+q};")
     e("    and.b32 %r30, %r10, 1;")
     e("    setp.ne.u32 %p5, %r30, 0;")
     e("    ld.param.u64 %rd10, [bz_ptr];")
     for q in range(4):
         e(f"    mov.s32 %r33, %r9;")
-        e(f"    @%p5 cvt.u64.u32 %rd11, %r{18+q};")
+        e(f"    @%p5 cvt.u64.u32 %rd11, %r{19+q};")
         e(f"    @%p5 add.u64 %rd11, %rd11, %rd10;")
         e(f"    @%p5 ld.global.u8 %r33, [%rd11];")
         e(f"    mul.lo.s32 %r37, %r33, %r24;")
         e(f"    sub.s32 %r{40+q}, %r{40+q}, %r37;")
+        e(f"    mul.lo.s32 %r37, %r33, %r25;")
+        e(f"    sub.s32 %r{44+q}, %r{44+q}, %r37;")
         e(f"    @%p{q+1} st.global.s32 [%rd7+{4*q}], %r{40+q};")
+        e(f"    and.pred %p7, %p{q+1}, %p6;")
+        e(f"    @%p7 st.global.s32 [%rd13+{4*q}], %r{44+q};")
     e("    ret;")
     e("}")
     e("")
@@ -745,6 +773,99 @@ for w in (1, 2, 4, 8):
     transpose(w)
 
 
+def gather():
+    """Gather along one axis with 1-D (or scalar) int32/int64 indices.
+
+    One thread copies one output element. The source offset is rebuilt from
+    (outer, k, inner), so the same kernel covers embedding lookups, shape
+    picks and the rotary-embedding slice pattern.
+    """
+    e(".visible .entry gather(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 idx_ptr,")
+    e("    .param .u32 outer,")
+    e("    .param .u32 axis_dim,")
+    e("    .param .u32 inner,")
+    e("    .param .u32 K,")
+    e("    .param .u32 total,")
+    e("    .param .u32 esize,")
+    e("    .param .u32 i64")
+    e(")")
+    e("{")
+    hdr_regs(ints=32, i64=16, f32=2, preds=8)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    mad.lo.u32 %r2, %r0, 256, %r1;")
+    e("    ld.param.u32 %r3, [total];")
+    e("    setp.ge.u32 %p0, %r2, %r3;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r4, [inner];")
+    e("    div.u32 %r5, %r2, %r4;")
+    e("    mul.lo.u32 %r6, %r5, %r4;")
+    e("    sub.u32 %r6, %r2, %r6;")          # inner index
+    e("    ld.param.u32 %r7, [K];")
+    e("    div.u32 %r8, %r5, %r7;")
+    e("    mul.lo.u32 %r9, %r8, %r7;")
+    e("    sub.u32 %r9, %r5, %r9;")          # k
+    e("    ld.param.u64 %rd1, [idx_ptr];")
+    e("    cvt.u64.u32 %rd2, %r9;")
+    e("    ld.param.u32 %r10, [i64];")
+    e("    setp.ne.u32 %p1, %r10, 0;")
+    e("    @%p1 mul.lo.u64 %rd3, %rd2, 8;")
+    e("    @!%p1 mul.lo.u64 %rd3, %rd2, 4;")
+    e("    add.u64 %rd3, %rd3, %rd1;")
+    e("    @%p1 ld.global.s64 %rd4, [%rd3];")
+    e("    @!%p1 ld.global.s32 %r11, [%rd3];")
+    e("    @!%p1 cvt.s64.s32 %rd4, %r11;")
+    e("    ld.param.u32 %r12, [axis_dim];")
+    e("    cvt.u64.u32 %rd5, %r12;")
+    e("    setp.lt.s64 %p2, %rd4, 0;")
+    e("    @%p2 add.u64 %rd4, %rd4, %rd5;")   # negative index wraps
+    e("    cvt.u64.u32 %rd6, %r8;")
+    e("    mul.lo.u64 %rd6, %rd6, %rd5;")
+    e("    add.u64 %rd6, %rd6, %rd4;")
+    e("    cvt.u64.u32 %rd7, %r4;")
+    e("    mul.lo.u64 %rd6, %rd6, %rd7;")
+    e("    cvt.u64.u32 %rd8, %r6;")
+    e("    add.u64 %rd6, %rd6, %rd8;")
+    e("    ld.param.u32 %r13, [esize];")
+    e("    cvt.u64.u32 %rd9, %r13;")
+    e("    mul.lo.u64 %rd6, %rd6, %rd9;")
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    add.u64 %rd6, %rd6, %rd0;")        # source byte address
+    e("    ld.param.u64 %rd10, [o_ptr];")
+    e("    cvt.u64.u32 %rd11, %r2;")
+    e("    mul.lo.u64 %rd11, %rd11, %rd9;")
+    e("    add.u64 %rd11, %rd11, %rd10;")    # dest byte address
+    e("    setp.eq.u32 %p3, %r13, 4;")
+    e("    @%p3 ld.global.u32 %r14, [%rd6];")
+    e("    @%p3 st.global.u32 [%rd11], %r14;")
+    e("    setp.eq.u32 %p4, %r13, 8;")
+    e("    @%p4 ld.global.u64 %rd12, [%rd6];")
+    e("    @%p4 st.global.u64 [%rd11], %rd12;")
+    e("    or.pred %p5, %p3, %p4;")
+    e("    @%p5 bra GDONE;")
+    e("    mov.u32 %r15, 0;")
+    e("GLOOP:")
+    e("    setp.ge.u32 %p6, %r15, %r13;")
+    e("    @%p6 bra GDONE;")
+    e("    cvt.u64.u32 %rd13, %r15;")
+    e("    add.u64 %rd14, %rd6, %rd13;")
+    e("    add.u64 %rd15, %rd11, %rd13;")
+    e("    ld.global.u8 %r16, [%rd14];")
+    e("    st.global.u8 [%rd15], %r16;")
+    e("    add.u32 %r15, %r15, 1;")
+    e("    bra GLOOP;")
+    e("GDONE:")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+gather()
+
+
 def conv1d():
     e(".visible .entry conv1d(")
     e("    .param .u64 o_ptr,")
@@ -999,5 +1120,5 @@ softmax(False)
 softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
-print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), unary(4), cast(12), "
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), unary(4), cast(12), gather, "
       f"dynquant(3), transpose(4), conv1d, softmax(2)")

@@ -2290,6 +2290,49 @@ static int gp_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
 
+// Gather along one axis. The index tensor of any rank maps to a contiguous
+// (outer, K, inner) block in the output, so one flat kernel covers scalar,
+// 1-D and higher-rank indices alike.
+static int gp_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    if (n->n_inputs < 2 || !n->inputs[1][0]) return 0;
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    OtTensor *ix = map_find(x, n->inputs[1])->t;
+    if (a->ndim < 1 || a->ndim > OX_MAX_DIM) return 0;
+    if (ix->dtype != ONNX_INT32 && ix->dtype != ONNX_INT64) return 0;
+    size_t es = dtype_size(a->dtype);
+    if (es != 1 && es != 2 && es != 4 && es != 8) return 0;
+    int64_t axis = 0;
+    attr_i(n, "axis", &axis);
+    if (axis < 0) axis += a->ndim;
+    if (axis < 0 || axis >= a->ndim) return 0;
+    int64_t outer = 1, inner = 1;
+    for (int i = 0; i < axis; i++) outer *= a->dim[i];
+    for (int i = (int)axis + 1; i < a->ndim; i++) inner *= a->dim[i];
+    int64_t K = ix->nelem;
+    if (K <= 0 || outer <= 0 || inner <= 0) return 0;
+    int64_t total = outer * K * inner;
+    if (total <= 0 || total > 0x7fffffffLL) return 0;
+    // Output shape: data[:axis] + indices.shape + data[axis+1:]. A scalar
+    // index removes the axis entirely.
+    int64_t od[OX_MAX_DIM];
+    int nd = 0;
+    for (int i = 0; i < axis; i++) od[nd++] = a->dim[i];
+    for (int i = 0; i < ix->ndim; i++) od[nd++] = ix->dim[i];
+    for (int i = (int)axis + 1; i < a->ndim; i++) od[nd++] = a->dim[i];
+    if (nd > OX_MAX_DIM) return 0;
+    if (ot_dev(x, a) || ot_dev(x, ix))
+        return fail(err, cap, "gpu: cannot upload gather inputs");
+    OtTensor *o = ot_new_dev(a->dtype, nd, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    if (og_gather(o->dv->ptr, a->dv->ptr, ix->dv->ptr, (int)outer,
+                  (int)a->dim[axis], (int)inner, (int)K, (int)total,
+                  (int)es, ix->dtype == ONNX_INT64)) {
+        ot_release(o);
+        return fail(err, cap, "gpu gather launch");
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
 static int gp_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     OtTensor *a = map_find(x, n->inputs[0])->t;
     OtTensor *w = map_find(x, n->inputs[1])->t;
@@ -2438,6 +2481,7 @@ static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "DynamicQuantizeLinear")) return gp_dynquant(x, n, err, cap);
     if (!strcmp(op, "Transpose")) return gp_transpose(x, n, err, cap);
     if (!strcmp(op, "Conv")) return gp_conv(x, n, err, cap);
+    if (!strcmp(op, "Gather")) return gp_gather(x, n, err, cap);
     if (!strcmp(op, "Softmax")) return gp_softmax(x, n, 0, err, cap);
     if (!strcmp(op, "LogSoftmax")) return gp_softmax(x, n, 1, err, cap);
     if (!strcmp(op, "Reshape") || !strcmp(op, "Unsqueeze") ||
