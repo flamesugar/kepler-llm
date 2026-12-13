@@ -496,6 +496,7 @@ static void help(void) {
           "  /stats on|off    строка статистики\n"
           "  Shift+Tab — режимы; Ctrl+P — палитра команд.\n"
           "  Ctrl+O — захват мыши для выделения текста; PgUp/PgDn — прокрутка.\n"
+          "  Ctrl+G — голосовой ввод: распознать фразу и вставить в строку.\n"
           "  Enter — отправить; Ctrl+J, Shift+Enter или Alt+Enter — перенос строки;\n"
           "  многострочная вставка остаётся одним сообщением. Стрелки — история.\n");
         return;
@@ -533,6 +534,7 @@ static void help(void) {
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
       "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
+      "  Ctrl+G records a voice phrase and inserts the transcript.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
 }
@@ -3142,6 +3144,18 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             else
                 chat_log("[mouse off: drag selects text; Ctrl+O turns it back on; "
                        "/set mouse off keeps this]\n");
+            continue;
+        }
+
+        if (ch == 0x07) {                    // Ctrl+G: dictate into the line
+            char *spoken = chat_voice_record(15000, &c->cfg);
+            if (spoken) {
+                for (const char *p = spoken; *p; p++)
+                    le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));
+                free(spoken);
+                if (ui_on())
+                    cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+            }
             continue;
         }
 
