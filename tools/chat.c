@@ -441,7 +441,8 @@ static void usage(const char *a0) {
         "                       mmproj*.gguf next to the model; runs on the CPU path)\n"
         "      --mmproj FILE    vision projector GGUF for --image\n"
         "      --mic            record one voice turn and use it as the prompt\n"
-        "                       (KEPLER_ASR_CMD runs the recogniser; native ASR is next)\n"
+        "                       (KEPLER_ASR_CMD or kepler-asr transcribes)\n"
+        "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
 
@@ -4218,9 +4219,72 @@ static int vision_init(Chat *c) {
     return 0;
 }
 
+// Is `name` an executable on PATH? Used to pick up `kepler-asr` without
+// requiring the user to export KEPLER_ASR_CMD on every run.
+static int on_path(const char *name) {
+    const char *path = getenv("PATH");
+    if (!path || !*name) return 0;
+    char buf[PATH_MAX];
+    const char *p = path;
+    for (;;) {
+        const char *c = strchr(p, ':');
+        size_t n = c ? (size_t)(c - p) : strlen(p);
+        if (n && n + strlen(name) + 2 < sizeof buf) {
+            memcpy(buf, p, n);
+            buf[n] = '/';
+            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
+            if (access(buf, X_OK) == 0) return 1;
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    return 0;
+}
+
+// Transcribe an existing WAV through the configured recogniser. Returns a
+// malloc'd transcript (trimmed), or NULL. `cmd` comes from KEPLER_ASR_CMD or
+// the `kepler-asr` wrapper on PATH.
+static char *transcribe_wav(const char *wav) {
+    const char *cmd = getenv("KEPLER_ASR_CMD");
+    if (!cmd || !*cmd) cmd = on_path("kepler-asr") ? "kepler-asr" : NULL;
+    if (!cmd) {
+        chat_log("[voice: no recogniser; install kepler-asr or set KEPLER_ASR_CMD "
+                 "(native ASR is the next step)]\n");
+        return NULL;
+    }
+    char line[4096];
+    snprintf(line, sizeof line, "%s '%s'", cmd, wav);
+    FILE *p = popen(line, "r");
+    char *out = NULL;
+    size_t n = 0;
+    if (p) {
+        char buf[1024];
+        size_t r;
+        while ((r = fread(buf, 1, sizeof buf, p)) > 0) {
+            char *np = realloc(out, n + r + 1);
+            if (!np) break;
+            out = np;
+            memcpy(out + n, buf, r);
+            n += r;
+        }
+        pclose(p);
+    }
+    if (!out) return NULL;
+    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
+                 out[n - 1] == ' ' || out[n - 1] == '\t'))
+        out[--n] = 0;
+    char *s = out;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    if (s != out) memmove(out, s, strlen(s) + 1);
+    if (!*out) { free(out); return NULL; }
+    chat_log("[voice: %s]\n", out);
+    return out;
+}
+
 // Record one voice turn from the default microphone. The native ASR frontend
 // (Qwen3-ASR/GigaAM, P1.4) is the next step; until it lands, KEPLER_ASR_CMD
 // names a command that receives the WAV path and prints the transcript.
+// When it is unset, `kepler-asr` is used if it is on PATH.
 static char *record_voice_prompt(int max_ms) {
     AudioCapture *cap = audio_capture_open(16000);
     if (!cap) {
@@ -4246,41 +4310,9 @@ static char *record_voice_prompt(int max_ms) {
         return NULL;
     }
     audio_clip_free(&clip);
-    const char *cmd = getenv("KEPLER_ASR_CMD");
-    if (!cmd || !*cmd) {
-        unlink(wav);
-        chat_log("[voice: recorded a turn; set KEPLER_ASR_CMD to transcribe "
-                 "(native ASR is the next step)]\n");
-        return NULL;
-    }
-    char line[4096];
-    snprintf(line, sizeof line, "%s '%s'", cmd, wav);
-    FILE *p = popen(line, "r");
-    char *out = NULL;
-    size_t n = 0;
-    if (p) {
-        char buf[1024];
-        size_t r;
-        while ((r = fread(buf, 1, sizeof buf, p)) > 0) {
-            char *np = realloc(out, n + r + 1);
-            if (!np) break;
-            out = np;
-            memcpy(out + n, buf, r);
-            n += r;
-        }
-        pclose(p);
-    }
+    char *text = transcribe_wav(wav);
     unlink(wav);
-    if (!out) return NULL;
-    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
-                 out[n - 1] == ' ' || out[n - 1] == '\t'))
-        out[--n] = 0;
-    char *s = out;
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-    if (s != out) memmove(out, s, strlen(s) + 1);
-    if (!*out) { free(out); return NULL; }
-    chat_log("[voice: %s]\n", out);
-    return out;
+    return text;
 }
 
 int main(int argc, char **argv) {
@@ -4318,7 +4350,7 @@ int main(int argc, char **argv) {
     if (!model && cfg.model[0]) model = cfg.model;
     if (!model && kc.model[0]) model = kc.model;
     const char *prompt = NULL, *sys = NULL;
-    const char *image_path = NULL, *mmproj_path = NULL;
+    const char *image_path = NULL, *mmproj_path = NULL, *mic_file = NULL;
     int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0;
 
     Chat c; memset(&c, 0, sizeof c);
@@ -4392,6 +4424,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--image"))                         { image_path = v; i++; }
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
+        else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }
         else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
         else if (!strcmp(a, "--lang")) {
             if (!strcmp(v, "en") || !strcmp(v, "ru"))
@@ -4547,7 +4580,7 @@ int main(int argc, char **argv) {
     if (!interactive) {
         char *text;
         if (mic_on) {
-            text = record_voice_prompt(15000);
+            text = mic_file ? transcribe_wav(mic_file) : record_voice_prompt(15000);
             if (!text) return 1;
         } else {
             text = prompt ? strdup(prompt) : read_all_stdin();

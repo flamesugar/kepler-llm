@@ -1,0 +1,15 @@
+#!/bin/sh
+# kepler-asr — run the offline recogniser bridge for `chat --mic`.
+#
+#   kepler-asr FILE.wav     prints the transcript on stdout
+#
+# Uses onnx-asr + onnxruntime from $KEPLER_ASR_PYLIB (default
+# ~/.local/share/kepler/asr-py) and the model in $KEPLER_ASR_MODEL
+# (default gigaam-v4-e2e-rnnt). Put this directory on PATH or point
+# KEPLER_ASR_CMD at it.
+set -e
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+dir=$(dirname "$self")
+pylib=${KEPLER_ASR_PYLIB:-$HOME/.local/share/kepler/asr-py}
+py=${KEPLER_PYTHON:-python3}
+exec env PYTHONPATH="$pylib${PYTHONPATH:+:$PYTHONPATH}" "$py" "$dir/asr_gigaam.py" "$@"
