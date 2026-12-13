@@ -29,6 +29,7 @@ tools/vision_probe
 tools/audio_probe
 tools/onnx_probe
 tools/onnx_run
+tools/asr_native
 tools/lint_ptx
 tools/fuzz_gguf
 tests/test_fmt

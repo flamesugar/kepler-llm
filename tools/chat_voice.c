@@ -7,6 +7,7 @@
 // changing this interface.
 #include "chat_internal.h"
 #include "audio_capture.h"
+#include "asr.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -87,6 +88,41 @@ static char *asr_run(const char *cmd, const char *suffix) {
 
 // Transcribe an existing WAV through the configured recogniser.
 char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
+    // The native engine is the working path when its assets are present and the
+    // user has not pinned an explicit external command. KEPLER_ASR_NATIVE=0
+    // forces the bridge, =1 forces native even if discovery fails loudly.
+    static AsrEngine *native;
+    static int native_tried;
+    const char *nat = getenv("KEPLER_ASR_NATIVE");
+    int want_native = 1;
+    if (nat && (!strcmp(nat, "0") || !strcmp(nat, "off") || !strcmp(nat, "no")))
+        want_native = 0;
+    if (getenv("KEPLER_ASR_CMD") || (cfg && cfg->asr_cmd[0]))
+        want_native = 0;                       // explicit external command wins
+    if (!nat && !want_native) want_native = 1;
+    if (!nat && !asr_default_model()) want_native = 0;
+
+    if (want_native) {
+        if (!native_tried) {
+            native_tried = 1;
+            char err[512] = {0};
+            chat_log("[voice: opening native ASR (own kernels, slow CPU baseline)...]\n");
+            native = asr_open(NULL, NULL, NULL, err, sizeof err);
+            if (!native) chat_log("[voice: native ASR unavailable: %s]\n", err);
+        }
+        if (native) {
+            char err[512] = {0};
+            char *text = asr_transcribe_wav(native, wav, err, sizeof err);
+            if (text) {
+                if (*text) chat_log("[voice: %s]\n", text);
+                else { chat_log("[voice: (empty transcript)]\n"); free(text); text = NULL; }
+                return text;
+            }
+            chat_log("[voice: native ASR error: %s]\n", err);
+            // Fall through to the bridge if one exists.
+        }
+    }
+
     const char *cmd = asr_cmd(cfg);
     if (!cmd) {
         chat_log("[voice: no recogniser; install kepler-asr, set asr_cmd in "
@@ -135,14 +171,30 @@ char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
 
 // Print the model catalogue with local-cache state.
 int chat_voice_asr_list(const ChatConfig *cfg) {
+    const char *nat = getenv("KEPLER_ASR_NATIVE");
+    int native = !(nat && (!strcmp(nat, "0") || !strcmp(nat, "off") || !strcmp(nat, "no")));
+    if (native && !getenv("KEPLER_ASR_CMD") && !(cfg && cfg->asr_cmd[0])) {
+        const char *m = asr_default_model();
+        if (m) {
+            printf("native recogniser (own kernels, no onnxruntime):\n");
+            printf("  model: %s\n", m);
+            const char *v = asr_default_vocab();
+            const char *b = asr_default_mel();
+            if (v) printf("  vocab: %s\n", v);
+            if (b) printf("  mel:   %s\n", b);
+            printf("  hint:  KEPLER_ASR_NATIVE=0 uses the kepler-asr bridge; "
+                   "tools/asr_export.py writes the mel matrix\n");
+        }
+    }
     const char *cmd = asr_cmd(cfg);
     if (!cmd) {
+        if (native && asr_default_model()) return 0;
         chat_log("[voice: no recogniser; install kepler-asr or set asr_cmd]\n");
         return 1;
     }
     asr_env(cfg);
     char *out = asr_run(cmd, "--list");
-    if (!out) return 1;
+    if (!out) return native && asr_default_model() ? 0 : 1;
     fputs(out, stdout);
     free(out);
     return 0;
