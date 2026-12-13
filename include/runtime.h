@@ -36,6 +36,9 @@ int      rt_model_gpu_active(RtModel *m);
 // model ctx). 0 on the CPU path.
 size_t   rt_model_state_bytes(RtModel *m, int n_ctx);
 int      rt_pos(Runtime *rt);
+// Borrowed token history (prompt + generated). Returns NULL when empty; `n`
+// receives the number of tokens. Valid until the next feed/reset/restore.
+const int *rt_hist(const Runtime *rt, int *n);
 size_t   rt_kv_bytes_per_token(Runtime *rt);
 int      rt_gpu_active(Runtime *rt);
 int      rt_eos(Runtime *rt);

@@ -24,6 +24,7 @@ jobs:
           make tests/test_kepler_cpp
           ./tests/test_kl_err
           ./tests/test_kepler_cpp
+          ./tests/test_ngram
           make pull-test
       - name: Memory check (CPU-only)
         run: |
@@ -63,4 +64,5 @@ jobs:
           make tests/test_kepler_cpp
           ./tests/test_kl_err
           ./tests/test_kepler_cpp
+          ./tests/test_ngram
           make pull-test

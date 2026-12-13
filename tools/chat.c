@@ -9,6 +9,7 @@
 #include "chat_ui.h"
 #include "lineedit.h"
 #include "mcp.h"
+#include "ngram.h"
 #include "remote.h"
 #include "runtime.h"
 #include "session_log.h"
@@ -4055,6 +4056,46 @@ static char *read_all_stdin(void) {
     return buf;
 }
 
+// ---- n-gram probe ---------------------------------------------------------
+// KLLM_NGRAM_STATS=1 measures how often an n-gram index, built only from
+// tokens before the current position, would have proposed the token the
+// model actually produced. That is the acceptance ceiling for a future
+// speculative path; it costs one hash lookup per token and never changes the
+// generated text. Off by default.
+static void ngram_report(Chat *c) {
+    const char *on = getenv("KLLM_NGRAM_STATS");
+    if (!on || !*on || *on == '0' || !c->rt || c->rem) return;
+    int ntok = 0;
+    const int *ids = rt_hist(c->rt, &ntok);
+    if (!ids || ntok < 64) return;
+    int n = 4;
+    const char *ne = getenv("KLLM_NGRAM_N");
+    if (ne && *ne) {
+        int v = atoi(ne);
+        if (v >= 2 && v <= NGRAM_MAX_CTX) n = v;
+    }
+    NgramIndex *ix = ngram_new(n, (size_t)1 << 15);
+    int *draft = malloc(8 * sizeof *draft);
+    if (!ix || !draft) { ngram_free(ix); free(draft); return; }
+    int steps = 0, hit = 0, max_acc = 0;
+    long long acc = 0;
+    for (int i = n; i < ntok; i++) {
+        int got = ngram_propose(ix, ids + i - n, 8, draft);
+        int a = 0;
+        while (a < got && i + a < ntok && draft[a] == ids[i + a]) a++;
+        if (a > 0) hit++;
+        if (a > max_acc) max_acc = a;
+        acc += a;
+        steps++;
+        ngram_add(ix, ids + i - n, ids[i]);
+    }
+    if (steps >= 32)
+        chat_log("[ngram] ctx=%d steps=%d hit=%.1f%% accepted=%.2f max=%d\n",
+                 n, steps, 100.0 * hit / steps, (double)acc / steps, max_acc);
+    ngram_free(ix);
+    free(draft);
+}
+
 int main(int argc, char **argv) {
     static char exe[4096];
     ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -4303,6 +4344,7 @@ int main(int argc, char **argv) {
         repl(&c);
     }
 
+    ngram_report(&c);
     history_close(&c);
     hist_clear(&c);
     free(c.h_role); free(c.h_text);

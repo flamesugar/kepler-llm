@@ -439,6 +439,11 @@ size_t rt_model_state_bytes(RtModel *m, int n_ctx) {
 }
 int rt_pos(Runtime *rt)       { return rt ? rt->pos : 0; }
 
+const int *rt_hist(const Runtime *rt, int *n) {
+    if (n) *n = rt ? rt->n_hist : 0;
+    return rt ? rt->hist : NULL;
+}
+
 // K+V bytes occupied by one token in all full-attention layers.
 size_t rt_kv_bytes_per_token(Runtime *rt) {
     if (!rt) return 0;

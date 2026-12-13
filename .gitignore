@@ -47,6 +47,7 @@ tests/test_prefill_b
 tests/test_prefill_hyb
 tests/bench_prefill
 tests/test_offload
+tests/test_ngram
 
 # Distribution
 dist/
