@@ -368,6 +368,10 @@ same machine).
   values: ~14% fewer KV bytes than Q8_0, at a small prefill/decode cost and
   only on the GPU path (hd=256).
 - Tokenizer, sampler, JSON grammar, embeddings.
+- Vision: Qwen3.5-VL via a separate `mmproj*.gguf` (our own CLIP encoder,
+  no llama.cpp). `chat --image photo.png --mmproj mmproj.gguf -p "what is
+  this?"`. The encoder runs on the CPU; patch embeddings replace
+  `<|image_pad|>` with per-patch mrope positions (row/column).
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, a separate settings file, mouse
   support and desktop launchers.
