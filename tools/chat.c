@@ -159,12 +159,10 @@ typedef struct {
     unsigned char *gen_flags;    // per-position: 1 if the model generated it
     int gen_cap;
 
-    // vision (one-shot --image): CPU path only
+    // vision: CPU path only. `mmproj` is resolved at startup (--mmproj or a
+    // mmproj*.gguf next to the model); the engine loads on the first image.
     VisionEngine *vis;
-    float *img_embd;             // [img_n][vision_text_dim]
-    int img_n, img_gw, img_gh;
-    int img_pad, img_start, img_end;
-    int img_used;
+    char mmproj[PATH_MAX];
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
@@ -806,61 +804,30 @@ static int pfx_feed(Chat *c, const char *text, int *ids, int n, int *ptok) {
     return 1;
 }
 
-// One-shot image turn: the prompt carries a run of image_pad tokens. Text
-// before the run goes through the normal prefill, the run is fed as CLIP
-// embeddings with per-patch mrope positions, and the tail is prefill again.
+static int vision_init(Chat *c);
+
+// A prompt may carry inline image markers (RT_IMG_OPEN path RT_IMG_CLOSE).
+// rt_feed_vision replaces each with <|vision_start|> + CLIP embeddings with
+// per-patch mrope positions + <|vision_end|>.
 static int feed_text_image(Chat *c, const char *text, int *ntok, double *ms) {
-    Runtime *rt = c->rt;
-    int nctx = rt_n_ctx(rt);
-    int *ids = malloc(sizeof(int) * (size_t)nctx);
-    if (!ids) return -1;
-    int n = rt_encode(rt, text, ids, nctx);
-    if (n < 0) { free(ids); return -1; }
-    int p0 = -1;
-    for (int i = 0; i + c->img_n <= n; i++)
-        if (ids[i] == c->img_pad) { p0 = i; break; }
-    if (p0 < 0 || p0 + c->img_n > n) {
-        fprintf(stderr, "chat: image marker missing from the rendered prompt\n");
-        free(ids);
-        return -1;
-    }
-    for (int j = 0; j < c->img_n; j++) {
-        if (ids[p0 + j] != c->img_pad) {
-            fprintf(stderr, "chat: image_pad run is shorter than %d tokens\n", c->img_n);
-            free(ids);
-            return -1;
-        }
-    }
-    if (p0 + c->img_n + 32 >= nctx) {
-        fprintf(stderr, "chat: image needs %d tokens, context is %d\n", c->img_n, nctx);
-        free(ids);
-        return -1;
-    }
-    const int E = vision_text_dim(c->vis);
     double t0 = now_ms();
-    if (p0 > 0 && rt_prefill(rt, ids, p0)) { free(ids); return -1; }
-    const int head_on_last = p0 + c->img_n == n;
-    for (int j = 0; j < c->img_n; j++) {
-        const int row = j / c->img_gw, col = j % c->img_gw;
-        int mp[3] = { p0, p0 + row, p0 + col };
-        const float *emb = c->img_embd + (size_t)j * E;
-        int rc = (head_on_last && j == c->img_n - 1)
-                     ? rt_feed_embd(rt, c->img_pad, emb, mp)
-                     : rt_feed_prefill_embd(rt, c->img_pad, emb, mp);
-        if (rc) { free(ids); return -1; }
+    int p0 = rt_pos(c->rt);
+    if (rt_feed_vision(c->rt, c->vis, text)) {
+        chat_log("[vision: %s]\n", rt_last_error());
+        return -1;
     }
-    if (!head_on_last) {
-        int tail = n - (p0 + c->img_n);
-        if (rt_prefill(rt, ids + p0 + c->img_n, tail)) { free(ids); return -1; }
-    }
+    *ntok = rt_pos(c->rt) - p0;
     *ms = kllm_dt_ms(t0);
-    *ntok = n;
-    free(ids);
     return 0;
 }
 
+static int has_image_marker(const char *t) { return t && strstr(t, RT_IMG_OPEN); }
+
 static int feed_text(Chat *c, const char *text, int *ntok, double *ms) {
-    if (c->vis) return feed_text_image(c, text, ntok, ms);
+    if (has_image_marker(text)) {
+        if (!c->vis && vision_init(c)) return -1;
+        return feed_text_image(c, text, ntok, ms);
+    }
     Runtime *rt = c->rt;
     int nctx = rt_n_ctx(rt);
     int *ids = malloc(sizeof(int) * (size_t)nctx);
@@ -4218,68 +4185,33 @@ static int find_mmproj(const char *model, char *out, size_t cap) {
     return found;
 }
 
-static int vision_setup(Chat *c, const char *image, const char *mmproj, const char *model) {
-    Runtime *rt = c->rt;
-    char mp[PATH_MAX] = "";
-    if (mmproj) {
-        snprintf(mp, sizeof mp, "%s", mmproj);
-    } else if (find_mmproj(model, mp, sizeof mp)) {
-        fprintf(stderr, "chat: --image needs --mmproj (no mmproj*.gguf next to the model)\n");
+// Load the CLIP engine once and verify it matches the runtime vocabulary and
+// embedding width. The image is encoded later, at feed time, so the same engine
+// serves --image, view_image and screenshot.
+static int vision_init(Chat *c) {
+    if (c->vis) return 0;
+    if (!c->mmproj[0]) {
+        chat_log("[vision: no mmproj; pass --mmproj FILE]\n");
         return -1;
     }
-    c->vis = vision_load(mp);
+    c->vis = vision_load(c->mmproj);
     if (!c->vis) {
-        fprintf(stderr, "chat: %s: %s\n", mp, vision_error());
+        chat_log("[vision: %s: %s]\n", c->mmproj, vision_error());
         return -1;
     }
     int dim = vision_text_dim(c->vis);
-    if (dim != rt_n_embd(rt)) {
-        fprintf(stderr, "chat: mmproj output %d != model embedding %d\n", dim, rt_n_embd(rt));
+    if (dim != rt_n_embd(c->rt)) {
+        chat_log("[vision: mmproj output %d != model embedding %d]\n", dim, rt_n_embd(c->rt));
+        vision_free(c->vis); c->vis = NULL;
         return -1;
     }
-    c->img_pad = tok_one(rt, "<|image_pad|>");
-    c->img_start = tok_one(rt, "<|vision_start|>");
-    c->img_end = tok_one(rt, "<|vision_end|>");
-    if (c->img_pad < 0 || c->img_start < 0 || c->img_end < 0) {
-        fprintf(stderr, "chat: tokenizer has no vision tokens; is this a VL model?\n");
+    if (tok_one(c->rt, "<|image_pad|>") < 0 ||
+        tok_one(c->rt, "<|vision_start|>") < 0 ||
+        tok_one(c->rt, "<|vision_end|>") < 0) {
+        chat_log("[vision: tokenizer has no vision tokens; not a VL model]\n");
+        vision_free(c->vis); c->vis = NULL;
         return -1;
     }
-
-    unsigned char *rgb = NULL;
-    int w = 0, h = 0;
-    if (vision_image_load(image, &rgb, &w, &h)) {
-        fprintf(stderr, "chat: %s: %s\n", image, vision_error());
-        return -1;
-    }
-    float *pix = NULL;
-    int tw = 0, th = 0;
-    if (vision_preprocess(c->vis, rgb, w, h, &pix, &tw, &th)) {
-        fprintf(stderr, "chat: %s\n", vision_error());
-        free(rgb);
-        return -1;
-    }
-    free(rgb);
-    int nt = 0;
-    float *emb = NULL;
-    if (vision_encode(c->vis, pix, tw, th, &emb, &nt)) {
-        fprintf(stderr, "chat: %s\n", vision_error());
-        free(pix);
-        return -1;
-    }
-    free(pix);
-    const int patch = vision_patch_size(c->vis), merge = vision_merge(c->vis);
-    c->img_gw = tw / patch / merge;
-    c->img_gh = th / patch / merge;
-    if (c->img_gw * c->img_gh != nt || c->img_gw < 1) {
-        fprintf(stderr, "chat: unexpected vision grid %dx%d for %d tokens\n",
-                c->img_gw, c->img_gh, nt);
-        free(emb);
-        return -1;
-    }
-    c->img_embd = emb;
-    c->img_n = nt;
-    chat_log("[image %dx%d -> %dx%d, %dx%d patches, %d tokens]\n",
-             w, h, tw, th, c->img_gw, c->img_gh, nt);
     return 0;
 }
 
@@ -4455,14 +4387,26 @@ int main(int argc, char **argv) {
     }
 
     c.guard = tool_guard_new();
+    if (!is_engine) {
+        // Resolve a vision projector once: explicit --mmproj, else one next to
+        // the model. Image pads use per-patch mrope positions, which the GPU
+        // rope kernels do not implement yet, so a vision-capable model keeps
+        // the session on the CPU path. KLLM_VISION=0 opts out.
+        if (mmproj_path) snprintf(c.mmproj, sizeof c.mmproj, "%s", mmproj_path);
+        else find_mmproj(model, c.mmproj, sizeof c.mmproj);
+        const char *vo = getenv("KLLM_VISION");
+        int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
+        if (c.mmproj[0] && vision_on) setenv("KLLM_CPU", "1", 1);
+    }
     if (image_path) {
         if (is_engine) {
             fprintf(stderr, "chat: --image needs a local model, not a remote engine\n");
             return 1;
         }
-        // Vision tokens use per-patch mrope positions, which the GPU rope
-        // kernels do not implement yet.
-        setenv("KLLM_CPU", "1", 1);
+        if (!c.mmproj[0]) {
+            fprintf(stderr, "chat: --image needs --mmproj (no mmproj*.gguf next to the model)\n");
+            return 1;
+        }
     }
     if (is_engine) {
         char rerr[256] = "";
@@ -4514,9 +4458,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "chat: --image works with one-shot prompts (-p or piped stdin)\n");
             return 1;
         }
-        if (vision_setup(&c, image_path, mmproj_path, model)) {
-            return 1;
-        }
+        if (vision_init(&c)) return 1;
         c.snap_off = 1;          // image positions are not part of a snapshot
     }
 
@@ -4532,16 +4474,12 @@ int main(int argc, char **argv) {
     if (!interactive) {
         char *text = prompt ? strdup(prompt) : read_all_stdin();
         if (!text) return 1;
-        if (c.vis) {
-            const char *st = "<|vision_start|>", *px = "<|image_pad|>", *en = "<|vision_end|>\n";
-            size_t cap = strlen(st) + strlen(en) + strlen(text) +
-                         (size_t)c.img_n * strlen(px) + 1;
+        if (image_path) {
+            size_t cap = strlen(RT_IMG_OPEN) + strlen(image_path) +
+                         strlen(RT_IMG_CLOSE) + strlen(text) + 2;
             char *marked = malloc(cap);
             if (!marked) { free(text); return 1; }
-            char *p = marked;
-            p += sprintf(p, "%s", st);
-            for (int i = 0; i < c.img_n; i++) p += sprintf(p, "%s", px);
-            sprintf(p, "%s%s", en, text);
+            snprintf(marked, cap, "%s%s%s\n%s", RT_IMG_OPEN, image_path, RT_IMG_CLOSE, text);
             free(text);
             text = marked;
         }
@@ -4576,7 +4514,6 @@ int main(int argc, char **argv) {
     free(c.tools_owned);
     mcp_close(c.mcp);
     free(c.sys); free(c.model);
-    free(c.img_embd);
     vision_free(c.vis);
     tool_guard_free(c.guard);
     remote_close(c.rem);

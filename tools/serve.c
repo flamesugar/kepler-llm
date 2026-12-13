@@ -38,6 +38,13 @@ static int g_ctx = 8192;
 static volatile int g_done = 0;
 int g_status = 0;             // HTTP status of the last reply, for logs
 
+// Vision (image inputs over the API). The projector path is resolved at
+// startup so the session can be kept on the CPU path; the engine itself loads
+// on the first image request. Images in a prompt are written to temp files so
+// rt_feed_vision decodes them with the same loader as `chat --image`.
+static VisionEngine *g_vis;
+static char g_mmproj[PATH_MAX];
+
 // Prefix snapshot: the KV and recurrent state after the start of the last
 // chat request. A follow-up request (a tool result, a new user turn) starts
 // with that prefix, so it is restored instead of recomputed. One slot is
@@ -622,7 +629,204 @@ static int encode_inferred(Runtime *rt, const char *text, int **ids_out) {
     }
 }
 
+// ---- image inputs ----------------------------------------------------------
+
+// Temp files created for this request; unlinked once the reply is written.
+typedef struct { char **v; int n, cap; } ImgTemps;
+
+static void imgtemps_add(ImgTemps *t, char *p) {
+    if (t->n == t->cap) {
+        int cap = t->cap ? t->cap * 2 : 4;
+        char **v = realloc(t->v, sizeof(char *) * (size_t)cap);
+        if (!v) { free(p); return; }
+        t->v = v; t->cap = cap;
+    }
+    t->v[t->n++] = p;
+}
+static void imgtemps_clear(ImgTemps *t) {
+    for (int i = 0; i < t->n; i++) { unlink(t->v[i]); free(t->v[i]); }
+    free(t->v);
+    t->v = NULL; t->n = t->cap = 0;
+}
+
+static int b64val(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+static unsigned char *b64_decode(const char *s, size_t len, size_t *out) {
+    unsigned char *b = malloc(len / 4 * 3 + 3);
+    if (!b) return NULL;
+    size_t n = 0;
+    int acc = 0, bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        int c = (unsigned char)s[i];
+        if (c == '=') break;
+        int v = b64val(c);
+        if (v < 0) continue;          // whitespace, newlines
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; b[n++] = (unsigned char)(acc >> bits); }
+    }
+    *out = n;
+    return b;
+}
+
+// Write image bytes to a temp file. The extension does not matter: stb_image
+// sniffs the container. Returns a tracked path, or NULL.
+static char *img_write_temp(const unsigned char *data, size_t n, ImgTemps *t) {
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir || !*dir) dir = "/tmp";
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/kepler-api-img-%d-%d.img", dir, (int)getpid(), t->n);
+    FILE *f = fopen(path, "wb");
+    if (!f) return NULL;
+    int bad = fwrite(data, 1, n, f) != n || fclose(f) != 0;
+    if (bad) { unlink(path); return NULL; }
+    imgtemps_add(t, strdup(path));
+    return strdup(path);
+}
+
+// data:image/...;base64,XXXX, or a plain / file:// path. http(s) URLs are not
+// fetched by the server; a client can download and send base64 instead.
+static char *img_from_url(const char *url, ImgTemps *t) {
+    if (!url || !*url) return NULL;
+    if (!strncmp(url, "data:", 5)) {
+        const char *comma = strchr(url, ',');
+        if (!comma || !strstr(url, ";base64")) return NULL;
+        size_t n = 0;
+        unsigned char *b = b64_decode(comma + 1, strlen(comma + 1), &n);
+        if (!b || !n) { free(b); return NULL; }
+        char *p = img_write_temp(b, n, t);
+        free(b);
+        return p;
+    }
+    const char *p = !strncmp(url, "file://", 7) ? url + 7 : url;
+    struct stat st;
+    if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) return strdup(p);
+    return NULL;
+}
+
+// Message content as one string. `content` may be a plain string or an OpenAI
+// content array; image parts become RT_IMG markers pointing at temp files.
+// Ollama's `images` array (bare base64) is appended the same way. Returns NULL
+// for an empty message.
+static char *msg_content(J *m, ImgTemps *t) {
+    SB b = {0};
+    J c;
+    if (!j_find_key(m, "content", &c)) {
+        int pk = j_peek(&c);
+        if (pk == '"') {
+            char *s = j_str(&c);
+            if (s) { sb_s(&b, s); free(s); }
+        } else if (pk == '[') {
+            J el;
+            while (!j_arr_next(&c, &el)) {
+                char *type = NULL;
+                j_get_str(&el, "type", &type);
+                if (!type || !strcmp(type, "text") || !strcmp(type, "input_text")) {
+                    char *txt = NULL;
+                    j_get_str(&el, "text", &txt);
+                    if (txt) { sb_s(&b, txt); free(txt); }
+                } else if (!strcmp(type, "image_url") || !strcmp(type, "input_image") ||
+                           !strcmp(type, "image")) {
+                    J iu;
+                    char *url = NULL;
+                    if (!j_find_key(&el, "image_url", &iu)) {
+                        if (j_peek(&iu) == '{') j_get_str(&iu, "url", &url);
+                        else url = j_str(&iu);
+                    }
+                    if (!url) j_get_str(&el, "image_url", &url);
+                    if (url) {
+                        char *path = img_from_url(url, t);
+                        if (path) {
+                            sb_s(&b, RT_IMG_OPEN);
+                            sb_s(&b, path);
+                            sb_s(&b, RT_IMG_CLOSE);
+                        }
+                        free(path);
+                        free(url);
+                    }
+                }
+                free(type);
+            }
+        }
+    }
+    J imgs;
+    if (!j_find_key(m, "images", &imgs)) {
+        J el;
+        while (!j_arr_next(&imgs, &el)) {
+            char *s = j_str(&el);
+            if (!s) continue;
+            size_t n = 0;
+            unsigned char *raw = b64_decode(s, strlen(s), &n);
+            if (raw && n) {
+                char *path = img_write_temp(raw, n, t);
+                if (path) {
+                    sb_s(&b, RT_IMG_OPEN);
+                    sb_s(&b, path);
+                    sb_s(&b, RT_IMG_CLOSE);
+                }
+                free(path);
+            }
+            free(raw);
+            free(s);
+        }
+    }
+    return b.p;
+}
+
+// Load the projector on first use and verify it matches the model.
+static int vision_ensure(void) {
+    if (g_vis) return 0;
+    if (!g_mmproj[0]) return -1;
+    g_vis = vision_load(g_mmproj);
+    if (!g_vis) {
+        fprintf(stderr, "serve: vision %s: %s\n", g_mmproj, vision_error());
+        return -1;
+    }
+    if (vision_text_dim(g_vis) != rt_n_embd(g_rt)) {
+        fprintf(stderr, "serve: vision output %d != model embedding %d\n",
+                vision_text_dim(g_vis), rt_n_embd(g_rt));
+        vision_free(g_vis);
+        g_vis = NULL;
+        return -1;
+    }
+    fprintf(stderr, "serve: vision model ready (%s)\n", g_mmproj);
+    return 0;
+}
+
+// An image prompt cannot use the text prefix/snapshot path: the pad positions
+// depend on the image. Reset, feed text+images in order, and leave the logits
+// on the last token so sampling can start.
+static int generation_prepare_vision(Runtime *rt, const char *text, int **ids_out, GenStart *gs) {
+    rt_reset(rt);
+    uint64_t t0 = now_ns();
+    if (rt_feed_vision(rt, g_vis, text)) return -1;
+    *ids_out = NULL;
+    gs->n = rt_pos(rt);
+    gs->cached = 0;
+    gs->prefill_ns = now_ns() - t0;
+    return 0;
+}
+
 static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_out, GenStart *gs) {
+    if (strstr(text, RT_IMG_OPEN)) {
+        if (vision_ensure()) {
+            http_reply(fd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"this server has no vision model; start it with --mmproj FILE\"}}\n");
+            return 1;
+        }
+        if (generation_prepare_vision(rt, text, ids_out, gs)) {
+            http_reply(fd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"image input failed\"}}\n");
+            return 1;
+        }
+        return 0;
+    }
     int n_ctx = rt_n_ctx(rt);
     int *ids = malloc(sizeof(int) * (size_t)n_ctx);
     if (!ids) return -1;
@@ -913,11 +1117,49 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
 }
 
 static int handle_generate(int fd, const char *body, size_t blen) {
+    ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
     char *prompt = NULL, *system = NULL, *model = NULL;
     j_get_str(&j, "model", &model);
     j_get_str(&j, "prompt", &prompt);
     j_get_str(&j, "system", &system);
+    // Ollama /api/generate takes images next to the prompt as bare base64.
+    {
+        J imgs;
+        if (!j_find_key(&j, "images", &imgs)) {
+            SB b = {0};
+            J el;
+            while (!j_arr_next(&imgs, &el)) {
+                char *s = j_str(&el);
+                if (!s) continue;
+                size_t n = 0;
+                unsigned char *raw = b64_decode(s, strlen(s), &n);
+                if (raw && n) {
+                    char *path = img_write_temp(raw, n, &temps);
+                    if (path) {
+                        sb_s(&b, RT_IMG_OPEN);
+                        sb_s(&b, path);
+                        sb_s(&b, RT_IMG_CLOSE);
+                        free(path);
+                    }
+                }
+                free(raw);
+                free(s);
+            }
+            if (b.p) {
+                size_t pl = prompt ? strlen(prompt) : 0;
+                char *merged = malloc(b.n + pl + 2);
+                if (merged) {
+                    memcpy(merged, b.p, b.n);
+                    if (pl) { merged[b.n] = '\n'; memcpy(merged + b.n + 1, prompt, pl); }
+                    merged[b.n + (pl ? 1 : 0) + pl] = 0;
+                    free(prompt);
+                    prompt = merged;
+                }
+                free(b.p);
+            }
+        }
+    }
     int stream = j_get_bool(&j, "stream", 1);
     int think = j_get_bool(&j, "think", 0);
     int raw = j_get_bool(&j, "raw", 0);
@@ -973,6 +1215,7 @@ static int handle_generate(int fd, const char *body, size_t blen) {
                 free(text);
                 for (int i = 0; i < nstop; i++) free(stop[i]);
                 free(stop); free(prompt); free(system); free(model);
+                imgtemps_clear(&temps);
                 return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n");
             }
         }
@@ -980,6 +1223,7 @@ static int handle_generate(int fd, const char *body, size_t blen) {
     if (!text) {
         for (int i = 0; i < nstop; i++) free(stop[i]);
         free(stop); free(prompt); free(system); free(model);
+        imgtemps_clear(&temps);
         return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
 
@@ -989,6 +1233,7 @@ static int handle_generate(int fd, const char *body, size_t blen) {
     free(stop);
     free(text);
     free(prompt); free(system); free(model);
+    imgtemps_clear(&temps);
     return rc;
 }
 
@@ -1176,6 +1421,7 @@ static int oai_tool_stream(int fd, const char *model, const char *text, int thin
 }
 
 static int handle_chat(int fd, const char *body, size_t blen) {
+    ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
     char *model = NULL; j_get_str(&j, "model", &model);
     int stream = j_get_bool(&j, "stream", 1);
@@ -1238,7 +1484,7 @@ static int handle_chat(int fd, const char *body, size_t blen) {
         }
         char *role = NULL, *content = NULL;
         j_get_str(&m, "role", &role);
-        j_get_str(&m, "content", &content);
+        content = msg_content(&m, &temps);
         // An assistant turn that asked for tools keeps them in `tool_calls`, and
         // its content is usually null. Put the call back into the content in
         // the checkpoint's own form so the next prompt continues the exchange
@@ -1310,13 +1556,14 @@ static int handle_chat(int fd, const char *body, size_t blen) {
         free(msgs);
         for (int i = 0; i < nstop; i++) free(stop[i]);
         free(stop); free(model);
+        imgtemps_clear(&temps);
         return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
     int plen = rt_chat_prompt(g_rt, msgs, nm, text, tcap, think);
     if (plen >= 0) dbg_prompt("api", text);
     for (int i = 0; i < nm; i++) { free((void*)msgs[i].role); free((void*)msgs[i].content); }
     free(msgs);
-    if (plen < 0) { free(text); return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n"); }
+    if (plen < 0) { free(text); imgtemps_clear(&temps); return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n"); }
 
     int rc = run_generation(fd, 1, model ? model : g_model_name, g_rt, text, 0, stream, think,
                             json_fmt, &sp, npred, stop, nstop, NULL);
@@ -1324,6 +1571,7 @@ static int handle_chat(int fd, const char *body, size_t blen) {
     free(stop);
     free(text);
     free(model);
+    imgtemps_clear(&temps);
     return rc;
 }
 
@@ -1352,6 +1600,7 @@ static char **parse_stop(const J *j, const char *key, int *nout) {
 }
 
 static int handle_openai_chat(int fd, const char *body, size_t blen) {
+    ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
     char *model = NULL; j_get_str(&j, "model", &model);
     ChatMode cmode = chat_mode_for(model ? model : g_model_name);
@@ -1401,7 +1650,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
         }
         char *role = NULL, *content = NULL;
         j_get_str(&m, "role", &role);
-        j_get_str(&m, "content", &content);
+        content = msg_content(&m, &temps);
         // An assistant turn that asked for tools keeps them in `tool_calls`, and
         // its content is usually null. Put the call back into the content in
         // the checkpoint's own form: the next prompt then continues the
@@ -1496,6 +1745,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
         chat_tools_free(tools, ntools);
         for (int i = 0; i < nstop; i++) free(stop[i]);
         free(stop);
+        imgtemps_clear(&temps);
         return http_reply(fd, 413, "Payload Too Large", b);
     }
     int rc;
@@ -1513,6 +1763,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
     free(stop);
     free(text);
     free(model);
+    imgtemps_clear(&temps);
     return rc;
 }
 
@@ -1638,6 +1889,33 @@ static int srv_listen(const char *host, int port) {
     return s;
 }
 
+// Locate a mmproj next to the model when --mmproj was not given.
+static int find_mmproj(const char *model, char *out, size_t cap) {
+    const char *slash = strrchr(model, '/');
+    char dir[PATH_MAX];
+    if (slash) {
+        size_t n = (size_t)(slash - model);
+        if (n >= sizeof dir) return -1;
+        memcpy(dir, model, n); dir[n] = 0;
+    } else {
+        snprintf(dir, sizeof dir, ".");
+    }
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    struct dirent *e;
+    int found = -1;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (strncmp(e->d_name, "mmproj", 6) != 0) continue;
+        if (l < 5 || strcmp(e->d_name + l - 5, ".gguf") != 0) continue;
+        snprintf(out, cap, "%s/%s", dir, e->d_name);
+        found = 0;
+        break;
+    }
+    closedir(d);
+    return found;
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -1655,6 +1933,9 @@ int main(int argc, char **argv) {
                    "      --prefix-cache DIR  keep the system+tools KV state across restarts\n"
                    "                     (default $XDG_CACHE_HOME/kepler/prefix, 32 files;\n"
                    "                     KLLM_PREFIX_DIR=off disables it)\n"
+                   "      --mmproj FILE  vision projector (mmproj*.gguf); enables image\n"
+                   "                     inputs. Auto-detected next to the model if omitted;\n"
+                   "                     KLLM_VISION=0 disables it\n"
                    "  -h, --help         this text\n"
                    "\n"
                    "Endpoints: /api/generate /api/chat /api/embed /v1/chat/completions\n"
@@ -1682,6 +1963,7 @@ int main(int argc, char **argv) {
     int ctx = kc.ctx;
     const char *ec = getenv("KLLM_CTX");
     if (ec) ctx = atoi(ec);
+    const char *mmproj = NULL;
 
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--model")) && i + 1 < argc) { model = argv[++i]; }
@@ -1691,6 +1973,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) { i++; }
         else if (!strcmp(argv[i], "--chat-mode") && i + 1 < argc) { g_chat_auto = argv[++i]; }
         else if (!strcmp(argv[i], "--prefix-cache") && i + 1 < argc) { setenv("KLLM_PREFIX_DIR", argv[++i], 1); }
+        else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) { mmproj = argv[++i]; }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
     }
 
@@ -1714,6 +1997,18 @@ int main(int argc, char **argv) {
         kc.ctx = 0;
         kc_ctx_auto(model, &kc);
         ctx = kc.ctx;
+    }
+    // Vision: resolve the projector before the model loads. Image pads use
+    // per-patch mrope positions that the GPU rope kernels do not implement yet,
+    // so a vision-capable server runs on the CPU path. The engine itself loads
+    // on the first image request.
+    if (model) {
+        const char *vo = getenv("KLLM_VISION");
+        int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
+        if (mmproj) snprintf(g_mmproj, sizeof g_mmproj, "%s", mmproj);
+        else if (vision_on) find_mmproj(model, g_mmproj, sizeof g_mmproj);
+        if (!vision_on) g_mmproj[0] = 0;
+        if (g_mmproj[0]) setenv("KLLM_CPU", "1", 1);
     }
     g_rt = rt_new(model, ctx);
     if (!g_rt) { fprintf(stderr, "serve: failed to load model\n"); return 1; }

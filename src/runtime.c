@@ -1070,6 +1070,104 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
     return rt_feed(rt, ids[n - 1]);
 }
 
+// Encode one special token like "<|image_pad|>" by itself.
+static int rt_special_id(Runtime *rt, const char *s) {
+    int id = -1;
+    return tok_encode(rt->mdl->tok, s, &id, 1, 1) == 1 ? id : -1;
+}
+
+// Feed one image file: <|vision_start|>, one embedding per merged patch with
+// (t, row, col) mrope positions, then <|vision_end|>. p0 is the position of the
+// first pad, matching llama.cpp's mtmd_helper.
+static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
+                         int tok_start, int tok_pad, int tok_end, int with_head) {
+    unsigned char *rgb = NULL;
+    int w = 0, h = 0;
+    if (vision_image_load(path, &rgb, &w, &h)) {
+        rt_set_error("cannot read image %s: %s", path, vision_error());
+        return -1;
+    }
+    float *pix = NULL;
+    int tw = 0, th = 0;
+    if (vision_preprocess(vis, rgb, w, h, &pix, &tw, &th)) {
+        free(rgb); rt_set_error("image preprocess failed: %s", vision_error());
+        return -1;
+    }
+    free(rgb);
+    float *emb = NULL;
+    int nt = 0;
+    if (vision_encode(vis, pix, tw, th, &emb, &nt)) {
+        free(pix); rt_set_error("image encode failed: %s", vision_error());
+        return -1;
+    }
+    free(pix);
+    const int patch = vision_patch_size(vis), merge = vision_merge(vis);
+    const int gw = patch > 0 && merge > 0 ? tw / patch / merge : 0;
+    const int E = rt->mdl->m.hp.n_embd;
+    if (gw <= 0 || gw > nt || E != vision_text_dim(vis)) {
+        free(emb); rt_set_error("image grid or embedding width mismatch");
+        return -1;
+    }
+    int rc = 0;
+    if (rt_feed_prefill(rt, tok_start)) rc = -1;
+    const int p0 = rt->pos;
+    for (int j = 0; j < nt && !rc; j++) {
+        int mp[3] = { p0, p0 + j / gw, p0 + j % gw };
+        if (rt_feed_prefill_embd(rt, tok_pad, emb + (size_t)j * E, mp)) rc = -1;
+    }
+    free(emb);
+    if (!rc) {
+        if (with_head) rc = rt_feed(rt, tok_end) ? -1 : 0;
+        else           rc = rt_feed_prefill(rt, tok_end) ? -1 : 0;
+    }
+    return rc;
+}
+
+int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
+    if (!rt || !vis || !text) return -1;
+    if (rt->g) {
+        rt_set_error("image input needs the CPU path (set KLLM_CPU=1)");
+        return -1;
+    }
+    const int vs = rt_special_id(rt, "<|vision_start|>");
+    const int vp = rt_special_id(rt, "<|image_pad|>");
+    const int ve = rt_special_id(rt, "<|vision_end|>");
+    if (vs < 0 || vp < 0 || ve < 0) {
+        rt_set_error("tokenizer has no <|vision_*|> tokens; not a VL vocabulary");
+        return -1;
+    }
+    char *buf = strdup(text);
+    int *ids = malloc(sizeof(int) * (size_t)rt->n_ctx);
+    if (!buf || !ids) { free(buf); free(ids); return -1; }
+    int rc = 0;
+    char *p = buf;
+    while (rc == 0) {
+        char *m = strstr(p, RT_IMG_OPEN);
+        char *img = NULL;
+        if (m) {
+            *m = 0;
+            img = m + strlen(RT_IMG_OPEN);
+            char *c = strchr(img, RT_IMG_CLOSE[0]);
+            if (!c) { m = NULL; img = NULL; }   // malformed: keep as text
+            else *c = 0;
+        }
+        if (*p) {
+            int n = rt_encode(rt, p, ids, rt->n_ctx);
+            if (n <= 0 || rt_prefill(rt, ids, n)) { rc = -1; break; }
+        }
+        if (!m) break;
+        // An image followed by more text must not end on the LM head yet.
+        char *after = img + strlen(img) + 1;
+        int last = (*after == 0);
+        if (rt_feed_image(rt, vis, img, vs, vp, ve, last)) { rc = -1; break; }
+        if (last) break;
+        p = after;
+    }
+    free(buf);
+    free(ids);
+    return rc;
+}
+
 const float *rt_logits(Runtime *rt) { return rt ? rt->logits : NULL; }
 
 int rt_sample(Runtime *rt, const SampleParams *p) {

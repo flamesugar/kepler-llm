@@ -48,8 +48,9 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 4 && plan.n == 2, "tools: agent has 4, plan has 2");
-    check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir"),
+    check(all.n == 6 && plan.n == 3, "tools: agent has 6, plan has 3");
+    check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
+          !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
     check(agent_tool_needs_approval("write_file") &&
           agent_tool_needs_approval("run_command") &&

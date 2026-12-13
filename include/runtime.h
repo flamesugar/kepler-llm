@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "sampler.h"
+#include "vision.h"
 
 typedef struct Runtime Runtime;
 typedef struct RtModel RtModel;
@@ -44,6 +45,18 @@ size_t   rt_kv_bytes_per_token(Runtime *rt);
 int      rt_gpu_active(Runtime *rt);
 int      rt_eos(Runtime *rt);
 int      rt_is_eog(Runtime *rt, int id);
+
+// A prompt may carry inline images: wrap an image file path as
+// RT_IMG_OPEN path RT_IMG_CLOSE and pass the whole prompt to rt_feed_vision.
+// Each marker becomes <|vision_start|> + image_pad*N + <|vision_end|>, and the
+// pads are fed as CLIP embeddings with per-patch mrope positions (CPU only).
+#define RT_IMG_OPEN  "\x01IMG:"
+#define RT_IMG_CLOSE "\x01"
+// Feed `text` (with optional image markers) at the current position. The last
+// token goes through the LM head, so the caller can sample right after. The
+// runtime must be on the CPU path and `vis` must match the model embedding
+// width. Returns 0 on success, -1 on error (rt_last_error has the reason).
+int      rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text);
 
 int      rt_encode(Runtime *rt, const char *text, int *ids, int max_ids);
 int      rt_piece(Runtime *rt, int id, char *buf, int cap);
