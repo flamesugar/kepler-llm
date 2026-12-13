@@ -6,12 +6,14 @@
 // GigaAM/T-one/Whisper-family audio graphs use, and it grows with tests that
 // compare each tensor against onnxruntime (tools/onnx_run).
 #include "onnx_exec.h"
+#include "par.h"
 
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define OX_MAX_DIM 8
 
@@ -307,9 +309,196 @@ static void bcast_strides(const OtTensor *t, const int64_t *od, int nd,
     }
 }
 
-// ---- elementwise ----------------------------------------------------------
+// ---- parallel helpers for hot elementwise loops ---------------------------
 
 enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS };
+enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32 };
+
+// Flat range [lo, hi) for a worker whose share is one contiguous chunk.
+static void par_span(size_t n, int nt, int id, size_t *lo, size_t *hi, size_t *chunk) {
+    size_t c = (n + (size_t)nt - 1) / (size_t)nt;
+    *chunk = c;
+    *lo = (size_t)id * c;
+    *hi = *lo + c < n ? *lo + c : n;
+}
+typedef struct {
+    int kind;
+    const void *a, *b;
+    void *o;
+    int nd;
+    int64_t od[OX_MAX_DIM];
+    size_t sa[OX_MAX_DIM], sb[OX_MAX_DIM];
+    size_t rows, cols;
+    int is64;
+} EwJob;
+
+// Source offsets of the first element of output row `row` (all dims but the
+// last). The last dim is walked with its own stride inside the worker.
+static void ew_row_offsets(const EwJob *j, size_t row, size_t *ia, size_t *ib) {
+    *ia = *ib = 0;
+    for (int d = j->nd - 2; d >= 0; d--) {
+        size_t idx = row % (size_t)j->od[d];
+        row /= (size_t)j->od[d];
+        *ia += idx * j->sa[d];
+        *ib += idx * j->sb[d];
+    }
+}
+
+static void ew_arith_worker(void *arg, int id) {
+    const EwJob *j = arg;
+    size_t ia, ib;
+    ew_row_offsets(j, (size_t)id, &ia, &ib);
+    size_t la = j->sa[j->nd - 1], lb = j->sb[j->nd - 1];
+    size_t base = (size_t)id * j->cols;
+    if (j->is64) {
+        const int64_t *va = j->a, *vb = j->b;
+        int64_t *vo = j->o;
+        for (size_t q = 0; q < j->cols; q++, ia += la, ib += lb) {
+            int64_t av = va[ia], bv = vb[ib];
+            switch (j->kind) {
+            case EW_ADD: vo[base + q] = av + bv; break;
+            case EW_SUB: vo[base + q] = av - bv; break;
+            case EW_MUL: vo[base + q] = av * bv; break;
+            case EW_DIV: vo[base + q] = bv ? av / bv : 0; break;
+            }
+        }
+    } else {
+        const float *va = j->a, *vb = j->b;
+        float *vo = j->o;
+        for (size_t q = 0; q < j->cols; q++, ia += la, ib += lb) {
+            float av = va[ia], bv = vb[ib];
+            switch (j->kind) {
+            case EW_ADD: vo[base + q] = av + bv; break;
+            case EW_SUB: vo[base + q] = av - bv; break;
+            case EW_MUL: vo[base + q] = av * bv; break;
+            case EW_DIV: vo[base + q] = av / bv; break;
+            }
+        }
+    }
+}
+
+typedef struct {
+    int kind;
+    const void *a;
+    void *o;
+    size_t n, chunk;
+} UnJob;
+
+static void un_worker(void *arg, int id) {
+    const UnJob *j = arg;
+    size_t lo = (size_t)id * j->chunk;
+    size_t hi = lo + j->chunk;
+    if (hi > j->n) hi = j->n;
+    const float *va = j->a;
+    float *vo = j->o;
+    for (size_t i = lo; i < hi; i++) {
+        switch (j->kind) {
+        case UN_SQRT: vo[i] = sqrtf(va[i]); break;
+        case UN_RECIP: vo[i] = 1.0f / va[i]; break;
+        case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
+        case UN_ISNAN: ((uint8_t *)j->o)[i] = isnan(va[i]) ? 1 : 0; break;
+        }
+    }
+}
+
+// ---- cast / dynamic quantize / transpose workers --------------------------
+
+typedef struct {
+    const void *a;
+    void *o;
+    int from, to;
+    size_t n;
+} CastJob;
+
+static void cast_worker(void *arg, int id) {
+    const CastJob *j = arg;
+    size_t lo, hi, chunk;
+    par_span(j->n, par_threads(), id, &lo, &hi, &chunk);
+    for (size_t i = lo; i < hi; i++) {
+        double v;
+        switch (j->from) {
+        case ONNX_FLOAT: v = ((const float *)j->a)[i]; break;
+        case ONNX_INT64: v = (double)((const int64_t *)j->a)[i]; break;
+        case ONNX_INT32: v = (double)((const int32_t *)j->a)[i]; break;
+        case ONNX_UINT8: v = (double)((const uint8_t *)j->a)[i]; break;
+        case ONNX_INT8: v = (double)((const int8_t *)j->a)[i]; break;
+        default: v = (double)((const uint8_t *)j->a)[i]; break;
+        }
+        switch (j->to) {
+        case ONNX_FLOAT: ((float *)j->o)[i] = (float)v; break;
+        case ONNX_INT64: ((int64_t *)j->o)[i] = (int64_t)v; break;
+        case ONNX_INT32: ((int32_t *)j->o)[i] = (int32_t)v; break;
+        case ONNX_UINT8: ((uint8_t *)j->o)[i] = (uint8_t)v; break;
+        case ONNX_INT8: ((int8_t *)j->o)[i] = (int8_t)v; break;
+        case ONNX_BOOL: ((uint8_t *)j->o)[i] = v != 0; break;
+        }
+    }
+}
+
+typedef struct {
+    const float *a;
+    uint8_t *y;
+    size_t n;
+    float scale, zp;
+    float *mn, *mx;      // per-thread partials for the reduction pass
+} DqJob;
+
+static void dq_minmax_worker(void *arg, int id) {
+    const DqJob *j = arg;
+    size_t lo, hi, chunk;
+    par_span(j->n, par_threads(), id, &lo, &hi, &chunk);
+    float mn = INFINITY, mx = -INFINITY;
+    for (size_t i = lo; i < hi; i++) {
+        float v = j->a[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    j->mn[id] = mn;
+    j->mx[id] = mx;
+}
+
+static void dq_quant_worker(void *arg, int id) {
+    const DqJob *j = arg;
+    size_t lo, hi, chunk;
+    par_span(j->n, par_threads(), id, &lo, &hi, &chunk);
+    for (size_t i = lo; i < hi; i++) {
+        float q = nearbyintf(j->a[i] / j->scale) + j->zp;
+        j->y[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+    }
+}
+
+typedef struct {
+    const void *a;
+    void *o;
+    int nd;
+    int64_t od[OX_MAX_DIM];
+    size_t as[OX_MAX_DIM];
+    int perm[OX_MAX_DIM];
+    size_t es, n;
+} TrJob;
+
+static void tr_worker(void *arg, int id) {
+    const TrJob *j = arg;
+    size_t lo, hi, chunk;
+    par_span(j->n, par_threads(), id, &lo, &hi, &chunk);
+    int idx[OX_MAX_DIM] = {0};
+    size_t rem = lo;
+    for (int d = j->nd - 1; d >= 0; d--) {
+        idx[d] = (int)(rem % (size_t)j->od[d]);
+        rem /= (size_t)j->od[d];
+    }
+    for (size_t k = lo; k < hi; k++) {
+        size_t src = 0;
+        for (int i = 0; i < j->nd; i++) src += (size_t)idx[i] * j->as[j->perm[i]];
+        memcpy((char *)j->o + k * j->es, (const char *)j->a + src * j->es, j->es);
+        for (int d = j->nd - 1; d >= 0; d--) {
+            if (++idx[d] < j->od[d]) break;
+            idx[d] = 0;
+        }
+    }
+}
+
+// ---- elementwise ----------------------------------------------------------
 
 static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                             char *err, size_t cap) {
@@ -400,34 +589,45 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
         }
     } else {
         int is64 = a->dtype == ONNX_INT64;
-        const float *va = fp(a), *vb = fp(b);
-        const int64_t *va64 = a->data, *vb64 = b->data;
-        float *vo = fw(o);
-        size_t ia = 0, ib = 0;
-        int idx[OX_MAX_DIM] = {0};
-        for (size_t k = 0; k < outn; k++) {
-            if (is64) {
-                int64_t av = va64[ia], bv = vb64[ib];
-                switch (kind) {
-                case EW_ADD: ((int64_t *)o->data)[k] = av + bv; break;
-                case EW_SUB: ((int64_t *)o->data)[k] = av - bv; break;
-                case EW_MUL: ((int64_t *)o->data)[k] = av * bv; break;
-                case EW_DIV: ((int64_t *)o->data)[k] = bv ? av / bv : 0; break;
+        size_t cols = (size_t)od[nd - 1];
+        size_t rows = cols ? outn / cols : 0;
+        if (rows >= 2 && cols >= 128 && outn >= 65536 && par_threads() > 1) {
+            EwJob j = { .kind = kind, .a = a->data, .b = b->data, .o = o->data,
+                        .nd = nd, .rows = rows, .cols = cols, .is64 = is64 };
+            memcpy(j.od, od, sizeof(int64_t) * (size_t)nd);
+            memcpy(j.sa, sa, sizeof(size_t) * (size_t)nd);
+            memcpy(j.sb, sb, sizeof(size_t) * (size_t)nd);
+            par_run((int)rows, ew_arith_worker, &j);
+        } else {
+            const float *va = fp(a), *vb = fp(b);
+            const int64_t *va64 = a->data, *vb64 = b->data;
+            float *vo = fw(o);
+            size_t ia = 0, ib = 0;
+            int idx[OX_MAX_DIM] = {0};
+            for (size_t k = 0; k < outn; k++) {
+                if (is64) {
+                    int64_t av = va64[ia], bv = vb64[ib];
+                    switch (kind) {
+                    case EW_ADD: ((int64_t *)o->data)[k] = av + bv; break;
+                    case EW_SUB: ((int64_t *)o->data)[k] = av - bv; break;
+                    case EW_MUL: ((int64_t *)o->data)[k] = av * bv; break;
+                    case EW_DIV: ((int64_t *)o->data)[k] = bv ? av / bv : 0; break;
+                    }
+                } else {
+                    float av = va[ia], bv = vb[ib];
+                    switch (kind) {
+                    case EW_ADD: vo[k] = av + bv; break;
+                    case EW_SUB: vo[k] = av - bv; break;
+                    case EW_MUL: vo[k] = av * bv; break;
+                    case EW_DIV: vo[k] = av / bv; break;
+                    }
                 }
-            } else {
-                float av = va[ia], bv = vb[ib];
-                switch (kind) {
-                case EW_ADD: vo[k] = av + bv; break;
-                case EW_SUB: vo[k] = av - bv; break;
-                case EW_MUL: vo[k] = av * bv; break;
-                case EW_DIV: vo[k] = av / bv; break;
+                for (int d = nd - 1; d >= 0; d--) {
+                    if (++idx[d] < od[d]) { ia += sa[d]; ib += sb[d]; break; }
+                    idx[d] = 0;
+                    ia -= sa[d] * (od[d] - 1);
+                    ib -= sb[d] * (od[d] - 1);
                 }
-            }
-            for (int d = nd - 1; d >= 0; d--) {
-                if (++idx[d] < od[d]) { ia += sa[d]; ib += sb[d]; break; }
-                idx[d] = 0;
-                ia -= sa[d] * (od[d] - 1);
-                ib -= sb[d] * (od[d] - 1);
             }
         }
     }
@@ -437,7 +637,6 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
 
 // ---- unary ----------------------------------------------------------------
 
-enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32 };
 
 static int exec_unary(OnnxExec *x, const OnnxNode *n, int kind,
                       char *err, size_t cap) {
@@ -445,14 +644,22 @@ static int exec_unary(OnnxExec *x, const OnnxNode *n, int kind,
     int dt = kind == UN_NOT || kind == UN_ISNAN ? ONNX_BOOL : a->dtype;
     OtTensor *o = ot_new(dt, a->ndim, a->dim);
     if (!o) return fail(err, cap, "out of memory");
-    const float *va = fp(a);
-    float *vo = fw(o);
-    for (size_t i = 0; i < a->nelem; i++) {
-        switch (kind) {
-        case UN_SQRT: vo[i] = sqrtf(va[i]); break;
-        case UN_RECIP: vo[i] = 1.0f / va[i]; break;
-        case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
-        case UN_ISNAN: ((uint8_t *)o->data)[i] = isnan(va[i]) ? 1 : 0; break;
+    if (kind != UN_NOT && a->nelem >= 65536 && par_threads() > 1) {
+        int nt = par_threads();
+        size_t chunk = (a->nelem + (size_t)nt - 1) / (size_t)nt;
+        UnJob j = { .kind = kind, .a = a->data, .o = o->data,
+                    .n = a->nelem, .chunk = chunk };
+        par_run(nt, un_worker, &j);
+    } else {
+        const float *va = fp(a);
+        float *vo = fw(o);
+        for (size_t i = 0; i < a->nelem; i++) {
+            switch (kind) {
+            case UN_SQRT: vo[i] = sqrtf(va[i]); break;
+            case UN_RECIP: vo[i] = 1.0f / va[i]; break;
+            case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
+            case UN_ISNAN: ((uint8_t *)o->data)[i] = isnan(va[i]) ? 1 : 0; break;
+            }
         }
     }
     if (kind == UN_NOT) {
@@ -472,6 +679,10 @@ static int exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!attr_i(n, "to", &to)) return fail(err, cap, "Cast without 'to'");
     OtTensor *o = ot_new((int)to, a->ndim, a->dim);
     if (!o) return fail(err, cap, "unsupported cast to %s", onnx_dtype_name((int)to));
+    if (a->nelem >= 65536 && par_threads() > 1) {
+        CastJob j = { a->data, o->data, a->dtype, o->dtype, a->nelem };
+        par_run(par_threads(), cast_worker, &j);
+    } else {
     for (size_t i = 0; i < a->nelem; i++) {
         double v;
         switch (a->dtype) {
@@ -491,6 +702,7 @@ static int exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         case ONNX_INT8: ((int8_t *)o->data)[i] = (int8_t)v; break;
         case ONNX_BOOL: ((uint8_t *)o->data)[i] = v != 0; break;
         }
+    }
     }
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
@@ -567,6 +779,13 @@ static int exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
     strides_of(a->dim, nd, as);
     strides_of(od, nd, os);
     size_t es = dtype_size(a->dtype);
+    if (o->nelem >= 65536 && par_threads() > 1) {
+        TrJob j = { .a = a->data, .o = o->data, .nd = nd, .es = es, .n = o->nelem };
+        memcpy(j.od, od, sizeof(int64_t) * (size_t)nd);
+        memcpy(j.as, as, sizeof(size_t) * (size_t)nd);
+        memcpy(j.perm, perm, sizeof(int) * (size_t)nd);
+        par_run(par_threads(), tr_worker, &j);
+    } else {
     int idx[OX_MAX_DIM] = {0};
     for (size_t k = 0; k < o->nelem; k++) {
         size_t src = 0;
@@ -576,6 +795,7 @@ static int exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
             if (++idx[i] < od[i]) break;
             idx[i] = 0;
         }
+    }
     }
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
@@ -1151,6 +1371,29 @@ static int32_t zp_at(const OtTensor *t, size_t i) {
 // ---- matmul ---------------------------------------------------------------
 
 // A: [..., M, K], B: [..., K, N]; leading dims broadcast.
+typedef struct {
+    const float *A, *B;
+    float *O;
+    int64_t M, K, N;
+    int nchunk;
+} MmJob;
+
+static void mm_worker(void *arg, int id) {
+    const MmJob *j = arg;
+    int64_t i0 = (int64_t)id * j->M / j->nchunk;
+    int64_t i1 = (int64_t)(id + 1) * j->M / j->nchunk;
+    for (int64_t i = i0; i < i1; i++) {
+        const float *arow = j->A + (size_t)i * (size_t)j->K;
+        float *orow = j->O + (size_t)i * (size_t)j->N;
+        memset(orow, 0, (size_t)j->N * sizeof(float));
+        for (int64_t k = 0; k < j->K; k++) {
+            float av = arow[k];
+            const float *brow = j->B + (size_t)k * (size_t)j->N;
+            for (int64_t q = 0; q < j->N; q++) orow[q] += av * brow[q];
+        }
+    }
+}
+
 static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = map_find(x, n->inputs[0])->t;
     const OtTensor *b = map_find(x, n->inputs[1])->t;
@@ -1209,18 +1452,148 @@ static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         const float *A = fp(a) + ai * (size_t)M * (size_t)K;
         const float *B = fp(b) + bi * (size_t)K * (size_t)N;
         float *O = fw(o) + bt * (size_t)M * (size_t)N;
-        for (int64_t i = 0; i < M; i++) {
-            for (int64_t j = 0; j < N; j++) {
-                float acc = 0;
-                const float *arow = A + (size_t)i * (size_t)K;
-                for (int64_t k = 0; k < K; k++) acc += arow[k] * B[(size_t)k * (size_t)N + (size_t)j];
-                O[(size_t)i * (size_t)N + (size_t)j] = acc;
-            }
-        }
+        // i,k,j: walk B and the output row contiguously. Rows are split across
+        // the worker pool; the summation order over k per element is unchanged,
+        // so results stay bit-identical.
+        MmJob mj = { A, B, O, M, K, N, 0 };
+        int nchunk = par_threads() * 4;
+        if (nchunk > M) nchunk = (int)M;
+        if (nchunk < 1) nchunk = 1;
+        mj.nchunk = nchunk;
+        par_run(nchunk, mm_worker, &mj);
     }
     (void)a_batch; (void)b_batch;
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
+}
+
+#ifdef __SSE4_1__
+#include <smmintrin.h>
+#define MI_SIMD 1
+#endif
+
+// Row/column blocking for MatMulInteger; see the comment in exec_matmulinteger.
+enum { MI_IB = 6, MI_JB = 384 };
+
+static void mi_accum_multi(const int32_t *av, int ib, const void *row, int b_u,
+                           int32_t *acc, int64_t stride, int64_t N);
+
+typedef struct {
+    int64_t M, K, N, nblk;
+    const uint8_t *Abase_u;
+    const int8_t *Abase_s;
+    const uint8_t *Bbase_u;
+    int a_u, b_u, per_col, per_row;
+    const OtTensor *azp;
+    int32_t azero, bzero;
+    const int32_t *bz;
+    int32_t *O;
+    size_t batches;
+    const size_t *aoff, *boff;
+    int32_t *acc;   // nthreads * MI_IB * MI_JB
+    int32_t *rs;    // nthreads * MI_IB
+} MiJob;
+
+// One (batch, row-block) task: computes MI_IB output rows over all columns,
+// reading each B row once for the whole block. Integer dot products are exact,
+// so the blocked/threaded order matches the scalar result bit for bit.
+static void mi_worker(void *arg, int id) {
+    const MiJob *j = arg;
+    size_t bt = (size_t)id / (size_t)j->nblk;
+    int64_t blk = (int64_t)((size_t)id % (size_t)j->nblk);
+    int64_t i0 = blk * MI_IB;
+    int ib = (int)(j->M - i0 < MI_IB ? j->M - i0 : MI_IB);
+    int64_t M = j->M, K = j->K, N = j->N;
+
+    const uint8_t *Au = j->Abase_u + j->aoff[bt] * (size_t)M * (size_t)K;
+    const int8_t  *As = j->Abase_s + j->aoff[bt] * (size_t)M * (size_t)K;
+    const void *b_raw = j->Bbase_u + j->boff[bt] * (size_t)K * (size_t)N;
+    int32_t *O = j->O + bt * (size_t)M * (size_t)N;
+
+    int32_t *acc = j->acc + (size_t)par_tid() * MI_IB * MI_JB;
+    int32_t *rs = j->rs + (size_t)par_tid() * MI_IB;
+
+    for (int r = 0; r < ib; r++) {
+        int64_t i = i0 + r;
+        int32_t azi = j->per_row ? zp_at(j->azp, (size_t)i) : j->azero;
+        int32_t sum = 0;
+        if (j->a_u) {
+            const uint8_t *arow = Au + (size_t)i * K;
+            for (int64_t k = 0; k < K; k++) sum += (int32_t)arow[k] - azi;
+        } else {
+            const int8_t *arow = As + (size_t)i * K;
+            for (int64_t k = 0; k < K; k++) sum += (int32_t)arow[k] - azi;
+        }
+        rs[r] = sum;
+    }
+
+    for (int64_t j0 = 0; j0 < N; j0 += MI_JB) {
+        int jb = (int)(N - j0 < MI_JB ? N - j0 : MI_JB);
+        memset(acc, 0, (size_t)ib * (size_t)jb * sizeof(int32_t));
+        int32_t avs[MI_IB];
+        for (int64_t k = 0; k < K; k++) {
+            const void *brow = (const uint8_t *)b_raw + (size_t)k * (size_t)N + (size_t)j0;
+            for (int r = 0; r < ib; r++) {
+                int64_t i = i0 + r;
+                int32_t azi = j->per_row ? zp_at(j->azp, (size_t)i) : j->azero;
+                avs[r] = j->a_u ? (int32_t)((const uint8_t *)Au)[(size_t)i * K + (size_t)k] - azi
+                                : (int32_t)((const int8_t *)As)[(size_t)i * K + (size_t)k] - azi;
+            }
+            mi_accum_multi(avs, ib, brow, j->b_u, acc, jb, jb);
+        }
+        for (int r = 0; r < ib; r++) {
+            int32_t *arow = acc + (size_t)r * (size_t)jb;
+            int32_t sum = rs[r];
+            if (j->per_col)
+                for (int q = 0; q < jb; q++) arow[q] -= j->bz[j0 + q] * sum;
+            else if (j->bzero)
+                for (int q = 0; q < jb; q++) arow[q] -= j->bzero * sum;
+            memcpy(O + (size_t)(i0 + r) * (size_t)N + (size_t)j0,
+                   arow, (size_t)jb * sizeof(int32_t));
+        }
+    }
+}
+
+// acc[j] += av * row[j] for a length-N row of int8 or uint8. Split from the
+// zero-point handling: the integer dot product is exact, so subtracting the
+// zero point once per row (bz[j] * sum_k av) gives the identical result while
+// keeping the hot loop a plain vector multiply-add.
+// acc[r*stride + j] += av[r] * row[j] for r < ib: one load of the B row feeds
+// every activation row in the block.
+static void mi_accum_multi(const int32_t *av, int ib, const void *row, int b_u,
+                           int32_t *acc, int64_t stride, int64_t N) {
+    int64_t j = 0;
+#ifdef MI_SIMD
+    __m128i va[8];
+    int ibv = ib < 8 ? ib : 8;
+    for (int r = 0; r < ibv; r++) va[r] = _mm_set1_epi32(av[r]);
+    for (; j + 16 <= N; j += 16) {
+        __m128i b = _mm_loadu_si128((const __m128i *)((const int8_t *)row + j));
+        __m128i b1 = _mm_srli_si128(b, 4);
+        __m128i b2 = _mm_srli_si128(b, 8);
+        __m128i b3 = _mm_srli_si128(b, 12);
+        __m128i x0 = b_u ? _mm_cvtepu8_epi32(b) : _mm_cvtepi8_epi32(b);
+        __m128i x1 = b_u ? _mm_cvtepu8_epi32(b1) : _mm_cvtepi8_epi32(b1);
+        __m128i x2 = b_u ? _mm_cvtepu8_epi32(b2) : _mm_cvtepi8_epi32(b2);
+        __m128i x3 = b_u ? _mm_cvtepu8_epi32(b3) : _mm_cvtepi8_epi32(b3);
+        for (int r = 0; r < ibv; r++) {
+            __m128i *op = (__m128i *)(acc + (size_t)r * (size_t)stride + j);
+            _mm_storeu_si128(op + 0, _mm_add_epi32(_mm_loadu_si128(op + 0), _mm_mullo_epi32(va[r], x0)));
+            _mm_storeu_si128(op + 1, _mm_add_epi32(_mm_loadu_si128(op + 1), _mm_mullo_epi32(va[r], x1)));
+            _mm_storeu_si128(op + 2, _mm_add_epi32(_mm_loadu_si128(op + 2), _mm_mullo_epi32(va[r], x2)));
+            _mm_storeu_si128(op + 3, _mm_add_epi32(_mm_loadu_si128(op + 3), _mm_mullo_epi32(va[r], x3)));
+        }
+    }
+#endif
+    if (b_u) {
+        const uint8_t *r = row;
+        for (; j < N; j++)
+            for (int q = 0; q < ib; q++) acc[(size_t)q * (size_t)stride + j] += av[q] * (int32_t)r[j];
+    } else {
+        const int8_t *r = row;
+        for (; j < N; j++)
+            for (int q = 0; q < ib; q++) acc[(size_t)q * (size_t)stride + j] += av[q] * (int32_t)r[j];
+    }
 }
 
 static int exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
@@ -1251,13 +1624,43 @@ static int exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t 
     size_t batches = 1;
     for (int i = 0; i < bd; i++) batches *= (size_t)od[i];
 
-    const int8_t *B = b->data;
-    int32_t bzero = 0;
+    if (getenv("OX_MI_DEBUG"))
+        fprintf(stderr, "[mi] M=%lld K=%lld N=%lld a_u=%d b_u=%d per_col=%d per_row=%d\n",
+                (long long)M, (long long)K, (long long)N,
+                a->dtype == ONNX_UINT8, b->dtype == ONNX_UINT8,
+                bzp && bzp->nelem > 1, azp && azp->nelem > 1);
+
+    const uint8_t *Abase_u = (const uint8_t *)a->data;
+    const int8_t  *Abase_s = (const int8_t *)a->data;
+    const uint8_t *Bbase_u = (const uint8_t *)b->data;
+    int a_u = a->dtype == ONNX_UINT8, b_u = b->dtype == ONNX_UINT8;
+
+    int32_t bzero = 0, azero = 0;
     int per_col = bzp && bzp->nelem > 1;
-    if (bzp && bzp->nelem) bzero = zp_at(bzp, 0);
-    int32_t azero = 0;
     int per_row = azp && azp->nelem > 1;
+    if (bzp && bzp->nelem) bzero = zp_at(bzp, 0);
     if (azp && azp->nelem) azero = zp_at(azp, 0);
+    // Precompute the per-column zero point once; the old inner loop paid a
+    // dtype switch per element. Rows are then processed in blocks of MI_IB and
+    // columns in blocks of MI_JB, so each B slice is loaded once and reused by
+    // MI_IB activation rows instead of being re-streamed per row. Integer dot
+    // products are exact, so the blocked order is bit-identical.
+    enum { MI_IB = 6, MI_JB = 384 };
+    int64_t nblk = (M + MI_IB - 1) / MI_IB;
+    int nthreads = par_threads();
+    int32_t *acc = malloc((size_t)nthreads * MI_IB * MI_JB * sizeof(int32_t));
+    int32_t *rs = malloc((size_t)nthreads * MI_IB * sizeof(int32_t));
+    int32_t *bz = NULL;
+    size_t *aoff = malloc(batches * sizeof(size_t));
+    size_t *boff = malloc(batches * sizeof(size_t));
+    if (per_col) {
+        bz = malloc((size_t)N * sizeof(int32_t));
+        if (bz) for (int64_t j = 0; j < N; j++) bz[j] = zp_at(bzp, (size_t)j);
+    }
+    if (!acc || !rs || !aoff || !boff || (per_col && !bz)) {
+        free(acc); free(rs); free(aoff); free(boff); free(bz); ot_release(o);
+        return fail(err, cap, "out of memory");
+    }
 
     for (size_t bt = 0; bt < batches; bt++) {
         size_t ai = 0, bi = 0;
@@ -1276,28 +1679,21 @@ static int exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t 
                 step *= (size_t)b->dim[i];
             }
         }
-        const uint8_t *A8 = (const uint8_t *)a->data + ai * (size_t)M * (size_t)K;
-        const int8_t *A8s = (const int8_t *)a->data + ai * (size_t)M * (size_t)K;
-        const int8_t *Bb = B + bi * (size_t)K * (size_t)N;
-        int32_t *O = (int32_t *)o->data + bt * (size_t)M * (size_t)N;
-        for (int64_t i = 0; i < M; i++) {
-            if (per_row && azp) azero = zp_at(azp, (size_t)i);
-            for (int64_t j = 0; j < N; j++) {
-                if (per_col && bzp) bzero = zp_at(bzp, (size_t)j);
-                int32_t acc = 0;
-                for (int64_t k = 0; k < K; k++) {
-                    int32_t av = a->dtype == ONNX_UINT8
-                                 ? A8[(size_t)i * (size_t)K + (size_t)k]
-                                 : A8s[(size_t)i * (size_t)K + (size_t)k];
-                    int32_t bv = b->dtype == ONNX_UINT8
-                                 ? ((const uint8_t *)Bb)[(size_t)k * (size_t)N + (size_t)j]
-                                 : Bb[(size_t)k * (size_t)N + (size_t)j];
-                    acc += (av - azero) * (bv - bzero);
-                }
-                O[(size_t)i * (size_t)N + (size_t)j] = acc;
-            }
-        }
+        aoff[bt] = ai;
+        boff[bt] = bi;
     }
+
+    MiJob job = {
+        .M = M, .K = K, .N = N,
+        .Abase_u = Abase_u, .Abase_s = Abase_s, .Bbase_u = Bbase_u,
+        .a_u = a_u, .b_u = b_u, .per_col = per_col, .per_row = per_row,
+        .azp = azp, .azero = azero, .bzero = bzero, .bz = bz,
+        .O = (int32_t *)o->data, .batches = batches, .nblk = nblk,
+        .aoff = aoff, .boff = boff, .acc = acc, .rs = rs,
+    };
+    par_run((int)(batches * (size_t)nblk), mi_worker, &job);
+
+    free(acc); free(rs); free(aoff); free(boff); free(bz);
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -1308,10 +1704,22 @@ static int exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) 
     const OtTensor *a = map_find(x, n->inputs[0])->t;
     if (a->dtype != ONNX_FLOAT) return fail(err, cap, "DynamicQuantizeLinear expects f32");
     float mn = INFINITY, mx = -INFINITY;
-    for (size_t i = 0; i < a->nelem; i++) {
-        float v = fp(a)[i];
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
+    int nt = par_threads();
+    int par = a->nelem >= 65536 && nt > 1 && nt <= 8;
+    float pmn[8], pmx[8];
+    if (par) {
+        DqJob j = { .a = fp(a), .n = a->nelem, .mn = pmn, .mx = pmx };
+        par_run(nt, dq_minmax_worker, &j);
+        for (int t = 0; t < nt; t++) {
+            if (pmn[t] < mn) mn = pmn[t];
+            if (pmx[t] > mx) mx = pmx[t];
+        }
+    } else {
+        for (size_t i = 0; i < a->nelem; i++) {
+            float v = fp(a)[i];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
     }
     if (mn > 0) mn = 0;
     if (mx < 0) mx = 0;
@@ -1330,9 +1738,15 @@ static int exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) 
         return fail(err, cap, "out of memory");
     }
     uint8_t *y = oy->data;
-    for (size_t i = 0; i < a->nelem; i++) {
-        float q = nearbyintf(fp(a)[i] / scale) + zp;  // ties to even, like ORT
-        y[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+    if (par) {
+        DqJob j = { .a = fp(a), .y = y, .n = a->nelem,
+                    .scale = scale, .zp = zp };
+        par_run(nt, dq_quant_worker, &j);
+    } else {
+        for (size_t i = 0; i < a->nelem; i++) {
+            float q = nearbyintf(fp(a)[i] / scale) + zp;  // ties to even, like ORT
+            y[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+        }
     }
     fw(os)[0] = scale;
     ((uint8_t *)oz->data)[0] = (uint8_t)zp;
@@ -1469,6 +1883,9 @@ static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 }
 
 int ox_run(OnnxExec *x, char *err, size_t errcap) {
+    int prof = getenv("OX_PROF") != NULL;
+    struct { char op[24]; double sec; long n; } tab[64];
+    int ntab = 0;
     for (int i = 0; i < x->m->n_nodes; i++) {
         const OnnxNode *n = &x->m->nodes[i];
         x->last_node = i;
@@ -1476,11 +1893,36 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         x->last_op = n->name ? strdup(n->name) : NULL;
         char msg[256];
         msg[0] = 0;
+        struct timespec a, b;
+        if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
         if (run_node(x, n, msg, sizeof msg)) {
             return fail(err, errcap, "node %d (%s, %s): %s", i,
                         n->op_type ? n->op_type : "?",
                         n->name ? n->name : "?", msg);
         }
+        if (prof) {
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            double dt = (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+            const char *op = n->op_type ? n->op_type : "?";
+            int k = 0;
+            for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+            if (k == ntab && ntab < 64) { ntab++; snprintf(tab[k].op, sizeof tab[k].op, "%s", op); }
+            if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+        }
+    }
+    if (prof) {
+        // Insertion sort descending by time.
+        for (int i = 1; i < ntab; i++) {
+            for (int j = i; j > 0 && tab[j].sec > tab[j - 1].sec; j--) {
+                typeof(tab[0]) t = tab[j]; tab[j] = tab[j - 1]; tab[j - 1] = t;
+            }
+        }
+        double total = 0;
+        for (int k = 0; k < ntab; k++) total += tab[k].sec;
+        fprintf(stderr, "[ox_prof] total %.3f s\n", total);
+        for (int k = 0; k < ntab; k++)
+            fprintf(stderr, "[ox_prof] %-20s %5ld  %8.3f s  %5.1f%%\n",
+                    tab[k].op, tab[k].n, tab[k].sec, 100.0 * tab[k].sec / (total > 0 ? total : 1));
     }
     return 0;
 }

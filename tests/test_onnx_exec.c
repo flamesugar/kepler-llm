@@ -100,6 +100,16 @@ static Buf node_int_attr(const char *op, const char *in0, const char *in1,
     return n;
 }
 
+// A node with several string inputs and no attributes.
+static Buf node_ins(const char *op, const char *const *in, int nin, const char *out) {
+    Buf n = {0};
+    for (int i = 0; i < nin; i++) fld_str(&n, 1, in[i]);
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, op);
+    return n;
+}
+
 static char *write_tmp(const void *p, size_t n) {
     char *path = strdup("/tmp/kepler-ox-XXXXXX");
     if (!path) return NULL;
@@ -118,31 +128,62 @@ static char *write_tmp(const void *p, size_t n) {
 // Graph:  a[1,2,2], b[1,2,2] --Concat(axis=-1)--> c[1,2,4]
 //         c --Reshape([2,4])--> r[2,4] --MatMul(w[4,1])--> m[2,1]
 // The trailing-axis Concat must interleave per row: c = [[1,2,5,6],[3,4,7,8]].
+// ---- MatMulInteger fixture -------------------------------------------------
+// uint8 A (scalar zero point) times uint8 B (per-column zero points), with N
+// wide enough to exercise both the SIMD body and the scalar tail.
+#define MI_M 5
+#define MI_K 7
+#define MI_N 20
+static uint8_t mi_a[MI_M][MI_K], mi_b[MI_K][MI_N], mi_bzp[MI_N], mi_azp = 3;
+
+static void mi_fill(void) {
+    for (int i = 0; i < MI_M; i++)
+        for (int k = 0; k < MI_K; k++) mi_a[i][k] = (uint8_t)((i * 37 + k * 53 + 11) % 256);
+    for (int k = 0; k < MI_K; k++)
+        for (int j = 0; j < MI_N; j++) mi_b[k][j] = (uint8_t)((k * 29 + j * 47 + 7) % 256);
+    for (int j = 0; j < MI_N; j++) mi_bzp[j] = (uint8_t)((j * 13 + 2) % 64);
+}
+
 static Buf build_model(void) {
     Shape sa = {{1, 2, 2}, 3}, sw = {{4, 1}, 2};
     Shape sshape = {{2}, 1}, sm = {{2, 1}, 2};
+    Shape sa2 = {{MI_M, MI_K}, 2}, sb2 = {{MI_K, MI_N}, 2};
+    Shape sbz = {{MI_N}, 1}, saz = {{1}, 1}, smi = {{MI_M, MI_N}, 2};
     float w[4] = { 1.0f, 10.0f, 100.0f, 1000.0f };
     int64_t shape_r[2] = { 2, 4 };
 
     Buf shape_t = tensor_proto("shape_r", ONNX_INT64, &sshape, shape_r, sizeof shape_r);
     Buf w_t = tensor_proto("w", ONNX_FLOAT, &sw, w, sizeof w);
+    Buf miw_t = tensor_proto("miw", ONNX_UINT8, &sb2, mi_b, sizeof mi_b);
+    Buf mibz_t = tensor_proto("mibz", ONNX_UINT8, &sbz, mi_bzp, sizeof mi_bzp);
+    Buf miaz_t = tensor_proto("miaz", ONNX_UINT8, &saz, &mi_azp, 1);
     Buf in_a = value_info("a", ONNX_FLOAT, &sa);
     Buf in_b = value_info("b", ONNX_FLOAT, &sa);
+    Buf in_mia = value_info("mia", ONNX_UINT8, &sa2);
     Buf out_m = value_info("m", ONNX_FLOAT, &sm);
+    Buf out_mi = value_info("mi", ONNX_INT32, &smi);
 
     Buf n_concat = node_int_attr("Concat", "a", "b", "c", "axis", -1);
     Buf n_reshape = node_int_attr("Reshape", "c", "shape_r", "r", NULL, 0);
     Buf n_matmul = node_int_attr("MatMul", "r", "w", "m", NULL, 0);
+    const char *mi_ins[4] = { "mia", "miw", "miaz", "mibz" };
+    Buf n_mi = node_ins("MatMulInteger", mi_ins, 4, "mi");
 
     Buf graph = {0}, model = {0}, opset = {0};
     fld_msg(&graph, 1, &n_concat);
     fld_msg(&graph, 1, &n_reshape);
     fld_msg(&graph, 1, &n_matmul);
+    fld_msg(&graph, 1, &n_mi);
     fld_msg(&graph, 5, &shape_t);
     fld_msg(&graph, 5, &w_t);
+    fld_msg(&graph, 5, &miw_t);
+    fld_msg(&graph, 5, &mibz_t);
+    fld_msg(&graph, 5, &miaz_t);
     fld_msg(&graph, 11, &in_a);
     fld_msg(&graph, 11, &in_b);
+    fld_msg(&graph, 11, &in_mia);
     fld_msg(&graph, 12, &out_m);
+    fld_msg(&graph, 12, &out_mi);
 
     fld_varint(&model, 1, 8);
     fld_msg(&model, 7, &graph);
@@ -150,7 +191,8 @@ static Buf build_model(void) {
     fld_msg(&model, 8, &opset);
 
     free(shape_t.p); free(w_t.p); free(in_a.p); free(in_b.p); free(out_m.p);
-    free(n_concat.p); free(n_reshape.p); free(n_matmul.p);
+    free(miw_t.p); free(mibz_t.p); free(miaz_t.p); free(in_mia.p); free(out_mi.p);
+    free(n_concat.p); free(n_reshape.p); free(n_matmul.p); free(n_mi.p);
     free(graph.p); free(opset.p);
     return model;
 }
@@ -162,6 +204,7 @@ static double close_enough(const float *got, const float *want, size_t n) {
 }
 
 int main(void) {
+    mi_fill();
     Buf m = build_model();
     char *path = write_tmp(m.p, m.n);
     check(path != NULL, "build: temp file");
@@ -178,8 +221,10 @@ int main(void) {
 
     int64_t da[3] = { 1, 2, 2 };
     float a[4] = { 1, 2, 3, 4 }, b[4] = { 5, 6, 7, 8 };
+    int64_t da2[2] = { MI_M, MI_K };
     check(ox_set_input(x, "a", ONNX_FLOAT, da, 3, a) == 0, "exec: input a");
     check(ox_set_input(x, "b", ONNX_FLOAT, da, 3, b) == 0, "exec: input b");
+    check(ox_set_input(x, "mia", ONNX_UINT8, da2, 2, mi_a) == 0, "exec: input mia");
     check(ox_run(x, err, sizeof err) == 0, "exec: run");
 
     const OtTensor *c = ox_get(x, "c");
@@ -199,6 +244,36 @@ int main(void) {
     if (mm) {
         float want[2] = { 6521, 8743 };
         check(mm->nelem == 2 && close_enough(mm->data, want, 2), "exec: matmul values");
+    }
+
+    const OtTensor *mi = ox_get(x, "mi");
+    check(mi != NULL, "exec: matmulint present");
+    if (mi) {
+        int32_t want[MI_M][MI_N];
+        for (int i = 0; i < MI_M; i++)
+            for (int j = 0; j < MI_N; j++) {
+                int32_t acc = 0;
+                for (int k = 0; k < MI_K; k++)
+                    acc += ((int32_t)mi_a[i][k] - mi_azp) *
+                           ((int32_t)mi_b[k][j] - (int32_t)mi_bzp[j]);
+                want[i][j] = acc;
+            }
+        int ok = mi->nelem == (size_t)(MI_M * MI_N) && mi->ndim == 2 &&
+                 mi->dim[0] == MI_M && mi->dim[1] == MI_N;
+        for (size_t q = 0; ok && q < mi->nelem; q++) {
+            const int32_t *got = mi->data;
+            if (got[q] != want[q / MI_N][q % MI_N]) {
+                printf("  mi[%zu] got %d want %d\n", q, got[q],
+                       want[q / MI_N][q % MI_N]);
+                ok = 0;
+            }
+        }
+        if (!ok && mi->nelem == (size_t)(MI_M * MI_N)) {
+            const int32_t *got = mi->data;
+            for (int j = 0; j < MI_N; j++)
+                printf("  j=%d got=%d want=%d\n", j, got[j], want[0][j]);
+        }
+        check(ok, "exec: matmulint values with zero points");
     }
 
     ox_free(x);
