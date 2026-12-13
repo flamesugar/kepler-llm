@@ -2166,7 +2166,7 @@ static int gp_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (og_mm_f32(o->dv->ptr, a->dv->ptr, b->dv->ptr,
                   M, K, N, batch, as, bs, os)) {
         ot_release(o);
-        return fail(err, cap, "gpu matmul launch");
+        return fail(err, cap, "gpu matmul launch: %s", og_last_error());
     }
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
@@ -2212,11 +2212,15 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
     OtTensor *o = ot_new_dev(ONNX_INT32, nd, od);
     if (!o) return fail(err, cap, "gpu: out of memory");
     if (getenv("OX_MMI_TIME")) clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (getenv("OX_GPU_DEBUG"))
+        fprintf(stderr, "[mmi2] %s M=%d K=%d N=%d b=%d as=%d bs=%d os=%d "
+                "azp=%d bsc=%d per_col=%d\n", n->name, M, K, N, batch, as, bs,
+                os, azero, bzero, per_col);
     if (og_mm_i8(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev,
                  M, K, N, batch, as, bs, os, azero, bzero, per_col,
                  a->dtype == ONNX_UINT8, b->dtype == ONNX_UINT8)) {
         ot_release(o);
-        return fail(err, cap, "gpu matmulinteger launch");
+        return fail(err, cap, "gpu matmulinteger launch: %s", og_last_error());
     }
     if (getenv("OX_MMI_TIME")) {
         og_sync();
