@@ -4056,24 +4056,8 @@ static char *read_all_stdin(void) {
     return buf;
 }
 
-// ---- n-gram probe ---------------------------------------------------------
-// KLLM_NGRAM_STATS=1 measures how often an n-gram index, built only from
-// tokens before the current position, would have proposed the token the
-// model actually produced. That is the acceptance ceiling for a future
-// speculative path; it costs one hash lookup per token and never changes the
-// generated text. Off by default.
-static void ngram_report(Chat *c) {
-    const char *on = getenv("KLLM_NGRAM_STATS");
-    if (!on || !*on || *on == '0' || !c->rt || c->rem) return;
-    int ntok = 0;
-    const int *ids = rt_hist(c->rt, &ntok);
-    if (!ids || ntok < 64) return;
-    int n = 4;
-    const char *ne = getenv("KLLM_NGRAM_N");
-    if (ne && *ne) {
-        int v = atoi(ne);
-        if (v >= 2 && v <= NGRAM_MAX_CTX) n = v;
-    }
+// One context length: build the index causally and score every position.
+static void ngram_probe_ctx(const int *ids, int ntok, int n) {
     NgramIndex *ix = ngram_new(n, (size_t)1 << 15);
     int *draft = malloc(8 * sizeof *draft);
     if (!ix || !draft) { ngram_free(ix); free(draft); return; }
@@ -4094,6 +4078,31 @@ static void ngram_report(Chat *c) {
                  n, steps, 100.0 * hit / steps, (double)acc / steps, max_acc);
     ngram_free(ix);
     free(draft);
+}
+
+// KLLM_NGRAM_STATS=1 measures how often an n-gram index, built only from
+// tokens before the current position, would have proposed the token the
+// model actually produced. That is the acceptance ceiling for a future
+// speculative path; it costs one hash lookup per token and never changes the
+// generated text. Off by default; "all" tries ctx 2, 4, 6 and 8 in one run.
+static void ngram_report(Chat *c) {
+    const char *on = getenv("KLLM_NGRAM_STATS");
+    if (!on || !*on || *on == '0' || !c->rt || c->rem) return;
+    int ntok = 0;
+    const int *ids = rt_hist(c->rt, &ntok);
+    if (!ids || ntok < 64) return;
+    if (!strcmp(on, "all")) {
+        for (int n = 2; n <= NGRAM_MAX_CTX; n += 2)
+            ngram_probe_ctx(ids, ntok, n);
+        return;
+    }
+    int n = 4;
+    const char *ne = getenv("KLLM_NGRAM_N");
+    if (ne && *ne) {
+        int v = atoi(ne);
+        if (v >= 2 && v <= NGRAM_MAX_CTX) n = v;
+    }
+    ngram_probe_ctx(ids, ntok, n);
 }
 
 int main(int argc, char **argv) {
