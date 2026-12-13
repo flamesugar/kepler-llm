@@ -32,6 +32,12 @@ typedef struct {
     int  keep_auto;       // prune at journal open, no preview
     int  mouse;           // click/wheel support at the prompt
     char lang[8];         // en | ru: interface language
+
+    // Voice input (--mic). The recogniser is external for now: kepler-asr
+    // (onnx-asr + GigaAM) or any command named by asr_cmd.
+    char asr_model[64];   // model name; empty = gigaam-v4-e2e-ctc
+    char asr_cmd[1024];   // command receiving the WAV path; empty = kepler-asr
+    int  asr_auto_pull;   // download the model on first use instead of asking
 } ChatConfig;
 
 void chatc_defaults(ChatConfig *c);

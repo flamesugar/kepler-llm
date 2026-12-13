@@ -2,8 +2,9 @@
 //
 // Split out of tools/chat.c (R1 in PLAN-DRAFT §9). Recording uses
 // audio_capture (arecord/parec child, energy VAD, WAV); transcription goes
-// through KEPLER_ASR_CMD or the `kepler-asr` wrapper. The native ASR encoder
-// (src/asr.c, P1.4) will replace the wrapper without changing this interface.
+// through asr_cmd from chat.conf, KEPLER_ASR_CMD, or the `kepler-asr` wrapper.
+// The native ASR encoder (src/asr.c, P1.4) will replace the wrapper without
+// changing this interface.
 #include "chat_internal.h"
 #include "audio_capture.h"
 
@@ -35,19 +36,29 @@ static int on_path(const char *name) {
     return 0;
 }
 
-// Transcribe an existing WAV through the configured recogniser. Returns a
-// malloc'd transcript (trimmed), or NULL. `cmd` comes from KEPLER_ASR_CMD or
-// the `kepler-asr` wrapper on PATH.
-char *chat_voice_transcribe(const char *wav) {
+// Recogniser command: environment wins over chat.conf, then PATH.
+static const char *asr_cmd(const ChatConfig *cfg) {
     const char *cmd = getenv("KEPLER_ASR_CMD");
-    if (!cmd || !*cmd) cmd = on_path("kepler-asr") ? "kepler-asr" : NULL;
-    if (!cmd) {
-        chat_log("[voice: no recogniser; install kepler-asr or set KEPLER_ASR_CMD "
-                 "(native ASR is the next step)]\n");
-        return NULL;
-    }
+    if (cmd && *cmd) return cmd;
+    if (cfg && cfg->asr_cmd[0]) return cfg->asr_cmd;
+    return on_path("kepler-asr") ? "kepler-asr" : NULL;
+}
+
+// Push the selected model and download policy into the bridge's environment.
+// An explicitly exported variable still wins, so shell experiments are easy.
+static void asr_env(const ChatConfig *cfg) {
+    const char *m = getenv("KEPLER_ASR_MODEL");
+    if ((!m || !*m) && cfg && cfg->asr_model[0])
+        setenv("KEPLER_ASR_MODEL", cfg->asr_model, 1);
+    if (!getenv("KEPLER_ASR_AUTO_PULL"))
+        setenv("KEPLER_ASR_AUTO_PULL", cfg && cfg->asr_auto_pull ? "1" : "0", 1);
+}
+
+// Run the recogniser with `suffix` and collect stdout. Returns the trimmed,
+// malloc'd output, or NULL.
+static char *asr_run(const char *cmd, const char *suffix) {
     char line[4096];
-    snprintf(line, sizeof line, "%s '%s'", cmd, wav);
+    snprintf(line, sizeof line, "%s %s", cmd, suffix);
     FILE *p = popen(line, "r");
     char *out = NULL;
     size_t n = 0;
@@ -71,12 +82,28 @@ char *chat_voice_transcribe(const char *wav) {
     while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     if (s != out) memmove(out, s, strlen(s) + 1);
     if (!*out) { free(out); return NULL; }
-    chat_log("[voice: %s]\n", out);
     return out;
 }
 
+// Transcribe an existing WAV through the configured recogniser.
+char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
+    const char *cmd = asr_cmd(cfg);
+    if (!cmd) {
+        chat_log("[voice: no recogniser; install kepler-asr, set asr_cmd in "
+                 "chat.conf, or export KEPLER_ASR_CMD (native ASR is the next step)]\n");
+        return NULL;
+    }
+    asr_env(cfg);
+    char quoted[PATH_MAX + 8];
+    snprintf(quoted, sizeof quoted, "'%s'", wav);
+    char *text = asr_run(cmd, quoted);
+    if (!text) return NULL;
+    chat_log("[voice: %s]\n", text);
+    return text;
+}
+
 // Record one voice turn from the default microphone and transcribe it.
-char *chat_voice_record(int max_ms) {
+char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
     AudioCapture *cap = audio_capture_open(16000);
     if (!cap) {
         chat_log("[voice: cannot open microphone: %s]\n", audio_error());
@@ -101,7 +128,37 @@ char *chat_voice_record(int max_ms) {
         return NULL;
     }
     audio_clip_free(&clip);
-    char *text = chat_voice_transcribe(wav);
+    char *text = chat_voice_transcribe(wav, cfg);
     unlink(wav);
     return text;
+}
+
+// Print the model catalogue with local-cache state.
+int chat_voice_asr_list(const ChatConfig *cfg) {
+    const char *cmd = asr_cmd(cfg);
+    if (!cmd) {
+        chat_log("[voice: no recogniser; install kepler-asr or set asr_cmd]\n");
+        return 1;
+    }
+    asr_env(cfg);
+    char *out = asr_run(cmd, "--list");
+    if (!out) return 1;
+    fputs(out, stdout);
+    free(out);
+    return 0;
+}
+
+// Download one model now (the explicit alternative to on-first-use pulling).
+int chat_voice_asr_pull(const ChatConfig *cfg, const char *model) {
+    const char *cmd = asr_cmd(cfg);
+    if (!cmd) {
+        chat_log("[voice: no recogniser; install kepler-asr or set asr_cmd]\n");
+        return 1;
+    }
+    char arg[256];
+    snprintf(arg, sizeof arg, "--pull '%s'", model);
+    asr_env(cfg);
+    char line[4096];
+    snprintf(line, sizeof line, "%s %s", cmd, arg);
+    return system(line) == 0 ? 0 : 1;
 }

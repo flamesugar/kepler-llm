@@ -65,6 +65,9 @@ void chatc_defaults(ChatConfig *c) {
     // terminals; Ctrl+O turns mouse capture on for this session.
     c->mouse = 0;
     snprintf(c->lang, sizeof c->lang, "en");
+    snprintf(c->asr_model, sizeof c->asr_model, "gigaam-v4-e2e-ctc");
+    c->asr_cmd[0] = 0;
+    c->asr_auto_pull = 0;
 }
 
 // ---- values ---------------------------------------------------------------
@@ -177,6 +180,14 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "lang") || !strcmp(key, "language")) {
         if (strcmp(val, "en") && strcmp(val, "ru")) return 1;
         snprintf(c->lang, sizeof c->lang, "%s", val);
+    } else if (!strcmp(key, "asr_model")) {
+        if (!*val || strlen(val) >= sizeof c->asr_model) return 1;
+        snprintf(c->asr_model, sizeof c->asr_model, "%s", val);
+    } else if (!strcmp(key, "asr_cmd")) {
+        if (strlen(val) >= sizeof c->asr_cmd) return 1;
+        snprintf(c->asr_cmd, sizeof c->asr_cmd, "%s", val);
+    } else if (!strcmp(key, "asr_auto_pull")) {
+        return parse_bool(val, &c->asr_auto_pull);
     } else {
         return 1;
     }
@@ -302,12 +313,14 @@ void chatc_print(FILE *f, const ChatConfig *c) {
     fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\n"
                "compact %s\ncompact_pct %d\nmcp %s\nlog %s\nsnap %s\n"
                "snap_every %d\nkeep_days %d\nkeep_mb %d\nkeep_auto %s\n"
-               "mouse %s\nlang %s\n",
+               "mouse %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
             c->mcp ? "on" : "off", c->log ? "on" : "off",
             c->snap ? "on" : "off", c->snap_every,
             c->keep_days, c->keep_mb, c->keep_auto ? "on" : "off",
-            c->mouse ? "on" : "off", c->lang[0] ? c->lang : "en");
+            c->mouse ? "on" : "off", c->lang[0] ? c->lang : "en",
+            c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc",
+            c->asr_cmd, c->asr_auto_pull ? "on" : "off");
 }

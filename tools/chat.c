@@ -442,8 +442,13 @@ static void usage(const char *a0) {
         "                       mmproj*.gguf next to the model; runs on the CPU path)\n"
         "      --mmproj FILE    vision projector GGUF for --image\n"
         "      --mic            record one voice turn and use it as the prompt\n"
-        "                       (KEPLER_ASR_CMD or kepler-asr transcribes)\n"
+        "                       (asr_cmd or kepler-asr transcribes)\n"
         "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
+        "      --asr-model M    recogniser model (default gigaam-v4-e2e-ctc)\n"
+        "      --asr-cmd CMD    command turning a WAV path into a transcript\n"
+        "      --asr-list       list voice models and whether they are downloaded\n"
+        "      --asr-pull M     download voice model M now, then exit\n"
+        "      --asr-auto-pull  allow --mic to download a missing model\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
 
@@ -3229,16 +3234,31 @@ typedef struct {
     const char *key;
     const char *label;
     const char *label_ru;
-    int kind;                    // 0 mode, 1 float, 2 int, 3 bool, 4 model, 5 lang
+    int kind;                    // 0 mode, 1 float, 2 int, 3 bool, 4 model, 5 lang, 6 asr model
     float fmin, fmax, fstep;
     int imin, imax, istep;
 } SRow;
+
+// Recognisers offered by the settings panel. All but the last are GigaAM-v4
+// exports from onnx-asr; `t-tech/t-one` is a smaller CPU model, Vosk is the
+// tiny fallback. `chat --asr-list` shows download state for every name.
+static const char *g_asr_models[] = {
+    "gigaam-v4-e2e-ctc",
+    "gigaam-v4-e2e-rnnt",
+    "gigaam-v4-ctc",
+    "gigaam-multilingual-ctc",
+    "t-tech/t-one",
+    "alphacep/vosk-model-small-ru",
+};
+#define ASR_MODEL_N ((int)(sizeof g_asr_models / sizeof g_asr_models[0]))
 
 static const SRow g_srows[] = {
     { "mode",        "mode",                 "режим",             0, 0, 0, 0, 0, 0, 0 },
     { "model",       "model",                "модель",            4, 0, 0, 0, 0, 0, 0 },
     { "ctx",         "context size",         "размер контекста",  2, 0, 0, 0, 512, 131072, 1024 },
     { "lang",        "language",             "язык",              5, 0, 0, 0, 0, 0, 0 },
+    { "asr_model",   "voice model",          "модель распознавания", 6, 0, 0, 0, 0, 0, 0 },
+    { "asr_auto_pull", "download voice model on use", "скачивать модель речи", 3, 0, 0, 0, 0, 0, 0 },
     { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
     { "top_k",       "top_k",                "top_k",             2, 0, 0, 0, 0, 1000, 1 },
     { "top_p",       "top_p",                "top_p",             1, 0.0f, 1.0f, 0.05f, 0, 0, 0 },
@@ -3299,6 +3319,8 @@ static void srow_text(const ChatConfig *c, int row, char *out, size_t cap) {
         snprintf(out, cap, "%s", b ? b + 1 : (c->model[0] ? c->model : "not set"));
     } else if (r->kind == 5) {
         snprintf(out, cap, "%s", c->lang[0] ? c->lang : "en");
+    } else if (r->kind == 6) {
+        snprintf(out, cap, "%s", c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc");
     } else if (r->kind == 1) {
         float *p = sfloat((ChatConfig *)c, r->key);
         snprintf(out, cap, "%.2f", p ? *p : 0.0f);
@@ -3333,6 +3355,12 @@ static void srow_step(ChatConfig *c, Chat *chat, int row, int dir) {
         // The panel itself is drawn from stdout and uses g_lang_ru for its
         // labels, so switch that immediately; the chat chrome follows on close.
         g_lang_ru = !strcmp(c->lang, "ru");
+    } else if (r->kind == 6) {
+        int at = -1;
+        for (int i = 0; i < ASR_MODEL_N; i++)
+            if (!strcmp(c->asr_model, g_asr_models[i])) at = i;
+        at = (at + dir + ASR_MODEL_N) % ASR_MODEL_N;
+        snprintf(c->asr_model, sizeof c->asr_model, "%s", g_asr_models[at]);
     } else if (r->kind == 1) {
         float *p = sfloat(c, r->key);
         if (!p) return;
@@ -3352,6 +3380,7 @@ static void srow_toggle(ChatConfig *c, Chat *chat, int row) {
     const SRow *r = &g_srows[row];
     if (r->kind == 0 || r->kind == 5) srow_step(c, chat, row, 1);
     else if (r->kind == 4) srow_step(c, chat, row, 1);
+    else if (r->kind == 6) srow_step(c, chat, row, 1);
     else if (r->kind == 3) {
         int *p = sbool(c, r->key);
         if (p) *p = !*p;
@@ -4256,7 +4285,8 @@ int main(int argc, char **argv) {
     if (!model && kc.model[0]) model = kc.model;
     const char *prompt = NULL, *sys = NULL;
     const char *image_path = NULL, *mmproj_path = NULL, *mic_file = NULL;
-    int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0;
+    const char *asr_pull = NULL;
+    int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0, asr_list = 0;
 
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
@@ -4330,6 +4360,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
         else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }
+        else if (!strcmp(a, "--asr-model"))                     {
+            if (!*v || strlen(v) >= sizeof c.cfg.asr_model) { fprintf(stderr, "chat: bad --asr-model\n"); return 1; }
+            snprintf(c.cfg.asr_model, sizeof c.cfg.asr_model, "%s", v); i++;
+        }
+        else if (!strcmp(a, "--asr-cmd"))                       {
+            if (strlen(v) >= sizeof c.cfg.asr_cmd) { fprintf(stderr, "chat: --asr-cmd too long\n"); return 1; }
+            snprintf(c.cfg.asr_cmd, sizeof c.cfg.asr_cmd, "%s", v); i++;
+        }
+        else if (!strcmp(a, "--asr-list"))                      { asr_list = 1; }
+        else if (!strcmp(a, "--asr-pull"))                      { asr_pull = v; i++; }
+        else if (!strcmp(a, "--asr-auto-pull"))                 { c.cfg.asr_auto_pull = 1; }
         else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
         else if (!strcmp(a, "--lang")) {
             if (!strcmp(v, "en") || !strcmp(v, "ru"))
@@ -4347,6 +4388,10 @@ int main(int argc, char **argv) {
     // shows what this session actually uses.
     g_lang_ru = !strcmp(c.cfg.lang, "ru");
     cfg_from_chat(&c);
+
+    if (asr_list || asr_pull)
+        return asr_list ? chat_voice_asr_list(&c.cfg)
+                        : chat_voice_asr_pull(&c.cfg, asr_pull);
 
     if (settings_only) {
         ChatConfig g;
@@ -4485,7 +4530,8 @@ int main(int argc, char **argv) {
     if (!interactive) {
         char *text;
         if (mic_on) {
-            text = mic_file ? chat_voice_transcribe(mic_file) : chat_voice_record(15000);
+            text = mic_file ? chat_voice_transcribe(mic_file, &c.cfg)
+                            : chat_voice_record(15000, &c.cfg);
             if (!text) return 1;
         } else {
             text = prompt ? strdup(prompt) : read_all_stdin();
