@@ -13,8 +13,9 @@ Then either put <prefix> on PYTHONPATH or use the `kepler-asr` wrapper, which
 sets it. Models are cached in ~/.cache/huggingface by onnx-asr.
 
 Environment:
-    KEPLER_ASR_MODEL   model name (default gigaam-v4-e2e-rnnt: Russian + English,
-                       punctuation and casing included; v4-ctc is the fast tier)
+    KEPLER_ASR_MODEL   model name (default gigaam-v4-e2e-ctc: Russian + English,
+                       punctuation and casing included, ~2x faster than the
+                       RNNT tier; set gigaam-v4-e2e-rnnt for the quality tier)
     KEPLER_ASR_QUANT   export variant: int8 (default), fp16 or empty for fp32
 """
 import os
@@ -40,7 +41,7 @@ def main() -> int:
         )
         return 3
 
-    model = os.environ.get("KEPLER_ASR_MODEL") or "gigaam-v4-e2e-rnnt"
+    model = os.environ.get("KEPLER_ASR_MODEL") or "gigaam-v4-e2e-ctc"
     quant = os.environ.get("KEPLER_ASR_QUANT", "int8") or None
     try:
         asr = onnx_asr.load_model(model, quantization=quant)
