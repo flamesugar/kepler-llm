@@ -27,6 +27,7 @@ tools/sweep_model
 tools/tokenize
 tools/vision_probe
 tools/audio_probe
+tools/onnx_probe
 tools/lint_ptx
 tools/fuzz_gguf
 tests/test_fmt
@@ -52,6 +53,7 @@ tests/test_offload
 tests/test_ngram
 tests/test_audio
 tests/test_front
+tests/test_onnx
 
 # Distribution
 dist/
