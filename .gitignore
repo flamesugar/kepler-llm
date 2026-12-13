@@ -26,6 +26,7 @@ tools/ref_dump
 tools/sweep_model
 tools/tokenize
 tools/vision_probe
+tools/audio_probe
 tools/lint_ptx
 tools/fuzz_gguf
 tests/test_fmt
@@ -49,6 +50,8 @@ tests/test_prefill_hyb
 tests/bench_prefill
 tests/test_offload
 tests/test_ngram
+tests/test_audio
+tests/test_front
 
 # Distribution
 dist/

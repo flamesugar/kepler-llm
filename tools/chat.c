@@ -17,6 +17,7 @@
 #include "tool_guard.h"
 #include "config.h"
 #include "vision.h"
+#include "audio_capture.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -439,6 +440,8 @@ static void usage(const char *a0) {
         "      --image FILE     attach an image to the prompt (needs --mmproj or a\n"
         "                       mmproj*.gguf next to the model; runs on the CPU path)\n"
         "      --mmproj FILE    vision projector GGUF for --image\n"
+        "      --mic            record one voice turn and use it as the prompt\n"
+        "                       (KEPLER_ASR_CMD runs the recogniser; native ASR is next)\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
 
@@ -4215,6 +4218,71 @@ static int vision_init(Chat *c) {
     return 0;
 }
 
+// Record one voice turn from the default microphone. The native ASR frontend
+// (Qwen3-ASR/GigaAM, P1.4) is the next step; until it lands, KEPLER_ASR_CMD
+// names a command that receives the WAV path and prints the transcript.
+static char *record_voice_prompt(int max_ms) {
+    AudioCapture *cap = audio_capture_open(16000);
+    if (!cap) {
+        chat_log("[voice: cannot open microphone: %s]\n", audio_error());
+        return NULL;
+    }
+    chat_log("[voice: listening...]\n");
+    AudioClip clip = {0};
+    int rc = audio_record_until_silence(cap, 16000, max_ms, 700, &clip);
+    audio_capture_close(cap);
+    if (rc || clip.n == 0) {
+        chat_log("[voice: no speech detected]\n");
+        audio_clip_free(&clip);
+        return NULL;
+    }
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir || !*dir) dir = "/tmp";
+    char wav[PATH_MAX];
+    snprintf(wav, sizeof wav, "%s/kepler-voice-%d.wav", dir, (int)getpid());
+    if (audio_write_wav(wav, clip.pcm, clip.n, 16000)) {
+        chat_log("[voice: %s]\n", audio_error());
+        audio_clip_free(&clip);
+        return NULL;
+    }
+    audio_clip_free(&clip);
+    const char *cmd = getenv("KEPLER_ASR_CMD");
+    if (!cmd || !*cmd) {
+        unlink(wav);
+        chat_log("[voice: recorded a turn; set KEPLER_ASR_CMD to transcribe "
+                 "(native ASR is the next step)]\n");
+        return NULL;
+    }
+    char line[4096];
+    snprintf(line, sizeof line, "%s '%s'", cmd, wav);
+    FILE *p = popen(line, "r");
+    char *out = NULL;
+    size_t n = 0;
+    if (p) {
+        char buf[1024];
+        size_t r;
+        while ((r = fread(buf, 1, sizeof buf, p)) > 0) {
+            char *np = realloc(out, n + r + 1);
+            if (!np) break;
+            out = np;
+            memcpy(out + n, buf, r);
+            n += r;
+        }
+        pclose(p);
+    }
+    unlink(wav);
+    if (!out) return NULL;
+    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
+                 out[n - 1] == ' ' || out[n - 1] == '\t'))
+        out[--n] = 0;
+    char *s = out;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    if (s != out) memmove(out, s, strlen(s) + 1);
+    if (!*out) { free(out); return NULL; }
+    chat_log("[voice: %s]\n", out);
+    return out;
+}
+
 int main(int argc, char **argv) {
     static char exe[4096];
     ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -4251,7 +4319,7 @@ int main(int argc, char **argv) {
     if (!model && kc.model[0]) model = kc.model;
     const char *prompt = NULL, *sys = NULL;
     const char *image_path = NULL, *mmproj_path = NULL;
-    int repl_forced = 0, ctx = kc.ctx, settings_only = 0;
+    int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0;
 
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
@@ -4323,6 +4391,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--image"))                         { image_path = v; i++; }
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
+        else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
         else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
         else if (!strcmp(a, "--lang")) {
             if (!strcmp(v, "en") || !strcmp(v, "ru"))
@@ -4450,9 +4519,13 @@ int main(int argc, char **argv) {
         c.mode = MODE_CHAT;
     }
 
-    int interactive = repl_forced || (!prompt && isatty(fileno(stdin)));
+    int interactive = mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))));
     int exit_code = 0;
 
+    if (mic_on && image_path) {
+        fprintf(stderr, "chat: --mic and --image cannot be combined\n");
+        return 1;
+    }
     if (image_path) {
         if (interactive) {
             fprintf(stderr, "chat: --image works with one-shot prompts (-p or piped stdin)\n");
@@ -4472,8 +4545,14 @@ int main(int argc, char **argv) {
     if (interactive) mcp_offer(&c);
 
     if (!interactive) {
-        char *text = prompt ? strdup(prompt) : read_all_stdin();
-        if (!text) return 1;
+        char *text;
+        if (mic_on) {
+            text = record_voice_prompt(15000);
+            if (!text) return 1;
+        } else {
+            text = prompt ? strdup(prompt) : read_all_stdin();
+            if (!text) return 1;
+        }
         if (image_path) {
             size_t cap = strlen(RT_IMG_OPEN) + strlen(image_path) +
                          strlen(RT_IMG_CLOSE) + strlen(text) + 2;
