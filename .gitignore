@@ -25,6 +25,7 @@ tools/dump_row
 tools/ref_dump
 tools/sweep_model
 tools/tokenize
+tools/vision_probe
 tools/lint_ptx
 tools/fuzz_gguf
 tests/test_fmt
