@@ -34,6 +34,7 @@ LDLIBS  += -ldl -lm -pthread
 PY      ?= python3
 GEN     := kernels/gen_gemv.py
 GENF    := kernels/gen_gemv_f32.py
+GENONNX := kernels/gen_onnx.py
 # Target the local GPU when possible. KLLM_SM=... always wins, then the
 # ctypes probe, then sm_30 so the build still works on a machine without CUDA.
 SM      ?= $(if $(KLLM_SM),$(KLLM_SM),$(shell $(PY) tools/detect_sm.py 2>/dev/null || echo 30))
@@ -47,7 +48,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/asr.c src/par.c
+SRC_CORE := src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/asr.c src/par.c
 SRC_MODEL := src/model.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -95,12 +96,13 @@ SMRW     ?= 2:32
 BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/onnx_probe tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_chat_ui tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_onnx_exec tools/asr_native
 
 OPS_PTX := kernels/ops.ptx
+ONNX_PTX := kernels/onnx.ptx
 
 .PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
-kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX)
+kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX) $(ONNX_PTX)
 	@$(MAKE) --no-print-directory _kernels KDIR=$(KDIR) SM=$(SM)
 
 # One SM's worth of kernels into $(KDIR). Shared by `kernels` and `kernel-packs`.
@@ -140,7 +142,8 @@ _kernels:
 	    $(PY) $(GENTILE) $$f $(KDIR)/gemm_tile_$$f.ptx $(SM) >/dev/null; \
 	done
 	@$(PY) kernels/gen_ops.py $(KDIR)/ops.ptx $(SM) >/dev/null
-	@echo "kernels[$(SM)] -> $(KDIR): $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops"
+	@$(PY) $(GENONNX) $(KDIR)/onnx.ptx $(SM) >/dev/null
+	@echo "kernels[$(SM)] -> $(KDIR): $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops + onnx"
 
 # Emit one pack per requested SM. The flat kernels/ directory stays the
 # local build; the runtime prefers kernels/sm_<best> when present.
@@ -161,6 +164,9 @@ lint-packs: $(BINS)
 	done
 
 $(OPS_PTX): kernels/gen_ops.py kernels/attn_tile.py kernels/arch.py
+	$(PY) $< $@ $(SM)
+
+$(ONNX_PTX): kernels/gen_onnx.py kernels/arch.py
 	$(PY) $< $@ $(SM)
 
 tests/test_fmt: tests/test_fmt.c $(OBJ_CORE)
@@ -310,7 +316,7 @@ tools/audio_probe: tools/audio_probe.c src/audio_capture.o
 tools/onnx_probe: tools/onnx_probe.c src/onnx.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/par.o
+tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/asr_native: tools/asr_native.c $(OBJ_CORE)
@@ -319,7 +325,7 @@ tools/asr_native: tools/asr_native.c $(OBJ_CORE)
 tests/test_onnx: tests/test_onnx.c src/onnx.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_onnx_exec: tests/test_onnx_exec.c src/onnx.o src/onnx_exec.o src/par.o
+tests/test_onnx_exec: tests/test_onnx_exec.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
 tests/test_audio: tests/test_audio.c src/audio_capture.o

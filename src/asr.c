@@ -300,6 +300,15 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     if (!a->model) goto bad;
     a->exec = ox_create(a->model, err, cap);
     if (!a->exec) goto bad;
+    // KEPLER_ASR_GPU=1 offloads the ONNX graph to the card; =0 forces the CPU
+    // path; unset leaves the executor default (KEPLER_ONNX_GPU).
+    const char *ge = getenv("KEPLER_ASR_GPU");
+    if (ge && strcmp(ge, "0") != 0) {
+        if (ox_set_gpu(a->exec, 1, err, cap)) goto bad;
+        fprintf(stderr, "[asr] gpu backend: %s\n", ox_backend_name(a->exec));
+    } else if (ge) {
+        ox_set_gpu(a->exec, 0, err, cap);
+    }
     if (load_vocab(a, v, err, cap)) goto bad;
     if (load_mel(a, melp, err, cap)) goto bad;
     if (build_dft(a, err, cap)) goto bad;

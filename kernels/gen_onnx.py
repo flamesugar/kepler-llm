@@ -1,0 +1,1003 @@
+#!/usr/bin/env python3
+"""ONNX-operator kernels for Kepler (sm_30+), emitted as one PTX module.
+
+    gen_onnx.py <out.ptx> [sm]
+
+This is the device side of src/onnx_gpu.c: the hot operators of an ONNX graph
+(MatMulInteger, MatMul, elementwise, activations, Cast, DynamicQuantizeLinear,
+Transpose, depthwise Conv, Softmax) implemented directly in PTX so the native
+executor can keep activations on the card. Results are integer-exact where the
+CPU path is (MatMulInteger accumulates in int32), and IEEE f32 elsewhere apart
+from the usual fma/exp ordering.
+
+Layout notes
+------------
+* MatMulInteger: A[M,K] uint8/int8, B[K,N] uint8/int8, scalar A zero point,
+  per-column or scalar B zero points. Each thread owns 4 output columns and
+  accumulates raw a*b, then applies the zero-point correction at the end.
+* MatMul: same tiling, f32 accumulators.
+* ew_*: broadcast binary op. The host pads the output to 6 leading dims and
+  passes per-dimension strides; the kernel decomposes the row index once and
+  walks the last dimension.
+"""
+import hashlib
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from arch import ptx_version
+
+OUT = sys.argv[1]
+SM = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("KLLM_SM", "30")
+
+L = []
+e = L.append
+
+e(f".version {ptx_version(SM)}")
+e(f".target sm_{SM}")
+e(".address_size 64")
+e("")
+e(f"// kepler-llm onnx ops  sm={SM}")
+e(f"// gen_sha={hashlib.sha256(open(__file__,'rb').read()).hexdigest()[:16]}")
+e("")
+
+
+def hdr_regs(ints=32, i64=16, f32=16, preds=8):
+    e(f"    .reg .b32 %r<{ints}>;")
+    e(f"    .reg .b64 %rd<{i64}>;")
+    e(f"    .reg .f32 %f<{f32}>;")
+    e(f"    .reg .pred %p<{preds}>;")
+
+
+def TILE4_COMMON(kernel, sign_a, sign_b):
+    """Batched MatMulInteger: A[batch,M,K] x B[K,N] or B[batch,K,N].
+
+    Each thread owns 4 output columns and walks K four rows at a time. B is
+    loaded as one 32-bit word per k (N and the column offset are multiples of
+    4), so the inner loop is 4 loads + 20 byte extracts + 16 mads with 16
+    independent accumulators -- enough ILP to hide the load latency that made
+    the naive scalar loop ~30x slower than the card can go.
+    """
+    af = "s32" if sign_a else "u32"
+    bf = "s32" if sign_b else "u32"
+    e(f".visible .entry {kernel}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u64 bz_ptr,")
+    e("    .param .u32 M,")
+    e("    .param .u32 K,")
+    e("    .param .u32 N,")
+    e("    .param .u32 batch,")
+    e("    .param .u32 astride,")
+    e("    .param .u32 bstride,")
+    e("    .param .u32 ostride,")
+    e("    .param .s32 azp,")
+    e("    .param .s32 bscalar,")
+    e("    .param .u32 flags")
+    e(")")
+    e("{")
+    hdr_regs(ints=72, i64=20, f32=4, preds=12)
+    e("    ld.param.u32 %r6, [K];")
+    e("    ld.param.u32 %r7, [N];")
+    e("    ld.param.s32 %r8, [azp];")
+    e("    ld.param.s32 %r9, [bscalar];")
+    e("    ld.param.u32 %r10, [flags];")
+    # j0 = (ctaid.x*256 + tid)*4, row = ctaid.y, batch = ctaid.z
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    mad.lo.u32 %r0, %r0, 256, %r1;")
+    e("    shl.b32 %r3, %r0, 2;")
+    e("    mov.u32 %r4, %ctaid.y;")
+    e("    mov.u32 %r11, %ctaid.z;")
+    # N is a multiple of 4 and j0 is a multiple of 4, so a thread either owns
+    # exactly four valid columns or none at all. Drop the empty threads before
+    # the vector loads can run past the row.
+    e("    setp.ge.u32 %p0, %r3, %r7;")
+    e("    @%p0 ret;")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    # a row = a + bz*astride + i*K
+    e("    ld.param.u32 %r12, [astride];")
+    e("    mad.lo.u32 %r13, %r11, %r12, 0;")
+    e("    cvt.u64.u32 %rd3, %r4;")
+    e("    cvt.u64.u32 %rd4, %r6;")
+    e("    mul.lo.u64 %rd3, %rd3, %rd4;")
+    e("    cvt.u64.u32 %rd9, %r13;")
+    e("    add.u64 %rd3, %rd3, %rd9;")
+    e("    add.u64 %rd3, %rd3, %rd1;")
+    # b row = b + bz*bstride + j0
+    e("    ld.param.u32 %r14, [bstride];")
+    e("    mad.lo.u32 %r15, %r11, %r14, 0;")
+    e("    cvt.u64.u32 %rd5, %r3;")
+    e("    cvt.u64.u32 %rd9, %r15;")
+    e("    add.u64 %rd5, %rd5, %rd9;")
+    e("    add.u64 %rd5, %rd5, %rd2;")
+    e("    cvt.u64.u32 %rd6, %r7;")             # N byte stride
+    # output byte address = o + ((bz*ostride + i*N + j0) << 2)
+    e("    ld.param.u32 %r16, [ostride];")
+    e("    mad.lo.u32 %r17, %r11, %r16, 0;")
+    e("    cvt.u64.u32 %rd7, %r4;")
+    e("    cvt.u64.u32 %rd8, %r7;")
+    e("    mul.lo.u64 %rd7, %rd7, %rd8;")
+    e("    cvt.u64.u32 %rd8, %r3;")
+    e("    add.u64 %rd7, %rd7, %rd8;")
+    e("    cvt.u64.u32 %rd8, %r17;")
+    e("    add.u64 %rd7, %rd7, %rd8;")
+    e("    shl.b64 %rd7, %rd7, 2;")
+    e("    add.u64 %rd7, %rd7, %rd0;")
+    for q in range(4):
+        e(f"    add.u32 %r{18+q}, %r3, {q};")
+        e(f"    setp.lt.u32 %p{q+1}, %r{18+q}, %r7;")
+    # accumulators acc[d][q] = r40 + d*4 + q (r18..r27 hold control values)
+    for q in range(16):
+        e(f"    mov.s32 %r{40+q}, 0;")
+    e("    mov.s32 %r24, 0;")                    # sum(a - azp)
+    e("    mov.u32 %r25, 0;")                    # k
+    e("    and.b32 %r26, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r26;")            # K & ~3
+    e("MM4:")
+    e("    setp.ge.u32 %p0, %r25, %r27;")
+    e("    @%p0 bra MMTAIL;")
+    for d in range(4):
+        e(f"    ld.global.{'s8' if sign_a else 'u8'} %r{58+d}, [%rd3];")
+        e("    add.u64 %rd3, %rd3, 1;")
+    for d in range(4):
+        e(f"    ld.global.u32 %r{32+d}, [%rd5];")
+        e("    add.u64 %rd5, %rd5, %rd6;")
+    bsh = "shr.s32" if sign_b else "shr.u32"
+    for d in range(4):
+        e(f"    mov.s32 %r56, %r{58+d};")
+        e("    sub.s32 %r56, %r56, %r8;")
+        e("    add.s32 %r24, %r24, %r56;")
+        for q in range(4):
+            e(f"    shl.b32 %r57, %r{32+d}, {24 - q*8};")
+            e(f"    {bsh} %r57, %r57, 24;")
+            e(f"    mad.lo.s32 %r{40+d*4+q}, %r56, %r57, %r{40+d*4+q};")
+    e("    add.u32 %r25, %r25, 4;")
+    e("    bra MM4;")
+    e("MMTAIL:")
+    e("    setp.ge.u32 %p0, %r25, %r6;")
+    e("    @%p0 bra MMDONE;")
+    e(f"    ld.global.{ 's8' if sign_a else 'u8'} %r56, [%rd3];")
+    e("    add.u64 %rd3, %rd3, 1;")
+    e("    sub.s32 %r56, %r56, %r8;")
+    e("    add.s32 %r24, %r24, %r56;")
+    for q in range(4):
+        e(f"    mov.s32 %r{32+q}, 0;")
+        if q:
+            e(f"    add.u64 %rd9, %rd5, {q};")
+            e(f"    @%p{q+1} ld.global.{'s8' if sign_b else 'u8'} %r{32+q}, [%rd9];")
+        else:
+            e(f"    @%p1 ld.global.{'s8' if sign_b else 'u8'} %r32, [%rd5];")
+        e(f"    mad.lo.s32 %r{40+q}, %r56, %r{32+q}, %r{40+q};")
+    e("    add.u64 %rd5, %rd5, %rd6;")
+    e("    add.u32 %r25, %r25, 1;")
+    e("    bra MMTAIL;")
+    e("MMDONE:")
+    for q in range(4):
+        e(f"    add.s32 %r{40+q}, %r{40+q}, %r{44+q};")
+        e(f"    add.s32 %r{40+q}, %r{40+q}, %r{48+q};")
+        e(f"    add.s32 %r{40+q}, %r{40+q}, %r{52+q};")
+    e("    and.b32 %r30, %r10, 1;")
+    e("    setp.ne.u32 %p5, %r30, 0;")
+    e("    ld.param.u64 %rd10, [bz_ptr];")
+    for q in range(4):
+        e(f"    mov.s32 %r33, %r9;")
+        e(f"    @%p5 cvt.u64.u32 %rd11, %r{18+q};")
+        e(f"    @%p5 add.u64 %rd11, %rd11, %rd10;")
+        e(f"    @%p5 ld.global.u8 %r33, [%rd11];")
+        e(f"    mul.lo.s32 %r37, %r33, %r24;")
+        e(f"    sub.s32 %r{40+q}, %r{40+q}, %r37;")
+        e(f"    @%p{q+1} st.global.s32 [%rd7+{4*q}], %r{40+q};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+for sa, sb, nm in ((0, 0, "mm_i8_uu"), (0, 1, "mm_i8_us"),
+                   (1, 0, "mm_i8_su"), (1, 1, "mm_i8_ss")):
+    TILE4_COMMON(nm, sa, sb)
+
+
+def matmul_f32(kernel):
+    """Batched MatMul, f32. Same tiling as MatMulInteger; K unrolled by 4."""
+    e(f".visible .entry {kernel}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 M,")
+    e("    .param .u32 K,")
+    e("    .param .u32 N,")
+    e("    .param .u32 batch,")
+    e("    .param .u32 astride,")
+    e("    .param .u32 bstride,")
+    e("    .param .u32 ostride")
+    e(")")
+    e("{")
+    hdr_regs(ints=48, i64=20, f32=32, preds=8)
+    e("    ld.param.u32 %r6, [K];")
+    e("    ld.param.u32 %r7, [N];")
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    mad.lo.u32 %r0, %r0, 256, %r1;")
+    e("    shl.b32 %r3, %r0, 2;")
+    e("    mov.u32 %r4, %ctaid.y;")
+    e("    mov.u32 %r11, %ctaid.z;")
+    e("    setp.ge.u32 %p0, %r3, %r7;")
+    e("    @%p0 ret;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u32 %r12, [astride];")
+    e("    mad.lo.u32 %r13, %r11, %r12, 0;")
+    e("    cvt.u64.u32 %rd3, %r4;")
+    e("    cvt.u64.u32 %rd4, %r6;")
+    e("    mul.lo.u64 %rd3, %rd3, %rd4;")
+    e("    cvt.u64.u32 %rd9, %r13;")
+    e("    add.u64 %rd3, %rd3, %rd9;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd1;")
+    e("    ld.param.u32 %r14, [bstride];")
+    e("    mad.lo.u32 %r15, %r11, %r14, 0;")
+    e("    cvt.u64.u32 %rd5, %r3;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    cvt.u64.u32 %rd9, %r15;")
+    e("    shl.b64 %rd9, %rd9, 2;")
+    e("    add.u64 %rd5, %rd5, %rd9;")
+    e("    add.u64 %rd5, %rd5, %rd2;")
+    e("    cvt.u64.u32 %rd6, %r7;")
+    e("    shl.b64 %rd6, %rd6, 2;")
+    e("    ld.param.u32 %r16, [ostride];")
+    e("    mad.lo.u32 %r17, %r11, %r16, 0;")
+    e("    cvt.u64.u32 %rd7, %r4;")
+    e("    cvt.u64.u32 %rd8, %r7;")
+    e("    mul.lo.u64 %rd7, %rd7, %rd8;")
+    e("    cvt.u64.u32 %rd8, %r3;")
+    e("    add.u64 %rd7, %rd7, %rd8;")
+    e("    cvt.u64.u32 %rd8, %r17;")
+    e("    add.u64 %rd7, %rd7, %rd8;")
+    e("    shl.b64 %rd7, %rd7, 2;")
+    e("    add.u64 %rd7, %rd7, %rd0;")
+    for q in range(4):
+        e(f"    add.u32 %r{18+q}, %r3, {q};")
+        e(f"    setp.lt.u32 %p{q+1}, %r{18+q}, %r7;")
+    for q in range(16):
+        e(f"    mov.f32 %f{q}, 0f00000000;")
+    e("    mov.u32 %r25, 0;")
+    e("    and.b32 %r26, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r26;")
+    e("FF4:")
+    e("    setp.ge.u32 %p0, %r25, %r27;")
+    e("    @%p0 bra FFTAIL;")
+    for d in range(4):
+        e(f"    ld.global.f32 %f{20+d}, [%rd3];")
+        e("    add.u64 %rd3, %rd3, 4;")
+    for d in range(4):
+        e(f"    ld.global.v4.f32 {{%f24, %f25, %f26, %f27}}, [%rd5];")
+        e("    add.u64 %rd5, %rd5, %rd6;")
+        for q in range(4):
+            e(f"    fma.rn.f32 %f{d*4+q}, %f{20+d}, %f{24+q}, %f{d*4+q};")
+    e("    add.u32 %r25, %r25, 4;")
+    e("    bra FF4;")
+    e("FFTAIL:")
+    e("    setp.ge.u32 %p0, %r25, %r6;")
+    e("    @%p0 bra FFDONE;")
+    e("    ld.global.f32 %f20, [%rd3];")
+    e("    add.u64 %rd3, %rd3, 4;")
+    for q in range(4):
+        e(f"    mov.f32 %f{24+q}, 0f00000000;")
+        if q:
+            e(f"    add.u64 %rd9, %rd5, {4*q};")
+            e(f"    @%p{q+1} ld.global.f32 %f{24+q}, [%rd9];")
+        else:
+            e(f"    @%p1 ld.global.f32 %f24, [%rd5];")
+        e(f"    fma.rn.f32 %f{q}, %f20, %f{24+q}, %f{q};")
+    e("    add.u64 %rd5, %rd5, %rd6;")
+    e("    add.u32 %r25, %r25, 1;")
+    e("    bra FFTAIL;")
+    e("FFDONE:")
+    for q in range(4):
+        e(f"    add.f32 %f{q}, %f{q}, %f{4+q};")
+        e(f"    add.f32 %f{q}, %f{q}, %f{8+q};")
+        e(f"    add.f32 %f{q}, %f{q}, %f{12+q};")
+    for q in range(4):
+        e(f"    @%p{q+1} st.global.f32 [%rd7+{4*q}], %f{q};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+matmul_f32("mm_f32")
+
+
+def ew_binary(kernel, insn):
+    """Broadcast binary op over f32. Host pads leading dims to 6."""
+    e(f".visible .entry {kernel}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 rows,")
+    e("    .param .u32 cols,")
+    e("    .param .u32 colblocks,")
+    e("    .param .u32 ola,")
+    e("    .param .u32 olb,")
+    for i in range(6):
+        e(f"    .param .u32 od{i},")
+    for i in range(6):
+        e(f"    .param .u32 as{i},")
+    for i in range(6):
+        e(f"    .param .u32 bs{i},")
+    e("    .param .u32 nd")
+    e(")")
+    e("{")
+    hdr_regs(ints=48, i64=16, f32=8, preds=8)
+    e("    ld.param.u32 %r0, [colblocks];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    div.u32 %r2, %r1, %r0;")            # row
+    e("    mul.lo.u32 %r3, %r2, %r0;")
+    e("    sub.u32 %r3, %r1, %r3;")             # column block
+    e("    shl.b32 %r3, %r3, 8;")
+    e("    mov.u32 %r4, %tid.x;")
+    e("    add.u32 %r3, %r3, %r4;")             # col
+    e("    ld.param.u32 %r5, [cols];")
+    e("    setp.ge.u32 %p0, %r3, %r5;")
+    e("    @%p0 ret;")
+    # decompose row over 6 padded leading dims
+    e("    mov.u32 %r6, %r2;")                  # rem
+    e("    mov.u32 %r7, 0;")                    # ia offset
+    e("    mov.u32 %r8, 0;")                    # ib offset
+    for i in range(5, -1, -1):
+        e(f"    ld.param.u32 %r10, [od{i}];")
+        e("    div.u32 %r11, %r6, %r10;")        # rem/d  (keep quotient)
+        e("    mul.lo.u32 %r12, %r11, %r10;")
+        e("    sub.u32 %r12, %r6, %r12;")        # idx = rem % d
+        e("    mov.u32 %r6, %r11;")
+        e(f"    ld.param.u32 %r13, [as{i}];")
+        e("    mad.lo.u32 %r7, %r12, %r13, %r7;")
+        e(f"    ld.param.u32 %r13, [bs{i}];")
+        e("    mad.lo.u32 %r8, %r12, %r13, %r8;")
+    e("    ld.param.u32 %r13, [ola];")
+    e("    mad.lo.u32 %r7, %r3, %r13, %r7;")    # a index
+    e("    ld.param.u32 %r13, [olb];")
+    e("    mad.lo.u32 %r8, %r3, %r13, %r8;")    # b index
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    cvt.u64.u32 %rd3, %r7;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd1;")
+    e("    cvt.u64.u32 %rd4, %r8;")
+    e("    shl.b64 %rd4, %rd4, 2;")
+    e("    add.u64 %rd4, %rd4, %rd2;")
+    e("    ld.global.f32 %f0, [%rd3];")
+    e("    ld.global.f32 %f1, [%rd4];")
+    e(f"    {insn} %f2, %f0, %f1;")
+    e("    mul.lo.u32 %r9, %r2, %r5;")
+    e("    add.u32 %r9, %r9, %r3;")
+    e("    cvt.u64.u32 %rd5, %r9;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    add.u64 %rd5, %rd5, %rd0;")
+    e("    st.global.f32 [%rd5], %f2;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+ew_binary("ew_add", "add.f32")
+ew_binary("ew_sub", "sub.f32")
+ew_binary("ew_mul", "mul.f32")
+ew_binary("ew_div", "div.rn.f32")
+
+
+def unary_f32(kernel, body, out_dtype="f32"):
+    e(f".visible .entry {kernel}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 n")
+    e(")")
+    e("{")
+    hdr_regs(ints=16, i64=8, f32=6, preds=4)
+    e("    ld.param.u32 %r0, [n];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    cvt.u64.u32 %rd2, %r1;")
+    e("    shl.b64 %rd3, %rd2, 2;")
+    e("    add.u64 %rd3, %rd3, %rd1;")
+    e("    ld.global.f32 %f0, [%rd3];")
+    for line in body:
+        e("    " + line)
+    if out_dtype == "f32":
+        e("    shl.b64 %rd4, %rd2, 2;")
+        e("    add.u64 %rd4, %rd4, %rd0;")
+        e("    st.global.f32 [%rd4], %f0;")
+    else:
+        e("    add.u64 %rd4, %rd2, %rd0;")
+        e("    st.global.u8 [%rd4], %r3;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+unary_f32("u_sqrt", ["sqrt.rn.f32 %f0, %f0;"])
+unary_f32("u_recip", ["mov.f32 %f1, 0f3F800000;", "div.rn.f32 %f0, %f1, %f0;"])
+unary_f32("u_sigmoid", [
+    "neg.f32 %f0, %f0;",
+    "mul.f32 %f0, %f0, 0f3FB8AA3B;",     # log2(e)
+    "ex2.approx.f32 %f0, %f0;",
+    "add.f32 %f0, %f0, 0f3F800000;",
+    "mov.f32 %f1, 0f3F800000;",
+    "div.rn.f32 %f0, %f1, %f0;",
+])
+unary_f32("u_isnan", [
+    "setp.neu.f32 %p1, %f0, %f0;",
+    "selp.u32 %r3, 1, 0, %p1;",
+], out_dtype="u8")
+
+
+def cast_kernel(kernel, load, store, conv=None, sb=4, db=4):
+    e(f".visible .entry {kernel}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 n")
+    e(")")
+    e("{")
+    hdr_regs(ints=16, i64=12, f32=6, preds=4)
+    e("    ld.param.u32 %r0, [n];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    cvt.u64.u32 %rd2, %r1;")
+    e(f"    mul.wide.u32 %rd3, %r1, {sb};")
+    e("    add.u64 %rd3, %rd3, %rd1;")
+    e(f"    mul.wide.u32 %rd4, %r1, {db};")
+    e("    add.u64 %rd4, %rd4, %rd0;")
+    e(f"    {load}")
+    for line in (conv or []):
+        e("    " + line)
+    e(f"    {store}")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+# to float
+cast_kernel("cast_i32_f32", "ld.global.s32 %r3, [%rd3];", "st.global.f32 [%rd4], %f0;",
+            ["cvt.rn.f32.s32 %f0, %r3;"], sb=4, db=4)
+cast_kernel("cast_u8_f32", "ld.global.u8 %r3, [%rd3];", "st.global.f32 [%rd4], %f0;",
+            ["cvt.rn.f32.u32 %f0, %r3;"], sb=1, db=4)
+cast_kernel("cast_i8_f32", "ld.global.s8 %r3, [%rd3];", "st.global.f32 [%rd4], %f0;",
+            ["cvt.rn.f32.s32 %f0, %r3;"], sb=1, db=4)
+cast_kernel("cast_bool_f32", "ld.global.u8 %r3, [%rd3];",
+            "st.global.f32 [%rd4], %f0;",
+            ["setp.ne.u32 %p1, %r3, 0;",
+             "selp.f32 %f0, 0f3F800000, 0f00000000, %p1;"], sb=1, db=4)
+cast_kernel("cast_i64_f32", "ld.global.s64 %rd5, [%rd3];",
+            "st.global.f32 [%rd4], %f0;",
+            ["cvt.rn.f32.s64 %f0, %rd5;"], sb=8, db=4)
+# from float
+cast_kernel("cast_f32_i32", "ld.global.f32 %f0, [%rd3];",
+            "st.global.s32 [%rd4], %r3;", ["cvt.rzi.s32.f32 %r3, %f0;"], sb=4, db=4)
+cast_kernel("cast_f32_u8", "ld.global.f32 %f0, [%rd3];",
+            "st.global.u8 [%rd4], %r3;",
+            ["cvt.rzi.s32.f32 %r3, %f0;", "cvt.u8.u32 %r3, %r3;"], sb=4, db=1)
+cast_kernel("cast_f32_i8", "ld.global.f32 %f0, [%rd3];",
+            "st.global.u8 [%rd4], %r3;",
+            ["cvt.rzi.s32.f32 %r3, %f0;", "cvt.u8.u32 %r3, %r3;"], sb=4, db=1)
+cast_kernel("cast_f32_bool", "ld.global.f32 %f0, [%rd3];",
+            "st.global.u8 [%rd4], %r3;",
+            ["setp.neu.f32 %p1, %f0, 0f00000000;", "selp.u32 %r3, 1, 0, %p1;"], sb=4, db=1)
+cast_kernel("cast_f32_i64", "ld.global.f32 %f0, [%rd3];",
+            "st.global.s64 [%rd4], %rd6;", ["cvt.rzi.s64.f32 %rd6, %f0;"], sb=4, db=8)
+cast_kernel("cast_u8_i32", "ld.global.u8 %r3, [%rd3];",
+            "st.global.s32 [%rd4], %r3;", sb=1, db=4)
+cast_kernel("cast_i32_u8", "ld.global.s32 %r3, [%rd3];",
+            "st.global.u8 [%rd4], %r3;", ["cvt.u8.u32 %r3, %r3;"], sb=4, db=1)
+cast_kernel("cast_i32_bool", "ld.global.s32 %r3, [%rd3];",
+            "st.global.u8 [%rd4], %r3;",
+            ["setp.ne.u32 %p1, %r3, 0;", "selp.u32 %r3, 1, 0, %p1;"], sb=4, db=1)
+cast_kernel("cast_u8_bool", "ld.global.u8 %r3, [%rd3];",
+            "st.global.u8 [%rd4], %r3;",
+            ["setp.ne.u32 %p1, %r3, 0;", "selp.u32 %r3, 1, 0, %p1;"], sb=1, db=1)
+
+
+def dynquant():
+    # dq_scan: one block, 256 threads, min/max reduction in shared memory.
+    e(".visible .entry dq_scan(")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 mn_ptr,")
+    e("    .param .u64 mx_ptr,")
+    e("    .param .u32 n")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<24>;")
+    e("    .reg .b64 %rd<8>;")
+    e("    .reg .f32 %f<8>;")
+    e("    .reg .pred %p<4>;")
+    e("    .shared .align 4 .f32 smn[256];")
+    e("    .shared .align 4 .f32 smx[256];")
+    e("    ld.param.u32 %r0, [n];")
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    mov.f32 %f0, 0f7F800000;")
+    e("    neg.f32 %f1, %f0;")
+    e("    mov.u32 %r2, %r1;")
+    e("DQLOOP:")
+    e("    setp.ge.u32 %p0, %r2, %r0;")
+    e("    @%p0 bra DQDONE;")
+    e("    cvt.u64.u32 %rd1, %r2;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    ld.global.f32 %f2, [%rd1];")
+    e("    min.f32 %f0, %f0, %f2;")
+    e("    max.f32 %f1, %f1, %f2;")
+    e("    add.u32 %r2, %r2, 256;")
+    e("    bra DQLOOP;")
+    e("DQDONE:")
+    e("    shl.b32 %r3, %r1, 2;")
+    e("    mov.u32 %r4, smn;")
+    e("    add.u32 %r5, %r4, %r3;")
+    e("    st.shared.f32 [%r5], %f0;")
+    e("    mov.u32 %r4, smx;")
+    e("    add.u32 %r6, %r4, %r3;")
+    e("    st.shared.f32 [%r6], %f1;")
+    e("    bar.sync 0;")
+    stride = 128
+    while stride >= 1:
+        e(f"    setp.lt.u32 %p1, %r1, {stride};")
+        e(f"    @!%p1 bra DQS{stride};")
+        e(f"    shl.b32 %r7, {stride}, 2;")
+        e("    add.u32 %r7, %r7, %r3;")
+        e("    mov.u32 %r4, smn;")
+        e("    add.u32 %r5, %r4, %r3;")
+        e("    add.u32 %r6, %r4, %r7;")
+        e("    ld.shared.f32 %f3, [%r5];")
+        e("    ld.shared.f32 %f4, [%r6];")
+        e("    min.f32 %f3, %f3, %f4;")
+        e("    st.shared.f32 [%r5], %f3;")
+        e("    mov.u32 %r4, smx;")
+        e("    add.u32 %r8, %r4, %r3;")
+        e("    add.u32 %r9, %r4, %r7;")
+        e("    ld.shared.f32 %f3, [%r8];")
+        e("    ld.shared.f32 %f4, [%r9];")
+        e("    max.f32 %f3, %f3, %f4;")
+        e("    st.shared.f32 [%r8], %f3;")
+        e(f"DQS{stride}:")
+        e("    bar.sync 0;")
+        stride //= 2
+    e("    setp.ne.u32 %p2, %r1, 0;")
+    e("    @%p2 ret;")
+    e("    mov.u32 %r4, smn;")
+    e("    ld.shared.f32 %f0, [%r4];")
+    e("    ld.param.u64 %rd4, [mn_ptr];")
+    e("    st.global.f32 [%rd4], %f0;")
+    e("    mov.u32 %r4, smx;")
+    e("    ld.shared.f32 %f1, [%r4];")
+    e("    ld.param.u64 %rd5, [mx_ptr];")
+    e("    st.global.f32 [%rd5], %f1;")
+    e("    ret;")
+    e("}")
+    e("")
+
+    # dq_finish: one thread computes scale/zp exactly like the CPU path.
+    e(".visible .entry dq_finish(")
+    e("    .param .u64 mn_ptr,")
+    e("    .param .u64 mx_ptr,")
+    e("    .param .u64 scale_ptr,")
+    e("    .param .u64 zp_ptr")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<8>;")
+    e("    .reg .b64 %rd<8>;")
+    e("    .reg .f32 %f<12>;")
+    e("    .reg .pred %p<4>;")
+    e("    ld.param.u64 %rd0, [mn_ptr];")
+    e("    ld.param.u64 %rd1, [mx_ptr];")
+    e("    ld.global.f32 %f0, [%rd0];")
+    e("    ld.global.f32 %f1, [%rd1];")
+    e("    setp.gt.f32 %p0, %f0, 0f00000000;")
+    e("    @%p0 mov.f32 %f0, 0f00000000;")
+    e("    setp.lt.f32 %p1, %f1, 0f00000000;")
+    e("    @%p1 mov.f32 %f1, 0f00000000;")
+    e("    sub.f32 %f2, %f1, %f0;")
+    e("    mov.f32 %f3, 0f437F0000;")
+    e("    div.rn.f32 %f2, %f2, %f3;")
+    e("    neg.f32 %f4, %f0;")
+    e("    div.rn.f32 %f4, %f4, %f2;")
+    e("    cvt.rni.f32.f32 %f4, %f4;")
+    e("    setp.lt.f32 %p0, %f4, 0f00000000;")
+    e("    @%p0 mov.f32 %f4, 0f00000000;")
+    e("    setp.gt.f32 %p0, %f4, 0f437F0000;")
+    e("    @%p0 mov.f32 %f4, 0f437F0000;")
+    e("    setp.le.f32 %p0, %f2, 0f00000000;")
+    e("    @%p0 mov.f32 %f2, 0f3F800000;")
+    e("    ld.param.u64 %rd2, [scale_ptr];")
+    e("    st.global.f32 [%rd2], %f2;")
+    e("    cvt.rzi.u32.f32 %r0, %f4;")
+    e("    ld.param.u64 %rd3, [zp_ptr];")
+    e("    st.global.u8 [%rd3], %r0;")
+    e("    ret;")
+    e("}")
+    e("")
+
+    # dq_quant: y = clamp(rint(x/scale) + zp, 0, 255)
+    e(".visible .entry dq_quant(")
+    e("    .param .u64 y_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 scale_ptr,")
+    e("    .param .u64 zp_ptr,")
+    e("    .param .u32 n")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<16>;")
+    e("    .reg .b64 %rd<8>;")
+    e("    .reg .f32 %f<8>;")
+    e("    .reg .pred %p<8>;")
+    e("    ld.param.u32 %r0, [n];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u64 %rd0, [y_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [scale_ptr];")
+    e("    ld.param.u64 %rd3, [zp_ptr];")
+    e("    ld.global.f32 %f0, [%rd2];")
+    e("    ld.global.u8 %r3, [%rd3];")
+    e("    cvt.u64.u32 %rd4, %r1;")
+    e("    shl.b64 %rd5, %rd4, 2;")
+    e("    add.u64 %rd5, %rd5, %rd1;")
+    e("    ld.global.f32 %f1, [%rd5];")
+    e("    div.rn.f32 %f1, %f1, %f0;")
+    e("    cvt.rni.s32.f32 %r4, %f1;")
+    e("    add.s32 %r4, %r4, %r3;")
+    e("    setp.lt.s32 %p1, %r4, 0;")
+    e("    @%p1 mov.s32 %r4, 0;")
+    e("    setp.gt.s32 %p1, %r4, 255;")
+    e("    @%p1 mov.s32 %r4, 255;")
+    e("    add.u64 %rd6, %rd4, %rd0;")
+    e("    st.global.u8 [%rd6], %r4;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+dynquant()
+
+
+def transpose(width):
+    nm = f"tr_{width}"
+    ld = {1: "ld.global.u8", 2: "ld.global.u16", 4: "ld.global.u32",
+          8: "ld.global.u64"}[width]
+    st = {1: "st.global.u8", 2: "st.global.u16", 4: "st.global.u32",
+          8: "st.global.u64"}[width]
+    reg = {1: "%r20", 2: "%r20", 4: "%r20", 8: "%rd10"}[width]
+    e(f".visible .entry {nm}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 rows,")
+    e("    .param .u32 cols,")
+    e("    .param .u32 colblocks,")
+    e("    .param .u32 slast,")
+    for i in range(6):
+        e(f"    .param .u32 od{i},")
+    for i in range(6):
+        e(f"    .param .u32 ss{i},")
+    e("    .param .u32 nd")
+    e(")")
+    e("{")
+    hdr_regs(ints=32, i64=16, f32=2, preds=4)
+    e("    ld.param.u32 %r0, [colblocks];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    div.u32 %r2, %r1, %r0;")
+    e("    mul.lo.u32 %r3, %r2, %r0;")
+    e("    sub.u32 %r3, %r1, %r3;")
+    e("    shl.b32 %r3, %r3, 8;")
+    e("    mov.u32 %r4, %tid.x;")
+    e("    add.u32 %r3, %r3, %r4;")
+    e("    ld.param.u32 %r5, [cols];")
+    e("    setp.ge.u32 %p0, %r3, %r5;")
+    e("    @%p0 ret;")
+    e("    mov.u32 %r6, %r2;")
+    e("    mov.u32 %r7, 0;")
+    for i in range(5, -1, -1):
+        e(f"    ld.param.u32 %r10, [od{i}];")
+        e("    div.u32 %r11, %r6, %r10;")
+        e("    mul.lo.u32 %r12, %r11, %r10;")
+        e("    sub.u32 %r12, %r6, %r12;")
+        e("    mov.u32 %r6, %r11;")
+        e(f"    ld.param.u32 %r13, [ss{i}];")
+        e("    mad.lo.u32 %r7, %r12, %r13, %r7;")
+    e("    ld.param.u32 %r13, [slast];")
+    e("    mad.lo.u32 %r7, %r3, %r13, %r7;")   # source element index
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    cvt.u64.u32 %rd2, %r7;")
+    e(f"    mul.lo.u64 %rd2, %rd2, {width};")
+    e("    add.u64 %rd2, %rd2, %rd1;")
+    e("    mul.lo.u32 %r14, %r2, %r5;")
+    e("    add.u32 %r14, %r14, %r3;")
+    e("    cvt.u64.u32 %rd3, %r14;")
+    e(f"    mul.lo.u64 %rd3, %rd3, {width};")
+    e("    add.u64 %rd3, %rd3, %rd0;")
+    e(f"    {ld} {reg}, [%rd2];")
+    e(f"    {st} [%rd3], {reg};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+for w in (1, 2, 4, 8):
+    transpose(w)
+
+
+def conv1d():
+    e(".visible .entry conv1d(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 w_ptr,")
+    e("    .param .u64 bias_ptr,")
+    e("    .param .u32 N,")
+    e("    .param .u32 C,")
+    e("    .param .u32 L,")
+    e("    .param .u32 M,")
+    e("    .param .u32 Lout,")
+    e("    .param .u32 K,")
+    e("    .param .u32 Cg,")
+    e("    .param .u32 group,")
+    e("    .param .u32 stride,")
+    e("    .param .u32 dil,")
+    e("    .param .u32 pad,")
+    e("    .param .u32 has_bias,")
+    e("    .param .u32 total")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<40>;")
+    e("    .reg .b64 %rd<16>;")
+    e("    .reg .f32 %f<8>;")
+    e("    .reg .pred %p<8>;")
+    e("    ld.param.u32 %r0, [total];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [Lout];")
+    e("    ld.param.u32 %r4, [M];")
+    e("    mul.lo.u32 %r5, %r3, %r4;")          # per batch plane
+    e("    div.u32 %r6, %r1, %r5;")             # nn
+    e("    mul.lo.u32 %r7, %r6, %r5;")
+    e("    sub.u32 %r7, %r1, %r7;")             # rem in plane
+    e("    div.u32 %r8, %r7, %r3;")             # m
+    e("    mul.lo.u32 %r9, %r8, %r3;")
+    e("    sub.u32 %r9, %r7, %r9;")             # l
+    # group = m / (M/group)
+    e("    ld.param.u32 %r10, [group];")
+    e("    ld.param.u32 %r11, [M];")
+    e("    div.u32 %r12, %r11, %r10;")          # mg
+    e("    div.u32 %r13, %r8, %r12;")           # g
+    e("    ld.param.u32 %r14, [Cg];")
+    e("    ld.param.u32 %r15, [C];")
+    e("    ld.param.u32 %r16, [L];")
+    e("    ld.param.u32 %r17, [K];")
+    e("    ld.param.u32 %r18, [stride];")
+    e("    ld.param.u32 %r19, [dil];")
+    e("    ld.param.u32 %r20, [pad];")
+    e("    mul.lo.u32 %r21, %r9, %r18;")
+    e("    sub.u32 %r21, %r21, %r20;")         # l*stride - pad
+    e("    mov.f32 %f0, 0f00000000;")
+    e("    ld.param.u32 %r22, [has_bias];")
+    e("    setp.ne.u32 %p1, %r22, 0;")
+    e("    @!%p1 bra CONVNB;")
+    e("    ld.param.u64 %rd6, [bias_ptr];")
+    e("    cvt.u64.u32 %rd7, %r8;")
+    e("    shl.b64 %rd7, %rd7, 2;")
+    e("    add.u64 %rd6, %rd6, %rd7;")
+    e("    ld.global.f32 %f0, [%rd6];")
+    e("CONVNB:")
+    e("    mov.u32 %r23, 0;")                  # c
+    e("CONVC:")
+    e("    setp.ge.u32 %p2, %r23, %r14;")
+    e("    @%p2 bra CONVDONE;")
+    e("    mov.u32 %r24, 0;")                  # k
+    e("CONVK:")
+    e("    setp.ge.u32 %p3, %r24, %r17;")
+    e("    @%p3 bra CONVKN;")
+    e("    mul.lo.u32 %r25, %r24, %r19;")
+    e("    add.u32 %r25, %r25, %r21;")         # pos
+    e("    setp.lt.s32 %p4, %r25, 0;")
+    e("    @%p4 bra CONVS;")
+    e("    setp.ge.u32 %p4, %r25, %r16;")
+    e("    @%p4 bra CONVS;")
+    # a index = ((nn*C + g*Cg + c)*L + pos)
+    e("    mul.lo.u32 %r26, %r6, %r15;")
+    e("    mad.lo.u32 %r27, %r13, %r14, %r23;")
+    e("    add.u32 %r26, %r26, %r27;")
+    e("    mul.lo.u32 %r26, %r26, %r16;")
+    e("    add.u32 %r26, %r26, %r25;")
+    # w index = (m*Cg + c)*K + k
+    e("    mad.lo.u32 %r28, %r8, %r14, %r23;")
+    e("    mul.lo.u32 %r28, %r28, %r17;")
+    e("    add.u32 %r28, %r28, %r24;")
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    cvt.u64.u32 %rd1, %r26;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    ld.global.f32 %f1, [%rd1];")
+    e("    ld.param.u64 %rd2, [w_ptr];")
+    e("    cvt.u64.u32 %rd3, %r28;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    ld.global.f32 %f2, [%rd3];")
+    e("    fma.rn.f32 %f0, %f1, %f2, %f0;")
+    e("CONVS:")
+    e("    add.u32 %r24, %r24, 1;")
+    e("    bra CONVK;")
+    e("CONVKN:")
+    e("    add.u32 %r23, %r23, 1;")
+    e("    bra CONVC;")
+    e("CONVDONE:")
+    e("    ld.param.u64 %rd4, [o_ptr];")
+    e("    cvt.u64.u32 %rd5, %r1;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    add.u64 %rd5, %rd5, %rd4;")
+    e("    st.global.f32 [%rd5], %f0;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+conv1d()
+
+
+def softmax(log):
+    nm = "logsoftmax_last" if log else "softmax_last"
+    e(f".visible .entry {nm}(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 rows,")
+    e("    .param .u32 cols")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<32>;")
+    e("    .reg .b64 %rd<12>;")
+    e("    .reg .f32 %f<8>;")
+    e("    .reg .pred %p<4>;")
+    e("    .shared .align 4 .f32 sm[256];")
+    e("    ld.param.u32 %r0, [rows];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r2, [cols];")
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    ld.param.u64 %rd1, [o_ptr];")
+    e("    mul.lo.u32 %r3, %r1, %r2;")
+    e("    cvt.u64.u32 %rd2, %r3;")
+    e("    mov.u32 %r4, %tid.x;")
+    e("    mov.f32 %f0, 0fFF800000;")
+    e("    mov.u32 %r5, %r4;")
+    e("SMXLOOP:")
+    e("    setp.ge.u32 %p1, %r5, %r2;")
+    e("    @%p1 bra SMXDONE;")
+    e("    cvt.u64.u32 %rd3, %r5;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd0;")
+    e("    ld.global.f32 %f1, [%rd3];")
+    e("    max.f32 %f0, %f0, %f1;")
+    e("    add.u32 %r5, %r5, 256;")
+    e("    bra SMXLOOP;")
+    e("SMXDONE:")
+    e("    shl.b32 %r6, %r4, 2;")
+    e("    mov.u32 %r7, sm;")
+    e("    add.u32 %r8, %r7, %r6;")
+    e("    st.shared.f32 [%r8], %f0;")
+    e("    bar.sync 0;")
+    stride = 128
+    while stride >= 1:
+        e(f"    setp.lt.u32 %p2, %r4, {stride};")
+        e(f"    @!%p2 bra SMXS{stride};")
+        e(f"    shl.b32 %r9, {stride}, 2;")
+        e("    add.u32 %r9, %r9, %r6;")
+        e("    mov.u32 %r7, sm;")
+        e("    add.u32 %r8, %r7, %r6;")
+        e("    add.u32 %r10, %r7, %r9;")
+        e("    ld.shared.f32 %f1, [%r8];")
+        e("    ld.shared.f32 %f2, [%r10];")
+        e("    max.f32 %f1, %f1, %f2;")
+        e("    st.shared.f32 [%r8], %f1;")
+        e(f"SMXS{stride}:")
+        e("    bar.sync 0;")
+        stride //= 2
+    e("    mov.u32 %r7, sm;")
+    e("    ld.shared.f32 %f3, [%r7];")
+    e("    mov.f32 %f4, 0f00000000;")
+    e("    mov.u32 %r5, %r4;")
+    e("SMSLOOP:")
+    e("    setp.ge.u32 %p1, %r5, %r2;")
+    e("    @%p1 bra SMSDONE;")
+    e("    cvt.u64.u32 %rd3, %r5;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd0;")
+    e("    ld.global.f32 %f1, [%rd3];")
+    e("    sub.f32 %f1, %f1, %f3;")
+    e("    mul.f32 %f1, %f1, 0f3FB8AA3B;")
+    e("    ex2.approx.f32 %f1, %f1;")
+    e("    add.f32 %f4, %f4, %f1;")
+    e("    add.u32 %r5, %r5, 256;")
+    e("    bra SMSLOOP;")
+    e("SMSDONE:")
+    e("    mov.u32 %r7, sm;")
+    e("    add.u32 %r8, %r7, %r6;")
+    e("    st.shared.f32 [%r8], %f4;")
+    e("    bar.sync 0;")
+    stride = 128
+    while stride >= 1:
+        e(f"    setp.lt.u32 %p2, %r4, {stride};")
+        e(f"    @!%p2 bra SMSS{stride};")
+        e(f"    shl.b32 %r9, {stride}, 2;")
+        e("    add.u32 %r9, %r9, %r6;")
+        e("    mov.u32 %r7, sm;")
+        e("    add.u32 %r8, %r7, %r6;")
+        e("    add.u32 %r10, %r7, %r9;")
+        e("    ld.shared.f32 %f1, [%r8];")
+        e("    ld.shared.f32 %f2, [%r10];")
+        e("    add.f32 %f1, %f1, %f2;")
+        e("    st.shared.f32 [%r8], %f1;")
+        e(f"SMSS{stride}:")
+        e("    bar.sync 0;")
+        stride //= 2
+    e("    mov.u32 %r7, sm;")
+    e("    ld.shared.f32 %f5, [%r7];")
+    if log:
+        e("    lg2.approx.f32 %f6, %f5;")
+        e("    mul.f32 %f6, %f6, 0f3F317218;")
+    e("    mov.u32 %r5, %r4;")
+    e("SMWLOOP:")
+    e("    setp.ge.u32 %p1, %r5, %r2;")
+    e("    @%p1 bra SMWDONE;")
+    e("    cvt.u64.u32 %rd3, %r5;")
+    e("    add.u64 %rd3, %rd3, %rd2;")       # element index in row
+    e("    shl.b64 %rd4, %rd3, 2;")
+    e("    add.u64 %rd4, %rd4, %rd0;")
+    e("    ld.global.f32 %f1, [%rd4];")
+    e("    sub.f32 %f1, %f1, %f3;")
+    if log:
+        e("    sub.f32 %f1, %f1, %f6;")
+    else:
+        e("    mul.f32 %f1, %f1, 0f3FB8AA3B;")
+        e("    ex2.approx.f32 %f1, %f1;")
+        e("    div.rn.f32 %f1, %f1, %f5;")
+    e("    shl.b64 %rd5, %rd3, 2;")
+    e("    add.u64 %rd5, %rd5, %rd1;")
+    e("    st.global.f32 [%rd5], %f1;")
+    e("    add.u32 %r5, %r5, 256;")
+    e("    bra SMWLOOP;")
+    e("SMWDONE:")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+softmax(False)
+softmax(True)
+
+open(OUT, "w").write("\n".join(L) + "\n")
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), unary(4), cast(12), "
+      f"dynquant(3), transpose(4), conv1d, softmax(2)")

@@ -11,6 +11,7 @@ static int check(const char *path) {
     int regs = 0, smem = 0;
     const char *entry = "gemv";
     if (strstr(path, "ops.ptx")) entry = "gdn";
+    else if (strstr(path, "onnx.ptx")) entry = "mm_i8_uu";
     int rc = gpu_lint_file(path, entry, &regs, &smem, err, sizeof err);
     if (rc == 0) printf("  OK   %-44s regs=%-3d smem=%d\n", path, regs, smem);
     else         printf("  FAIL %-44s %s\n", path, err);

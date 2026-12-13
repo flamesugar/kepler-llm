@@ -988,6 +988,12 @@ int gpu_kernel_launch(void *fn, unsigned gx, unsigned gy, unsigned gz,
                       unsigned smem, void **args) {
     CUresult r = cuLaunchKernel((CUfunction)fn, gx,gy,gz, bx,by,bz, smem, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel(%d)", r); return -1; }
+    // Debug aid: make every launch synchronous so a kernel fault is reported
+    // at the launch that caused it instead of the next memcpy.
+    if (getenv("KLLM_SYNC_LAUNCH")) {
+        r = cuCtxSynchronize();
+        if (r) { snprintf(errbuf, sizeof errbuf, "sync after launch(%d)", (int)r); return -1; }
+    }
     return 0;
 }
 void gpu_ctx_sync(void) {

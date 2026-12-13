@@ -1,0 +1,61 @@
+// onnx_gpu.h — device side of the native ONNX executor.
+//
+// The executor keeps host tensors as before; when a tensor is produced on the
+// card it also carries a device copy. These wrappers launch the ONNX operator
+// kernels from kernels/onnx.ptx. All pointers are CUdeviceptr values
+// (unsigned long long). Nothing here falls back silently: an unsupported
+// combination returns -1 and the executor decides whether to run it on the CPU.
+#ifndef KLLM_ONNX_GPU_H
+#define KLLM_ONNX_GPU_H
+
+#include <stddef.h>
+
+// Load kernels/onnx.ptx through the driver. 0 on success.
+int  og_init(void);
+int  og_ready(void);
+
+// Device memory helpers (thin wrappers over gpu.c).
+int  og_dev_alloc(size_t bytes, unsigned long long *out);
+void og_dev_free(unsigned long long p, size_t bytes);
+// Bytes currently held by the device allocator (live + pooled).
+size_t og_dev_bytes(void);
+int  og_upload(unsigned long long dst, const void *src, size_t n);
+int  og_download(void *dst, unsigned long long src, size_t n);
+int  og_dev_copy(unsigned long long dst, unsigned long long src, size_t n);
+void og_sync(void);
+int  og_device_name(char *out, int cap);
+const char *og_last_error(void);
+
+// Operator launches. Return 0 on success.
+// Batched form: A is [batch,M,K] with strides in elements, B is either shared
+// across batches (bstride == 0) or [batch,K,N]. O is [batch,M,N].
+int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
+             unsigned long long bz, int M, int K, int N, int batch,
+             int astride, int bstride, int ostride,
+             int azp, int bscalar, int per_col, int a_u, int b_u);
+int og_mm_f32(unsigned long long o, unsigned long long a, unsigned long long b,
+              int M, int K, int N, int batch,
+              int astride, int bstride, int ostride);
+// kind: 0 add, 1 sub, 2 mul, 3 div.
+int og_ew(int kind, unsigned long long o, unsigned long long a,
+          unsigned long long b, int rows, int cols, int colblocks,
+          int ola, int olb, const int *od, const int *astr, const int *bstr,
+          int nd);
+// kind: 0 sqrt, 1 reciprocal, 2 sigmoid, 3 isnan.
+int og_unary(int kind, unsigned long long o, unsigned long long a, int n);
+// from/to are ONNX_* dtype codes; -1 when the pair is not in the kernel set.
+int og_cast(int from, int to, unsigned long long o, unsigned long long a,
+            int n);
+int og_dynquant(unsigned long long y, unsigned long long scale,
+                unsigned long long zp, unsigned long long a, int n);
+int og_transpose(unsigned long long o, unsigned long long a, int rows,
+                 int cols, int colblocks, int slast, const int *od,
+                 const int *sstr, int nd, int elem_size);
+int og_conv1d(unsigned long long o, unsigned long long a, unsigned long long w,
+              unsigned long long bias, int has_bias, int N, int C, int L,
+              int M, int Lout, int K, int Cg, int group, int stride, int dil,
+              int pad);
+int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
+               int rows, int cols);
+
+#endif

@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef struct OtDev OtDev;
+
 typedef struct {
     int dtype;              // ONNX_* element type
     int ndim;
@@ -18,6 +20,9 @@ typedef struct {
     size_t nelem;
     void *data;
     int own;                // 1: free(data) on release
+    OtDev *dv;              // device allocation (refcounted), or NULL
+    int host_ok;            // data[] holds the current values
+    int dev_ok;             // dv->ptr holds the current values
 } OtTensor;
 
 typedef struct OnnxExec OnnxExec;
@@ -37,5 +42,21 @@ const OtTensor *ox_get(const OnnxExec *x, const char *name);
 
 // Number of live tensors (initializers + activations).
 size_t ox_tensor_count(const OnnxExec *x);
+
+// Keep every intermediate alive after its last consumer (per-tensor dumps and
+// the comparison tool need it; production inference should not use it).
+void ox_set_keep_all(OnnxExec *x, int on);
+
+// Enable the GPU backend (loads kernels/onnx.ptx). Returns 0 on success.
+// ox_create honours KEPLER_ONNX_GPU=0/1 on its own; this is the explicit knob.
+int ox_set_gpu(OnnxExec *x, int on, char *err, size_t errcap);
+
+// Device name of the backend in use, or NULL for CPU.
+const char *ox_backend_name(const OnnxExec *x);
+
+// Copy every device-resident tensor back to the host. The per-tensor
+// comparison tool calls this before reading `data`; normal callers only need
+// the graph outputs, which ox_run already materialises.
+int ox_sync_all(OnnxExec *x, char *err, size_t errcap);
 
 #endif

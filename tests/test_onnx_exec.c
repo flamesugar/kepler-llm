@@ -225,6 +225,10 @@ int main(void) {
     check(ox_set_input(x, "a", ONNX_FLOAT, da, 3, a) == 0, "exec: input a");
     check(ox_set_input(x, "b", ONNX_FLOAT, da, 3, b) == 0, "exec: input b");
     check(ox_set_input(x, "mia", ONNX_UINT8, da2, 2, mi_a) == 0, "exec: input mia");
+    // The checks below inspect intermediates, so keep them after their last
+    // consumer. A second run without that flag exercises the default release
+    // path and proves those values are dropped again.
+    ox_set_keep_all(x, 1);
     check(ox_run(x, err, sizeof err) == 0, "exec: run");
 
     const OtTensor *c = ox_get(x, "c");
@@ -245,6 +249,13 @@ int main(void) {
         float want[2] = { 6521, 8743 };
         check(mm->nelem == 2 && close_enough(mm->data, want, 2), "exec: matmul values");
     }
+
+    ox_set_keep_all(x, 0);
+    check(ox_run(x, err, sizeof err) == 0, "exec: rerun releases");
+    check(ox_get(x, "c") == NULL && ox_get(x, "r") == NULL,
+          "exec: intermediates freed");
+    check(ox_get(x, "m") != NULL && ox_get(x, "mi") != NULL,
+          "exec: outputs kept");
 
     const OtTensor *mi = ox_get(x, "mi");
     check(mi != NULL, "exec: matmulint present");

@@ -257,8 +257,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    ox_set_keep_all(x, 1);   // compare every declared tensor afterwards
     double t1 = now_s();
     int rc = ox_run(x, err, sizeof err);
+    if (rc == 0 && (dump || timing))
+        rc = ox_sync_all(x, err, sizeof err);
     double t2 = now_s();
     check(rc == 0, "run: every node executed");
     if (rc) {
