@@ -26,6 +26,7 @@ struct QwState {
     float **gdn;        // [n_layer] -> [n_vheads][d_state*d_state] or NULL
     float **kcache;     // [n_layer] -> [max_t][n_kv][head_dim] or NULL
     float **vcache;
+    int   *mpos;        // [max_t][3]: mrope (t, h, w) position per token
 };
 
 static int conv_dim_of(const QwHparams *h) {
@@ -40,6 +41,7 @@ QwState *qw_state_new(const QwModel *m, int max_t) {
     s->gdn = calloc(h->n_layer, sizeof(float*));
     s->kcache = calloc(h->n_layer, sizeof(float*));
     s->vcache = calloc(h->n_layer, sizeof(float*));
+    s->mpos = calloc((size_t)max_t * 3, sizeof(int));
     int cd = conv_dim_of(h);
     int kv = h->n_head_kv * h->head_dim;
     for (int il = 0; il < h->n_layer; il++) {
@@ -60,6 +62,7 @@ void qw_state_free(QwState *s, const QwModel *m) {
         free(s->conv[il]); free(s->gdn[il]); free(s->kcache[il]); free(s->vcache[il]);
     }
     free(s->conv); free(s->gdn); free(s->kcache); free(s->vcache);
+    free(s->mpos);
     free(s);
 }
 
@@ -103,6 +106,35 @@ static void rope_neox(float *x, int n_dims, int pos, float freq_base) {
         x[i]        = a * c - b * s;
         x[i + half] = a * s + b * c;
     }
+}
+
+// Interleaved mrope (ggml_mrope_cache_init, GGML_ROPE_TYPE_IMROPE): each pair
+// takes its position from t, h (rows) or w (columns) in a t/h/w cycle, while
+// the frequency ramp keeps running across sectors.
+static void rope_imrope(float *x, const QwHparams *h, const int *p3) {
+    const int half = h->n_rot / 2;
+    const int sect = h->rope_sections[0] + h->rope_sections[1] +
+                     h->rope_sections[2] + h->rope_sections[3];
+    for (int i = 0; i < half; i++) {
+        const int s = sect > 0 ? i % sect : 0;
+        int dim;
+        if (s % 3 == 1 && s < 3 * h->rope_sections[1])       dim = 1;
+        else if (s % 3 == 2 && s < 3 * h->rope_sections[2])  dim = 2;
+        else if (s % 3 == 0 && s < 3 * h->rope_sections[0])  dim = 0;
+        else                                                 dim = 3;
+        float pos = dim < 3 ? (float)p3[dim] : 0.0f;
+        float theta = powf(h->freq_base, -2.0f * i / h->n_rot);
+        float ang = pos * theta;
+        float c = cosf(ang), s2 = sinf(ang);
+        float a = x[i], b = x[i + half];
+        x[i]        = a * c - b * s2;
+        x[i + half] = a * s2 + b * c;
+    }
+}
+
+static void rope_text(float *x, const QwHparams *h, const int *p3) {
+    if (h->imrope) rope_imrope(x, h, p3);
+    else rope_neox(x, h->n_rot, p3[0], h->freq_base);
 }
 
 // ggml_gated_delta_net for one head; state s[j*S+i] = S[i][j].
@@ -654,7 +686,7 @@ static void attn_head_worker(void *arg, int hh) {
     float *qrow = a->qg + (size_t)hh * D;
     rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
     memcpy(qrow, tmp, (size_t)D * 4);
-    rope_neox(qrow, h->n_rot, pos, h->freq_base);
+    rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
 
     int kvh = hh / a->rep;
     float *oh = a->out + (size_t)hh * D;
@@ -743,7 +775,7 @@ static void attn_kv_worker(void *arg, int kvh) {
         float *qrow = a->qg + (size_t)(q0 + r) * D;
         rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
         memcpy(qrow, tmp, (size_t)D * 4);
-        rope_neox(qrow, h->n_rot, pos, h->freq_base);
+        rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
     }
     const float *gate = a->qg + (size_t)a->H * D;
 #if QF_HAVE_AVX_FN
@@ -791,7 +823,7 @@ void qw_attn_decode(QwModel *m, QwState *st, int il, int pos,
         float *kh = kk + hh * D;
         rmsnorm(kh, L->k_norm, D, h->eps, tmp);
         memcpy(kh, tmp, D * 4);
-        rope_neox(kh, h->n_rot, pos, h->freq_base);
+        rope_text(kh, h, st->mpos + (size_t)pos * 3);
         memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, D * 4);
         memcpy(st->vcache[il] + (size_t)pos * KVH * D + hh * D, vv + hh * D, D * 4);
     }
@@ -874,7 +906,7 @@ static void attn_b_worker(void *arg, int task) {
             float *qrow = qg + (size_t)(q0 + r) * D;
             rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
             memcpy(qrow, tmp, (size_t)D * 4);
-            rope_neox(qrow, h->n_rot, pos, h->freq_base);
+            rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
         }
 #if QF_HAVE_AVX_FN
         if (simd) {
@@ -932,7 +964,7 @@ static void qw_attn_decode_b(QwModel *m, QwState *st, int il, int pos0, int B,
             float *kh = kkj + hh * D;
             rmsnorm(kh, L->k_norm, D, h->eps, tmp);
             memcpy(kh, tmp, (size_t)D * 4);
-            rope_neox(kh, h->n_rot, pos, h->freq_base);
+            rope_text(kh, h, st->mpos + (size_t)pos * 3);
             memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, (size_t)D * 4);
             memcpy(st->vcache[il] + (size_t)pos * KVH * D + hh * D, vvj + hh * D, (size_t)D * 4);
         }
@@ -965,7 +997,8 @@ static void qw_attn_decode_b(QwModel *m, QwState *st, int il, int pos0, int B,
     free(a.scratch);
 }
 
-static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, float *logits,
+static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
+                         const float *embd, const int *mpos, int pos, float *logits,
                          int il_end, float *out_x, QwPart2Out *o2) {
     double _t_start = now_ms();
     const QwHparams *h = &m->hp;
@@ -983,7 +1016,11 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
     float *tmp    = calloc(F, 4);
     float *attn   = calloc(E, 4);
 
-    qw_embed_row(m, token, x);
+    int *p3 = st->mpos + (size_t)pos * 3;
+    if (mpos) { p3[0] = mpos[0]; p3[1] = mpos[1]; p3[2] = mpos[2]; }
+    else      { p3[0] = p3[1] = p3[2] = pos; }
+    if (embd) memcpy(x, embd, (size_t)E * 4);
+    else      qw_embed_row(m, token, x);
 
     for (int il = 0; il < il_end; il++) {
         QwLayer *L = &m->layers[il];
@@ -1136,7 +1173,12 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
 }
 
 void qw_forward(QwModel *m, QwState *st, int token, int pos, float *logits) {
-    forward_impl(m, st, NULL, token, pos, logits, m->hp.n_layer, NULL, NULL);
+    forward_impl(m, st, NULL, token, NULL, NULL, pos, logits, m->hp.n_layer, NULL, NULL);
+}
+
+void qw_forward_embd(QwModel *m, QwState *st, const float *embd, int pos,
+                     const int *mpos, float *logits) {
+    forward_impl(m, st, NULL, 0, embd, mpos, pos, logits, m->hp.n_layer, NULL, NULL);
 }
 
 // Snapshot helpers for the CPU prefix of a hybrid split: expose just the
@@ -1183,15 +1225,16 @@ void qw_state_copy_in(QwState *st, const QwModel *m, int il, int n,
     }
 }
 
-static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos,
-                         float *logits, int il_end, float *out_x, QwPart2Out *o2);
+static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
+                         const float *embd, const int *mpos, int pos, float *logits,
+                         int il_end, float *out_x, QwPart2Out *o2);
 
 void qw_forward_cpu_part(QwModel *m, QwState *st, int token, int pos,
                          float *out_x, int il_end) {
     if (!m || !st || !out_x) return;
     if (il_end < 0) il_end = 0;
     if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
-    forward_impl(m, st, NULL, token, pos, NULL, il_end, out_x, NULL);
+    forward_impl(m, st, NULL, token, NULL, NULL, pos, NULL, il_end, out_x, NULL);
 }
 
 void qw_forward_cpu_part2(QwModel *m, QwState *st, int token, int pos,
@@ -1199,7 +1242,7 @@ void qw_forward_cpu_part2(QwModel *m, QwState *st, int token, int pos,
     if (!m || !st || !out_x) return;
     if (il_end < 0) il_end = 0;
     if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
-    forward_impl(m, st, NULL, token, pos, NULL, il_end, out_x, o2);
+    forward_impl(m, st, NULL, token, NULL, NULL, pos, NULL, il_end, out_x, o2);
 }
 // Batched CPU prefix: per layer, the quantized projections run once for all B
 // tokens, so one weight pass serves B rows (the prefill win). Everything a
@@ -1261,7 +1304,11 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
     float *res  = malloc((size_t)B * E * 4);
     if (!x || !xn || !attn || !inp || !res) goto done;
 
-    for (int j = 0; j < B; j++) qw_embed_row(m, tokens[j], x + (size_t)j * E);
+    for (int j = 0; j < B; j++) {
+        qw_embed_row(m, tokens[j], x + (size_t)j * E);
+        int *p3 = st->mpos + (size_t)(pos0 + j) * 3;
+        p3[0] = p3[1] = p3[2] = pos0 + j;
+    }
 
     for (int il = 0; il < il_end; il++) {
         QwLayer *L = &m->layers[il];

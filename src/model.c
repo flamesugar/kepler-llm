@@ -272,6 +272,13 @@ static int load_impl(QwModel *m, const char *path) {
         uint32_t *arr = gguf_arr_u32(&m->gguf, key, &n);
         if (arr && n == 4) for (int i = 0; i < 4; i++) h->rope_sections[i] = (int)arr[i];
         else { h->rope_sections[0] = h->rope_sections[1] = h->rope_sections[2] = h->n_rot / 2; h->rope_sections[3] = 0; }
+        // Qwen3.5's interleaved mrope splits n_rot/2 sectors between t/h/w and
+        // keeps no extra sector. Plain text models omit the key and get the
+        // uniform default above.
+        int sum = h->rope_sections[0] + h->rope_sections[1] + h->rope_sections[2] + h->rope_sections[3];
+        h->imrope = sum == h->n_rot / 2 && h->rope_sections[3] == 0 &&
+                    !(h->rope_sections[0] == h->rope_sections[1] &&
+                      h->rope_sections[1] == h->rope_sections[2]);
     }
 
     // vocab size from token_embd dim 1

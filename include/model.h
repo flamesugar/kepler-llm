@@ -12,6 +12,7 @@ typedef struct {
     int n_embd, n_layer, n_layer_all, n_ff;
     int n_head, n_head_kv, head_dim;      // full attention
     int n_rot, rope_sections[4];
+    int imrope;           // interleaved mrope: sections split n_rot/2 into t/h/w
     float freq_base, eps;
     int n_vocab;
     int ctx_train;        // model's context_length (0 = unknown)

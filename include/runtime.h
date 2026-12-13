@@ -28,6 +28,7 @@ void     rt_free(Runtime *rt);
 
 int      rt_n_ctx(Runtime *rt);
 int      rt_n_vocab(Runtime *rt);
+int      rt_n_embd(Runtime *rt);
 int      rt_model_n_layer(RtModel *m);
 int      rt_model_n_ctx(RtModel *m);
 int      rt_model_n_vocab(RtModel *m);
@@ -51,6 +52,10 @@ void     rt_reset(Runtime *rt);
 void     rt_seed(Runtime *rt, uint64_t seed);
 int      rt_feed(Runtime *rt, int token);      // forward + append to history
 int      rt_feed_prefill(Runtime *rt, int token);  // same, without the LM head
+// Feed a precomputed embedding (vision tokens). `mpos` is the (t, h, w) mrope
+// position triple; NULL means (pos, pos, pos). CPU path only.
+int      rt_feed_embd(Runtime *rt, int token, const float *embd, const int mpos[3]);
+int      rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mpos[3]);
 // Feed a prompt chunk; the last token goes through the LM head, the rest use
 // the batched prefill path.
 int      rt_prefill(Runtime *rt, const int *ids, int n);

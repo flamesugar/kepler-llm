@@ -61,6 +61,11 @@ void     qw_forward_cpu_part_batch2(QwModel *m, QwState *st, const int *tokens,
                                     int B, int pos0, float *out_x, int il_end,
                                     QwPart2Out *o2);
 
+// Feed a precomputed embedding at `pos` instead of the token embedding. `mpos`
+// is the (t, h, w) mrope position triple, or NULL for (pos, pos, pos). Used by
+// the vision path: image tokens carry patch positions.
+void     qw_forward_embd(QwModel *m, QwState *st, const float *embd, int pos,
+                         const int *mpos, float *logits);
 // Clear the recurrent state (conv ring + delta-net state) for a fresh sequence.
 void     qw_state_reset(QwState *s, const QwModel *m);
 

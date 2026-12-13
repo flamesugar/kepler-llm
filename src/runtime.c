@@ -428,6 +428,7 @@ void rt_free(Runtime *rt) { rt_session_free(rt); }
 
 int rt_n_ctx(Runtime *rt)     { return rt ? rt->n_ctx : 0; }
 int rt_n_vocab(Runtime *rt)   { return rt ? rt->mdl->m.hp.n_vocab : 0; }
+int rt_n_embd(Runtime *rt)    { return rt ? rt->mdl->m.hp.n_embd : 0; }
 int rt_model_n_layer(RtModel *m) { return m ? m->m.hp.n_layer : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
 int rt_model_n_vocab(RtModel *m) { return m ? m->m.hp.n_vocab : 0; }
@@ -951,6 +952,35 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     rt->pos = rt->n_hist = s->n;
     memcpy(rt->hist, s->hist, (size_t)s->n * sizeof(int));
     return 0;
+}
+
+// Feed one image embedding at `pos`: same graph as rt_feed, but the token row
+// is supplied and the rope positions are (t, h, w) instead of the text index.
+// Vision runs on the CPU path only, so this refuses a GPU session.
+static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
+                             const int mpos[3], int with_head) {
+    if (!rt || !embd) return -1;
+    if (rt->g) {
+        rt_set_error("image input needs the CPU path (set KLLM_CPU=1)");
+        return -1;
+    }
+    if (token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
+    if (rt->pos >= rt->n_ctx) return -1;
+    if (with_head)
+        qw_forward_embd(&rt->mdl->m, rt->st, embd, rt->pos, mpos, rt->logits);
+    else
+        qw_forward_embd(&rt->mdl->m, rt->st, embd, rt->pos, mpos, NULL);
+    rt->hist[rt->n_hist++] = token;
+    rt->pos++;
+    return 0;
+}
+
+int rt_feed_embd(Runtime *rt, int token, const float *embd, const int mpos[3]) {
+    return rt_feed_embd_impl(rt, token, embd, mpos, 1);
+}
+
+int rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mpos[3]) {
+    return rt_feed_embd_impl(rt, token, embd, mpos, 0);
 }
 
 int rt_feed(Runtime *rt, int token) {
