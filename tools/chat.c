@@ -155,6 +155,8 @@ typedef struct {
     int snap_off;                // disabled by env, reset/compaction or write errors
     int snap_fail;               // consecutive failed saves
     int turn_no, snap_turn;      // completed turns vs. the last saved snapshot
+    unsigned char *gen_flags;    // per-position: 1 if the model generated it
+    int gen_cap;
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
@@ -579,6 +581,7 @@ static void ctx_clear(Chat *c) {
     c->summary_upto = 0;
     c->compactions = 0;
     c->force_compact = 0;
+    if (c->gen_flags && c->gen_cap > 0) memset(c->gen_flags, 0, (size_t)c->gen_cap);
 }
 
 static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb) {
@@ -929,6 +932,10 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     if (feed_text(c, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
     Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    if (!c->gen_flags) {
+        c->gen_cap = rt_n_ctx(c->rt);
+        if (c->gen_cap > 0) c->gen_flags = calloc((size_t)c->gen_cap, 1);
+    }
     int gen = 0;
     double t0 = now_ms(), first = -1, last_foot = 0;
     int tok;
@@ -953,6 +960,10 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
             }
         }
         if (rt_feed(c->rt, tok)) break;
+        if (c->gen_flags) {
+            int at = rt_pos(c->rt) - 1;
+            if (at >= 0 && at < c->gen_cap) c->gen_flags[at] = 1;
+        }
     }
     *gms = kllm_dt_ms(t0);
     *gtok = gen;
@@ -4056,8 +4067,10 @@ static char *read_all_stdin(void) {
     return buf;
 }
 
-// One context length: build the index causally and score every position.
-static void ngram_probe_ctx(const int *ids, int ntok, int n) {
+// One context length: build the index causally and score every generated
+// position. `scored` is NULL to score every position (remote/unknown).
+static void ngram_probe_ctx(const int *ids, int ntok, int n,
+                            const unsigned char *scored) {
     NgramIndex *ix = ngram_new(n, (size_t)1 << 15);
     int *draft = malloc(8 * sizeof *draft);
     if (!ix || !draft) { ngram_free(ix); free(draft); return; }
@@ -4065,12 +4078,15 @@ static void ngram_probe_ctx(const int *ids, int ntok, int n) {
     long long acc = 0;
     for (int i = n; i < ntok; i++) {
         int got = ngram_propose(ix, ids + i - n, 8, draft);
-        int a = 0;
-        while (a < got && i + a < ntok && draft[a] == ids[i + a]) a++;
-        if (a > 0) hit++;
-        if (a > max_acc) max_acc = a;
-        acc += a;
-        steps++;
+        if (!scored || scored[i]) {
+            int a = 0;
+            while (a < got && i + a < ntok && draft[a] == ids[i + a] &&
+                   (!scored || scored[i + a])) a++;
+            if (a > 0) hit++;
+            if (a > max_acc) max_acc = a;
+            acc += a;
+            steps++;
+        }
         ngram_add(ix, ids + i - n, ids[i]);
     }
     if (steps >= 32)
@@ -4093,7 +4109,7 @@ static void ngram_report(Chat *c) {
     if (!ids || ntok < 64) return;
     if (!strcmp(on, "all")) {
         for (int n = 2; n <= NGRAM_MAX_CTX; n += 2)
-            ngram_probe_ctx(ids, ntok, n);
+            ngram_probe_ctx(ids, ntok, n, c->gen_flags);
         return;
     }
     int n = 4;
@@ -4102,7 +4118,7 @@ static void ngram_report(Chat *c) {
         int v = atoi(ne);
         if (v >= 2 && v <= NGRAM_MAX_CTX) n = v;
     }
-    ngram_probe_ctx(ids, ntok, n);
+    ngram_probe_ctx(ids, ntok, n, c->gen_flags);
 }
 
 int main(int argc, char **argv) {
@@ -4358,6 +4374,7 @@ int main(int argc, char **argv) {
     hist_clear(&c);
     free(c.h_role); free(c.h_text);
     free(c.summary);
+    free(c.gen_flags);
     free(c.tools_owned);
     mcp_close(c.mcp);
     free(c.sys); free(c.model);
