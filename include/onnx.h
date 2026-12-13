@@ -37,6 +37,12 @@ typedef struct {
     int64_t *dims;          // n_dims entries; ONNX_DIM_UNKNOWN for symbolic
     const uint8_t *raw;     // points into the model blob; NULL if absent
     size_t raw_bytes;
+    float *f32;             // typed payloads, when raw_data is absent
+    size_t n_f32;
+    int32_t *i32;
+    size_t n_i32;
+    int64_t *i64;
+    size_t n_i64;
 } OnnxTensor;
 
 typedef struct {

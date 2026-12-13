@@ -28,6 +28,7 @@ tools/tokenize
 tools/vision_probe
 tools/audio_probe
 tools/onnx_probe
+tools/onnx_run
 tools/lint_ptx
 tools/fuzz_gguf
 tests/test_fmt
@@ -54,6 +55,7 @@ tests/test_ngram
 tests/test_audio
 tests/test_front
 tests/test_onnx
+tests/test_onnx_exec
 
 # Distribution
 dist/

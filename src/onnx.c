@@ -148,6 +148,9 @@ static void tensor_free(OnnxTensor *t) {
     if (!t) return;
     free(t->name);
     free(t->dims);
+    free(t->f32);
+    free(t->i32);
+    free(t->i64);
     memset(t, 0, sizeof *t);
 }
 
@@ -192,6 +195,61 @@ static int parse_tensor(Pb *b, OnnxTensor *t, Err *e) {
             if (w != 2 || pb_len(b, &p, &n)) goto bad;
             t->raw = p;
             t->raw_bytes = n;
+            break;
+        }
+        case 4: {                         // float_data
+            if (w == 5) {
+                if (b->end - b->p < 4) goto bad;
+                uint32_t bits = (uint32_t)b->p[0] | (uint32_t)b->p[1] << 8 |
+                                (uint32_t)b->p[2] << 16 | (uint32_t)b->p[3] << 24;
+                b->p += 4;
+                float fv;
+                memcpy(&fv, &bits, sizeof fv);
+                float *nf = realloc(t->f32, (t->n_f32 + 1) * sizeof *nf);
+                if (!nf) goto oom;
+                t->f32 = nf;
+                nf[t->n_f32++] = fv;
+            } else if (w == 2) {
+                const uint8_t *p; size_t n;
+                if (pb_len(b, &p, &n) || n % 4) goto bad;
+                for (size_t off = 0; off < n; off += 4) {
+                    uint32_t bits = (uint32_t)p[off] | (uint32_t)p[off + 1] << 8 |
+                                    (uint32_t)p[off + 2] << 16 | (uint32_t)p[off + 3] << 24;
+                    float fv;
+                    memcpy(&fv, &bits, sizeof fv);
+                    float *nf = realloc(t->f32, (t->n_f32 + 1) * sizeof *nf);
+                    if (!nf) goto oom;
+                    t->f32 = nf;
+                    nf[t->n_f32++] = fv;
+                }
+            } else goto bad;
+            break;
+        }
+        case 5:                           // int32_data
+        case 7: {                         // int64_data
+            int64_t **dst = f == 5 ? NULL : &t->i64;
+            size_t *dn = f == 5 ? NULL : &t->n_i64;
+            if (w == 0 || w == 2) {
+                const uint8_t *p = NULL; size_t n = 0;
+                if (w == 2 && pb_len(b, &p, &n)) goto bad;
+                Pb sub = w == 2 ? (Pb){ p, p + n } : *b;
+                while (sub.p < sub.end) {
+                    uint64_t v;
+                    if (pb_varint(&sub, &v)) goto bad;
+                    if (f == 5) {
+                        int32_t *ni = realloc(t->i32, (t->n_i32 + 1) * sizeof *ni);
+                        if (!ni) goto oom;
+                        t->i32 = ni;
+                        ni[t->n_i32++] = (int32_t)(int64_t)v;
+                    } else {
+                        int64_t *nv = realloc(*dst, (*dn + 1) * sizeof *nv);
+                        if (!nv) goto oom;
+                        *dst = nv;
+                        nv[(*dn)++] = (int64_t)v;
+                    }
+                }
+                if (w == 0) b->p = sub.p;
+            } else goto bad;
             break;
         }
         default:
