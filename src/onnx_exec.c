@@ -51,6 +51,9 @@ struct OnnxExec {
     int track_peak;         // update peak_dev after every GPU node
     size_t peak_dev;        // high-water device bytes of this graph
     char gpu_name[128];
+    int n_fallback;         // nodes the GPU table handed to the CPU path
+    int fb_warned;          // the summary was already printed
+    char fb_first[48];      // first operator that fell back
 };
 
 // ---- errors ---------------------------------------------------------------
@@ -3598,6 +3601,104 @@ static int gp_view(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
 
+static int exec_logical(OnnxExec *x, const OnnxNode *n, int is_and,
+                        char *err, size_t cap) {
+    const OtTensor *a = map_find(x, n->inputs[0])->t;
+    const OtTensor *b = map_find(x, n->inputs[1])->t;
+    int64_t od[OX_MAX_DIM];
+    int nd;
+    if (bcast_dims(a, b, od, &nd)) return fail(err, cap, "shape mismatch");
+    OtTensor *o = ot_new(ONNX_BOOL, nd, od);
+    if (!o) return fail(err, cap, "out of memory");
+    size_t sa[OX_MAX_DIM], sb[OX_MAX_DIM];
+    bcast_strides(a, od, nd, sa);
+    bcast_strides(b, od, nd, sb);
+    size_t total = 1;
+    for (int i = 0; i < nd; i++) total *= (size_t)od[i];
+    size_t ia = 0, ib = 0;
+    int idx[OX_MAX_DIM] = {0};
+    for (size_t k = 0; k < total; k++) {
+        int av = ((const uint8_t *)a->data)[ia] != 0;
+        int bv = ((const uint8_t *)b->data)[ib] != 0;
+        ((uint8_t *)o->data)[k] = is_and ? (av && bv) : (av || bv);
+        for (int d = nd - 1; d >= 0; d--) {
+            if (++idx[d] < od[d]) { ia += sa[d]; ib += sb[d]; break; }
+            idx[d] = 0;
+            ia -= sa[d] * (od[d] - 1);
+            ib -= sb[d] * (od[d] - 1);
+        }
+    }
+    if (map_put(x, n->outputs[0], o)) {
+        ot_release(o);
+        return fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
+// ---- operator tables ------------------------------------------------------
+//
+// Dispatch used to be two long if-chains, one per backend, so adding an
+// operator meant editing two places and the two lists could silently drift.
+// These tables are now the single list of what each backend implements;
+// ox_op_name() exposes them so the test suite can prove they stay in sync.
+
+typedef int (*OxSimpleFn)(OnnxExec *, const OnnxNode *, char *, size_t);
+
+typedef struct {
+    const char *name;
+    OxSimpleFn fn;
+} OxSimpleOp;
+
+// An operator whose implementation is parameterised by a small enum
+// (elementwise kind, unary kind, reduction kind, softmax flavour).
+typedef struct {
+    const char *name;
+    int kind;
+} OxKindOp;
+
+#define OX_N(t) ((int)(sizeof t / sizeof t[0]))
+
+// GPU kind numbers are the ones the PTX kernels take; they differ from the
+// CPU enums (UN_*) on purpose, so keep them spelled out.
+static const OxKindOp gpu_ew_ops[] = {
+    { "Add", 0 }, { "Sub", 1 }, { "Mul", 2 }, { "Div", 3 },
+};
+static const OxKindOp gpu_un_ops[] = {
+    { "Sqrt", 0 }, { "Reciprocal", 1 }, { "Sigmoid", 2 }, { "IsNaN", 3 },
+    { "Tanh", 4 }, { "Exp", 5 }, { "Neg", 6 }, { "Ceil", 7 },
+    { "Relu", 8 }, { "LeakyRelu", 9 },
+};
+static const OxKindOp gpu_reduce_ops[] = {
+    { "ReduceMean", 0 }, { "ReduceSum", 1 }, { "ReduceMin", 2 },
+    { "ReduceMax", 3 },
+};
+static const OxKindOp gpu_softmax_ops[] = {
+    { "Softmax", 0 }, { "LogSoftmax", 1 },
+};
+static const OxSimpleOp gpu_simple_ops[] = {
+    { "Where", gp_where },
+    { "Slice", gp_slice }, { "Split", gp_split }, { "Concat", gp_concat },
+    { "Pad", gp_pad }, { "Cast", gp_cast },
+    { "ConvTranspose", gp_convt }, { "Conv", gp_conv },
+    { "MatMul", gp_matmul }, { "MatMulInteger", gp_matmulinteger },
+    { "DynamicQuantizeLinear", gp_dynquant },
+    { "Transpose", gp_transpose }, { "Gather", gp_gather },
+    { "Reshape", gp_view }, { "Unsqueeze", gp_view }, { "Squeeze", gp_view },
+};
+
+static const OxKindOp *kind_find(const OxKindOp *t, int n, const char *name) {
+    for (int i = 0; i < n; i++)
+        if (!strcmp(t[i].name, name)) return &t[i];
+    return NULL;
+}
+
+static const OxSimpleOp *simple_find(const OxSimpleOp *t, int n,
+                                     const char *name) {
+    for (int i = 0; i < n; i++)
+        if (!strcmp(t[i].name, name)) return &t[i];
+    return NULL;
+}
+
 static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const char *op = n->op_type ? n->op_type : "";
     // A zero-extent input would launch a grid with zero blocks, which CUDA
@@ -3607,47 +3708,33 @@ static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         Entry *e = map_find(x, n->inputs[i]);
         if (e && e->t->nelem == 0) return 0;
     }
-    if (!strcmp(op, "Add")) return gp_ew(x, n, 0, err, cap);
-    if (!strcmp(op, "Sub")) return gp_ew(x, n, 1, err, cap);
-    if (!strcmp(op, "Mul")) return gp_ew(x, n, 2, err, cap);
-    if (!strcmp(op, "Div")) return gp_ew(x, n, 3, err, cap);
-    if (!strcmp(op, "Sqrt")) return gp_unary(x, n, 0, 0, err, cap);
-    if (!strcmp(op, "Reciprocal")) return gp_unary(x, n, 1, 0, err, cap);
-    if (!strcmp(op, "Sigmoid")) return gp_unary(x, n, 2, 0, err, cap);
-    if (!strcmp(op, "IsNaN")) return gp_unary(x, n, 3, 0, err, cap);
-    if (!strcmp(op, "Tanh")) return gp_unary(x, n, 4, 0, err, cap);
-    if (!strcmp(op, "Exp")) return gp_unary(x, n, 5, 0, err, cap);
-    if (!strcmp(op, "Neg")) return gp_unary(x, n, 6, 0, err, cap);
-    if (!strcmp(op, "Ceil")) return gp_unary(x, n, 7, 0, err, cap);
-    if (!strcmp(op, "Relu")) return gp_unary(x, n, 8, 0, err, cap);
-    if (!strcmp(op, "LeakyRelu")) {
-        double alpha = 0.01;
+    const OxSimpleOp *s = simple_find(gpu_simple_ops, OX_N(gpu_simple_ops), op);
+    if (s) return s->fn(x, n, err, cap);
+    const OxKindOp *k;
+    if ((k = kind_find(gpu_ew_ops, OX_N(gpu_ew_ops), op)))
+        return gp_ew(x, n, k->kind, err, cap);
+    if ((k = kind_find(gpu_un_ops, OX_N(gpu_un_ops), op))) {
+        float alpha = k->kind == 9 ? 0.01f : 0;
         const OnnxAttr *al = onnx_attr(n, "alpha");
-        if (al) alpha = al->f;
-        return gp_unary(x, n, 9, (float)alpha, err, cap);
+        if (al) alpha = (float)al->f;
+        return gp_unary(x, n, k->kind, alpha, err, cap);
     }
-    if (!strcmp(op, "Where")) return gp_where(x, n, err, cap);
-    if (!strcmp(op, "ReduceMean")) return gp_reduce(x, n, 0, err, cap);
-    if (!strcmp(op, "ReduceSum")) return gp_reduce(x, n, 1, err, cap);
-    if (!strcmp(op, "ReduceMin")) return gp_reduce(x, n, 2, err, cap);
-    if (!strcmp(op, "ReduceMax")) return gp_reduce(x, n, 3, err, cap);
-    if (!strcmp(op, "Slice")) return gp_slice(x, n, err, cap);
-    if (!strcmp(op, "Split")) return gp_split(x, n, err, cap);
-    if (!strcmp(op, "Concat")) return gp_concat(x, n, err, cap);
-    if (!strcmp(op, "Pad")) return gp_pad(x, n, err, cap);
-    if (!strcmp(op, "Cast")) return gp_cast(x, n, err, cap);
-    if (!strcmp(op, "ConvTranspose")) return gp_convt(x, n, err, cap);
-    if (!strcmp(op, "MatMul")) return gp_matmul(x, n, err, cap);
-    if (!strcmp(op, "MatMulInteger")) return gp_matmulinteger(x, n, err, cap);
-    if (!strcmp(op, "DynamicQuantizeLinear")) return gp_dynquant(x, n, err, cap);
-    if (!strcmp(op, "Transpose")) return gp_transpose(x, n, err, cap);
-    if (!strcmp(op, "Conv")) return gp_conv(x, n, err, cap);
-    if (!strcmp(op, "Gather")) return gp_gather(x, n, err, cap);
-    if (!strcmp(op, "Softmax")) return gp_softmax(x, n, 0, err, cap);
-    if (!strcmp(op, "LogSoftmax")) return gp_softmax(x, n, 1, err, cap);
-    if (!strcmp(op, "Reshape") || !strcmp(op, "Unsqueeze") ||
-        !strcmp(op, "Squeeze")) return gp_view(x, n, err, cap);
+    if ((k = kind_find(gpu_reduce_ops, OX_N(gpu_reduce_ops), op)))
+        return gp_reduce(x, n, k->kind, err, cap);
+    if ((k = kind_find(gpu_softmax_ops, OX_N(gpu_softmax_ops), op)))
+        return gp_softmax(x, n, k->kind, err, cap);
     return 0;
+}
+
+// 1 when this operator has a GPU implementation at all. Used to tell an
+// expected CPU-only node (Constant, Shape) from a device path that declined
+// the shape and quietly moved megabytes across the bus.
+static int gpu_has_op(const char *op) {
+    return simple_find(gpu_simple_ops, OX_N(gpu_simple_ops), op) ||
+           kind_find(gpu_ew_ops, OX_N(gpu_ew_ops), op) ||
+           kind_find(gpu_un_ops, OX_N(gpu_un_ops), op) ||
+           kind_find(gpu_reduce_ops, OX_N(gpu_reduce_ops), op) ||
+           kind_find(gpu_softmax_ops, OX_N(gpu_softmax_ops), op);
 }
 
 static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
@@ -3658,9 +3745,16 @@ static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     }
     x->last_gpu = 0;
     if (x->gpu) {
+        int known = gpu_has_op(n->op_type ? n->op_type : "");
         int r = run_node_gpu(x, n, err, cap);
         if (r > 0) { x->last_gpu = 1; return 0; }
         if (r < 0) return -1;
+        if (known) {
+            x->n_fallback++;
+            if (!x->fb_first[0])
+                snprintf(x->fb_first, sizeof x->fb_first, "%s",
+                         n->op_type ? n->op_type : "?");
+        }
     }
     if (getenv("OX_FB"))
         fprintf(stderr, "[ox_fb] %s %s\n", n->op_type ? n->op_type : "?",
@@ -3679,105 +3773,110 @@ static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return run_node_cpu(x, n, err, cap);
 }
 
+static const OxKindOp cpu_ew_ops[] = {
+    { "Add", EW_ADD }, { "Sub", EW_SUB }, { "Mul", EW_MUL },
+    { "Div", EW_DIV }, { "Where", EW_WHERE }, { "Equal", EW_EQ },
+    { "Less", EW_LESS }, { "GreaterOrEqual", EW_GE },
+    { "LessOrEqual", EW_LE }, { "Greater", EW_GT }, { "Pow", EW_POW },
+};
+static const OxKindOp cpu_un_ops[] = {
+    { "Sqrt", UN_SQRT }, { "Reciprocal", UN_RECIP },
+    { "Sigmoid", UN_SIGMOID }, { "Not", UN_NOT }, { "IsNaN", UN_ISNAN },
+    { "Tanh", UN_TANH }, { "Exp", UN_EXP }, { "Neg", UN_NEG },
+    { "Ceil", UN_CEIL }, { "Erf", UN_ERF }, { "Relu", UN_RELU },
+    { "LeakyRelu", UN_LEAKY }, { "Softplus", UN_SOFTPLUS },
+};
+static const OxKindOp cpu_reduce_ops[] = {
+    { "ReduceMean", RD_MEAN }, { "ReduceSum", RD_SUM },
+    { "ReduceMin", RD_MIN }, { "ReduceMax", RD_MAX }, { "ReduceL2", RD_L2 },
+};
+static const OxKindOp cpu_softmax_ops[] = {
+    { "Softmax", SM_SOFTMAX }, { "LogSoftmax", SM_LOGSOFTMAX },
+};
+static const OxKindOp cpu_logical_ops[] = {
+    { "And", 1 }, { "Or", 0 },
+};
+static const OxSimpleOp cpu_simple_ops[] = {
+    { "Cast", exec_cast }, { "Shape", exec_shape },
+    { "Reshape", exec_reshape }, { "Transpose", exec_transpose },
+    { "Concat", exec_concat }, { "Squeeze", exec_squeeze },
+    { "Unsqueeze", exec_unsqueeze }, { "Gather", exec_gather },
+    { "Slice", exec_slice }, { "Split", exec_split },
+    { "Pad", exec_pad }, { "Expand", exec_expand },
+    { "Range", exec_range }, { "Clip", exec_clip }, { "Mod", exec_mod },
+    { "MatMul", exec_matmul }, { "MatMulInteger", exec_matmulinteger },
+    { "DynamicQuantizeLinear", exec_dynquant },
+    { "Conv", exec_conv }, { "ConvTranspose", exec_convt },
+    { "Constant", exec_constant },
+    { "ConstantOfShape", exec_constant_of_shape },
+    { "LayerNormalization", exec_layer_norm },
+    { "ScatterND", exec_scatter_nd }, { "GatherND", exec_gather_nd },
+    { "GatherElements", exec_gather_elements },
+    { "CumSum", exec_cumsum }, { "NonZero", exec_nonzero },
+    { "RandomNormalLike", exec_random_normal_like },
+};
+
 static int run_node_cpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const char *op = n->op_type ? n->op_type : "";
-    if (!strcmp(op, "Add")) return exec_elementwise(x, n, EW_ADD, err, cap);
-    if (!strcmp(op, "Sub")) return exec_elementwise(x, n, EW_SUB, err, cap);
-    if (!strcmp(op, "Mul")) return exec_elementwise(x, n, EW_MUL, err, cap);
-    if (!strcmp(op, "Div")) return exec_elementwise(x, n, EW_DIV, err, cap);
-    if (!strcmp(op, "Where")) return exec_elementwise(x, n, EW_WHERE, err, cap);
-    if (!strcmp(op, "Equal")) return exec_elementwise(x, n, EW_EQ, err, cap);
-    if (!strcmp(op, "Less")) return exec_elementwise(x, n, EW_LESS, err, cap);
-    if (!strcmp(op, "GreaterOrEqual")) return exec_elementwise(x, n, EW_GE, err, cap);
-    if (!strcmp(op, "LessOrEqual")) return exec_elementwise(x, n, EW_LE, err, cap);
-    if (!strcmp(op, "Greater")) return exec_elementwise(x, n, EW_GT, err, cap);
-    if (!strcmp(op, "Pow")) return exec_elementwise(x, n, EW_POW, err, cap);
-    if (!strcmp(op, "Sqrt")) return exec_unary(x, n, UN_SQRT, 0, err, cap);
-    if (!strcmp(op, "Reciprocal")) return exec_unary(x, n, UN_RECIP, 0, err, cap);
-    if (!strcmp(op, "Sigmoid")) return exec_unary(x, n, UN_SIGMOID, 0, err, cap);
-    if (!strcmp(op, "IsNaN")) return exec_unary(x, n, UN_ISNAN, 0, err, cap);
-    if (!strcmp(op, "Not")) return exec_unary(x, n, UN_NOT, 0, err, cap);
-    if (!strcmp(op, "Tanh")) return exec_unary(x, n, UN_TANH, 0, err, cap);
-    if (!strcmp(op, "Exp")) return exec_unary(x, n, UN_EXP, 0, err, cap);
-    if (!strcmp(op, "Neg")) return exec_unary(x, n, UN_NEG, 0, err, cap);
-    if (!strcmp(op, "Ceil")) return exec_unary(x, n, UN_CEIL, 0, err, cap);
-    if (!strcmp(op, "Erf")) return exec_unary(x, n, UN_ERF, 0, err, cap);
-    if (!strcmp(op, "Relu")) return exec_unary(x, n, UN_RELU, 0, err, cap);
-    if (!strcmp(op, "Softplus")) return exec_unary(x, n, UN_SOFTPLUS, 0, err, cap);
-    if (!strcmp(op, "LeakyRelu")) {
-        double alpha = 0.01;
+    const OxSimpleOp *s = simple_find(cpu_simple_ops, OX_N(cpu_simple_ops), op);
+    if (s) return s->fn(x, n, err, cap);
+    const OxKindOp *k;
+    if ((k = kind_find(cpu_ew_ops, OX_N(cpu_ew_ops), op)))
+        return exec_elementwise(x, n, k->kind, err, cap);
+    if ((k = kind_find(cpu_un_ops, OX_N(cpu_un_ops), op))) {
+        float param = k->kind == UN_LEAKY ? 0.01f : 0;
         const OnnxAttr *al = onnx_attr(n, "alpha");
-        if (al) alpha = al->f;
-        return exec_unary(x, n, UN_LEAKY, (float)alpha, err, cap);
+        if (al) param = (float)al->f;
+        return exec_unary(x, n, k->kind, param, err, cap);
     }
-    if (!strcmp(op, "And") || !strcmp(op, "Or")) {
-        const OtTensor *a = map_find(x, n->inputs[0])->t;
-        const OtTensor *b = map_find(x, n->inputs[1])->t;
-        int64_t od[OX_MAX_DIM];
-        int nd;
-        if (bcast_dims(a, b, od, &nd)) return fail(err, cap, "shape mismatch");
-        OtTensor *o = ot_new(ONNX_BOOL, nd, od);
-        if (!o) return fail(err, cap, "out of memory");
-        size_t sa[OX_MAX_DIM], sb[OX_MAX_DIM];
-        bcast_strides(a, od, nd, sa);
-        bcast_strides(b, od, nd, sb);
-        size_t total = 1;
-        for (int i = 0; i < nd; i++) total *= (size_t)od[i];
-        size_t ia = 0, ib = 0;
-        int idx[OX_MAX_DIM] = {0};
-        int is_and = !strcmp(op, "And");
-        for (size_t k = 0; k < total; k++) {
-            int av = ((const uint8_t *)a->data)[ia] != 0;
-            int bv = ((const uint8_t *)b->data)[ib] != 0;
-            ((uint8_t *)o->data)[k] = is_and ? (av && bv) : (av || bv);
-            for (int d = nd - 1; d >= 0; d--) {
-                if (++idx[d] < od[d]) { ia += sa[d]; ib += sb[d]; break; }
-                idx[d] = 0;
-                ia -= sa[d] * (od[d] - 1);
-                ib -= sb[d] * (od[d] - 1);
-            }
-        }
-        if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
-        return 0;
-    }
-    if (!strcmp(op, "Cast")) return exec_cast(x, n, err, cap);
-    if (!strcmp(op, "Shape")) return exec_shape(x, n, err, cap);
-    if (!strcmp(op, "Reshape")) return exec_reshape(x, n, err, cap);
-    if (!strcmp(op, "Transpose")) return exec_transpose(x, n, err, cap);
-    if (!strcmp(op, "Concat")) return exec_concat(x, n, err, cap);
-    if (!strcmp(op, "Squeeze")) return exec_squeeze(x, n, err, cap);
-    if (!strcmp(op, "Unsqueeze")) return exec_unsqueeze(x, n, err, cap);
-    if (!strcmp(op, "Gather")) return exec_gather(x, n, err, cap);
-    if (!strcmp(op, "Slice")) return exec_slice(x, n, err, cap);
-    if (!strcmp(op, "Split")) return exec_split(x, n, err, cap);
-    if (!strcmp(op, "Pad")) return exec_pad(x, n, err, cap);
-    if (!strcmp(op, "Expand")) return exec_expand(x, n, err, cap);
-    if (!strcmp(op, "Range")) return exec_range(x, n, err, cap);
-    if (!strcmp(op, "Clip")) return exec_clip(x, n, err, cap);
-    if (!strcmp(op, "Mod")) return exec_mod(x, n, err, cap);
-    if (!strcmp(op, "ReduceMean")) return exec_reduce(x, n, RD_MEAN, err, cap);
-    if (!strcmp(op, "ReduceSum")) return exec_reduce(x, n, RD_SUM, err, cap);
-    if (!strcmp(op, "ReduceMin")) return exec_reduce(x, n, RD_MIN, err, cap);
-    if (!strcmp(op, "ReduceMax")) return exec_reduce(x, n, RD_MAX, err, cap);
-    if (!strcmp(op, "Softmax")) return exec_softmax(x, n, SM_SOFTMAX, err, cap);
-    if (!strcmp(op, "LogSoftmax")) return exec_softmax(x, n, SM_LOGSOFTMAX, err, cap);
-    if (!strcmp(op, "MatMul")) return exec_matmul(x, n, err, cap);
-    if (!strcmp(op, "MatMulInteger")) return exec_matmulinteger(x, n, err, cap);
-    if (!strcmp(op, "DynamicQuantizeLinear")) return exec_dynquant(x, n, err, cap);
-    if (!strcmp(op, "ReduceL2")) return exec_reduce(x, n, RD_L2, err, cap);
-    if (!strcmp(op, "Conv")) return exec_conv(x, n, err, cap);
-    if (!strcmp(op, "ConvTranspose")) return exec_convt(x, n, err, cap);
-    if (!strcmp(op, "Constant")) return exec_constant(x, n, err, cap);
-    if (!strcmp(op, "ConstantOfShape")) return exec_constant_of_shape(x, n, err, cap);
-    if (!strcmp(op, "LayerNormalization")) return exec_layer_norm(x, n, err, cap);
-    if (!strcmp(op, "ScatterND")) return exec_scatter_nd(x, n, err, cap);
-    if (!strcmp(op, "GatherND")) return exec_gather_nd(x, n, err, cap);
-    if (!strcmp(op, "GatherElements")) return exec_gather_elements(x, n, err, cap);
-    if (!strcmp(op, "CumSum")) return exec_cumsum(x, n, err, cap);
-    if (!strcmp(op, "NonZero")) return exec_nonzero(x, n, err, cap);
-    if (!strcmp(op, "RandomNormalLike")) return exec_random_normal_like(x, n, err, cap);
+    if ((k = kind_find(cpu_reduce_ops, OX_N(cpu_reduce_ops), op)))
+        return exec_reduce(x, n, k->kind, err, cap);
+    if ((k = kind_find(cpu_softmax_ops, OX_N(cpu_softmax_ops), op)))
+        return exec_softmax(x, n, k->kind, err, cap);
+    if ((k = kind_find(cpu_logical_ops, OX_N(cpu_logical_ops), op)))
+        return exec_logical(x, n, k->kind, err, cap);
     return fail(err, cap, "unsupported operator '%s' (node %s)", op,
                 n->name ? n->name : "?");
+}
+
+// Diagnostics: the names the executor implements. gpu != 0 reports the device
+// subset. The test suite uses this to prove the two lists do not drift.
+int ox_op_count(int gpu) {
+    if (gpu)
+        return OX_N(gpu_simple_ops) + OX_N(gpu_ew_ops) + OX_N(gpu_un_ops) +
+               OX_N(gpu_reduce_ops) + OX_N(gpu_softmax_ops);
+    return OX_N(cpu_simple_ops) + OX_N(cpu_ew_ops) + OX_N(cpu_un_ops) +
+           OX_N(cpu_reduce_ops) + OX_N(cpu_softmax_ops) +
+           OX_N(cpu_logical_ops);
+}
+
+const char *ox_op_name(int gpu, int i) {
+    if (gpu) {
+        if (i < 0) return NULL;
+        if (i < OX_N(gpu_simple_ops)) return gpu_simple_ops[i].name;
+        i -= OX_N(gpu_simple_ops);
+        if (i < OX_N(gpu_ew_ops)) return gpu_ew_ops[i].name;
+        i -= OX_N(gpu_ew_ops);
+        if (i < OX_N(gpu_un_ops)) return gpu_un_ops[i].name;
+        i -= OX_N(gpu_un_ops);
+        if (i < OX_N(gpu_reduce_ops)) return gpu_reduce_ops[i].name;
+        i -= OX_N(gpu_reduce_ops);
+        if (i < OX_N(gpu_softmax_ops)) return gpu_softmax_ops[i].name;
+        return NULL;
+    }
+    if (i < 0) return NULL;
+    if (i < OX_N(cpu_simple_ops)) return cpu_simple_ops[i].name;
+    i -= OX_N(cpu_simple_ops);
+    if (i < OX_N(cpu_ew_ops)) return cpu_ew_ops[i].name;
+    i -= OX_N(cpu_ew_ops);
+    if (i < OX_N(cpu_un_ops)) return cpu_un_ops[i].name;
+    i -= OX_N(cpu_un_ops);
+    if (i < OX_N(cpu_reduce_ops)) return cpu_reduce_ops[i].name;
+    i -= OX_N(cpu_reduce_ops);
+    if (i < OX_N(cpu_softmax_ops)) return cpu_softmax_ops[i].name;
+    i -= OX_N(cpu_softmax_ops);
+    if (i < OX_N(cpu_logical_ops)) return cpu_logical_ops[i].name;
+    return NULL;
 }
 
 // Reference counting: an intermediate is released as soon as its last
@@ -4068,6 +4167,12 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 return fail(err, errcap, "gpu: cannot read pinned value '%s'",
                             x->pins[i]);
         }
+    }
+    if (x->n_fallback && !x->fb_warned) {
+        x->fb_warned = 1;
+        fprintf(stderr, "onnx: %d node(s) with a GPU kernel fell back to the "
+                        "CPU (first: %s); set OX_FB=1 for the full list\n",
+                x->n_fallback, x->fb_first);
     }
     return 0;
 }

@@ -489,6 +489,42 @@ int main(void) {
     } else {
         printf("skip gpu checks: %s\n", gerr);
     }
+
+    // Operator-table coverage. Both backends used to dispatch with separate
+    // if-chains, so the GPU list could silently lag the CPU one; the tables
+    // are the contract now and this is the check that keeps them honest.
+    {
+        int nc = ox_op_count(0), ng = ox_op_count(1);
+        check(nc > 30 && ng > 20 && ng <= nc, "ops: plausible cpu/gpu counts");
+        int missing = 0, dup = 0;
+        for (int i = 0; i < ng; i++) {
+            const char *name = ox_op_name(1, i);
+            int on_cpu = 0;
+            for (int j = 0; j < nc; j++)
+                if (!strcmp(name, ox_op_name(0, j))) { on_cpu = 1; break; }
+            if (!on_cpu) { printf("  gpu-only operator %s\n", name); missing++; }
+            for (int j = 0; j < i; j++)
+                if (!strcmp(name, ox_op_name(1, j))) dup++;
+        }
+        check(!missing, "ops: every gpu operator has a cpu implementation");
+        check(!dup, "ops: gpu table has no duplicate names");
+        int cdup = 0;
+        for (int i = 0; i < nc; i++)
+            for (int j = 0; j < i; j++)
+                if (!strcmp(ox_op_name(0, i), ox_op_name(0, j))) cdup++;
+        check(!cdup, "ops: cpu table has no duplicate names");
+        const char *core[] = { "MatMul", "Conv", "ConvTranspose",
+                               "LayerNormalization", "Gather", "Softmax",
+                               "Constant", "Cast", "Reshape", "Split" };
+        for (int i = 0; i < (int)(sizeof core / sizeof core[0]); i++) {
+            int on_cpu = 0;
+            for (int j = 0; j < nc; j++)
+                if (!strcmp(core[i], ox_op_name(0, j))) on_cpu = 1;
+            char what[96];
+            snprintf(what, sizeof what, "ops: cpu table lists %s", core[i]);
+            check(on_cpu, what);
+        }
+    }
     ox_free(x);
 
     onnx_free(g);

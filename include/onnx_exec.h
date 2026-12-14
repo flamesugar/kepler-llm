@@ -81,6 +81,12 @@ int ox_set_gpu(OnnxExec *x, int on, char *err, size_t errcap);
 // Device name of the backend in use, or NULL for CPU.
 const char *ox_backend_name(const OnnxExec *x);
 
+// Number of operator names the executor implements, and the i-th name.
+// gpu != 0 reports the device subset. Used by the conformance test so the CPU
+// and GPU dispatch tables cannot drift apart unnoticed.
+int         ox_op_count(int gpu);
+const char *ox_op_name(int gpu, int i);
+
 // Copy every device-resident tensor back to the host. The per-tensor
 // comparison tool calls this before reading `data`; normal callers only need
 // the graph outputs, which ox_run already materialises.
