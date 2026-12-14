@@ -3,9 +3,11 @@
 //   onnx_probe model.onnx [--ops] [--tensors]
 //
 // Prints IR/opset, graph inputs/outputs, operator histogram and initializer
-// totals. This is the first step of the native audio path (T7.1): it shows
+// totals. The histogram also says which operators the native executor covers
+// on the CPU and on the card, and what share of the nodes can stay on device. This is the first step of the native audio path (T7.1): it shows
 // exactly which operators the converter and kernels must support.
 #include "onnx.h"
+#include "onnx_exec.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +42,12 @@ static int op_cmp(const void *a, const void *b) {
     return strcmp(*x, *y);
 }
 
+static int have_op(int gpu, const char *name) {
+    for (int i = 0, n = ox_op_count(gpu); i < n; i++)
+        if (!strcmp(ox_op_name(gpu, i), name)) return 1;
+    return 0;
+}
+
 static void op_histogram(const OnnxModel *m) {
     const char **ops = calloc((size_t)m->n_nodes, sizeof *ops);
     int n = 0;
@@ -52,12 +60,27 @@ static void op_histogram(const OnnxModel *m) {
     }
     qsort(ops, (size_t)n, sizeof *ops, op_cmp);
     printf("operators (%d distinct):\n", n);
+    int missing_cpu = 0, uncovered_nodes = 0, all_miss_gpu = 0;
     for (int j = 0; j < n; j++) {
         int c = 0;
         for (int i = 0; i < m->n_nodes; i++)
             if (!strcmp(m->nodes[i].op_type ? m->nodes[i].op_type : "?", ops[j])) c++;
-        printf("  %-28s %d\n", ops[j], c);
+        int cpu = have_op(0, ops[j]);
+        int gpu = have_op(1, ops[j]);
+        if (!cpu) missing_cpu++;
+        if (!gpu) { uncovered_nodes += c; all_miss_gpu++; }
+        printf("  %-28s %5d  %s%s\n", ops[j], c,
+               cpu ? "cpu" : "CPU-MISSING",
+               gpu ? " gpu" : "");
     }
+    printf("coverage: %d/%d nodes have a gpu kernel", m->n_nodes - uncovered_nodes,
+           m->n_nodes);
+    if (m->n_nodes)
+        printf(" (%.1f%%)", 100.0 * (double)(m->n_nodes - uncovered_nodes) /
+                                    (double)m->n_nodes);
+    printf("; %d operator(s) cpu-only", all_miss_gpu);
+    if (missing_cpu) printf(", %d NOT IMPLEMENTED", missing_cpu);
+    printf("\n");
     free((void *)ops);
 }
 

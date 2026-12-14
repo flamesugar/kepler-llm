@@ -98,7 +98,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -316,7 +316,7 @@ tools/audio_probe: tools/audio_probe.c src/audio_capture.o
 tools/audio_play: tools/audio_play.c src/audio_output.o src/audio_capture.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/onnx_probe: tools/onnx_probe.c src/onnx.o
+tools/onnx_probe: tools/onnx_probe.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o
@@ -510,6 +510,22 @@ REQS  ?= 120
 
 # Reproducible prefill/decode table for README and new hardware. Heavier than
 # `make test`: pass ARGS to trim it, e.g. make benchmark ARGS="--prompts 128 --gen 8".
+# Speed contract: capture the numbers once on this machine, then re-run the
+# same bench after any change to shared kernels and fail on a real regression.
+# The baseline is local (build/ is gitignored): it describes this card.
+PERF_BASE ?= build/perf_baseline.json
+PERF_CTX  ?= 4608
+perf-baseline: tools/bench
+	@mkdir -p build
+	./tools/bench $(MODEL) --ctx $(PERF_CTX) --json > $(PERF_BASE)
+	@echo "perf: baseline -> $(PERF_BASE)"
+
+perf-gate: tools/bench
+	@mkdir -p build
+	./tools/bench $(MODEL) --ctx $(PERF_CTX) --json > build/perf_current.json
+	$(PY) tools/perf_gate.py --baseline $(PERF_BASE) \
+		--current build/perf_current.json
+
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
 
