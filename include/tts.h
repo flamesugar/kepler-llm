@@ -33,8 +33,9 @@ int tts_synthesize(TtsEngine *t, const char *text,
                    float **pcm, size_t *n, char *err, size_t cap);
 
 // Pure text -> token ids helper, no model needed. Replicates the model's
-// tokenizer normaliser (lowercase, drop unsupported characters, trim spaces)
-// and the interleaved filler id 0 that the VITS graph expects. Used by
+// tokenizer normaliser (lowercase, drop unsupported characters, trim spaces,
+// fold ё to е) and the interleaved filler id 0 that the VITS graph expects,
+// ending on a word boundary so the last phone is not swallowed. Used by
 // tts_synthesize and by tools/tests.
 int tts_tokenize(const char *vocab, const char *text,
                  int64_t **ids, size_t *n, char *err, size_t cap);

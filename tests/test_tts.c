@@ -1,9 +1,12 @@
 // test_tts — the VITS tokenizer contract, no model and no onnxruntime.
 //
 // The reference normaliser lowercases, drops characters that are not in the
-// vocabulary, trims spaces, and puts the filler id 0 before every character.
-// "привет" must therefore become 0,22,0,26,0,33,0,41,0,37,0,40 — the exact
-// ids the ORT dump used.
+// vocabulary, trims spaces, and puts the filler id 0 before every character
+// and after the last one (regex (?=.)|(?<!^)$). A trailing space token then
+// closes the utterance on a word boundary, so the final vowel is not faded
+// out. "привет" must therefore become
+// 0,22,0,26,0,33,0,41,0,37,0,40,0,1,0; without the trailing 0 the model
+// swallows the final phone, and without the space it swallows a final vowel.
 #include "tts.h"
 
 #include <stdint.h>
@@ -28,7 +31,8 @@ static const char *vocab_json =
     "  \"в\": 41,\n"
     "  \"е\": 37,\n"
     "  \"т\": 40,\n"
-    "  \"ж\": 16\n"
+    "  \"ж\": 16,\n"
+    "  \"а\": 8\n"
     "}\n";
 
 static int same_ids(int64_t *ids, size_t n, const int64_t *want, size_t wn) {
@@ -49,20 +53,37 @@ int main(void) {
     char err[256] = {0};
     int64_t *ids = NULL;
     size_t n = 0;
-    const int64_t want[12] = { 0, 22, 0, 26, 0, 33, 0, 41, 0, 37, 0, 40 };
+    const int64_t want[15] = { 0, 22, 0, 26, 0, 33, 0, 41, 0, 37, 0, 40, 0, 1, 0 };
 
     int rc = tts_tokenize(path, "привет", &ids, &n, err, sizeof err);
-    check(rc == 0 && same_ids(ids, n, want, 12), "tokenize: привет ids");
+    check(rc == 0 && same_ids(ids, n, want, 15), "tokenize: привет ids with the word boundary");
     free(ids); ids = NULL;
 
     rc = tts_tokenize(path, "  ПРИВЕТ  ", &ids, &n, err, sizeof err);
-    check(rc == 0 && same_ids(ids, n, want, 12), "tokenize: lowercases and trims");
+    check(rc == 0 && same_ids(ids, n, want, 15), "tokenize: lowercases and trims");
     free(ids); ids = NULL;
 
     rc = tts_tokenize(path, "п!р", &ids, &n, err, sizeof err);
     {
-        const int64_t want2[4] = { 0, 22, 0, 26 };
-        check(rc == 0 && same_ids(ids, n, want2, 4), "tokenize: drops unsupported");
+        const int64_t want2[7] = { 0, 22, 0, 26, 0, 1, 0 };
+        check(rc == 0 && same_ids(ids, n, want2, 7), "tokenize: drops unsupported");
+    }
+    free(ids); ids = NULL;
+
+    rc = tts_tokenize(path, "ё", &ids, &n, err, sizeof err);
+    {
+        // "ё" folds to "е", a vowel: the utterance ends on the space alone.
+        const int64_t want3[4] = { 0, 37, 0, 1 };
+        check(rc == 0 && same_ids(ids, n, want3, 4), "tokenize: ё folds to е");
+    }
+    free(ids); ids = NULL;
+
+    rc = tts_tokenize(path, "а", &ids, &n, err, sizeof err);
+    {
+        // Vowel-final text ends on the space: no filler after it, or the
+        // model renders that "ч" and stretches the vowel.
+        const int64_t want4[4] = { 0, 8, 0, 1 };
+        check(rc == 0 && same_ids(ids, n, want4, 4), "tokenize: vowel-final tail");
     }
     free(ids); ids = NULL;
 

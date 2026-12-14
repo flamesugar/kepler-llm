@@ -230,10 +230,25 @@ static void vocab_free(TtsVocab *v) {
     v->n = 0;
 }
 
+static int utf8_decode(const char *s, size_t len, uint32_t *cp, int *used);
+
 static int vocab_find(const TtsVocab *v, const char *key) {
     for (int i = 0; i < v->n; i++)
         if (!strcmp(v->v[i].key, key)) return v->v[i].id;
     return -1;
+}
+
+// Codepoint behind a vocabulary id (0 if the id is unknown).
+static uint32_t vocab_cp(const TtsVocab *v, int id) {
+    for (int i = 0; i < v->n; i++) {
+        if (v->v[i].id != id) continue;
+        uint32_t cp = 0;
+        int used = 0;
+        if (!utf8_decode(v->v[i].key, strlen(v->v[i].key), &cp, &used))
+            return cp;
+        return 0;
+    }
+    return 0;
 }
 
 // ---- UTF-8 helpers --------------------------------------------------------
@@ -288,6 +303,16 @@ static uint32_t lower_cp(uint32_t cp) {
 
 // ---- tokenizer ------------------------------------------------------------
 
+// Russian vowels; "ё" is folded to "е" before this check.
+static int is_vowel_cp(uint32_t cp) {
+    switch (cp) {
+    case 0x0430: case 0x0435: case 0x0438: case 0x043e:
+    case 0x0443: case 0x044b: case 0x044d: case 0x044e: case 0x044f:
+        return 1;
+    }
+    return 0;
+}
+
 static int text_to_ids(const TtsVocab *v, const char *text,
                        int64_t **out, size_t *n, char *err, size_t cap) {
     size_t len = strlen(text);
@@ -311,6 +336,8 @@ static int text_to_ids(const TtsVocab *v, const char *text,
         }
         off += (size_t)used;
         cp = lower_cp(cp);
+        if (cp == 0x0451) cp = 0x0435;          // ё -> е: the vocab has no ё
+                                                // and would drop the letter
         char key[8];
         int kl = utf8_encode(cp, key);
         key[kl] = 0;
@@ -334,7 +361,7 @@ static int text_to_ids(const TtsVocab *v, const char *text,
         return -1;
     }
     size_t chars = (size_t)(hi - lo);
-    int64_t *outv = malloc((2 * chars) * sizeof *outv);
+    int64_t *outv = malloc((2 * chars + 3) * sizeof *outv);
     if (!outv) {
         free(ids); free(space);
         snprintf(err, cap, "tts: out of memory");
@@ -344,6 +371,26 @@ static int text_to_ids(const TtsVocab *v, const char *text,
     for (int i = lo; i < hi; i++) {
         outv[k++] = 0;                          // filler before every character
         outv[k++] = ids[i];
+    }
+    // The reference normaliser's final rule inserts a filler after the last
+    // character too: (?=.) before every char and (?<!^)$ at the end. Without
+    // that trailing 0 the duration predictor gives the last phone of every
+    // utterance almost no time, and its ending is swallowed ("мир" -> "ми").
+    outv[k++] = 0;
+    // A trailing word boundary keeps the last vowel alive. Ending the
+    // utterance on a letter makes the model fade it out from -15 dB to -60 dB
+    // in 0.3 s ("дела" -> "дел"); with the space token the same vowel stays
+    // above -35 dB for 0.26 s instead of 0.12 s. The reference strips the
+    // space before inserting fillers, so it never sounds like this.
+    int sp = vocab_find(v, " ");
+    uint32_t last_cp = vocab_cp(v, ids[hi - 1]);
+    if (sp >= 0) {
+        outv[k++] = sp;
+        // A vowel-final utterance ends on the space alone. The trailing 0
+        // would be spoken as the letter "ч" (id 0 in this vocabulary) and
+        // stretch the vowel until "дела" sounds like "дела-а"; a consonant-
+        // final one needs that 0 to keep its last phone ("мир" -> "ми").
+        if (!is_vowel_cp(last_cp)) outv[k++] = 0;
     }
     free(ids);
     free(space);
