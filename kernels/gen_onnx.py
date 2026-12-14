@@ -688,15 +688,19 @@ def matmul_f32(kernel):
 matmul_f32("mm_f32")
 
 
-def matmul_f32_tile(name):
-    """Batched f32 MatMul, 4 rows x 4 columns per thread.
+def matmul_f32_tile(name, rows=4, cols=4):
+    """Batched f32 MatMul, `rows` rows x `cols` columns per thread.
 
-    Same shape as the integer tile: every thread keeps 16 accumulators and
-    reads A as four 4-wide vectors per row and B as a 4-wide vector per K
-    step. The flat thread index is split into a row group and a column group
-    so narrow N still fills the block instead of idling seven eighths of it.
+    Every thread keeps rows*cols accumulators and reads A as one 4-wide vector
+    per row and B as one 4-wide vector per K step, so a block re-reads B once
+    for all `rows` rows. The flat thread index is split into a row group and a
+    column group so narrow N still fills the block instead of idling seven
+    eighths of it. The grid is flat: the block index is split into a batch
+    slice and a local block, which avoids ctaid.z/ctaid.y.
     """
-    rows, cols = 4, 4
+    a_base = rows * cols
+    b_base = a_base + 4 * rows
+    nf = b_base + 4
     e(f".visible .entry {name}(")
     plist = (("o_ptr", "u64"), ("a_ptr", "u64"), ("b_ptr", "u64"),
              ("M", "u32"), ("K", "u32"), ("N", "u32"),
@@ -706,7 +710,7 @@ def matmul_f32_tile(name):
         e(f"    .param .{ptype} {pname}" + ("," if pi + 1 < len(plist) else ""))
     e(")")
     e("{")
-    hdr_regs(ints=40, i64=24, f32=64, preds=12)
+    hdr_regs(ints=40, i64=24, f32=nf, preds=12)
     e("    ld.param.u32 %r6, [K];")
     e("    ld.param.u32 %r7, [N];")
     e("    ld.param.u32 %r8, [M];")
@@ -720,7 +724,7 @@ def matmul_f32_tile(name):
     e("    div.u32 %r12, %r11, %r9;")       # row group
     e("    rem.u32 %r14, %r11, %r9;")       # column group
     e("    shl.b32 %r3, %r14, 2;")          # first column
-    e("    shl.b32 %r4, %r12, 2;")          # first row
+    e(f"    mul.lo.u32 %r4, %r12, {rows};")  # first row
     e("    setp.ge.u32 %p0, %r3, %r7;")
     e("    setp.ge.u32 %p1, %r4, %r8;")
     e("    or.pred %p2, %p0, %p1;")
@@ -756,41 +760,42 @@ def matmul_f32_tile(name):
     for c in range(cols):
         e(f"    add.u32 %r{19+c}, %r3, {c};")
         e(f"    setp.lt.u32 %p{3+c}, %r{19+c}, %r7;")
-    for q in range(16):
+    for q in range(rows * cols):
         e(f"    mov.f32 %f{q}, 0f00000000;")
     e("    mov.u32 %r26, 0;")
     e("    and.b32 %r27, %r6, 3;")
     e("    sub.u32 %r27, %r6, %r27;")
-    # Unrolled by four: A as one 4-wide vector per row, B one per K step.
     e("FT4:")
     e("    setp.ge.u32 %p0, %r26, %r27;")
     e("    @%p0 bra FTTAIL;")
     for r in range(rows):
-        e(f"    ld.global.v4.f32 {{%f{40+4*r}, %f{41+4*r}, %f{42+4*r}, %f{43+4*r}}}, [%rd{7+r}];")
+        v = ", ".join(f"%f{a_base+4*r+d}" for d in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd{7+r}];")
         e(f"    add.u64 %rd{7+r}, %rd{7+r}, 16;")
     for d in range(4):
-        e("    ld.global.v4.f32 {%f56, %f57, %f58, %f59}, [%rd5];")
+        v = ", ".join(f"%f{b_base+c}" for c in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd5];")
         e("    add.u64 %rd5, %rd5, %rd6;")
-        for r in range(rows):
-            for c in range(cols):
-                e(f"    fma.rn.f32 %f{rows*c + r}, %f{40+4*r+d}, %f{56+c}, %f{rows*c + r};")
+        for c in range(cols):
+            for r in range(rows):
+                e(f"    fma.rn.f32 %f{rows*c+r}, %f{a_base+4*r+d}, %f{b_base+c}, %f{rows*c+r};")
     e("    add.u32 %r26, %r26, 4;")
     e("    bra FT4;")
     e("FTTAIL:")
     e("    setp.ge.u32 %p0, %r26, %r6;")
     e("    @%p0 bra FTDONE;")
     for r in range(rows):
-        e(f"    ld.global.f32 %f{40+4*r}, [%rd{7+r}];")
+        e(f"    ld.global.f32 %f{a_base+4*r}, [%rd{7+r}];")
         e(f"    add.u64 %rd{7+r}, %rd{7+r}, 4;")
     for c in range(cols):
-        e(f"    mov.f32 %f{56+c}, 0f00000000;")
+        e(f"    mov.f32 %f{b_base+c}, 0f00000000;")
         if c:
             e(f"    add.u64 %rd22, %rd5, {4*c};")
-            e(f"    @%p{3+c} ld.global.f32 %f{56+c}, [%rd22];")
+            e(f"    @%p{3+c} ld.global.f32 %f{b_base+c}, [%rd22];")
         else:
-            e("    @%p3 ld.global.f32 %f56, [%rd5];")
+            e(f"    @%p3 ld.global.f32 %f{b_base+c}, [%rd5];")
         for r in range(rows):
-            e(f"    fma.rn.f32 %f{rows*c + r}, %f{40+4*r}, %f{56+c}, %f{rows*c + r};")
+            e(f"    fma.rn.f32 %f{rows*c+r}, %f{a_base+4*r}, %f{b_base+c}, %f{rows*c+r};")
     e("    add.u64 %rd5, %rd5, %rd6;")
     e("    add.u32 %r26, %r26, 1;")
     e("    bra FTTAIL;")
@@ -806,13 +811,158 @@ def matmul_f32_tile(name):
             e("    cvt.u64.u32 %rd22, %r28;")
             e("    shl.b64 %rd22, %rd22, 2;")
             e("    add.u64 %rd22, %rd22, %rd0;")
-            e(f"    @%p{3+c} st.global.f32 [%rd22+{4*c}], %f{rows*c + r};")
+            e(f"    @%p{3+c} st.global.f32 [%rd22+{4*c}], %f{rows*c+r};")
     e("    ret;")
     e("}")
     e("")
 
 
-matmul_f32_tile("mm_f32_t")
+def matmul_f32_tile_warp(name, rows=4, warps=8, lanes=32):
+    """A block covers `warps` row groups x `lanes` column groups: every warp
+    reads the same B tile, so it hits L1 instead of one DRAM pass per row
+    group as in the flat-index kernel."""
+    cols = 4
+    a_base = rows * cols
+    b_base = a_base + 4 * rows
+    nf = b_base + 4
+    e(f".visible .entry {name}(")
+    plist = (("o_ptr", "u64"), ("a_ptr", "u64"), ("b_ptr", "u64"),
+             ("M", "u32"), ("K", "u32"), ("N", "u32"),
+             ("batch", "u32"), ("astride", "u32"), ("bstride", "u32"),
+             ("ostride", "u32"), ("cg", "u32"), ("gxb", "u32"))
+    for pi, (pname, ptype) in enumerate(plist):
+        e(f"    .param .{ptype} {pname}" + ("," if pi + 1 < len(plist) else ""))
+    e(")")
+    e("{")
+    hdr_regs(ints=48, i64=24, f32=nf, preds=12)
+    e("    ld.param.u32 %r6, [K];")
+    e("    ld.param.u32 %r7, [N];")
+    e("    ld.param.u32 %r8, [M];")
+    e("    ld.param.u32 %r9, [cg];")
+    e("    ld.param.u32 %r25, [gxb];")
+    # row groups = ceil(M / rows)
+    e(f"    add.u32 %r31, %r8, {rows - 1};")
+    e(f"    mov.u32 %r32, {rows};")
+    e("    div.u32 %r31, %r31, %r32;")
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    div.u32 %r10, %r0, %r25;")        # batch
+    e("    rem.u32 %r11, %r0, %r25;")        # block within the batch
+    e(f"    mov.u32 %r29, {lanes};")
+    e(f"    add.u32 %r30, %r9, {lanes - 1};")
+    e("    div.u32 %r12, %r30, %r29;")       # col tiles = ceil(cg / lanes)
+    e("    setp.eq.u32 %p9, %r12, 0;")
+    e("    @%p9 ret;")
+    e("    rem.u32 %r14, %r11, %r12;")       # col tile
+    e("    div.u32 %r15, %r11, %r12;")       # row tile
+    e("    shl.b32 %r15, %r15, 3;")          # warps per block = 8
+    e("    mov.u32 %r16, %tid.x;")
+    e(f"    and.b32 %r17, %r16, {lanes - 1};")
+    e("    shr.u32 %r18, %r16, 5;")
+    e("    add.u32 %r12, %r15, %r18;")       # row group
+    e(f"    mad.lo.u32 %r14, %r14, {lanes}, %r17;")   # column group
+    e("    setp.ge.u32 %p0, %r12, %r31;")
+    e("    @%p0 ret;")
+    e("    shl.b32 %r3, %r14, 2;")           # first column
+    e("    shl.b32 %r4, %r12, 2;")           # first row (rows == 4)
+    if rows != 4:
+        e(f"    mul.lo.u32 %r4, %r12, {rows};")
+    e("    setp.ge.u32 %p0, %r3, %r7;")
+    e("    setp.ge.u32 %p1, %r4, %r8;")
+    e("    or.pred %p2, %p0, %p1;")
+    e("    @%p2 ret;")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u32 %r13, [astride];")
+    e("    mad.lo.u32 %r14, %r10, %r13, 0;")
+    e("    cvt.u64.u32 %rd22, %r14;")
+    e("    cvt.u64.u32 %rd23, %r6;")
+    for r in range(rows):
+        e(f"    add.u32 %r28, %r4, {r};")
+        e("    setp.lt.u32 %p8, %r28, %r8;")
+        e("    selp.u32 %r28, %r28, %r4, %p8;")
+        e(f"    cvt.u64.u32 %rd{7+r}, %r28;")
+        e(f"    mul.lo.u64 %rd{7+r}, %rd{7+r}, %rd23;")
+        e(f"    add.u64 %rd{7+r}, %rd{7+r}, %rd22;")
+        e(f"    shl.b64 %rd{7+r}, %rd{7+r}, 2;")
+        e(f"    add.u64 %rd{7+r}, %rd{7+r}, %rd1;")
+    e("    ld.param.u32 %r15, [bstride];")
+    e("    mad.lo.u32 %r16, %r10, %r15, 0;")
+    e("    cvt.u64.u32 %rd5, %r3;")
+    e("    cvt.u64.u32 %rd22, %r16;")
+    e("    add.u64 %rd5, %rd5, %rd22;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    add.u64 %rd5, %rd5, %rd2;")
+    e("    cvt.u64.u32 %rd6, %r7;")
+    e("    shl.b64 %rd6, %rd6, 2;")
+    e("    ld.param.u32 %r17, [ostride];")
+    e("    mad.lo.u32 %r33, %r10, %r17, 0;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    for c in range(cols):
+        e(f"    add.u32 %r{19+c}, %r3, {c};")
+        e(f"    setp.lt.u32 %p{3+c}, %r{19+c}, %r7;")
+    for q in range(rows * cols):
+        e(f"    mov.f32 %f{q}, 0f00000000;")
+    e("    mov.u32 %r26, 0;")
+    e("    and.b32 %r27, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r27;")
+    e("WT4:")
+    e("    setp.ge.u32 %p0, %r26, %r27;")
+    e("    @%p0 bra WTTAIL;")
+    for r in range(rows):
+        v = ", ".join(f"%f{a_base+4*r+d}" for d in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd{7+r}];")
+        e(f"    add.u64 %rd{7+r}, %rd{7+r}, 16;")
+    for d in range(4):
+        v = ", ".join(f"%f{b_base+c}" for c in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd5];")
+        e("    add.u64 %rd5, %rd5, %rd6;")
+        for c in range(cols):
+            for r in range(rows):
+                e(f"    fma.rn.f32 %f{rows*c+r}, %f{a_base+4*r+d}, %f{b_base+c}, %f{rows*c+r};")
+    e("    add.u32 %r26, %r26, 4;")
+    e("    bra WT4;")
+    e("WTTAIL:")
+    e("    setp.ge.u32 %p0, %r26, %r6;")
+    e("    @%p0 bra WTDONE;")
+    for r in range(rows):
+        e(f"    ld.global.f32 %f{a_base+4*r}, [%rd{7+r}];")
+        e(f"    add.u64 %rd{7+r}, %rd{7+r}, 4;")
+    for c in range(cols):
+        e(f"    mov.f32 %f{b_base+c}, 0f00000000;")
+        if c:
+            e(f"    add.u64 %rd22, %rd5, {4*c};")
+            e(f"    @%p{3+c} ld.global.f32 %f{b_base+c}, [%rd22];")
+        else:
+            e(f"    @%p3 ld.global.f32 %f{b_base+c}, [%rd5];")
+        for r in range(rows):
+            e(f"    fma.rn.f32 %f{rows*c+r}, %f{a_base+4*r}, %f{b_base+c}, %f{rows*c+r};")
+    e("    add.u64 %rd5, %rd5, %rd6;")
+    e("    add.u32 %r26, %r26, 1;")
+    e("    bra WTTAIL;")
+    e("WTDONE:")
+    for c in range(cols):
+        for r in range(rows):
+            e(f"    add.u32 %r28, %r4, {r};")
+            e("    setp.lt.u32 %p8, %r28, %r8;")
+            e("    selp.u32 %r28, %r28, %r4, %p8;")
+            e("    mul.lo.u32 %r28, %r28, %r7;")
+            e("    add.u32 %r28, %r28, %r3;")
+            e("    add.u32 %r28, %r28, %r33;")
+            e("    cvt.u64.u32 %rd22, %r28;")
+            e("    shl.b64 %rd22, %rd22, 2;")
+            e("    add.u64 %rd22, %rd22, %rd0;")
+            e(f"    @%p{3+c} st.global.f32 [%rd22+{4*c}], %f{rows*c+r};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+matmul_f32_tile("mm_f32_t4", 4, 4)
+matmul_f32_tile("mm_f32_t5", 5, 4)
+matmul_f32_tile("mm_f32_t6", 6, 4)
+matmul_f32_tile("mm_f32_t8", 8, 4)
+matmul_f32_tile_warp("mm_f32_w5", 5)
 
 
 def ew_binary(kernel, insn):

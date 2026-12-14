@@ -16,7 +16,8 @@ static void *fn_mm_i8v[2];         // uu, us with 4-byte vector loads of A
 static void *fn_mm_i8_bz;          // u8 A, per-column u8 bzp folded into B
 static void *fn_mm_i8_fs[2];       // sums kernel tiles: 4x4 and 8x2
 static void *fn_rowsum, *fn_colsum;
-static void *fn_mm_f32, *fn_mm_f32_t;
+static void *fn_mm_f32, *fn_mm_f32_t[4];  // rows: 4, 5, 6, 8
+static void *fn_mm_f32_w5;              // warp-shared B tile
 static void *fn_ew[4];
 static void *fn_un[4];
 static void *fn_cast_i32_f32, *fn_cast_u8_f32, *fn_cast_i8_f32;
@@ -43,7 +44,8 @@ int og_init(void) {
         "mm_i8_uu", "mm_i8_us", "mm_i8_su", "mm_i8_ss",
         "mm_i8v_uu", "mm_i8v_us", "mm_i8_bz",
         "mm_i8_fs", "mm_i8_fs82",
-        "rowsum_u8", "colsum_u8", "mm_f32", "mm_f32_t",
+        "rowsum_u8", "colsum_u8", "mm_f32", "mm_f32_t4", "mm_f32_t5",
+        "mm_f32_t6", "mm_f32_t8", "mm_f32_w5",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
         "cast_i32_f32", "cast_u8_f32", "cast_i8_f32", "cast_bool_f32",
@@ -60,7 +62,9 @@ int og_init(void) {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3],
         &fn_mm_i8v[0], &fn_mm_i8v[1], &fn_mm_i8_bz,
         &fn_mm_i8_fs[0], &fn_mm_i8_fs[1],
-        &fn_rowsum, &fn_colsum, &fn_mm_f32, &fn_mm_f32_t,
+        &fn_rowsum, &fn_colsum, &fn_mm_f32, &fn_mm_f32_t[0],
+        &fn_mm_f32_t[1], &fn_mm_f32_t[2], &fn_mm_f32_t[3],
+        &fn_mm_f32_w5,
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
         &fn_cast_i32_f32, &fn_cast_u8_f32, &fn_cast_i8_f32, &fn_cast_bool_f32,
@@ -436,16 +440,41 @@ int og_mm_f32(unsigned long long o, unsigned long long a, unsigned long long b,
     // covers 16 rows x 64 columns and re-reads B once for all of them. The
     // vector loads need 16-byte alignment, which the pool guarantees for the
     // base pointers; the row/batch strides must then stay multiples of four.
-    if (fn_mm_f32_t && (K & 3) == 0 && (astride & 3) == 0 && (bstride & 3) == 0) {
+    // Five rows per thread pays off only on wide N: it halves how often B is
+    // re-read across rows, but costs registers (and some occupancy) on the
+    // narrow/square shapes. Switch by the column count.
+    static const int rowopt[4] = { 4, 5, 6, 8 };
+    const char *re = getenv("OX_MMF32_ROWS");
+    int want = re ? atoi(re) : (N >= 2048 ? 5 : 4);
+    int rows = 4, slot = 0;
+    for (int i = 0; i < 4; i++) if (rowopt[i] == want) { rows = want; slot = i; }
+    void *tile = fn_mm_f32_t[slot];
+    int aligned = (K & 3) == 0 && (astride & 3) == 0 && (bstride & 3) == 0;
+    // The warp tile gives every warp of a block its own row group over the same
+    // 128-column B tile, so those 8 row groups share one B pass through L1
+    // instead of eight trips to DRAM. That is worth ~15% on the encoder
+    // projections (52 vs 45 G MAC/s) but wastes lanes on narrow N and short M,
+    // where the flat tile stays ahead.
+    if (fn_mm_f32_w5 && aligned && N >= 128 && M >= 40) {
         int cg = (N + 3) / 4;
-        int rg = (M + 3) / 4;
+        int rg = (M + 4) / 5;                    // row groups of five rows
+        int ct = (cg + 31) / 32;                 // column tiles of 32 groups
+        int rt = (rg + 7) / 8;                   // row tiles of eight warps
+        int gxb = ct * rt;                       // blocks per batch slice
+        void *args[] = { &o, &a, &b, &M, &K, &N, &batch, &astride, &bstride,
+                         &ostride, &cg, &gxb };
+        return gpu_kernel_launch(fn_mm_f32_w5, (unsigned)(gxb * batch), 1, 1,
+                                 256, 1, 1, 0, args);
+    }
+    if (tile && aligned) {
+        int cg = (N + 3) / 4;
+        int rg = (M + rows - 1) / rows;
         long total = (long)cg * rg;
         int gxb = (int)((total + 255) / 256);   // blocks per batch slice
         unsigned gx = (unsigned)(gxb * batch);
         void *args[] = { &o, &a, &b, &M, &K, &N, &batch, &astride, &bstride,
                          &ostride, &cg, &gxb };
-        return gpu_kernel_launch(fn_mm_f32_t, gx, 1, 1,
-                                 256, 1, 1, 0, args);
+        return gpu_kernel_launch(tile, gx, 1, 1, 256, 1, 1, 0, args);
     }
     // Fallback: one row per block-row, four columns per thread, block sized to
     // the shape so narrow N does not idle seven eighths of the threads.
