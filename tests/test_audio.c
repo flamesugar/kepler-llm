@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int fails;
@@ -13,6 +14,35 @@ static int fails;
 static void check(int ok, const char *what) {
     if (!ok) { printf("FAIL %s\n", what); fails++; }
     else     printf("ok   %s\n", what);
+}
+
+// A fake capture backend that records its argv and then sleeps until the
+// engine closes the pipe. Absolute interpreter/exec paths keep it working
+// with a PATH that contains only the fake directory.
+static int write_fake(const char *dir, const char *name, const char *args) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fprintf(f, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\nexec /bin/sleep 30\n",
+            args);
+    if (fclose(f)) return -1;
+    return chmod(path, 0755);
+}
+
+// Wait for the backend to write its argv, then return the text.
+static void wait_args(const char *path, char *buf, size_t cap) {
+    buf[0] = 0;
+    for (int i = 0; i < 200; i++) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, cap - 1, f);
+            buf[n] = 0;
+            fclose(f);
+            if (n) return;
+        }
+        usleep(10 * 1000);
+    }
 }
 
 int main(void) {
@@ -115,6 +145,100 @@ int main(void) {
 
     unlink(path);
     free(pcm);
+
+    // Capture source selection: KEPLER_AUDIO_SRC is an arecord -D device or
+    // a parec --device source; a named source prefers parec when both exist.
+    char bindir[] = "/tmp/test_audio_bin_XXXXXX";
+    char *bd = mkdtemp(bindir);
+    check(bd != NULL, "capture: fake bin dir");
+    if (bd) {
+        char aargs[512], pargs[512];
+        snprintf(aargs, sizeof aargs, "%s/arecord.args", bd);
+        snprintf(pargs, sizeof pargs, "%s/parec.args", bd);
+        check(write_fake(bd, "arecord", aargs) == 0, "capture: fake arecord");
+        char oldpath[4096];
+        snprintf(oldpath, sizeof oldpath, "%s", getenv("PATH") ? getenv("PATH") : "");
+        setenv("PATH", bd, 1);
+        setenv("KEPLER_AUDIO_SRC", "hw:9,9", 1);
+
+        AudioCapture *cap = audio_capture_open(16000);
+        check(cap != NULL, "capture: open with a source");
+        if (cap) {
+            char got[1024];
+            wait_args(aargs, got, sizeof got);
+            check(strstr(got, "-D\nhw:9,9\n") != NULL,
+                  "capture: arecord gets -D DEV");
+            audio_capture_close(cap);
+        }
+        unlink(aargs);
+
+        // With parec present a named source goes there: it understands
+        // @DEFAULT_MONITOR@ and other Pulse/PipeWire names.
+        check(write_fake(bd, "parec", pargs) == 0, "capture: fake parec");
+        cap = audio_capture_open(16000);
+        check(cap != NULL, "capture: open with both backends");
+        if (cap) {
+            char got[1024];
+            wait_args(pargs, got, sizeof got);
+            check(strstr(got, "--device=hw:9,9") != NULL,
+                  "capture: parec gets --device=SRC");
+            check(access(aargs, F_OK) != 0, "capture: arecord not used");
+            audio_capture_close(cap);
+        }
+        unlink(pargs);
+
+        // The loopback sentinel goes through parec when it exists.
+        setenv("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@", 1);
+        cap = audio_capture_open(16000);
+        check(cap != NULL, "capture: open loopback");
+        if (cap) {
+            char got[1024];
+            wait_args(pargs, got, sizeof got);
+            check(strstr(got, "--device=@DEFAULT_MONITOR@") != NULL,
+                  "capture: loopback uses the Pulse monitor");
+            audio_capture_close(cap);
+        }
+        unlink(pargs);
+
+        // Explicit prefixes bypass backend detection.
+        check(write_fake(bd, "pw-record", pargs) == 0, "capture: fake pw-record");
+        setenv("KEPLER_AUDIO_SRC", "pw:52", 1);
+        cap = audio_capture_open(16000);
+        check(cap != NULL, "capture: open pw: target");
+        if (cap) {
+            char got[1024];
+            wait_args(pargs, got, sizeof got);
+            check(strstr(got, "--target\n52\n") != NULL,
+                  "capture: pw: passes --target NODE");
+            audio_capture_close(cap);
+        }
+        unlink(pargs);
+
+        setenv("KEPLER_AUDIO_SRC", "alsa:hw:1,0", 1);
+        cap = audio_capture_open(16000);
+        check(cap != NULL, "capture: open alsa: device");
+        if (cap) {
+            char got[1024];
+            wait_args(aargs, got, sizeof got);
+            check(strstr(got, "-D\nhw:1,0\n") != NULL,
+                  "capture: alsa: passes -D DEV despite parec");
+            audio_capture_close(cap);
+        }
+        unlink(aargs);
+
+        // No source: the historical arecord-first behaviour is unchanged.
+        unsetenv("KEPLER_AUDIO_SRC");
+        cap = audio_capture_open(16000);
+        check(cap != NULL, "capture: open without a source");
+        if (cap) {
+            char got[1024];
+            wait_args(aargs, got, sizeof got);
+            check(strstr(got, "-D") == NULL, "capture: no -D by default");
+            audio_capture_close(cap);
+        }
+        setenv("PATH", oldpath, 1);
+        unlink(aargs);
+    }
 
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);
     return fails ? 1 : 0;

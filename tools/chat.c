@@ -444,6 +444,8 @@ static void usage(const char *a0) {
         "      --mic            record one voice turn and use it as the prompt\n"
         "                       (asr_cmd or kepler-asr transcribes)\n"
         "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
+        "      --loopback       record system output (speakers) instead of the mic\n"
+        "      --audio-src DEV  capture source for --mic: arecord -D or parec --device\n"
         "      --asr-model M    recogniser model (default gigaam-v4-e2e-ctc)\n"
         "      --asr-cmd CMD    command turning a WAV path into a transcript\n"
         "      --asr-list       list voice models and whether they are downloaded\n"
@@ -4374,6 +4376,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
         else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }
+        else if (!strcmp(a, "--loopback"))                      { setenv("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@", 1); }
+        else if (!strcmp(a, "--audio-src"))                     { setenv("KEPLER_AUDIO_SRC", v, 1); i++; }
         else if (!strcmp(a, "--asr-model"))                     {
             if (!*v || strlen(v) >= sizeof c.cfg.asr_model) { fprintf(stderr, "chat: bad --asr-model\n"); return 1; }
             snprintf(c.cfg.asr_model, sizeof c.cfg.asr_model, "%s", v); i++;

@@ -145,7 +145,9 @@ char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
         chat_log("[voice: cannot open microphone: %s]\n", audio_error());
         return NULL;
     }
-    chat_log("[voice: listening...]\n");
+    const char *src = getenv("KEPLER_AUDIO_SRC");
+    chat_log("[voice: listening%s%s...]\n", src && *src ? " on " : "",
+             src && *src ? src : "");
     AudioClip clip = {0};
     int rc = audio_record_until_silence(cap, 16000, max_ms, 700, &clip);
     audio_capture_close(cap);

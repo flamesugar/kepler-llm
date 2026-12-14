@@ -20,7 +20,11 @@ typedef struct {
 } AudioClip;
 
 // Open the default input device at `rate` Hz, mono 16-bit. Returns NULL and
-// sets audio_error() when no backend is available.
+// sets audio_error() when no backend is available (arecord, parec or
+// pw-record). KEPLER_AUDIO_SRC picks another source: `alsa:DEV` (arecord -D),
+// `pw:NODE` (pw-record --target), or a Pulse/PipeWire name for parec. The
+// special value @DEFAULT_MONITOR@ captures what the speakers play: parec when
+// available, otherwise pw-record at the default sink resolved via wpctl.
 AudioCapture *audio_capture_open(int rate);
 void          audio_capture_close(AudioCapture *cap);
 const char   *audio_error(void);

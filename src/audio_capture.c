@@ -52,7 +52,42 @@ static int have_exe(const char *name) {
     return 0;
 }
 
+// pw-record wants a node id, not the PulseAudio @DEFAULT_MONITOR@ alias.
+// Ask WirePlumber for the default sink; its monitor is what pw-record
+// captures when targeted at that node.
+static int resolve_default_sink(char *out, size_t cap) {
+    FILE *p = popen("wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r");
+    if (!p) return -1;
+    char line[256];
+    int ok = -1;
+    while (fgets(line, sizeof line, p)) {
+        unsigned id;
+        if (sscanf(line, "id %u", &id) == 1) {
+            snprintf(out, cap, "%u", id);
+            ok = 0;
+            break;
+        }
+    }
+    pclose(p);
+    return ok;
+}
+
 static pid_t spawn_capture(int rate, int *out_fd) {
+    // Resolve the loopback target before forking: the child must only exec.
+    const char *src0 = getenv("KEPLER_AUDIO_SRC");
+    int have_arec = have_exe("arecord");
+    int have_parec = have_exe("parec");
+    int have_pwrec = have_exe("pw-record");
+    int want_monitor = src0 && !strcmp(src0, "@DEFAULT_MONITOR@");
+    char mon[64] = {0};
+    if (want_monitor && !have_parec) {
+        if (!have_pwrec || resolve_default_sink(mon, sizeof mon)) {
+            set_err("no loopback source: install parec or wpctl, or pass "
+                    "KEPLER_AUDIO_SRC=pw:NODE");
+            return -1;
+        }
+    }
+
     int fds[2];
     if (pipe(fds)) { set_err("pipe: %s", strerror(errno)); return -1; }
     pid_t pid = fork();
@@ -66,13 +101,64 @@ static pid_t spawn_capture(int rate, int *out_fd) {
         close(fds[1]);
         char rbuf[32];
         snprintf(rbuf, sizeof rbuf, "%d", rate);
-        if (have_exe("arecord")) {
+        // KEPLER_AUDIO_SRC selects another input:
+        //   alsa:DEV      -> arecord -D DEV
+        //   pw:NODE       -> pw-record --target NODE
+        //   @DEFAULT_MONITOR@ -> parec --device=@DEFAULT_MONITOR@ when parec
+        //                        exists, else pw-record at the default sink
+        //   anything else -> parec --device, pw-record --target, arecord -D
+        //                    in that order (Pulse names, then PipeWire nodes).
+        // Without a source the historical arecord-first order stays.
+        const char *src = src0;
+        char dev[512];
+        if (src && *src && strncmp(src, "alsa:", 5) && strncmp(src, "pw:", 3))
+            snprintf(dev, sizeof dev, "--device=%s", src);
+        if (src && !strncmp(src, "alsa:", 5)) {
+            if (have_arec)
+                execlp("arecord", "arecord", "-q", "-D", src + 5, "-f", "S16_LE",
+                       "-r", rbuf, "-c", "1", "-t", "raw", (char *)NULL);
+            _exit(127);
+        }
+        if (src && !strncmp(src, "pw:", 3)) {
+            if (have_pwrec)
+                execlp("pw-record", "pw-record", "--target", src + 3,
+                       "--rate", rbuf, "--channels", "1", "--format", "s16",
+                       "--raw", "-", (char *)NULL);
+            _exit(127);
+        }
+        if (want_monitor) {
+            if (have_parec)
+                execlp("parec", "parec", "--device=@DEFAULT_MONITOR@",
+                       "--format=s16le", "--rate", rbuf, "--channels", "1",
+                       "--raw", (char *)NULL);
+            if (have_pwrec)
+                execlp("pw-record", "pw-record", "--target", mon,
+                       "--rate", rbuf, "--channels", "1", "--format", "s16",
+                       "--raw", "-", (char *)NULL);
+            _exit(127);
+        }
+        if (src && *src) {
+            if (have_parec)
+                execlp("parec", "parec", dev, "--format=s16le", "--rate", rbuf,
+                       "--channels", "1", "--raw", (char *)NULL);
+            if (have_pwrec)
+                execlp("pw-record", "pw-record", "--target", src,
+                       "--rate", rbuf, "--channels", "1", "--format", "s16",
+                       "--raw", "-", (char *)NULL);
+            if (have_arec)
+                execlp("arecord", "arecord", "-q", "-D", src, "-f", "S16_LE",
+                       "-r", rbuf, "-c", "1", "-t", "raw", (char *)NULL);
+            _exit(127);
+        }
+        if (have_arec)
             execlp("arecord", "arecord", "-q", "-f", "S16_LE", "-r", rbuf,
                    "-c", "1", "-t", "raw", (char *)NULL);
-        } else if (have_exe("parec")) {
+        if (have_parec)
             execlp("parec", "parec", "--format=s16le", "--rate", rbuf,
                    "--channels", "1", "--raw", (char *)NULL);
-        }
+        if (have_pwrec)
+            execlp("pw-record", "pw-record", "--rate", rbuf, "--channels", "1",
+                   "--format", "s16", "--raw", "-", (char *)NULL);
         _exit(127);
     }
     setpgid(pid, pid);
