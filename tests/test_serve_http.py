@@ -196,6 +196,15 @@ def main():
         check(status == 400, "broken JSON is 400")
         check(b"error" in body, "400 body names an error")
 
+        status, body = post(port, "/v1/audio/transcriptions", '{"file":"x"}',
+                            headers="Content-Type: application/json\r\n")
+        check(status == 400 and b"multipart" in body.lower(),
+              "transcription without multipart is 400")
+
+        status, body = post(port, "/v1/audio/transcriptions", b"--x\r\n\r\n",
+                            headers="Content-Type: multipart/form-data; boundary=x\r\n")
+        check(status == 400, "multipart without a file part is 400")
+
         raw = (b"POST /api/generate HTTP/1.1\r\nHost: localhost\r\n"
                b"Content-Length: 999999999\r\n\r\n")
         status, body = exchange(port, raw)

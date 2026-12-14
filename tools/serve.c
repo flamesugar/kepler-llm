@@ -1,7 +1,7 @@
 // serve.c — Ollama- and OpenAI-compatible HTTP server for kepler-llm.
 // Endpoints: /api/version, /api/tags, /api/ps, /api/generate, /api/chat
 // (NDJSON streaming), /v1/models, /v1/chat/completions (SSE), /api/embed,
-// /api/embeddings, /v1/embeddings.
+// /api/embeddings, /v1/embeddings, /v1/audio/transcriptions.
 // Optional JSON grammar for structured output. Single global runtime, one
 // connection at a time.
 #include "runtime.h"
@@ -10,6 +10,7 @@
 #include "config.h"
 #include "sampler.h"
 #include "chat.h"
+#include "asr.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1916,6 +1917,212 @@ static int find_mmproj(const char *model, char *out, size_t cap) {
     return found;
 }
 
+
+// ---- /v1/audio/transcriptions -------------------------------------------
+
+static AsrEngine *g_asr;
+static int g_asr_tried;
+static char g_asr_err[512];
+
+static AsrEngine *serve_asr(void) {
+    if (!g_asr_tried) {
+        g_asr_tried = 1;
+        g_asr = asr_open(NULL, NULL, NULL, g_asr_err, sizeof g_asr_err);
+        if (!g_asr)
+            fprintf(stderr, "serve: native ASR unavailable: %s\n", g_asr_err);
+        else
+            fprintf(stderr, "serve: native ASR ready (own kernels)\n");
+    }
+    return g_asr;
+}
+
+// Headers are ASCII and the keys we look for are short; a tiny
+// case-insensitive search keeps serve.c free of feature-test macros.
+static const char *find_ci(const char *h, const char *needle) {
+    if (!h || !needle) return NULL;
+    size_t n = strlen(needle);
+    for (; *h; h++) {
+        size_t i = 0;
+        while (i < n && h[i] &&
+               (h[i] == needle[i] ||
+                (h[i] >= 'A' && h[i] <= 'Z' && h[i] + 32 == needle[i])))
+            i++;
+        if (i == n) return h;
+    }
+    return NULL;
+}
+
+static const char *find_bytes(const char *h, size_t n, const char *needle,
+                              size_t m) {
+    if (m == 0 || n < m) return NULL;
+    for (size_t i = 0; i + m <= n; i++)
+        if (!memcmp(h + i, needle, m)) return h + i;
+    return NULL;
+}
+
+// key="value" or key=value inside one part's headers; the key must start a
+// token so "name" does not match inside "filename".
+static int part_value(const char *h, size_t hn, const char *key, char *out,
+                      size_t cap) {
+    size_t kl = strlen(key);
+    out[0] = 0;
+    for (size_t i = 0; i + kl < hn; i++) {
+        if (i && !strchr(" \t;:\r\n", h[i - 1])) continue;
+        if (memcmp(h + i, key, kl)) continue;
+        size_t j = i + kl;
+        if (j >= hn || h[j] != '=') continue;
+        j++;
+        char q = 0;
+        if (j < hn && h[j] == '"') { q = '"'; j++; }
+        size_t k = 0;
+        while (j < hn && k + 1 < cap) {
+            char c = h[j];
+            if (q ? c == q : (c == ';' || c == ' ' || c == '\r' || c == '\n'))
+                break;
+            out[k++] = c;
+            j++;
+        }
+        out[k] = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int handle_transcriptions(int fd, const char *head, const char *body,
+                                 size_t blen) {
+    const char *ct = find_ci(head, "content-type:");
+    if (!ct || !find_ci(ct, "multipart/form-data"))
+        return reply_error(fd, 400, "Bad Request",
+                           "expected multipart/form-data with a file part");
+    const char *bp = find_ci(ct, "boundary=");
+    if (!bp)
+        return reply_error(fd, 400, "Bad Request", "missing multipart boundary");
+    bp += 9;
+    char boundary[200];
+    size_t bn = 0;
+    char q = 0;
+    if (*bp == '"') { q = '"'; bp++; }
+    while (*bp && bn + 1 < sizeof boundary) {
+        char c = *bp;
+        if (q ? c == q : (c == ';' || c == ' ' || c == '\r' || c == '\n'))
+            break;
+        boundary[bn++] = c;
+        bp++;
+    }
+    boundary[bn] = 0;
+    if (!bn) return reply_error(fd, 400, "Bad Request", "empty multipart boundary");
+
+    char delim[220];
+    int dn = snprintf(delim, sizeof delim, "--%s", boundary);
+    const char *p = find_bytes(body, blen, delim, (size_t)dn);
+    if (!p) return reply_error(fd, 400, "Bad Request", "malformed multipart body");
+
+    char *audio = NULL;
+    size_t alen = 0;
+    char fmt[32] = "json", lang[32] = "";
+    while (p) {
+        p += dn;
+        if (p + 2 <= body + blen && p[0] == '-' && p[1] == '-') break;  // closing
+        if (p + 2 <= body + blen && p[0] == '\r' && p[1] == '\n') p += 2;
+        const char *he = find_bytes(p, (size_t)(body + blen - p), "\r\n\r\n", 4);
+        if (!he) break;
+        size_t hn = (size_t)(he - p);
+        const char *data = he + 4;
+        const char *nx = find_bytes(data, (size_t)(body + blen - data), delim,
+                                    (size_t)dn);
+        if (!nx) break;
+        size_t dlen = (size_t)(nx - data);
+        if (dlen >= 2) dlen -= 2;              // CRLF before the delimiter
+        char name[64], fname[256];
+        part_value(p, hn, "name", name, sizeof name);
+        part_value(p, hn, "filename", fname, sizeof fname);
+        if (fname[0] || !strcmp(name, "file")) {
+            unsigned char *na = malloc(dlen ? dlen : 1);
+            if (!na) { free(audio); return reply_error(fd, 500, "Internal Server Error", "out of memory"); }
+            memcpy(na, data, dlen);
+            free(audio);
+            audio = (char *)na;
+            alen = dlen;
+        } else if (!strcmp(name, "response_format")) {
+            size_t k = dlen < sizeof fmt - 1 ? dlen : sizeof fmt - 1;
+            memcpy(fmt, data, k);
+            fmt[k] = 0;
+        } else if (!strcmp(name, "language")) {
+            size_t k = dlen < sizeof lang - 1 ? dlen : sizeof lang - 1;
+            memcpy(lang, data, k);
+            lang[k] = 0;
+        }
+        p = nx;
+    }
+    if (!audio || alen < 44) {
+        free(audio);
+        return reply_error(fd, 400, "Bad Request", "no WAV file part found");
+    }
+
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    char tmpl[PATH_MAX];
+    snprintf(tmpl, sizeof tmpl, "%s/kepler-asr-XXXXXX.wav",
+             rt && *rt ? rt : "/tmp");
+    int tfd = mkstemps(tmpl, 4);
+    if (tfd < 0) {
+        free(audio);
+        return reply_error(fd, 500, "Internal Server Error", "cannot create temp file");
+    }
+    int bad = 0;
+    size_t off = 0;
+    while (off < alen) {
+        ssize_t w = write(tfd, audio + off, alen - off);
+        if (w <= 0) { bad = 1; break; }
+        off += (size_t)w;
+    }
+    close(tfd);
+    free(audio);
+    if (bad) {
+        unlink(tmpl);
+        return reply_error(fd, 500, "Internal Server Error", "cannot write temp WAV");
+    }
+
+    AsrEngine *a = serve_asr();
+    if (!a) {
+        unlink(tmpl);
+        return reply_error(fd, 503, "Service Unavailable",
+                           g_asr_err[0] ? g_asr_err : "native ASR unavailable");
+    }
+    char err[512] = {0};
+    char *text = asr_transcribe_wav(a, tmpl, err, sizeof err);
+    unlink(tmpl);
+    if (!text)
+        return reply_error(fd, 422, "Unprocessable Entity",
+                           err[0] ? err : "transcription failed");
+
+    if (!strcmp(fmt, "text")) {
+        swrite_s(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                     "Connection: close\r\n\r\n");
+        if (*text) swrite_s(fd, text);
+        swrite_s(fd, "\n");
+        g_status = 200;
+        free(text);
+        return 0;
+    }
+    char *b = NULL;
+    size_t n = 0, cap = 0;
+    BUF_S(b, n, cap, "{\"text\":\"");
+    json_escape_cat(&b, &n, &cap, text);
+    if (!strcmp(fmt, "verbose_json")) {
+        BUF_S(b, n, cap, "\",\"task\":\"transcribe\",\"language\":\"");
+        json_escape_cat(&b, &n, &cap, lang[0] ? lang : "ru");
+        BUF_S(b, n, cap, "\"}");
+    } else {
+        BUF_S(b, n, cap, "\"}");
+    }
+    BUF_C(b, n, cap, '\n');
+    free(text);
+    if (!b) return reply_error(fd, 500, "Internal Server Error", "out of memory");
+    int rc = http_reply(fd, 200, "OK", b);
+    free(b);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -1939,7 +2146,8 @@ int main(int argc, char **argv) {
                    "  -h, --help         this text\n"
                    "\n"
                    "Endpoints: /api/generate /api/chat /api/embed /v1/chat/completions\n"
-                   "           /v1/embeddings /v1/models /api/tags /api/ps /api/version\n");
+                   "           /v1/embeddings /v1/audio/transcriptions /v1/models\n"
+                   "           /api/tags /api/ps /api/version\n");
             return 0;
         }
     }
@@ -2061,7 +2269,8 @@ int main(int argc, char **argv) {
             close(c);
             continue;
         }
-        if (method == 1 && json_body_bad(body, blen)) {
+        if (method == 1 && !find_ci(head, "multipart/form-data") &&
+            json_body_bad(body, blen)) {
             free(body);
             reply_error(c, 400, "Bad Request", "request body is not a JSON object");
             close(c);
@@ -2117,6 +2326,8 @@ int main(int argc, char **argv) {
             rc = handle_chat(c, body, blen);
         else if (!strcmp(path, "/v1/chat/completions") && method == 1)
             rc = handle_openai_chat(c, body, blen);
+        else if (!strcmp(path, "/v1/audio/transcriptions") && method == 1)
+            rc = handle_transcriptions(c, head, body, blen);
         else if (!strcmp(path, "/v1/models") && method == 0) {
             char b[512];
             snprintf(b, sizeof b,
@@ -2143,6 +2354,7 @@ int main(int argc, char **argv) {
     }
 
     rt_snapshot_free(g_snap);
+    if (g_asr) asr_close(g_asr);
     rt_free(g_rt);
     return 0;
 }
