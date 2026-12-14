@@ -1,6 +1,9 @@
 // test_onnx_exec — native executor on hand-built graphs, no fixtures and no
 // onnxruntime. Guards the operator semantics that the real models rely on;
 // in particular Concat over a trailing axis must interleave rows, not append.
+// A second pass runs the same graph on the device and compares every output
+// with the CPU values, so a GPU kernel that only looks plausible (or falls
+// back for a shape it claims to support) is caught here, not in the audio.
 #include "onnx.h"
 #include "onnx_exec.h"
 
@@ -188,6 +191,17 @@ static float rm_a[6] = { 1, 2, 3, 4, 5, 6 };
 static int64_t pw_b[2] = { 3, 4 };
 static int64_t pw_e[1] = { 2 };
 
+// Elementwise / shape-op sweep: every node reads the same [2,3] input, so the
+// CPU and device runs can be compared output by output.
+static float ew_two[6] = { 2, 2, 2, 2, 2, 2 };
+static float ew_tiny[6] = { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f };
+static uint8_t ew_mask[6] = { 1, 0, 1, 0, 1, 0 };
+static int64_t ew_idx[2] = { 0, 2 };
+static int64_t ew_start[2] = { 0, 1 };
+static int64_t ew_end[2] = { 2, 3 };
+static int64_t ew_axes[2] = { 0, 1 };
+static int32_t ew_cast_to = ONNX_INT32;
+
 static void mi_fill(void) {
     for (int i = 0; i < MI_M; i++)
         for (int k = 0; k < MI_K; k++) mi_a[i][k] = (uint8_t)((i * 37 + k * 53 + 11) % 256);
@@ -209,6 +223,8 @@ static Buf build_model(void) {
     Shape soutv = {{1, 3, 16}, 3};
     Shape srm = {{1, 2, 3}, 3}, srmo = {{1, 2, 1}, 3};
     Shape spb = {{1}, 1}, spc = {{2}, 1}, spo = {{2}, 1};
+    Shape sew = {{2, 3}, 2}, sews = {{2, 1}, 2}, sewtr = {{3, 2}, 2};
+    Shape sewcat = {{4, 3}, 2}, sewsl = {{2, 2}, 2};
     float w[4] = { 1.0f, 10.0f, 100.0f, 1000.0f };
     int64_t shape_r[2] = { 2, 4 };
     int32_t cum_axis = -1;
@@ -222,6 +238,14 @@ static Buf build_model(void) {
     Buf cvw_t = tensor_proto("cvw", ONNX_FLOAT, &swv, cv_w, sizeof cv_w);
     Buf cvb_t = tensor_proto("cvb", ONNX_FLOAT, &sbv, cv_b, sizeof cv_b);
     Buf pwe_t = tensor_proto("pwe", ONNX_INT64, &spb, pw_e, sizeof pw_e);
+    Buf ew2_t = tensor_proto("ew2", ONNX_FLOAT, &sc, ew_two, sizeof ew_two);
+    Buf ewt_t = tensor_proto("ewt", ONNX_FLOAT, &sc, ew_tiny, sizeof ew_tiny);
+    Buf ewm_t = tensor_proto("ewm", ONNX_BOOL, &sc, ew_mask, sizeof ew_mask);
+    Buf ewi_t = tensor_proto("ewi", ONNX_INT64, &spb, ew_idx, sizeof ew_idx);
+    Buf ews_t = tensor_proto("ews", ONNX_INT64, &spc, ew_start, sizeof ew_start);
+    Buf ewe_t = tensor_proto("ewe", ONNX_INT64, &spc, ew_end, sizeof ew_end);
+    Buf ewa_t = tensor_proto("ewa", ONNX_INT64, &spc, ew_axes, sizeof ew_axes);
+    Buf ewc_t = tensor_proto("ewc", ONNX_INT32, &spb, &ew_cast_to, sizeof ew_cast_to);
     Buf in_a = value_info("a", ONNX_FLOAT, &sa);
     Buf in_b = value_info("b", ONNX_FLOAT, &sa);
     Buf in_mia = value_info("mia", ONNX_UINT8, &sa2);
@@ -237,6 +261,26 @@ static Buf build_model(void) {
     Buf out_rm = value_info("rmout", ONNX_FLOAT, &srmo);
     Buf in_pb = value_info("pwb", ONNX_INT64, &spc);
     Buf out_pb = value_info("pwout", ONNX_INT64, &spo);
+    Buf o_add = value_info("e_add", ONNX_FLOAT, &sc);
+    Buf o_sub = value_info("e_sub", ONNX_FLOAT, &sc);
+    Buf o_mul = value_info("e_mul", ONNX_FLOAT, &sc);
+    Buf o_div = value_info("e_div", ONNX_FLOAT, &sc);
+    Buf o_neg = value_info("e_neg", ONNX_FLOAT, &sc);
+    Buf o_relu = value_info("e_relu", ONNX_FLOAT, &sc);
+    Buf o_sig = value_info("e_sig", ONNX_FLOAT, &sc);
+    Buf o_tanh = value_info("e_tanh", ONNX_FLOAT, &sc);
+    Buf o_sqrt = value_info("e_sqrt", ONNX_FLOAT, &sc);
+    Buf o_exp = value_info("e_exp", ONNX_FLOAT, &sc);
+    Buf o_soft = value_info("e_soft", ONNX_FLOAT, &sc);
+    Buf o_rsum = value_info("e_rsum", ONNX_FLOAT, &sews);
+    Buf o_rmax = value_info("e_rmax", ONNX_FLOAT, &sews);
+    Buf o_tr = value_info("e_tr", ONNX_FLOAT, &sewtr);
+    Buf o_cat = value_info("e_cat", ONNX_FLOAT, &sewcat);
+    Buf o_where = value_info("e_where", ONNX_FLOAT, &sc);
+    Buf o_cast = value_info("e_cast", ONNX_INT32, &sc);
+    Buf o_gath = value_info("e_gath", ONNX_FLOAT, &sc);
+    Buf o_slice = value_info("e_slice", ONNX_FLOAT, &sewsl);
+    (void)sew; (void)ewc_t;
 
     Buf n_concat = node_int_attr("Concat", "a", "b", "c", "axis", -1);
     Buf n_reshape = node_int_attr("Reshape", "c", "shape_r", "r", NULL, 0);
@@ -253,6 +297,35 @@ static Buf build_model(void) {
     Buf n_rm = node_ints_attr("ReduceMean", "rm", "rmout", "axes", rm_axes, 1);
     const char *pb_in[2] = { "pwb", "pwe" };
     Buf n_pb = node_ins("Pow", pb_in, 2, "pwout");
+    const char *u_neg[1] = { "cum" }, *u_relu[1] = { "cum" };
+    const char *u_sig[1] = { "cum" }, *u_tanh[1] = { "cum" };
+    const char *u_sqrt[1] = { "cum" };
+    const char *b_add[2] = { "cum", "cum" }, *b_sub[2] = { "cum", "ew2" };
+    const char *b_mul[2] = { "cum", "ew2" }, *b_div[2] = { "cum", "ew2" };
+    const char *b_exp[1] = { "ewt" };
+    const char *b_where[3] = { "ewm", "cum", "e_neg" };
+    const char *b_gath[2] = { "cum", "ewi" };
+    const char *b_slice[4] = { "cum", "ews", "ewe", "ewa" };
+    const int64_t ax_last[1] = { -1 }, tr_perm[2] = { 1, 0 };
+    Buf n_add = node_ins("Add", b_add, 2, "e_add");
+    Buf n_sub = node_ins("Sub", b_sub, 2, "e_sub");
+    Buf n_mul = node_ins("Mul", b_mul, 2, "e_mul");
+    Buf n_div = node_ins("Div", b_div, 2, "e_div");
+    Buf n_neg = node_ins("Neg", u_neg, 1, "e_neg");
+    Buf n_relu = node_ins("Relu", u_relu, 1, "e_relu");
+    Buf n_sig = node_ins("Sigmoid", u_sig, 1, "e_sig");
+    Buf n_tanh = node_ins("Tanh", u_tanh, 1, "e_tanh");
+    Buf n_sqrt = node_ins("Sqrt", u_sqrt, 1, "e_sqrt");
+    Buf n_exp = node_ins("Exp", b_exp, 1, "e_exp");
+    Buf n_soft = node_int_attr("Softmax", "cum", NULL, "e_soft", "axis", -1);
+    Buf n_rsum = node_ints_attr("ReduceSum", "cum", "e_rsum", "axes", ax_last, 1);
+    Buf n_rmax = node_ints_attr("ReduceMax", "cum", "e_rmax", "axes", ax_last, 1);
+    Buf n_tr2 = node_ints_attr("Transpose", "cum", "e_tr", "perm", tr_perm, 2);
+    Buf n_cat = node_int_attr("Concat", "cum", "cum", "e_cat", "axis", 0);
+    Buf n_where = node_ins("Where", b_where, 3, "e_where");
+    Buf n_cast = node_int_attr("Cast", "cum", NULL, "e_cast", "to", ONNX_INT32);
+    Buf n_gath = node_ins("Gather", b_gath, 2, "e_gath");
+    Buf n_slice = node_ins("Slice", b_slice, 4, "e_slice");
 
     Buf graph = {0}, model = {0}, opset = {0};
     fld_msg(&graph, 1, &n_concat);
@@ -264,6 +337,25 @@ static Buf build_model(void) {
     fld_msg(&graph, 1, &n_cv);
     fld_msg(&graph, 1, &n_rm);
     fld_msg(&graph, 1, &n_pb);
+    fld_msg(&graph, 1, &n_add);
+    fld_msg(&graph, 1, &n_sub);
+    fld_msg(&graph, 1, &n_mul);
+    fld_msg(&graph, 1, &n_div);
+    fld_msg(&graph, 1, &n_neg);
+    fld_msg(&graph, 1, &n_relu);
+    fld_msg(&graph, 1, &n_sig);
+    fld_msg(&graph, 1, &n_tanh);
+    fld_msg(&graph, 1, &n_sqrt);
+    fld_msg(&graph, 1, &n_exp);
+    fld_msg(&graph, 1, &n_soft);
+    fld_msg(&graph, 1, &n_rsum);
+    fld_msg(&graph, 1, &n_rmax);
+    fld_msg(&graph, 1, &n_tr2);
+    fld_msg(&graph, 1, &n_cat);
+    fld_msg(&graph, 1, &n_where);
+    fld_msg(&graph, 1, &n_cast);
+    fld_msg(&graph, 1, &n_gath);
+    fld_msg(&graph, 1, &n_slice);
     fld_msg(&graph, 5, &shape_t);
     fld_msg(&graph, 5, &w_t);
     fld_msg(&graph, 5, &miw_t);
@@ -273,6 +365,13 @@ static Buf build_model(void) {
     fld_msg(&graph, 5, &cvw_t);
     fld_msg(&graph, 5, &cvb_t);
     fld_msg(&graph, 5, &pwe_t);
+    fld_msg(&graph, 5, &ew2_t);
+    fld_msg(&graph, 5, &ewt_t);
+    fld_msg(&graph, 5, &ewm_t);
+    fld_msg(&graph, 5, &ewi_t);
+    fld_msg(&graph, 5, &ews_t);
+    fld_msg(&graph, 5, &ewe_t);
+    fld_msg(&graph, 5, &ewa_t);
     fld_msg(&graph, 11, &in_a);
     fld_msg(&graph, 11, &in_b);
     fld_msg(&graph, 11, &in_mia);
@@ -288,6 +387,25 @@ static Buf build_model(void) {
     fld_msg(&graph, 12, &out_cv);
     fld_msg(&graph, 12, &out_rm);
     fld_msg(&graph, 12, &out_pb);
+    fld_msg(&graph, 12, &o_add);
+    fld_msg(&graph, 12, &o_sub);
+    fld_msg(&graph, 12, &o_mul);
+    fld_msg(&graph, 12, &o_div);
+    fld_msg(&graph, 12, &o_neg);
+    fld_msg(&graph, 12, &o_relu);
+    fld_msg(&graph, 12, &o_sig);
+    fld_msg(&graph, 12, &o_tanh);
+    fld_msg(&graph, 12, &o_sqrt);
+    fld_msg(&graph, 12, &o_exp);
+    fld_msg(&graph, 12, &o_soft);
+    fld_msg(&graph, 12, &o_rsum);
+    fld_msg(&graph, 12, &o_rmax);
+    fld_msg(&graph, 12, &o_tr);
+    fld_msg(&graph, 12, &o_cat);
+    fld_msg(&graph, 12, &o_where);
+    fld_msg(&graph, 12, &o_cast);
+    fld_msg(&graph, 12, &o_gath);
+    fld_msg(&graph, 12, &o_slice);
 
     fld_varint(&model, 1, 8);
     fld_msg(&model, 7, &graph);
@@ -304,6 +422,48 @@ static Buf build_model(void) {
     free(n_tr.p); free(n_cum.p);
     free(graph.p); free(opset.p);
     return model;
+}
+
+// Snapshot of a graph output, used to compare the CPU and device runs node by
+// node: a GPU kernel that returns a plausible but wrong shape or a wrong
+// element must not slip through because only Conv was checked.
+typedef struct { void *p; size_t n; int dt; } Snap;
+
+static Snap snap_out(const OtTensor *t) {
+    Snap s = {0};
+    if (!t) return s;
+    s.dt = t->dtype;
+    s.n = t->nelem;
+    size_t es = t->dtype == ONNX_FLOAT ? sizeof(float)
+               : t->dtype == ONNX_INT32 ? sizeof(int32_t)
+               : t->dtype == ONNX_INT64 ? sizeof(int64_t)
+               : t->dtype == ONNX_UINT8 || t->dtype == ONNX_BOOL ? 1 : 1;
+    s.p = malloc(s.n * es);
+    if (s.p) memcpy(s.p, t->data, s.n * es);
+    return s;
+}
+
+static int snap_eq(const OtTensor *t, const Snap *s, char *what, size_t cap) {
+    if (!t || !s->p || t->dtype != s->dt || t->nelem != s->n) {
+        snprintf(what, cap, "shape/dtype");
+        return 0;
+    }
+    if (t->dtype == ONNX_FLOAT) {
+        const float *a = t->data, *b = s->p;
+        for (size_t i = 0; i < s->n; i++)
+            if (fabs((double)a[i] - (double)b[i]) > 1e-4) {
+                snprintf(what, cap, "elem %zu: %g vs %g", i, a[i], b[i]);
+                return 0;
+            }
+        return 1;
+    }
+    size_t es = s->dt == ONNX_INT32 ? sizeof(int32_t)
+              : s->dt == ONNX_INT64 ? sizeof(int64_t) : 1;
+    if (memcmp(t->data, s->p, s->n * es)) {
+        snprintf(what, cap, "values");
+        return 0;
+    }
+    return 1;
 }
 
 static double close_enough(const float *got, const float *want, size_t n) {
@@ -391,7 +551,7 @@ int main(void) {
 
     // A graph can be cut into stages: run only the prefix, keep an internal
     // edge across the liveness sweep, then read it without running the tail.
-    check(ox_node_count(x) == 9, "exec: node count");
+    check(ox_node_count(x) == 28, "exec: node count");
     check(ox_pin(x, "r") == 0, "exec: pin internal value");
     ox_set_range(x, 0, 2);
     check(ox_run(x, err, sizeof err) == 0, "exec: range run");
@@ -480,15 +640,39 @@ int main(void) {
     // shared with TTS, so a wrong sign in the im2col or the ConvTranspose
     // gather must fail here rather than only in the audio.
     char gerr[256] = "";
+    // Keep the host result of every output, then run the same graph on the
+    // device and compare them one by one. This is the CPU<->GPU conformance
+    // sweep: operators the device declines still have to reproduce the CPU
+    // values, and an operator it does run must agree numerically.
+    static const char *out_names[] = {
+        "m", "mi", "empty_t", "cum_out", "cvout", "rmout", "pwout",
+        "e_add", "e_sub", "e_mul", "e_div", "e_neg", "e_relu", "e_sig",
+        "e_tanh", "e_sqrt", "e_exp", "e_soft", "e_rsum", "e_rmax", "e_tr",
+        "e_cat", "e_where", "e_cast", "e_gath", "e_slice",
+    };
+    enum { NOUT = (int)(sizeof out_names / sizeof out_names[0]) };
+    Snap before[NOUT];
+    memset(before, 0, sizeof before);
+    for (int i = 0; i < NOUT; i++)
+        before[i] = snap_out(ox_get(x, out_names[i]));
     if (ox_set_gpu(x, 1, gerr, sizeof gerr) == 0) {
         check(ox_run(x, err, sizeof err) == 0, "gpu: run");
         const OtTensor *gc = ox_get(x, "cvout");
         check(gc && close_enough(gc->data, cv_ref, 48), "gpu: conv matches cpu");
+        for (int i = 0; i < NOUT; i++) {
+            char what[128] = "", msg[160];
+            int ok = snap_eq(ox_get(x, out_names[i]), &before[i], what, sizeof what);
+            snprintf(msg, sizeof msg, "gpu: %s matches cpu%s%s", out_names[i],
+                     ok ? "" : " (", ok ? "" : what);
+            if (!ok) strncat(msg, ")", sizeof msg - strlen(msg) - 1);
+            check(ok, msg);
+        }
         char off[256];
         ox_set_gpu(x, 0, off, sizeof off);
     } else {
         printf("skip gpu checks: %s\n", gerr);
     }
+    for (int i = 0; i < NOUT; i++) free(before[i].p);
 
     // The accelerator seam: a backend is a descriptor in a table, and an
     // unknown name must fail instead of being treated as "cpu".
