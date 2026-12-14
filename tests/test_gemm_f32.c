@@ -1,0 +1,82 @@
+// test_gemm_f32 — the shared GEMM against a naive reference in both layouts.
+//
+// The two layouts call different inner loops (k-outer axpy vs row dot), so a
+// wrong transpose, a mixed-up bias index or a missing k tail shows up here,
+// not in a VITS waveform. Odd sizes keep the scalar tail of both loops live.
+#include "gemm_f32.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int fails;
+
+static void check(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); fails++; }
+    else     printf("ok   %s\n", what);
+}
+
+static float val(int a, int b) {
+    return (float)((a * 17 + b * 29) % 23 - 11) / 7.0f;
+}
+
+static int close_enough(const float *got, const float *want, int n) {
+    for (int i = 0; i < n; i++)
+        if (fabs((double)got[i] - (double)want[i]) > 1e-5) return 0;
+    return 1;
+}
+
+int main(void) {
+    const int M = 37, K = 19, N = 23;   // deliberately not multiples of the tiles
+    float *A = malloc((size_t)M * K * sizeof *A);
+    float *B = malloc((size_t)K * N * sizeof *B);
+    float *C = malloc((size_t)M * N * sizeof *C);
+    float *Bt = malloc((size_t)N * K * sizeof *Bt);
+    float *Ct = malloc((size_t)N * M * sizeof *Ct);
+    float *want = malloc((size_t)M * N * sizeof *want);
+    float *bias = malloc((size_t)M * sizeof *bias);
+    float *bias_nt = malloc((size_t)M * sizeof *bias);
+    check(A && B && C && Bt && Ct && want && bias && bias_nt, "fixtures allocated");
+    if (!(A && B && C && Bt && Ct && want && bias && bias_nt)) return 1;
+
+    for (int m = 0; m < M; m++) {
+        for (int k = 0; k < K; k++) A[(size_t)m * K + k] = val(m, k);
+        bias[m] = (float)m * 0.01f;
+        bias_nt[m] = bias[m];
+    }
+    for (int k = 0; k < K; k++)
+        for (int n = 0; n < N; n++) B[(size_t)k * N + n] = val(k + 3, n);
+    for (int n = 0; n < N; n++)
+        for (int k = 0; k < K; k++) Bt[(size_t)n * K + k] = B[(size_t)k * N + n];
+
+    // nn, no bias.
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            double s = 0;
+            for (int k = 0; k < K; k++) s += (double)A[(size_t)m * K + k] * B[(size_t)k * N + n];
+            want[(size_t)m * N + n] = (float)s;
+        }
+    gemm_f32_nn(A, M, K, B, N, C, NULL);
+    check(close_enough(C, want, M * N), "nn matches the reference");
+
+    // nn with bias.
+    gemm_f32_nn(A, M, K, B, N, C, bias);
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) want[(size_t)m * N + n] += bias[m];
+    check(close_enough(C, want, M * N), "nn applies the bias by row");
+
+    // nt: C[n][m], bias by m.
+    for (int n = 0; n < N; n++)
+        for (int m = 0; m < M; m++) {
+            double s = 0;
+            for (int k = 0; k < K; k++) s += (double)A[(size_t)m * K + k] * Bt[(size_t)n * K + k];
+            want[(size_t)n * M + m] = (float)s + (float)m * 0.01f;
+        }
+    gemm_f32_nt(A, M, K, Bt, N, Ct, bias_nt);
+    check(close_enough(Ct, want, N * M), "nt matches the reference and bias");
+
+    free(A); free(B); free(C); free(Bt); free(Ct); free(want); free(bias); free(bias_nt);
+    printf(fails ? "test_gemm_f32: %d failure(s)\n"
+                 : "test_gemm_f32: all checks passed\n", fails);
+    return fails ? 1 : 0;
+}

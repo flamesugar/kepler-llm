@@ -8,6 +8,7 @@
 #include "gguf.h"
 #include "qfmt.h"
 #include "par.h"
+#include "gemm_f32.h"
 #include "clocksub.h"
 #include "slots.h"
 #include <math.h>
@@ -451,50 +452,6 @@ int vision_preprocess(const VisionEngine *v, const unsigned char *rgb,
 // ---------------------------------------------------------------------------
 // encoder
 
-typedef struct {
-    const float *W; int M, K, B, bt;
-    const float *x; float *y; const float *bias;
-} MmJob;
-
-#define MM_ROWS 32
-#define MM_BT   64
-
-static void mm_worker(void *arg, int task) {
-    MmJob *j = arg;
-    int bt = j->bt;
-    int nbt = (j->B + bt - 1) / bt;
-    int rb = task % ((j->M + MM_ROWS - 1) / MM_ROWS);
-    int b0 = (task / ((j->M + MM_ROWS - 1) / MM_ROWS)) * bt;
-    int b1 = b0 + bt < j->B ? b0 + bt : j->B;
-    int r0 = rb * MM_ROWS;
-    int r1 = r0 + MM_ROWS < j->M ? r0 + MM_ROWS : j->M;
-    (void)nbt;
-    for (int m = r0; m < r1; m++) {
-        const float *w = j->W + (size_t)m * j->K;
-        float bv = j->bias ? j->bias[m] : 0.0f;
-        for (int b = b0; b < b1; b++) {
-            const float *xb = j->x + (size_t)b * j->K;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            int k = 0;
-            for (; k + 3 < j->K; k += 4) {
-                acc0 += w[k]     * xb[k];
-                acc1 += w[k + 1] * xb[k + 1];
-                acc2 += w[k + 2] * xb[k + 2];
-                acc3 += w[k + 3] * xb[k + 3];
-            }
-            for (; k < j->K; k++) acc0 += w[k] * xb[k];
-            j->y[(size_t)b * j->M + m] = (acc0 + acc1) + (acc2 + acc3) + bv;
-        }
-    }
-}
-
-static void mm(const float *W, int M, int K, const float *x, int B, float *y, const float *bias) {
-    MmJob j = { W, M, K, B, MM_BT, x, y, bias };
-    int rows = (M + MM_ROWS - 1) / MM_ROWS;
-    int bts = (B + MM_BT - 1) / MM_BT;
-    par_run(rows * bts, mm_worker, &j);
-}
-
 // Optional diagnostics: KLLM_VISION_DUMP=<dir> writes selected stage tensors
 // as [nd,ne0..ne3] ints followed by f32 data, the same format the mtmd debug
 // tooling uses.
@@ -698,7 +655,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         memcpy(h, x, (size_t)n * C * sizeof *h);
         for (int t = 0; t < n; t++) layernorm(h + (size_t)t * C, l->ln1_w, l->ln1_b, C, v->eps);
         if (il == 0) dump_stage("ln1-0", h, n, C);
-        mm(l->qkv_w, 3 * C, C, h, n, qkv, l->qkv_b);
+        gemm_f32_nt(l->qkv_w, 3 * C, C, h, n, qkv, l->qkv_b);
         free(h);
         if (il == 0) dump_stage("node_35", qkv, n, 3 * C);
         apply_vision_rope(qkv, n, H, D, rows, cols);
@@ -714,7 +671,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         AttnJob aj = { n, H, D, qkv, att };
         par_run(H, attn_worker, &aj);
         // attention output projection
-        mm(l->out_w, C, C, att, n, qkv, l->out_b);
+        gemm_f32_nt(l->out_w, C, C, att, n, qkv, l->out_b);
         if (il == 0) dump_stage("attn_out-0", qkv, n, C);
         for (size_t i = 0; i < (size_t)n * C; i++) x[i] += qkv[i];
         // ln2 + FFN
@@ -722,10 +679,10 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         if (!h2) break;
         memcpy(h2, x, (size_t)n * C * sizeof *h2);
         for (int t = 0; t < n; t++) layernorm(h2 + (size_t)t * C, l->ln2_w, l->ln2_b, C, v->eps);
-        mm(l->up_w, F, C, h2, n, ff, l->up_b);
+        gemm_f32_nt(l->up_w, F, C, h2, n, ff, l->up_b);
         free(h2);
         for (size_t i = 0; i < (size_t)n * F; i++) ff[i] = gelu(ff[i]);
-        mm(l->down_w, C, F, ff, n, qkv, l->down_b);
+        gemm_f32_nt(l->down_w, C, F, ff, n, qkv, l->down_b);
         if (il == 0) dump_stage("ffn_out-0", qkv, n, C);
         for (size_t i = 0; i < (size_t)n * C; i++) x[i] += qkv[i];
         if (il == 0 || il == 1 || il == v->L - 1) {
@@ -750,9 +707,9 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         return -1;
     }
     memcpy(merged, x, (size_t)n * C * sizeof *merged);   // block-grouped already
-    mm(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
+    gemm_f32_nt(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
     for (size_t i = 0; i < (size_t)nt * pin; i++) proj[i] = gelu(proj[i]);
-    mm(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
+    gemm_f32_nt(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
     dump_stage("node_387", res, nt, v->proj);
 
     free(merged); free(proj);

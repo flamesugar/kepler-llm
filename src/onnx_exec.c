@@ -6,6 +6,7 @@
 // GigaAM/T-one/Whisper-family audio graphs use, and it grows with tests that
 // compare each tensor against onnxruntime (tools/onnx_run).
 #include "onnx_exec.h"
+#include "gemm_f32.h"
 #include "onnx_gpu.h"
 #include "par.h"
 
@@ -1887,30 +1888,6 @@ static int32_t zp_at(const OtTensor *t, size_t i) {
 
 // ---- matmul ---------------------------------------------------------------
 
-// A: [..., M, K], B: [..., K, N]; leading dims broadcast.
-typedef struct {
-    const float *A, *B;
-    float *O;
-    int64_t M, K, N;
-    int nchunk;
-} MmJob;
-
-static void mm_worker(void *arg, int id) {
-    const MmJob *j = arg;
-    int64_t i0 = (int64_t)id * j->M / j->nchunk;
-    int64_t i1 = (int64_t)(id + 1) * j->M / j->nchunk;
-    for (int64_t i = i0; i < i1; i++) {
-        const float *arow = j->A + (size_t)i * (size_t)j->K;
-        float *orow = j->O + (size_t)i * (size_t)j->N;
-        memset(orow, 0, (size_t)j->N * sizeof(float));
-        for (int64_t k = 0; k < j->K; k++) {
-            float av = arow[k];
-            const float *brow = j->B + (size_t)k * (size_t)j->N;
-            for (int64_t q = 0; q < j->N; q++) orow[q] += av * brow[q];
-        }
-    }
-}
-
 static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = map_find(x, n->inputs[0])->t;
     const OtTensor *b = map_find(x, n->inputs[1])->t;
@@ -1919,6 +1896,10 @@ static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t K2 = b->dim[b->ndim - 2], N = b->dim[b->ndim - 1];
     if (K != K2) return fail(err, cap, "matmul K mismatch %lld vs %lld",
                              (long long)K, (long long)K2);
+    // The shared GEMM takes int dimensions; a tensor this large cannot be
+    // allocated anyway, so refuse instead of truncating the shape.
+    if (M > INT32_MAX || K > INT32_MAX || N > INT32_MAX)
+        return fail(err, cap, "matmul shape exceeds int32");
 
     int abd = a->ndim - 2, bbd = b->ndim - 2;
     int bd = abd > bbd ? abd : bbd;
@@ -1969,15 +1950,10 @@ static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         const float *A = fp(a) + ai * (size_t)M * (size_t)K;
         const float *B = fp(b) + bi * (size_t)K * (size_t)N;
         float *O = fw(o) + bt * (size_t)M * (size_t)N;
-        // i,k,j: walk B and the output row contiguously. Rows are split across
-        // the worker pool; the summation order over k per element is unchanged,
-        // so results stay bit-identical.
-        MmJob mj = { A, B, O, M, K, N, 0 };
-        int nchunk = par_threads() * 4;
-        if (nchunk > M) nchunk = (int)M;
-        if (nchunk < 1) nchunk = 1;
-        mj.nchunk = nchunk;
-        par_run(nchunk, mm_worker, &mj);
+        // Shared fp32 GEMM: rows are split across the worker pool and the
+        // summation order over k per element is fixed, so results stay
+        // bit-identical to the old local loop.
+        gemm_f32_nn(A, (int)M, (int)K, B, (int)N, O, NULL);
     }
     (void)a_batch; (void)b_batch;
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
