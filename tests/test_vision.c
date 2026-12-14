@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int fails;
 
@@ -41,7 +42,62 @@ static int all_finite(const float *p, size_t n) {
     return 1;
 }
 
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+// kepler.json handling needs no model: a wrong kind must be refused before
+// the graph is touched, and a directory without a manifest must name the file
+// it looked for instead of silently picking something.
+static void manifest_checks(void) {
+    char root[] = "/tmp/kepler-vision-manifest-XXXXXX";
+    if (!mkdtemp(root)) { check(0, "temp manifest dir"); return; }
+
+    char p[512];
+    snprintf(p, sizeof p, "%s/kepler.json", root);
+    write_file(p, "{\"kind\":\"asr\",\"mmproj\":\"alt.gguf\"}\n");
+    check(vision_load(root) == NULL, "foreign manifest kind is refused");
+    check(vision_error() && strstr(vision_error(), "expected 'vision'"),
+          "foreign kind error names the expected kind");
+
+    snprintf(p, sizeof p, "%s/kepler.json", root);
+    write_file(p, "{\"kind\":\"vision\",\"mmproj\":\"alt.gguf\"}\n");
+    check(vision_load(root) == NULL, "named mmproj that is missing fails");
+    check(vision_error() && strstr(vision_error(), "alt.gguf"),
+          "missing mmproj error names the file");
+
+    snprintf(p, sizeof p, "%s/kepler.json", root);
+    write_file(p, "{ not json\n");
+    check(vision_load(root) == NULL, "malformed manifest fails");
+    check(vision_error() && strstr(vision_error(), "kepler.json"),
+          "malformed manifest error names the file");
+
+    // Without a manifest a directory means the conventional mmproj.gguf.
+    snprintf(p, sizeof p, "%s/kepler.json", root);
+    unlink(p);
+    check(vision_load(root) == NULL, "directory without a manifest fails");
+    check(vision_error() && strstr(vision_error(), "mmproj.gguf"),
+          "default name is reported");
+
+    // A file path with a sibling manifest of another kind is refused too.
+    snprintf(p, sizeof p, "%s/model.gguf", root);
+    write_file(p, "not a gguf");
+    snprintf(p, sizeof p, "%s/kepler.json", root);
+    write_file(p, "{\"kind\":\"tts\"}\n");
+    snprintf(p, sizeof p, "%s/model.gguf", root);
+    check(vision_load(p) == NULL, "sibling manifest of another kind is refused");
+    check(vision_error() && strstr(vision_error(), "expected 'vision'"),
+          "sibling kind error names the expected kind");
+
+    char cmd[600];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
+    if (system(cmd)) { /* best effort */ }
+}
+
 int main(void) {
+    manifest_checks();
+
     const char *mmproj = getenv("KEPLER_VISION_MMPROJ");
     char path[512];
     if (!mmproj || !*mmproj) {
@@ -71,6 +127,29 @@ int main(void) {
     }
 
     int dim = vision_text_dim(v);
+
+    // The same file reached through a model directory and kepler.json.
+    {
+        char root[] = "/tmp/kepler-vision-dir-XXXXXX";
+        if (mkdtemp(root)) {
+            char j[1200];
+            snprintf(j, sizeof j, "%s/kepler.json", root);
+            char text[1400];
+            snprintf(text, sizeof text,
+                     "{\"kind\":\"vision\",\"family\":\"qwen3vl\","
+                     "\"mmproj\":\"%s\"}\n", mmproj);
+            write_file(j, text);
+            VisionEngine *vd = vision_load(root);
+            check(vd != NULL, "directory manifest loads the mmproj");
+            check(vd && vision_text_dim(vd) == dim,
+                  "directory manifest gives the same projector");
+            vision_free(vd);
+            char cmd[600];
+            snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
+            if (system(cmd)) { /* best effort */ }
+        }
+    }
+
     int patch = vision_patch_size(v);
     int merge = vision_merge(v);
     int img = vision_image_size(v);

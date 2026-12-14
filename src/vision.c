@@ -9,6 +9,8 @@
 #include "qfmt.h"
 #include "par.h"
 #include "gemm_f32.h"
+#include "manifest.h"
+#include "families.h"
 #include "clocksub.h"
 #include "slots.h"
 #include <math.h>
@@ -16,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -120,12 +123,75 @@ void vision_free(VisionEngine *v) {
     free(v);
 }
 
+// A directory is a model directory: kepler.json names the mmproj file, and a
+// manifest that belongs to another pipeline is an error, not a guess. A plain
+// file path still works, but a sibling manifest must agree on the kind.
+static const char *vision_mmproj_path(const char *path, char *out, size_t cap) {
+    struct stat st;
+    int isdir = stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    char mpath[1024];
+    if (isdir) {
+        snprintf(mpath, sizeof mpath, "%s/kepler.json", path);
+    } else {
+        const char *slash = strrchr(path, '/');
+        if (!slash) snprintf(mpath, sizeof mpath, "kepler.json");
+        else snprintf(mpath, sizeof mpath, "%.*s/kepler.json",
+                      (int)(slash - path), path);
+    }
+
+    char merr[256];
+    KeplerManifest mf;
+    int rc = manifest_load(&mf, mpath, merr, sizeof merr);
+    if (rc < 0) { set_err("manifest", merr); return NULL; }
+    if (rc > 0) {
+        if (!isdir) return path;
+        snprintf(out, cap, "%s/mmproj.gguf", path);
+        return out;
+    }
+
+    const char *kind = manifest_get(&mf, "kind");
+    if (kind && *kind && strcmp(kind, "vision")) {
+        snprintf(g_err, sizeof g_err, "vision: %s: manifest kind '%s', expected 'vision'",
+                 mpath, kind);
+        manifest_free(&mf);
+        return NULL;
+    }
+    const char *fam = manifest_get(&mf, "family");
+    if (fam && *fam && !kllm_family_find("vision", fam))
+        fprintf(stderr, "[vision] unknown family '%s'; tools/model_info --list "
+                        "shows the supported ones\n", fam);
+
+    const char *name = manifest_get(&mf, "mmproj");
+    if (name && *name) {
+        if (name[0] == '/') {
+            snprintf(out, cap, "%s", name);
+        } else if (isdir) {
+            snprintf(out, cap, "%s/%s", path, name);
+        } else {
+            const char *slash = strrchr(path, '/');
+            if (!slash) snprintf(out, cap, "%s", name);
+            else snprintf(out, cap, "%.*s/%s", (int)(slash - path), path, name);
+        }
+    } else if (isdir) {
+        snprintf(out, cap, "%s/mmproj.gguf", path);
+    } else {
+        snprintf(out, cap, "%s", path);
+    }
+    manifest_free(&mf);
+    return out;
+}
+
 VisionEngine *vision_load(const char *mmproj_path) {
     double t_load0 = kllm_now_ms();
+    char resolved[1024];
+    const char *rp = vision_mmproj_path(mmproj_path, resolved, sizeof resolved);
+    if (!rp) return NULL;
+    mmproj_path = rp;
     GgufFile g;
     g_err[0] = 0;
     if (gguf_open(&g, mmproj_path)) {
-        snprintf(g_err, sizeof g_err, "%s", gguf_error(&g));
+        snprintf(g_err, sizeof g_err, "cannot open %s: %s", mmproj_path,
+                 gguf_error(&g));
         return NULL;
     }
     VisionEngine *v = calloc(1, sizeof *v);

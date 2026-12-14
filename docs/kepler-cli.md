@@ -798,6 +798,12 @@ VITS на том же ONNX-исполнителе, что ASR и LLM. Голос
 `tools/model_info DIR` печатает манифест, статус семейства и проверяет,
 что названные файлы существуют; `tools/model_info --list` показывает явный
 список поддерживаемых семейств.
+
+Каталог vision-модели устроен так же: `kepler.json` с `kind` (`vision`),
+`family` (`qwen3vl`) и `mmproj` (имя файла в каталоге или абсолютный путь)
+можно передать вместо пути к `mmproj*.gguf` — `chat --mmproj DIR` и
+`vision_probe DIR` читают манифест до открытия GGUF. Без `mmproj` в
+каталоге ищется `mmproj.gguf`; манифест другой модальности отвергается.
 `KEPLER_TTS_GPU=1` уводит граф на карту (общий дефолт — `KEPLER_ONNX_GPU`),
 После каждой озвучки чат печатает `[speak] first audio X s, total Y s, N
 sentence(s)`; `TTS_TIMING=1` дополнительно печатает время привязки,

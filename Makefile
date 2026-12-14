@@ -337,7 +337,7 @@ tests/test_slot_pool: tests/test_slot_pool.c src/slot_pool.o
 tests/test_manifest: tests/test_manifest.c src/manifest.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_vision: tests/test_vision.c src/vision.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o
+tests/test_vision: tests/test_vision.c src/vision.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_families: tests/test_families.c src/families.o
