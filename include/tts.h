@@ -1,0 +1,46 @@
+// tts.h — native VITS text-to-speech on the engine's own ONNX executor.
+//
+// The model is a VITS graph (MMS-TTS Russian is the first target): token ids
+// go in, a mono waveform comes out. The graph runs on src/onnx_exec.c, so the
+// working path has no onnxruntime and no Python; onnxruntime stays a test
+// reference only.
+#ifndef KLLM_TTS_H
+#define KLLM_TTS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct TtsEngine TtsEngine;
+
+// `model` may be a directory containing model.onnx and vocab.json, or a file.
+// NULL uses discovery: KEPLER_TTS_ONNX / KEPLER_TTS_VOCAB / KEPLER_TTS_CONFIG,
+// then ~/.local/share/kepler/tts/mms_rus. A missing config means 16 kHz.
+TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
+                    char *err, size_t cap);
+
+void tts_close(TtsEngine *t);
+
+// 1 if the graph and vocabulary are loaded.
+int tts_ready(const TtsEngine *t);
+
+// Output sample rate in Hz (from the model config, default 16000).
+int tts_rate(const TtsEngine *t);
+
+// Synthesise UTF-8 text into mono float PCM in [-1, 1]. On success returns 0
+// and a malloc'd buffer (caller frees) with *n samples. Empty or unspeakable
+// text is an error, not silence.
+int tts_synthesize(TtsEngine *t, const char *text,
+                   float **pcm, size_t *n, char *err, size_t cap);
+
+// Pure text -> token ids helper, no model needed. Replicates the model's
+// tokenizer normaliser (lowercase, drop unsupported characters, trim spaces)
+// and the interleaved filler id 0 that the VITS graph expects. Used by
+// tts_synthesize and by tools/tests.
+int tts_tokenize(const char *vocab, const char *text,
+                 int64_t **ids, size_t *n, char *err, size_t cap);
+
+const char *tts_default_model(void);
+const char *tts_default_vocab(void);
+const char *tts_default_config(void);
+
+#endif

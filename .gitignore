@@ -30,6 +30,8 @@ tools/audio_probe
 tools/onnx_probe
 tools/onnx_run
 tools/asr_native
+tools/tts_native
+tools/audio_play
 tools/lint_ptx
 tools/fuzz_gguf
 tests/test_fmt
@@ -57,6 +59,7 @@ tests/test_audio
 tests/test_front
 tests/test_onnx
 tests/test_onnx_exec
+tests/test_tts
 
 # Distribution
 dist/

@@ -1,0 +1,530 @@
+// tts.c — native VITS text-to-speech (see include/tts.h).
+//
+// Text -> model token ids -> the ONNX graph on src/onnx_exec.c -> mono float
+// waveform. The first model is MMS-TTS Russian (VITS, 16 kHz, 114 MB). The
+// tokenizer is the model's own normaliser: lowercase, keep characters that
+// exist in vocab.json, drop everything else, trim spaces, then interleave the
+// filler id 0 before and after every character (the graph was exported with
+// that quirk and it is what the reference tokenizer does).
+#include "tts.h"
+#include "onnx.h"
+#include "onnx_exec.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/stat.h>
+
+#define TTS_RATE_DEFAULT 16000
+#define TTS_MAX_CHARS    1024
+#define TTS_MAX_VOCAB    4096
+#define TTS_KEY_MAX      16
+
+typedef struct {
+    char key[TTS_KEY_MAX];
+    int id;
+} TtsTok;
+
+typedef struct {
+    TtsTok *v;
+    int n;
+} TtsVocab;
+
+struct TtsEngine {
+    OnnxModel *model;
+    OnnxExec *exec;
+    TtsVocab vocab;
+    int rate;
+};
+
+// ---- path discovery -------------------------------------------------------
+
+const char *tts_default_model(void) {
+    static char buf[512];
+    const char *e = getenv("KEPLER_TTS_ONNX");
+    if (e && *e) return e;
+    const char *home = getenv("HOME");
+    if (!home) return NULL;
+    snprintf(buf, sizeof buf,
+             "%s/.local/share/kepler/tts/mms_rus/model.onnx", home);
+    return buf;
+}
+
+const char *tts_default_vocab(void) {
+    static char buf[512];
+    const char *e = getenv("KEPLER_TTS_VOCAB");
+    if (e && *e) return e;
+    const char *home = getenv("HOME");
+    if (!home) return NULL;
+    snprintf(buf, sizeof buf,
+             "%s/.local/share/kepler/tts/mms_rus/vocab.json", home);
+    return buf;
+}
+
+const char *tts_default_config(void) {
+    static char buf[512];
+    const char *e = getenv("KEPLER_TTS_CONFIG");
+    if (e && *e) return e;
+    const char *home = getenv("HOME");
+    if (!home) return NULL;
+    snprintf(buf, sizeof buf,
+             "%s/.local/share/kepler/tts/mms_rus/config.json", home);
+    return buf;
+}
+
+// ---- small JSON reader for vocab.json ------------------------------------
+
+static const char *skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+        p++;
+    return p;
+}
+
+// Parse a JSON string into out (UTF-8). Returns the position after the closing
+// quote, or NULL. The vocabulary and config files are tiny local assets, but
+// the parser still rejects truncation and overlong keys.
+static const char *json_string(const char *p, const char *end,
+                               char *out, size_t cap) {
+    size_t n = 0;
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '"') { out[n < cap ? n : cap - 1] = 0; return p; }
+        if (c == '\\') {
+            if (p >= end) return NULL;
+            char e = *p++;
+            switch (e) {
+            case '"': case '\\': case '/': c = (unsigned char)e; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': {
+                if (end - p < 4) return NULL;
+                unsigned cp = 0;
+                for (int i = 0; i < 4; i++) {
+                    char h = *p++;
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                    else return NULL;
+                }
+                // Surrogate pairs are not used by these vocabularies.
+                if (cp >= 0xD800 && cp <= 0xDFFF) return NULL;
+                if (cp < 0x80) c = (unsigned char)cp;
+                else if (cp < 0x800) {
+                    if (n + 2 > cap) return NULL;
+                    out[n++] = (char)(0xC0 | (cp >> 6));
+                    out[n++] = (char)(0x80 | (cp & 0x3F));
+                    continue;
+                } else {
+                    if (n + 3 > cap) return NULL;
+                    out[n++] = (char)(0xE0 | (cp >> 12));
+                    out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[n++] = (char)(0x80 | (cp & 0x3F));
+                    continue;
+                }
+                break;
+            }
+            default: return NULL;
+            }
+        }
+        if (n + 1 >= cap) return NULL;
+        out[n++] = (char)c;
+    }
+    return NULL;
+}
+
+static char *read_text(const char *path, size_t *size, char *err, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { snprintf(err, cap, "tts: cannot open %s: %s", path, strerror(errno)); return NULL; }
+    if (fseek(f, 0, SEEK_END) || ftell(f) < 0) {
+        fclose(f);
+        snprintf(err, cap, "tts: cannot size %s", path);
+        return NULL;
+    }
+    long sz = ftell(f);
+    rewind(f);
+    if (sz > 4 * 1024 * 1024) {
+        fclose(f);
+        snprintf(err, cap, "tts: %s is too large", path);
+        return NULL;
+    }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); snprintf(err, cap, "tts: out of memory"); return NULL; }
+    if (sz && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        snprintf(err, cap, "tts: %s is truncated", path);
+        return NULL;
+    }
+    fclose(f);
+    buf[sz] = 0;
+    *size = (size_t)sz;
+    return buf;
+}
+
+static int vocab_load(const char *path, TtsVocab *v, char *err, size_t cap) {
+    size_t sz = 0;
+    char *buf = read_text(path, &sz, err, cap);
+    if (!buf) return -1;
+    v->v = calloc(TTS_MAX_VOCAB, sizeof *v->v);
+    if (!v->v) { free(buf); snprintf(err, cap, "tts: out of memory"); return -1; }
+    v->n = 0;
+
+    const char *p = buf, *end = buf + sz;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') {
+        free(buf);
+        snprintf(err, cap, "tts: %s is not a JSON object", path);
+        return -1;
+    }
+    p = skip_ws(p + 1, end);
+    while (p < end && *p != '}') {
+        char key[TTS_KEY_MAX];
+        if (!(p = json_string(p, end, key, sizeof key))) break;
+        p = skip_ws(p, end);
+        if (p >= end || *p != ':') break;
+        p = skip_ws(p + 1, end);
+        char *q = NULL;
+        long id = strtol(p, &q, 10);
+        if (q == p || q > end || id < 0 || id > 65535) break;
+        p = skip_ws(q, end);
+        if (v->n < TTS_MAX_VOCAB) {
+            snprintf(v->v[v->n].key, sizeof v->v[v->n].key, "%s", key);
+            v->v[v->n].id = (int)id;
+            v->n++;
+        }
+        if (p < end && *p == ',') { p = skip_ws(p + 1, end); continue; }
+        if (p < end && *p == '}') break;
+        break;
+    }
+    int closed = p < end && *p == '}';
+    free(buf);
+    if (!closed) {
+        free(v->v);
+        v->v = NULL;
+        v->n = 0;
+        snprintf(err, cap, "tts: malformed vocabulary %s", path);
+        return -1;
+    }
+    if (!v->n) {
+        free(v->v);
+        v->v = NULL;
+        snprintf(err, cap, "tts: empty vocabulary %s", path);
+        return -1;
+    }
+    return 0;
+}
+
+static void vocab_free(TtsVocab *v) {
+    free(v->v);
+    v->v = NULL;
+    v->n = 0;
+}
+
+static int vocab_find(const TtsVocab *v, const char *key) {
+    for (int i = 0; i < v->n; i++)
+        if (!strcmp(v->v[i].key, key)) return v->v[i].id;
+    return -1;
+}
+
+// ---- UTF-8 helpers --------------------------------------------------------
+
+static int utf8_decode(const char *s, size_t len, uint32_t *cp, int *used) {
+    if (!len) return -1;
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *cp = c; *used = 1; return 0; }
+    int n;
+    uint32_t v;
+    if ((c & 0xE0) == 0xC0) { n = 2; v = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { n = 3; v = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { n = 4; v = c & 0x07; }
+    else return -1;
+    if ((size_t)n > len) return -1;
+    for (int i = 1; i < n; i++) {
+        unsigned char cc = (unsigned char)s[i];
+        if ((cc & 0xC0) != 0x80) return -1;
+        v = (v << 6) | (cc & 0x3F);
+    }
+    *cp = v;
+    *used = n;
+    return 0;
+}
+
+static int utf8_encode(uint32_t cp, char out[4]) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static uint32_t lower_cp(uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z') return cp + 32;
+    if (cp == 0x0401) return 0x0451;                       // Ё -> ё
+    if (cp >= 0x0410 && cp <= 0x042F) return cp + 32;      // А-Я -> а-я
+    return cp;
+}
+
+// ---- tokenizer ------------------------------------------------------------
+
+static int text_to_ids(const TtsVocab *v, const char *text,
+                       int64_t **out, size_t *n, char *err, size_t cap) {
+    size_t len = strlen(text);
+    if (!len) { snprintf(err, cap, "tts: empty text"); return -1; }
+    int *ids = malloc(len * sizeof *ids);       // one codepoint is >= 1 byte
+    int *space = malloc(len * sizeof *space);
+    if (!ids || !space) {
+        free(ids); free(space);
+        snprintf(err, cap, "tts: out of memory");
+        return -1;
+    }
+    int cnt = 0;
+    size_t off = 0;
+    while (off < len) {
+        uint32_t cp;
+        int used = 0;
+        if (utf8_decode(text + off, len - off, &cp, &used)) {
+            free(ids); free(space);
+            snprintf(err, cap, "tts: invalid UTF-8 in text");
+            return -1;
+        }
+        off += (size_t)used;
+        cp = lower_cp(cp);
+        char key[8];
+        int kl = utf8_encode(cp, key);
+        key[kl] = 0;
+        int id = vocab_find(v, key);
+        if (id < 0) continue;                   // normaliser drops it
+        if (cnt >= TTS_MAX_CHARS) {
+            free(ids); free(space);
+            snprintf(err, cap, "tts: text is longer than %d characters", TTS_MAX_CHARS);
+            return -1;
+        }
+        ids[cnt] = id;
+        space[cnt] = cp == ' ';
+        cnt++;
+    }
+    int lo = 0, hi = cnt;
+    while (lo < hi && space[lo]) lo++;
+    while (hi > lo && space[hi - 1]) hi--;
+    if (lo >= hi) {
+        free(ids); free(space);
+        snprintf(err, cap, "tts: no speakable characters in text");
+        return -1;
+    }
+    size_t chars = (size_t)(hi - lo);
+    int64_t *outv = malloc((2 * chars) * sizeof *outv);
+    if (!outv) {
+        free(ids); free(space);
+        snprintf(err, cap, "tts: out of memory");
+        return -1;
+    }
+    size_t k = 0;
+    for (int i = lo; i < hi; i++) {
+        outv[k++] = 0;                          // filler before every character
+        outv[k++] = ids[i];
+    }
+    free(ids);
+    free(space);
+    *out = outv;
+    *n = k;
+    return 0;
+}
+
+int tts_tokenize(const char *vocab, const char *text,
+                 int64_t **ids, size_t *n, char *err, size_t cap) {
+    TtsVocab v = {0};
+    const char *vp = vocab ? vocab : tts_default_vocab();
+    if (!vp) { snprintf(err, cap, "tts: no vocabulary (set KEPLER_TTS_VOCAB)"); return -1; }
+    if (vocab_load(vp, &v, err, cap)) return -1;
+    int rc = text_to_ids(&v, text, ids, n, err, cap);
+    vocab_free(&v);
+    return rc;
+}
+
+// ---- config ---------------------------------------------------------------
+
+static int config_rate(const char *path) {
+    size_t sz = 0;
+    char err[128];
+    char *buf = read_text(path, &sz, err, sizeof err);
+    if (!buf) return TTS_RATE_DEFAULT;
+    const char *p = strstr(buf, "\"sampling_rate\"");
+    int rate = TTS_RATE_DEFAULT;
+    if (p) {
+        p = strchr(p, ':');
+        if (p) {
+            long v = strtol(p + 1, NULL, 10);
+            if (v >= 8000 && v <= 96000) rate = (int)v;
+        }
+    }
+    free(buf);
+    return rate;
+}
+
+// ---- model helpers --------------------------------------------------------
+
+static int has_value(const OnnxValue *v, int n, const char *name) {
+    for (int i = 0; i < n; i++)
+        if (v[i].name && !strcmp(v[i].name, name)) return 1;
+    return 0;
+}
+
+// Derive a sibling path ("<dir>/<file>") from a model path.
+static void sibling(const char *model, const char *file, char *out, size_t cap) {
+    const char *slash = strrchr(model, '/');
+    if (!slash) { snprintf(out, cap, "%s", file); return; }
+    size_t d = (size_t)(slash - model) + 1;
+    if (d >= cap) d = cap - 1;
+    memcpy(out, model, d);
+    snprintf(out + d, cap - d, "%s", file);
+}
+
+// ---- engine ---------------------------------------------------------------
+
+TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
+                    char *err, size_t cap) {
+    TtsEngine *t = calloc(1, sizeof *t);
+    if (!t) { snprintf(err, cap, "tts: out of memory"); return NULL; }
+    t->rate = TTS_RATE_DEFAULT;
+
+    char mpath[512];
+    const char *m = model ? model : tts_default_model();
+    if (!m) { snprintf(err, cap, "tts: no model (set KEPLER_TTS_ONNX)"); goto bad; }
+    struct stat st;
+    if (stat(m, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(mpath, sizeof mpath, "%s/model.onnx", m);
+        if (stat(mpath, &st) != 0)
+            snprintf(mpath, sizeof mpath, "%s/model_zero.onnx", m);
+        m = mpath;
+    }
+    if (stat(m, &st) != 0) { snprintf(err, cap, "tts: no model at %s", m); goto bad; }
+
+    char vpath[512], cpath[512];
+    const char *v = vocab;
+    if (!v) v = getenv("KEPLER_TTS_VOCAB");
+    if (!v || !*v) { sibling(m, "vocab.json", vpath, sizeof vpath); v = vpath; }
+    const char *c = config;
+    if (!c) c = getenv("KEPLER_TTS_CONFIG");
+    if (!c || !*c) { sibling(m, "config.json", cpath, sizeof cpath); c = cpath; }
+
+    t->model = onnx_load(m, err, cap);
+    if (!t->model) goto bad;
+    t->exec = ox_create(t->model, err, cap);
+    if (!t->exec) goto bad;
+    // KEPLER_TTS_GPU=1 offloads the graph; =0 forces CPU; unset follows the
+    // executor default (KEPLER_ONNX_GPU).
+    const char *ge = getenv("KEPLER_TTS_GPU");
+    if (ge && strcmp(ge, "0") != 0) {
+        if (ox_set_gpu(t->exec, 1, err, cap)) goto bad;
+        fprintf(stderr, "[tts] gpu backend: %s\n", ox_backend_name(t->exec));
+    } else if (ge) {
+        ox_set_gpu(t->exec, 0, err, cap);
+    }
+    if (vocab_load(v, &t->vocab, err, cap)) goto bad;
+    if (stat(c, &st) == 0) t->rate = config_rate(c);
+
+    if (!has_value(t->model->inputs, t->model->n_inputs, "input_ids") ||
+        !has_value(t->model->inputs, t->model->n_inputs, "attention_mask")) {
+        snprintf(err, cap, "tts: graph has no input_ids/attention_mask inputs");
+        goto bad;
+    }
+    if (!has_value(t->model->outputs, t->model->n_outputs, "waveform")) {
+        snprintf(err, cap, "tts: graph has no waveform output");
+        goto bad;
+    }
+    return t;
+bad:
+    tts_close(t);
+    return NULL;
+}
+
+void tts_close(TtsEngine *t) {
+    if (!t) return;
+    vocab_free(&t->vocab);
+    ox_free(t->exec);
+    onnx_free(t->model);
+    free(t);
+}
+
+int tts_ready(const TtsEngine *t) {
+    return t && t->exec && t->vocab.n > 0;
+}
+
+int tts_rate(const TtsEngine *t) {
+    return t && t->rate > 0 ? t->rate : TTS_RATE_DEFAULT;
+}
+
+int tts_synthesize(TtsEngine *t, const char *text,
+                   float **pcm, size_t *n, char *err, size_t cap) {
+    if (!tts_ready(t)) { snprintf(err, cap, "tts: engine is not ready"); return -1; }
+    if (!pcm || !n) { snprintf(err, cap, "tts: bad output pointer"); return -1; }
+    *pcm = NULL;
+    *n = 0;
+
+    int64_t *ids = NULL;
+    size_t count = 0;
+    if (text_to_ids(&t->vocab, text, &ids, &count, err, cap)) return -1;
+    int64_t *mask = malloc(count * sizeof *mask);
+    if (!mask) {
+        free(ids);
+        snprintf(err, cap, "tts: out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) mask[i] = 1;
+
+    int64_t dims[2] = { 1, (int64_t)count };
+    struct timespec t0, t1, t2;
+    if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (ox_set_input(t->exec, "input_ids", ONNX_INT64, dims, 2, ids) ||
+        ox_set_input(t->exec, "attention_mask", ONNX_INT64, dims, 2, mask)) {
+        free(ids);
+        free(mask);
+        snprintf(err, cap, "tts: cannot bind graph inputs");
+        return -1;
+    }
+    free(ids);
+    free(mask);
+    if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (ox_run(t->exec, err, cap)) return -1;
+    if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t2);
+
+    const OtTensor *w = ox_get(t->exec, "waveform");
+    if (!w || w->dtype != ONNX_FLOAT || !w->nelem) {
+        snprintf(err, cap, "tts: no waveform output");
+        return -1;
+    }
+    float *out = malloc(w->nelem * sizeof *out);
+    if (!out) { snprintf(err, cap, "tts: out of memory"); return -1; }
+    memcpy(out, w->data, w->nelem * sizeof *out);
+    *pcm = out;
+    *n = w->nelem;
+    if (getenv("TTS_TIMING")) {
+        double bind = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+        double run = (double)(t2.tv_sec - t1.tv_sec) + (double)(t2.tv_nsec - t1.tv_nsec) / 1e9;
+        fprintf(stderr, "[tts_t] bind %.3f run %.3f s, %zu ids -> %zu samples\n",
+                bind, run, count, w->nelem);
+    }
+    return 0;
+}
