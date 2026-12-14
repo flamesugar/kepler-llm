@@ -77,9 +77,11 @@ static OtTensor *ot_new(int dtype, int ndim, const int64_t *dims) {
     size_t n = 1;
     for (int i = 0; i < ndim; i++) {
         if (dims[i] < 0) return NULL;
-        if ((uint64_t)n > (uint64_t)-1 / (uint64_t)(dims[i] ? dims[i] : 1))
+        // A zero extent is a real empty tensor, not a scalar: keep n = 0.
+        if (dims[i] == 0) { n = 0; continue; }
+        if ((uint64_t)n > (uint64_t)-1 / (uint64_t)dims[i])
             return NULL;
-        n *= (size_t)(dims[i] ? dims[i] : 1);
+        n *= (size_t)dims[i];
     }
     size_t es = dtype_size(dtype);
     if (!es) return NULL;
@@ -224,7 +226,7 @@ static void ot_view_dev(OtTensor *o, const OtTensor *a) {
 static size_t ot_count(const OnnxTensor *t) {
     size_t n = 1;
     for (int i = 0; i < t->n_dims; i++)
-        n *= (size_t)(t->dims[i] > 0 ? t->dims[i] : 1);
+        n *= (size_t)(t->dims[i] >= 0 ? t->dims[i] : 1);
     return n;
 }
 
@@ -474,8 +476,17 @@ static const OnnxAttr *attr_i(const OnnxNode *n, const char *name, int64_t *out)
     return a;
 }
 
+// Integer scalar from a shape/index tensor. ONNX allows int32 as well as int64
+// for axes, indices and CumSum/axis operands, so never assume the element size.
 static int64_t i64_at(const OtTensor *t, size_t i) {
-    return ((const int64_t *)t->data)[i];
+    switch (t->dtype) {
+    case ONNX_INT64: return ((const int64_t *)t->data)[i];
+    case ONNX_INT32: return ((const int32_t *)t->data)[i];
+    case ONNX_UINT8:
+    case ONNX_BOOL:  return ((const uint8_t *)t->data)[i];
+    case ONNX_INT8:  return ((const int8_t *)t->data)[i];
+    default:         return ((const int64_t *)t->data)[i];
+    }
 }
 
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
@@ -534,8 +545,11 @@ static void bcast_strides(const OtTensor *t, const int64_t *od, int nd,
 
 // ---- parallel helpers for hot elementwise loops ---------------------------
 
-enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS };
-enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32 };
+enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS,
+       EW_GE, EW_LE, EW_GT, EW_POW };
+enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32,
+       UN_TANH, UN_EXP, UN_NEG, UN_CEIL, UN_ERF, UN_RELU, UN_LEAKY,
+       UN_SOFTPLUS };
 
 // Flat range [lo, hi) for a worker whose share is one contiguous chunk.
 static void par_span(size_t n, int nt, int id, size_t *lo, size_t *hi, size_t *chunk) {
@@ -583,6 +597,7 @@ static void ew_arith_worker(void *arg, int id) {
             case EW_SUB: vo[base + q] = av - bv; break;
             case EW_MUL: vo[base + q] = av * bv; break;
             case EW_DIV: vo[base + q] = bv ? av / bv : 0; break;
+            default: break;
             }
         }
     } else {
@@ -605,6 +620,7 @@ typedef struct {
     const void *a;
     void *o;
     size_t n, chunk;
+    float p;               // LeakyRelu slope
 } UnJob;
 
 static void un_worker(void *arg, int id) {
@@ -619,6 +635,14 @@ static void un_worker(void *arg, int id) {
         case UN_SQRT: vo[i] = sqrtf(va[i]); break;
         case UN_RECIP: vo[i] = 1.0f / va[i]; break;
         case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
+        case UN_TANH: vo[i] = tanhf(va[i]); break;
+        case UN_EXP: vo[i] = expf(va[i]); break;
+        case UN_NEG: vo[i] = -va[i]; break;
+        case UN_CEIL: vo[i] = ceilf(va[i]); break;
+        case UN_ERF: vo[i] = erff(va[i]); break;
+        case UN_RELU: vo[i] = va[i] > 0 ? va[i] : 0; break;
+        case UN_LEAKY: vo[i] = va[i] > 0 ? va[i] : va[i] * j->p; break;
+        case UN_SOFTPLUS: vo[i] = va[i] > 20 ? va[i] : log1pf(expf(va[i])); break;
         case UN_ISNAN: ((uint8_t *)j->o)[i] = isnan(va[i]) ? 1 : 0; break;
         }
     }
@@ -759,19 +783,21 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
     size_t outn = 1;
     for (int i = 0; i < nd; i++) outn *= (size_t)od[i];
 
-    int out_dtype = kind == EW_EQ || kind == EW_LESS ? ONNX_BOOL :
-                    kind == EW_WHERE ? a->dtype : a->dtype;
+    int cmp = kind == EW_EQ || kind == EW_LESS || kind == EW_GE ||
+              kind == EW_LE || kind == EW_GT;
+    int out_dtype = cmp ? ONNX_BOOL : a->dtype;
     OtTensor *o = ot_new(out_dtype, nd, od);
     if (!o) return fail(err, cap, "out of memory");
 
     if (kind == EW_WHERE) {
         const uint8_t *cond = c->data;
-        const float *va = fp(a), *vb = fp(b);
-        float *vo = fw(o);
+        size_t es = dtype_size(a->dtype);
         size_t ia = 0, ib = 0, ic = 0;
         int idx[OX_MAX_DIM] = {0};
         for (size_t k = 0; k < outn; k++) {
-            vo[k] = cond[ic] ? va[ia] : vb[ib];
+            const void *src = cond[ic] ? (const char *)a->data + ia * es
+                                       : (const char *)b->data + ib * es;
+            memcpy((char *)o->data + k * es, src, es);
             for (int d = nd - 1; d >= 0; d--) {
                 if (++idx[d] < od[d]) {
                     ia += sa[d]; ib += sb[d]; ic += sc[d];
@@ -783,24 +809,23 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                 ic -= sc[d] * (od[d] - 1);
             }
         }
-    } else if (kind == EW_EQ || kind == EW_LESS) {
+    } else if (cmp) {
         uint8_t *vo = o->data;
         size_t ia = 0, ib = 0;
         int idx[OX_MAX_DIM] = {0};
+        int ints = a->dtype == ONNX_INT64 || a->dtype == ONNX_INT32 ||
+                   a->dtype == ONNX_INT8 || a->dtype == ONNX_UINT8 ||
+                   a->dtype == ONNX_BOOL;
         for (size_t k = 0; k < outn; k++) {
-            int less = kind == EW_LESS;
             int res;
-            if (a->dtype == ONNX_INT64 && b->dtype == ONNX_INT64) {
-                const int64_t *x = a->data, *y = b->data;
-                res = less ? x[ia] < y[ib] : x[ia] == y[ib];
-            } else if (a->dtype == ONNX_INT32 && b->dtype == ONNX_INT32) {
-                const int32_t *x = a->data, *y = b->data;
-                res = less ? x[ia] < y[ib] : x[ia] == y[ib];
-            } else if (a->dtype == ONNX_BOOL || b->dtype == ONNX_BOOL) {
-                const uint8_t *x = a->data, *y = b->data;
-                res = less ? x[ia] < y[ib] : x[ia] == y[ib];
+            if (ints) {
+                int64_t x = i64_at(a, ia), y = i64_at(b, ib);
+                res = kind == EW_EQ ? x == y : kind == EW_LESS ? x < y :
+                      kind == EW_GE ? x >= y : kind == EW_LE ? x <= y : x > y;
             } else {
-                res = less ? fp(a)[ia] < fp(b)[ib] : fp(a)[ia] == fp(b)[ib];
+                double x = fp(a)[ia], y = fp(b)[ib];
+                res = kind == EW_EQ ? x == y : kind == EW_LESS ? x < y :
+                      kind == EW_GE ? x >= y : kind == EW_LE ? x <= y : x > y;
             }
             vo[k] = (uint8_t)res;
             for (int d = nd - 1; d >= 0; d--) {
@@ -843,6 +868,7 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                     case EW_SUB: vo[k] = av - bv; break;
                     case EW_MUL: vo[k] = av * bv; break;
                     case EW_DIV: vo[k] = av / bv; break;
+                    case EW_POW: vo[k] = powf(av, bv); break;
                     }
                 }
                 for (int d = nd - 1; d >= 0; d--) {
@@ -861,7 +887,7 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
 // ---- unary ----------------------------------------------------------------
 
 
-static int exec_unary(OnnxExec *x, const OnnxNode *n, int kind,
+static int exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param,
                       char *err, size_t cap) {
     const OtTensor *a = map_find(x, n->inputs[0])->t;
     int dt = kind == UN_NOT || kind == UN_ISNAN ? ONNX_BOOL : a->dtype;
@@ -871,7 +897,7 @@ static int exec_unary(OnnxExec *x, const OnnxNode *n, int kind,
         int nt = par_threads();
         size_t chunk = (a->nelem + (size_t)nt - 1) / (size_t)nt;
         UnJob j = { .kind = kind, .a = a->data, .o = o->data,
-                    .n = a->nelem, .chunk = chunk };
+                    .n = a->nelem, .chunk = chunk, .p = param };
         par_run(nt, un_worker, &j);
     } else {
         const float *va = fp(a);
@@ -881,6 +907,14 @@ static int exec_unary(OnnxExec *x, const OnnxNode *n, int kind,
             case UN_SQRT: vo[i] = sqrtf(va[i]); break;
             case UN_RECIP: vo[i] = 1.0f / va[i]; break;
             case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
+            case UN_TANH: vo[i] = tanhf(va[i]); break;
+            case UN_EXP: vo[i] = expf(va[i]); break;
+            case UN_NEG: vo[i] = -va[i]; break;
+            case UN_CEIL: vo[i] = ceilf(va[i]); break;
+            case UN_ERF: vo[i] = erff(va[i]); break;
+            case UN_RELU: vo[i] = va[i] > 0 ? va[i] : 0; break;
+            case UN_LEAKY: vo[i] = va[i] > 0 ? va[i] : va[i] * param; break;
+            case UN_SOFTPLUS: vo[i] = va[i] > 20 ? va[i] : log1pf(expf(va[i])); break;
             case UN_ISNAN: ((uint8_t *)o->data)[i] = isnan(va[i]) ? 1 : 0; break;
             }
         }
@@ -994,7 +1028,7 @@ static int exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
     const OnnxAttr *pa = onnx_attr(n, "perm");
     for (int i = 0; i < nd; i++)
         perm[i] = pa && i < (int)pa->n_ints ? (int)pa->ints[i] : nd - 1 - i;
-    int64_t od[OX_MAX_DIM];
+    int64_t od[OX_MAX_DIM] = {0};
     for (int i = 0; i < nd; i++) od[i] = a->dim[perm[i]];
     OtTensor *o = ot_new(a->dtype, nd, od);
     if (!o) return fail(err, cap, "out of memory");
@@ -1112,7 +1146,7 @@ static int exec_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t axis = 0;
     attr_i(n, "axis", &axis);
     if (axis < 0) axis += a->ndim;
-    int64_t od[OX_MAX_DIM];
+    int64_t od[OX_MAX_DIM] = {0};
     int nd = 0;
     for (int i = 0; i < axis; i++) od[nd++] = a->dim[i];
     for (int i = 0; i < idx->ndim; i++) od[nd++] = idx->dim[i];
@@ -1175,7 +1209,7 @@ static int exec_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         else c = s > e ? (s - e + (-step) - 1) / (-step) : 0;
         begin[ax] = s; stepv[ax] = step; count[ax] = c;
     }
-    int64_t od[OX_MAX_DIM];
+    int64_t od[OX_MAX_DIM] = {0};
     for (int i = 0; i < nd; i++) od[i] = count[i];
     OtTensor *o = ot_new(a->dtype, nd, od);
     if (!o) return fail(err, cap, "out of memory");
@@ -1416,7 +1450,7 @@ static int exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 
 // ---- reductions -----------------------------------------------------------
 
-enum { RD_MEAN, RD_SUM, RD_MIN };
+enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
 
 static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                        char *err, size_t cap) {
@@ -1495,9 +1529,23 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                 }
                 fw(tmp)[k] = (float)acc;
             }
+        } else if (kind == RD_L2) {
+            double acc = 0;
+            int ridx[OX_MAX_DIM] = {0};
+            for (size_t c = 0; c < cnt; c++) {
+                size_t p = base;
+                for (int i = a->ndim - 1; i >= 0; i--) {
+                    if (red[i]) p += (size_t)ridx[i] * os[i];
+                    if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
+                }
+                double v = fp(a)[p];
+                acc += v * v;
+            }
+            fw(tmp)[k] = (float)sqrt(acc);
         } else {
+            int is_max = kind == RD_MAX;
             int64_t besti = 0;
-            double best = INFINITY;
+            double best = is_max ? -INFINITY : INFINITY;
             int ridx[OX_MAX_DIM] = {0};
             for (size_t c = 0; c < cnt; c++) {
                 size_t p = base;
@@ -1506,7 +1554,7 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                     if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
                 }
                 double v = a->dtype == ONNX_INT64 ? (double)i64_at(a, p) : (double)fp(a)[p];
-                if (v < best) { best = v; besti = (int64_t)v; }
+                if (is_max ? (v > best) : (v < best)) { best = v; besti = (int64_t)v; }
             }
             if (a->dtype == ONNX_INT64) ((int64_t *)tmp->data)[k] = besti;
             else fw(tmp)[k] = (float)best;
@@ -2031,6 +2079,405 @@ static int exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+
+// ---- tensor-producing shape ops ------------------------------------------
+
+static int exec_constant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OnnxAttr *v = onnx_attr(n, "value");
+    OtTensor *o = NULL;
+    if (v && v->t) {
+        o = ot_from_onnx(v->t);
+    } else {
+        // Scalar forms used by converters for shape arithmetic.
+        int64_t id[1] = {1};
+        const OnnxAttr *vi = onnx_attr(n, "value_int");
+        const OnnxAttr *vf = onnx_attr(n, "value_float");
+        const OnnxAttr *vfl = onnx_attr(n, "value_floats");
+        const OnnxAttr *vin = onnx_attr(n, "value_ints");
+        if (vi) {
+            o = ot_new(ONNX_INT64, 0, id);
+            if (o) ((int64_t *)o->data)[0] = vi->i;
+        } else if (vf) {
+            o = ot_new(ONNX_FLOAT, 0, id);
+            if (o) fw(o)[0] = (float)vf->f;
+        } else if (vfl && vfl->n_floats) {
+            id[0] = (int64_t)vfl->n_floats;
+            o = ot_new(ONNX_FLOAT, 1, id);
+            if (o) for (size_t i = 0; i < vfl->n_floats; i++) fw(o)[i] = (float)vfl->floats[i];
+        } else if (vin && vin->n_ints) {
+            id[0] = (int64_t)vin->n_ints;
+            o = ot_new(ONNX_INT64, 1, id);
+            if (o) for (size_t i = 0; i < vin->n_ints; i++) ((int64_t *)o->data)[i] = vin->ints[i];
+        }
+    }
+    if (!o) return fail(err, cap, "Constant without a usable value");
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_constant_of_shape(OnnxExec *x, const OnnxNode *n,
+                                  char *err, size_t cap) {
+    const OtTensor *sh = map_find(x, n->inputs[0])->t;
+    if (sh->dtype != ONNX_INT64)
+        return fail(err, cap, "ConstantOfShape: shape must be int64");
+    if (sh->nelem > OX_MAX_DIM) return fail(err, cap, "ConstantOfShape: rank too high");
+    int64_t dims[OX_MAX_DIM];
+    for (size_t i = 0; i < sh->nelem; i++) dims[i] = i64_at(sh, i);
+
+    const OnnxAttr *v = onnx_attr(n, "value");
+    const OnnxTensor *vt = v ? v->t : NULL;
+    int dt = vt ? vt->dtype : ONNX_FLOAT;
+    double fill = 0;
+    if (vt) {
+        if (vt->dtype == ONNX_FLOAT) {
+            if (vt->raw && vt->raw_bytes >= 4) { float f; memcpy(&f, vt->raw, 4); fill = f; }
+            else if (vt->f32 && vt->n_f32) fill = vt->f32[0];
+        } else if (vt->dtype == ONNX_INT64) {
+            if (vt->raw && vt->raw_bytes >= 8) { int64_t v; memcpy(&v, vt->raw, 8); fill = (double)v; }
+            else if (vt->i64 && vt->n_i64) fill = (double)vt->i64[0];
+        } else if (vt->dtype == ONNX_INT32) {
+            if (vt->raw && vt->raw_bytes >= 4) { int32_t v; memcpy(&v, vt->raw, 4); fill = v; }
+            else if (vt->i32 && vt->n_i32) fill = vt->i32[0];
+        } else if (vt->raw && vt->raw_bytes >= 1) {
+            fill = vt->raw[0];
+        }
+    }
+    OtTensor *o = ot_new(dt, (int)sh->nelem, dims);
+    if (!o) return fail(err, cap, "ConstantOfShape: out of memory");
+    for (size_t i = 0; i < o->nelem; i++) {
+        switch (dt) {
+        case ONNX_FLOAT: fw(o)[i] = (float)fill; break;
+        case ONNX_INT64: ((int64_t *)o->data)[i] = (int64_t)fill; break;
+        case ONNX_INT32: ((int32_t *)o->data)[i] = (int32_t)fill; break;
+        case ONNX_UINT8: ((uint8_t *)o->data)[i] = (uint8_t)fill; break;
+        case ONNX_INT8: ((int8_t *)o->data)[i] = (int8_t)fill; break;
+        default: break;
+        }
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_layer_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = map_find(x, n->inputs[0])->t;
+    const OtTensor *g = n->n_inputs > 1 && n->inputs[1][0]
+                        ? map_find(x, n->inputs[1])->t : NULL;
+    const OtTensor *b = n->n_inputs > 2 && n->inputs[2][0]
+                        ? map_find(x, n->inputs[2])->t : NULL;
+    int64_t axis = -1;
+    attr_i(n, "axis", &axis);
+    if (axis < 0) axis += a->ndim;
+    if (axis < 0 || axis >= a->ndim) return fail(err, cap, "LayerNormalization: bad axis");
+    double eps = 1e-5;
+    const OnnxAttr *ea = onnx_attr(n, "epsilon");
+    if (ea) eps = ea->f;
+    size_t outer = 1, D = 1;
+    for (int i = 0; i < (int)axis; i++) outer *= (size_t)a->dim[i];
+    for (int i = (int)axis; i < a->ndim; i++) D *= (size_t)a->dim[i];
+    OtTensor *o = ot_new(ONNX_FLOAT, a->ndim, a->dim);
+    if (!o) return fail(err, cap, "out of memory");
+    for (size_t r = 0; r < outer; r++) {
+        const float *x = fp(a) + r * D;
+        double mean = 0;
+        for (size_t i = 0; i < D; i++) mean += x[i];
+        mean /= (double)D;
+        double var = 0;
+        for (size_t i = 0; i < D; i++) { double d = x[i] - mean; var += d * d; }
+        var /= (double)D;
+        double inv = 1.0 / sqrt(var + eps);
+        float *y = fw(o) + r * D;
+        for (size_t i = 0; i < D; i++) {
+            double v = (x[i] - mean) * inv;
+            if (g) v *= g->nelem == 1 ? fp(g)[0] : fp(g)[i % g->nelem];
+            if (b) v += b->nelem == 1 ? fp(b)[0] : fp(b)[i % b->nelem];
+            y[i] = (float)v;
+        }
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *data = map_find(x, n->inputs[0])->t;
+    const OtTensor *idx = map_find(x, n->inputs[1])->t;
+    const OtTensor *upd = map_find(x, n->inputs[2])->t;
+    if (idx->ndim < 1) return fail(err, cap, "ScatterND: empty indices");
+    int k = (int)idx->dim[idx->ndim - 1];
+    if (k > data->ndim) return fail(err, cap, "ScatterND: index depth too large");
+    size_t rows = 1;
+    for (int i = 0; i < idx->ndim - 1; i++) rows *= (size_t)idx->dim[i];
+    size_t tail = 1;
+    for (int i = k; i < data->ndim; i++) tail *= (size_t)data->dim[i];
+    if (upd->nelem != rows * tail)
+        return fail(err, cap, "ScatterND: updates shape mismatch (idx nd=%d k=%d rows=%zu, data nd=%d tail=%zu, upd nelem=%zu)",
+                    idx->ndim, k, rows, data->ndim, tail, upd->nelem);
+    OtTensor *o = ot_new(data->dtype, data->ndim, data->dim);
+    if (!o) return fail(err, cap, "out of memory");
+    size_t es = dtype_size(data->dtype);
+    memcpy(o->data, data->data, data->nelem * es);
+    size_t strides[OX_MAX_DIM];
+    strides_of(data->dim, data->ndim, strides);
+    for (size_t r = 0; r < rows; r++) {
+        size_t off = 0;
+        for (int i = 0; i < k; i++) {
+            int64_t v = i64_at(idx, r * (size_t)k + (size_t)i);
+            if (v < 0) v += data->dim[i];
+            if (v < 0 || v >= data->dim[i])
+                return fail(err, cap, "ScatterND: index %lld out of range",
+                            (long long)v);
+            off += (size_t)v * strides[i];
+        }
+        memcpy((char *)o->data + off * es,
+               (const char *)upd->data + r * tail * es, tail * es);
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_gather_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *data = map_find(x, n->inputs[0])->t;
+    const OtTensor *idx = map_find(x, n->inputs[1])->t;
+    int64_t batch = 0;
+    attr_i(n, "batch_dims", &batch);
+    if (batch != 0) return fail(err, cap, "GatherND: batch_dims != 0 unsupported");
+    if (idx->ndim < 1) return fail(err, cap, "GatherND: empty indices");
+    int k = (int)idx->dim[idx->ndim - 1];
+    if (k > data->ndim) return fail(err, cap, "GatherND: index depth too large");
+    size_t rows = 1;
+    int64_t od[OX_MAX_DIM];
+    int nd = 0;
+    for (int i = 0; i < idx->ndim - 1; i++) {
+        rows *= (size_t)idx->dim[i];
+        od[nd++] = idx->dim[i];
+    }
+    for (int i = k; i < data->ndim; i++) od[nd++] = data->dim[i];
+    size_t tail = 1;
+    for (int i = k; i < data->ndim; i++) tail *= (size_t)data->dim[i];
+    OtTensor *o = ot_new(data->dtype, nd, od);
+    if (!o) return fail(err, cap, "out of memory");
+    size_t es = dtype_size(data->dtype);
+    size_t strides[OX_MAX_DIM];
+    strides_of(data->dim, data->ndim, strides);
+    for (size_t r = 0; r < rows; r++) {
+        size_t off = 0;
+        for (int i = 0; i < k; i++) {
+            int64_t v = i64_at(idx, r * (size_t)k + (size_t)i);
+            if (v < 0) v += data->dim[i];
+            if (v < 0 || v >= data->dim[i])
+                return fail(err, cap, "GatherND: index out of range");
+            off += (size_t)v * strides[i];
+        }
+        memcpy((char *)o->data + r * tail * es,
+               (const char *)data->data + off * es, tail * es);
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_gather_elements(OnnxExec *x, const OnnxNode *n,
+                                char *err, size_t cap) {
+    const OtTensor *data = map_find(x, n->inputs[0])->t;
+    const OtTensor *idx = map_find(x, n->inputs[1])->t;
+    if (data->ndim != idx->ndim) return fail(err, cap, "GatherElements: rank mismatch");
+    int64_t axis = 0;
+    attr_i(n, "axis", &axis);
+    if (axis < 0) axis += data->ndim;
+    if (axis < 0 || axis >= data->ndim) return fail(err, cap, "GatherElements: bad axis");
+    OtTensor *o = ot_new(data->dtype, idx->ndim, idx->dim);
+    if (!o) return fail(err, cap, "out of memory");
+    size_t es = dtype_size(data->dtype);
+    size_t ds[OX_MAX_DIM];
+    strides_of(data->dim, data->ndim, ds);
+    int idxc[OX_MAX_DIM] = {0};
+    for (size_t i = 0; i < idx->nelem; i++) {
+        size_t off = 0;
+        for (int d = 0; d < data->ndim; d++)
+            off += (size_t)idxc[d] * ds[d];
+        int64_t v = i64_at(idx, i);
+        if (v < 0) v += data->dim[axis];
+        if (v < 0 || v >= data->dim[axis])
+            return fail(err, cap, "GatherElements: index out of range");
+        off += (size_t)(v - idxc[axis]) * ds[axis];
+        memcpy((char *)o->data + i * es, (const char *)data->data + off * es, es);
+        for (int d = data->ndim - 1; d >= 0; d--) {
+            if (++idxc[d] < (int)idx->dim[d]) break;
+            idxc[d] = 0;
+        }
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_cumsum(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = map_find(x, n->inputs[0])->t;
+    const OtTensor *ax = map_find(x, n->inputs[1])->t;
+    int64_t axis = i64_at(ax, 0);
+    if (axis < 0) axis += a->ndim;
+    if (axis < 0 || axis >= a->ndim) return fail(err, cap, "CumSum: bad axis");
+    int64_t ex = 0, rev = 0;
+    attr_i(n, "exclusive", &ex);
+    attr_i(n, "reverse", &rev);
+    OtTensor *o = ot_new(a->dtype, a->ndim, a->dim);
+    if (!o) return fail(err, cap, "out of memory");
+    size_t outer = 1, D = (size_t)a->dim[axis], inner = 1;
+    for (int i = 0; i < (int)axis; i++) outer *= (size_t)a->dim[i];
+    for (int i = (int)axis + 1; i < a->ndim; i++) inner *= (size_t)a->dim[i];
+    for (size_t ou = 0; ou < outer; ou++)
+        for (size_t inn = 0; inn < inner; inn++) {
+            size_t base = ou * D * inner + inn;
+            if (a->dtype == ONNX_INT64 || a->dtype == ONNX_INT32) {
+                int64_t acc = 0;
+                for (size_t q = 0; q < D; q++) {
+                    size_t p = rev ? D - 1 - q : q;
+                    size_t at = base + p * inner;
+                    int64_t v = i64_at(a, at);
+                    int64_t r = ex ? acc : acc + v;
+                    if (a->dtype == ONNX_INT64) ((int64_t *)o->data)[at] = r;
+                    else ((int32_t *)o->data)[at] = (int32_t)r;
+                    acc += v;
+                }
+            } else {
+                double acc = 0;
+                for (size_t q = 0; q < D; q++) {
+                    size_t p = rev ? D - 1 - q : q;
+                    size_t at = base + p * inner;
+                    double v = fp(a)[at];
+                    fw(o)[at] = (float)(ex ? acc : acc + v);
+                    acc += v;
+                }
+            }
+        }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_nonzero(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = map_find(x, n->inputs[0])->t;
+    size_t count = 0;
+    for (size_t i = 0; i < a->nelem; i++) {
+        int nz;
+        switch (a->dtype) {
+        case ONNX_FLOAT: nz = fp(a)[i] != 0; break;
+        case ONNX_INT64: nz = ((const int64_t *)a->data)[i] != 0; break;
+        case ONNX_INT32: nz = ((const int32_t *)a->data)[i] != 0; break;
+        case ONNX_UINT8: nz = ((const uint8_t *)a->data)[i] != 0; break;
+        case ONNX_INT8: nz = ((const int8_t *)a->data)[i] != 0; break;
+        case ONNX_BOOL: nz = ((const uint8_t *)a->data)[i] != 0; break;
+        default: return fail(err, cap, "NonZero: dtype %d", a->dtype);
+        }
+        count += nz ? 1 : 0;
+    }
+    int64_t od[2] = { a->ndim, (int64_t)count };
+    OtTensor *o = ot_new(ONNX_INT64, 2, od);
+    if (!o) return fail(err, cap, "out of memory");
+    size_t pos = 0;
+    int idx[OX_MAX_DIM] = {0};
+    for (size_t i = 0; i < a->nelem; i++) {
+        int nz = a->dtype == ONNX_FLOAT ? fp(a)[i] != 0
+               : a->dtype == ONNX_INT64 ? ((const int64_t *)a->data)[i] != 0
+               : a->dtype == ONNX_INT32 ? ((const int32_t *)a->data)[i] != 0
+               : ((const uint8_t *)a->data)[i] != 0;
+        if (nz) {
+            for (int d = 0; d < a->ndim; d++)
+                ((int64_t *)o->data)[(size_t)d * count + pos] = idx[d];
+            pos++;
+        }
+        for (int d = a->ndim - 1; d >= 0; d--) {
+            if (++idx[d] < (int)a->dim[d]) break;
+            idx[d] = 0;
+        }
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+static int exec_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = map_find(x, n->inputs[0])->t;
+    const OtTensor *w = map_find(x, n->inputs[1])->t;
+    const OtTensor *bias = n->n_inputs > 2 && n->inputs[2][0]
+                           ? map_find(x, n->inputs[2])->t : NULL;
+    if (a->ndim != 3 || w->ndim != 3)
+        return fail(err, cap, "ConvTranspose: only ConvTranspose1d is implemented");
+    int64_t N = a->dim[0], Cin = a->dim[1], L = a->dim[2];
+    int64_t Cg = w->dim[0], mg = w->dim[1], K = w->dim[2];
+    int64_t group = 1, stride = 1, dil = 1, pad = 0, opad = 0;
+    attr_i(n, "group", &group);
+    const OnnxAttr *st = onnx_attr(n, "strides");
+    if (st && st->n_ints) stride = st->ints[0];
+    const OnnxAttr *dl = onnx_attr(n, "dilations");
+    if (dl && dl->n_ints) dil = dl->ints[0];
+    const OnnxAttr *pd = onnx_attr(n, "pads");
+    if (pd && pd->n_ints) pad = pd->ints[0];
+    const OnnxAttr *op = onnx_attr(n, "output_padding");
+    if (op && op->n_ints) opad = op->ints[0];
+    if (Cin != Cg * group) return fail(err, cap, "ConvTranspose: C mismatch");
+    int64_t M = mg * group;
+    int64_t Lout = (L - 1) * stride - 2 * pad + dil * (K - 1) + opad + 1;
+    if (Lout <= 0) return fail(err, cap, "ConvTranspose: empty output");
+    int64_t od[3] = { N, M, Lout };
+    OtTensor *o = ot_new(ONNX_FLOAT, 3, od);
+    if (!o) return fail(err, cap, "out of memory");
+    float *O = o->data;
+    const float *A = a->data, *W = w->data;
+    for (int64_t nn = 0; nn < N; nn++)
+        for (int64_t m = 0; m < M; m++)
+            for (int64_t l = 0; l < Lout; l++)
+                O[((size_t)nn * (size_t)M + (size_t)m) * (size_t)Lout + (size_t)l] =
+                    bias ? fp(bias)[m] : 0.0f;
+    for (int64_t nn = 0; nn < N; nn++)
+        for (int64_t ci = 0; ci < Cin; ci++) {
+            int64_t g = ci / Cg;
+            const float *Ac = A + ((size_t)nn * (size_t)Cin + (size_t)ci) * (size_t)L;
+            for (int64_t l = 0; l < L; l++) {
+                float av = Ac[l];
+                if (!av) continue;
+                for (int64_t co = 0; co < mg; co++) {
+                    const float *Wc = W + (((size_t)ci * (size_t)mg + (size_t)co) *
+                                           (size_t)K);
+                    float *Oc = O + ((size_t)nn * (size_t)M +
+                                     (size_t)(g * mg + co)) * (size_t)Lout;
+                    for (int64_t k = 0; k < K; k++) {
+                        int64_t pos = l * stride - pad + k * dil;
+                        if (pos >= 0 && pos < Lout) Oc[pos] += av * Wc[k];
+                    }
+                }
+            }
+        }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+// VITS-style sampling. The graph has no seed attribute, so use a fixed local
+// stream: the same text produces the same waveform, which is what a dictation
+// voice should do anyway. Box-Muller over a xorshift stream.
+static int exec_random_normal_like(OnnxExec *x, const OnnxNode *n,
+                                   char *err, size_t cap) {
+    const OtTensor *a = map_find(x, n->inputs[0])->t;
+    if (a->ndim > OX_MAX_DIM) return fail(err, cap, "RandomNormalLike: rank too high");
+    OtTensor *o = ot_new(ONNX_FLOAT, a->ndim, a->dim);
+    if (!o) return fail(err, cap, "out of memory");
+    double mean = 0, scale = 1;
+    const OnnxAttr *ma = onnx_attr(n, "mean");
+    if (ma) mean = ma->f;
+    const OnnxAttr *sa = onnx_attr(n, "scale");
+    if (sa) scale = sa->f;
+    uint64_t st = 0x9E3779B97F4A7C15ull;
+    for (const char *p = n->name ? n->name : ""; *p; p++)
+        st = st * 1099511628211ull ^ (unsigned char)*p;
+    for (size_t i = 0; i < o->nelem; i += 2) {
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        double u1 = ((st >> 11) + 1) / 9007199254740992.0;
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        double u2 = ((st >> 11) + 1) / 9007199254740992.0;
+        double r = sqrt(-2.0 * log(u1));
+        fw(o)[i] = (float)(mean + scale * r * cos(2.0 * M_PI * u2));
+        if (i + 1 < o->nelem)
+            fw(o)[i + 1] = (float)(mean + scale * r * sin(2.0 * M_PI * u2));
+    }
+    if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
+    return 0;
+}
+
 // ---- dispatch -------------------------------------------------------------
 
 // ---- GPU dispatch ---------------------------------------------------------
@@ -2239,7 +2686,7 @@ static int gp_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         int64_t c = e > s ? (e - s + step - 1) / step : 0;
         begin[ax] = s; stepv[ax] = step; count[ax] = c;
     }
-    int64_t od[OX_MAX_DIM];
+    int64_t od[OX_MAX_DIM] = {0};
     for (int i = 0; i < nd; i++) od[i] = count[i];
     size_t as[OX_MAX_DIM], os[OX_MAX_DIM], ss[OX_MAX_DIM];
     strides_of(a->dim, nd, as);
@@ -2580,7 +3027,7 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
     for (int i = 0; i < nd - 2; i++) od[i] = a->dim[i];
     od[nd - 2] = M;
     od[nd - 1] = N;
-    struct timespec t0, t1, t2, t3;
+    struct timespec t0, t1, t2;
     if (getenv("OX_MMI_TIME")) clock_gettime(CLOCK_MONOTONIC, &t0);
     OtTensor *o = ot_new_dev(ONNX_INT32, nd, od);
     if (!o) return fail(err, cap, "gpu: out of memory");
@@ -2629,7 +3076,7 @@ static int gp_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (og_dynquant(oy->dv->ptr, os->dv->ptr, oz->dv->ptr, a->dv->ptr,
                     (int)a->nelem)) {
         ot_release(oy); ot_release(os); ot_release(oz);
-        return fail(err, cap, "gpu dynquant launch");
+        return fail(err, cap, "gpu dynquant launch: %s", og_last_error());
     }
     if (gp_put(x, n->outputs[0], oy, err, cap) ||
         gp_put(x, n->outputs[1], os, err, cap) ||
@@ -2647,7 +3094,7 @@ static int gp_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OnnxAttr *pa = onnx_attr(n, "perm");
     for (int i = 0; i < nd; i++)
         perm[i] = pa && i < (int)pa->n_ints ? (int)pa->ints[i] : nd - 1 - i;
-    int64_t od[OX_MAX_DIM];
+    int64_t od[OX_MAX_DIM] = {0};
     for (int i = 0; i < nd; i++) od[i] = a->dim[perm[i]];
     size_t as[OX_MAX_DIM];
     strides_of(a->dim, nd, as);
@@ -2669,7 +3116,7 @@ static int gp_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (og_transpose(o->dv->ptr, a->dv->ptr, rows, cols, colblocks, slast,
                      pd, ss, nd, (int)es)) {
         ot_release(o);
-        return fail(err, cap, "gpu transpose launch");
+        return fail(err, cap, "gpu transpose launch: %s", og_last_error());
     }
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
@@ -2698,7 +3145,7 @@ static int gp_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (total <= 0 || total > 0x7fffffffLL) return 0;
     // Output shape: data[:axis] + indices.shape + data[axis+1:]. A scalar
     // index removes the axis entirely.
-    int64_t od[OX_MAX_DIM];
+    int64_t od[OX_MAX_DIM] = {0};
     int nd = 0;
     for (int i = 0; i < axis; i++) od[nd++] = a->dim[i];
     for (int i = 0; i < ix->ndim; i++) od[nd++] = ix->dim[i];
@@ -2776,7 +3223,7 @@ static int gp_softmax(OnnxExec *x, const OnnxNode *n, int islog,
             fprintf(stderr, "[gp_softmax] rows=%d cols=%d ndim=%d err=%s\n",
                     rows, cols, a->ndim, og_last_error());
         ot_release(o);
-        return fail(err, cap, "gpu softmax launch");
+        return fail(err, cap, "gpu softmax launch: %s", og_last_error());
     }
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
@@ -2854,6 +3301,13 @@ static int gp_view(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 
 static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const char *op = n->op_type ? n->op_type : "";
+    // A zero-extent input would launch a grid with zero blocks, which CUDA
+    // rejects. The CPU path already handles empty tensors, so hand it over.
+    for (int i = 0; i < n->n_inputs; i++) {
+        if (!n->inputs[i] || !n->inputs[i][0]) continue;
+        Entry *e = map_find(x, n->inputs[i]);
+        if (e && e->t->nelem == 0) return 0;
+    }
     if (!strcmp(op, "Add")) return gp_ew(x, n, 0, err, cap);
     if (!strcmp(op, "Sub")) return gp_ew(x, n, 1, err, cap);
     if (!strcmp(op, "Mul")) return gp_ew(x, n, 2, err, cap);
@@ -2923,11 +3377,28 @@ static int run_node_cpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "Where")) return exec_elementwise(x, n, EW_WHERE, err, cap);
     if (!strcmp(op, "Equal")) return exec_elementwise(x, n, EW_EQ, err, cap);
     if (!strcmp(op, "Less")) return exec_elementwise(x, n, EW_LESS, err, cap);
-    if (!strcmp(op, "Sqrt")) return exec_unary(x, n, UN_SQRT, err, cap);
-    if (!strcmp(op, "Reciprocal")) return exec_unary(x, n, UN_RECIP, err, cap);
-    if (!strcmp(op, "Sigmoid")) return exec_unary(x, n, UN_SIGMOID, err, cap);
-    if (!strcmp(op, "IsNaN")) return exec_unary(x, n, UN_ISNAN, err, cap);
-    if (!strcmp(op, "Not")) return exec_unary(x, n, UN_NOT, err, cap);
+    if (!strcmp(op, "GreaterOrEqual")) return exec_elementwise(x, n, EW_GE, err, cap);
+    if (!strcmp(op, "LessOrEqual")) return exec_elementwise(x, n, EW_LE, err, cap);
+    if (!strcmp(op, "Greater")) return exec_elementwise(x, n, EW_GT, err, cap);
+    if (!strcmp(op, "Pow")) return exec_elementwise(x, n, EW_POW, err, cap);
+    if (!strcmp(op, "Sqrt")) return exec_unary(x, n, UN_SQRT, 0, err, cap);
+    if (!strcmp(op, "Reciprocal")) return exec_unary(x, n, UN_RECIP, 0, err, cap);
+    if (!strcmp(op, "Sigmoid")) return exec_unary(x, n, UN_SIGMOID, 0, err, cap);
+    if (!strcmp(op, "IsNaN")) return exec_unary(x, n, UN_ISNAN, 0, err, cap);
+    if (!strcmp(op, "Not")) return exec_unary(x, n, UN_NOT, 0, err, cap);
+    if (!strcmp(op, "Tanh")) return exec_unary(x, n, UN_TANH, 0, err, cap);
+    if (!strcmp(op, "Exp")) return exec_unary(x, n, UN_EXP, 0, err, cap);
+    if (!strcmp(op, "Neg")) return exec_unary(x, n, UN_NEG, 0, err, cap);
+    if (!strcmp(op, "Ceil")) return exec_unary(x, n, UN_CEIL, 0, err, cap);
+    if (!strcmp(op, "Erf")) return exec_unary(x, n, UN_ERF, 0, err, cap);
+    if (!strcmp(op, "Relu")) return exec_unary(x, n, UN_RELU, 0, err, cap);
+    if (!strcmp(op, "Softplus")) return exec_unary(x, n, UN_SOFTPLUS, 0, err, cap);
+    if (!strcmp(op, "LeakyRelu")) {
+        double alpha = 0.01;
+        const OnnxAttr *al = onnx_attr(n, "alpha");
+        if (al) alpha = al->f;
+        return exec_unary(x, n, UN_LEAKY, (float)alpha, err, cap);
+    }
     if (!strcmp(op, "And") || !strcmp(op, "Or")) {
         const OtTensor *a = map_find(x, n->inputs[0])->t;
         const OtTensor *b = map_find(x, n->inputs[1])->t;
@@ -2976,12 +3447,24 @@ static int run_node_cpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "ReduceMean")) return exec_reduce(x, n, RD_MEAN, err, cap);
     if (!strcmp(op, "ReduceSum")) return exec_reduce(x, n, RD_SUM, err, cap);
     if (!strcmp(op, "ReduceMin")) return exec_reduce(x, n, RD_MIN, err, cap);
+    if (!strcmp(op, "ReduceMax")) return exec_reduce(x, n, RD_MAX, err, cap);
     if (!strcmp(op, "Softmax")) return exec_softmax(x, n, SM_SOFTMAX, err, cap);
     if (!strcmp(op, "LogSoftmax")) return exec_softmax(x, n, SM_LOGSOFTMAX, err, cap);
     if (!strcmp(op, "MatMul")) return exec_matmul(x, n, err, cap);
     if (!strcmp(op, "MatMulInteger")) return exec_matmulinteger(x, n, err, cap);
     if (!strcmp(op, "DynamicQuantizeLinear")) return exec_dynquant(x, n, err, cap);
+    if (!strcmp(op, "ReduceL2")) return exec_reduce(x, n, RD_L2, err, cap);
     if (!strcmp(op, "Conv")) return exec_conv(x, n, err, cap);
+    if (!strcmp(op, "ConvTranspose")) return exec_convt(x, n, err, cap);
+    if (!strcmp(op, "Constant")) return exec_constant(x, n, err, cap);
+    if (!strcmp(op, "ConstantOfShape")) return exec_constant_of_shape(x, n, err, cap);
+    if (!strcmp(op, "LayerNormalization")) return exec_layer_norm(x, n, err, cap);
+    if (!strcmp(op, "ScatterND")) return exec_scatter_nd(x, n, err, cap);
+    if (!strcmp(op, "GatherND")) return exec_gather_nd(x, n, err, cap);
+    if (!strcmp(op, "GatherElements")) return exec_gather_elements(x, n, err, cap);
+    if (!strcmp(op, "CumSum")) return exec_cumsum(x, n, err, cap);
+    if (!strcmp(op, "NonZero")) return exec_nonzero(x, n, err, cap);
+    if (!strcmp(op, "RandomNormalLike")) return exec_random_normal_like(x, n, err, cap);
     return fail(err, cap, "unsupported operator '%s' (node %s)", op,
                 n->name ? n->name : "?");
 }

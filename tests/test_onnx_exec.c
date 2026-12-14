@@ -149,41 +149,61 @@ static Buf build_model(void) {
     Shape sshape = {{2}, 1}, sm = {{2, 1}, 2};
     Shape sa2 = {{MI_M, MI_K}, 2}, sb2 = {{MI_K, MI_N}, 2};
     Shape sbz = {{MI_N}, 1}, saz = {{1}, 1}, smi = {{MI_M, MI_N}, 2};
+    Shape se = {{0, 3}, 2}, seo = {{3, 0}, 2}, sc = {{2, 3}, 2};
+    Shape saxs = {{1}, 1};
+    Shape scum = {{2, 3}, 2};
     float w[4] = { 1.0f, 10.0f, 100.0f, 1000.0f };
     int64_t shape_r[2] = { 2, 4 };
+    int32_t cum_axis = -1;
 
     Buf shape_t = tensor_proto("shape_r", ONNX_INT64, &sshape, shape_r, sizeof shape_r);
     Buf w_t = tensor_proto("w", ONNX_FLOAT, &sw, w, sizeof w);
     Buf miw_t = tensor_proto("miw", ONNX_UINT8, &sb2, mi_b, sizeof mi_b);
     Buf mibz_t = tensor_proto("mibz", ONNX_UINT8, &sbz, mi_bzp, sizeof mi_bzp);
     Buf miaz_t = tensor_proto("miaz", ONNX_UINT8, &saz, &mi_azp, 1);
+    Buf cum_ax_t = tensor_proto("cum_axis", ONNX_INT32, &saxs, &cum_axis, sizeof cum_axis);
     Buf in_a = value_info("a", ONNX_FLOAT, &sa);
     Buf in_b = value_info("b", ONNX_FLOAT, &sa);
     Buf in_mia = value_info("mia", ONNX_UINT8, &sa2);
     Buf out_m = value_info("m", ONNX_FLOAT, &sm);
     Buf out_mi = value_info("mi", ONNX_INT32, &smi);
+    Buf in_empty = value_info("empty", ONNX_INT64, &se);
+    Buf out_empty = value_info("empty_t", ONNX_INT64, &seo);
+    Buf in_cum = value_info("cum", ONNX_FLOAT, &sc);
+    Buf out_cum = value_info("cum_out", ONNX_FLOAT, &scum);
 
     Buf n_concat = node_int_attr("Concat", "a", "b", "c", "axis", -1);
     Buf n_reshape = node_int_attr("Reshape", "c", "shape_r", "r", NULL, 0);
     Buf n_matmul = node_int_attr("MatMul", "r", "w", "m", NULL, 0);
     const char *mi_ins[4] = { "mia", "miw", "miaz", "mibz" };
     Buf n_mi = node_ins("MatMulInteger", mi_ins, 4, "mi");
+    const char *tr_in[1] = { "empty" };
+    Buf n_tr = node_ins("Transpose", tr_in, 1, "empty_t");
+    const char *cum_in[2] = { "cum", "cum_axis" };
+    Buf n_cum = node_ins("CumSum", cum_in, 2, "cum_out");
 
     Buf graph = {0}, model = {0}, opset = {0};
     fld_msg(&graph, 1, &n_concat);
     fld_msg(&graph, 1, &n_reshape);
     fld_msg(&graph, 1, &n_matmul);
     fld_msg(&graph, 1, &n_mi);
+    fld_msg(&graph, 1, &n_tr);
+    fld_msg(&graph, 1, &n_cum);
     fld_msg(&graph, 5, &shape_t);
     fld_msg(&graph, 5, &w_t);
     fld_msg(&graph, 5, &miw_t);
     fld_msg(&graph, 5, &mibz_t);
     fld_msg(&graph, 5, &miaz_t);
+    fld_msg(&graph, 5, &cum_ax_t);
     fld_msg(&graph, 11, &in_a);
     fld_msg(&graph, 11, &in_b);
     fld_msg(&graph, 11, &in_mia);
+    fld_msg(&graph, 11, &in_empty);
+    fld_msg(&graph, 11, &in_cum);
     fld_msg(&graph, 12, &out_m);
     fld_msg(&graph, 12, &out_mi);
+    fld_msg(&graph, 12, &out_empty);
+    fld_msg(&graph, 12, &out_cum);
 
     fld_varint(&model, 1, 8);
     fld_msg(&model, 7, &graph);
@@ -192,7 +212,9 @@ static Buf build_model(void) {
 
     free(shape_t.p); free(w_t.p); free(in_a.p); free(in_b.p); free(out_m.p);
     free(miw_t.p); free(mibz_t.p); free(miaz_t.p); free(in_mia.p); free(out_mi.p);
+    free(cum_ax_t.p); free(in_empty.p); free(out_empty.p); free(in_cum.p); free(out_cum.p);
     free(n_concat.p); free(n_reshape.p); free(n_matmul.p); free(n_mi.p);
+    free(n_tr.p); free(n_cum.p);
     free(graph.p); free(opset.p);
     return model;
 }
@@ -225,6 +247,11 @@ int main(void) {
     check(ox_set_input(x, "a", ONNX_FLOAT, da, 3, a) == 0, "exec: input a");
     check(ox_set_input(x, "b", ONNX_FLOAT, da, 3, b) == 0, "exec: input b");
     check(ox_set_input(x, "mia", ONNX_UINT8, da2, 2, mi_a) == 0, "exec: input mia");
+    int64_t de[2] = { 0, 3 };
+    check(ox_set_input(x, "empty", ONNX_INT64, de, 2, NULL) == 0, "exec: empty input");
+    int64_t dc[2] = { 2, 3 };
+    float cum[6] = { 1, 2, 3, 10, 20, 30 };
+    check(ox_set_input(x, "cum", ONNX_FLOAT, dc, 2, cum) == 0, "exec: cumsum input");
     // The checks below inspect intermediates, so keep them after their last
     // consumer. A second run without that flag exercises the default release
     // path and proves those values are dropped again.
@@ -256,6 +283,17 @@ int main(void) {
           "exec: intermediates freed");
     check(ox_get(x, "m") != NULL && ox_get(x, "mi") != NULL,
           "exec: outputs kept");
+
+    const OtTensor *et = ox_get(x, "empty_t");
+    check(et && et->nelem == 0 && et->ndim == 2 && et->dim[0] == 3 && et->dim[1] == 0,
+          "exec: zero-extent tensor stays empty");
+
+    const OtTensor *co = ox_get(x, "cum_out");
+    check(co && co->nelem == 6, "exec: cumsum present");
+    if (co) {
+        float want[6] = { 1, 3, 6, 10, 30, 60 };
+        check(close_enough(co->data, want, 6), "exec: cumsum int32 axis values");
+    }
 
     const OtTensor *mi = ox_get(x, "mi");
     check(mi != NULL, "exec: matmulint present");

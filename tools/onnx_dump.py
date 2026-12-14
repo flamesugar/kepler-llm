@@ -25,6 +25,9 @@ def main() -> int:
     ap.add_argument("--frames", type=int, default=200,
                     help="feature frames (T) fed to the model")
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--ids", default="",
+                    help="comma-separated token ids for an int64 input_ids "
+                         "input (TTS); attention_mask becomes ones")
     args = ap.parse_args()
 
     import onnxruntime as ort
@@ -34,11 +37,21 @@ def main() -> int:
     sess = ort.InferenceSession(args.model, so, providers=["CPUExecutionProvider"])
 
     rng = np.random.default_rng(args.seed)
+    ids = [int(x) for x in args.ids.split(",") if x.strip()]
     feeds = {}
     for inp in sess.get_inputs():
         shape = [d if isinstance(d, int) and d > 0 else None for d in inp.shape]
         if inp.name.endswith("lengths"):
             feeds[inp.name] = np.array([args.frames], dtype=np.int64)
+        elif inp.type == "tensor(int64)":
+            # TTS graphs take token ids and a mask; a random int would index
+            # outside the embedding and the dump would mean nothing.
+            n = len(ids) if ids else args.frames
+            if "mask" in inp.name:
+                a = np.ones((1, n), dtype=np.int64)
+            else:
+                a = np.array([ids], dtype=np.int64) if ids else np.zeros((1, n), np.int64)
+            feeds[inp.name] = a
         else:
             shape = [1 if d is None else d for d in shape]
             if len(shape) == 3 and not isinstance(inp.shape[2], int):

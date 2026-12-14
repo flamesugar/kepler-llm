@@ -144,7 +144,7 @@ static void *load_bin(const char *dir, const char *file, size_t expect) {
 
 static size_t rec_bytes(const Rec *r) {
     size_t n = 1;
-    for (int i = 0; i < r->ndim; i++) n *= (size_t)(r->dims[i] > 0 ? r->dims[i] : 1);
+    for (int i = 0; i < r->ndim; i++) n *= (size_t)(r->dims[i] >= 0 ? r->dims[i] : 1);
     return n * onnx_dtype_size(dtype_code(r->dtype));
 }
 
@@ -154,7 +154,7 @@ static double diff_tensor(const OtTensor *t, const Rec *r, const void *ref) {
     // Compare flat elements: promoted graph outputs carry the model's declared
     // value_info shape, and for rank-0 values onnxruntime reports [1].
     size_t expect = 1;
-    for (int i = 0; i < r->ndim; i++) expect *= (size_t)(r->dims[i] > 0 ? r->dims[i] : 1);
+    for (int i = 0; i < r->ndim; i++) expect *= (size_t)(r->dims[i] >= 0 ? r->dims[i] : 1);
     if (t->nelem != expect) return INFINITY;
     if (t->ndim != r->ndim) {
         size_t a = t->nelem, b = 1;
@@ -266,6 +266,29 @@ int main(int argc, char **argv) {
     check(rc == 0, "run: every node executed");
     if (rc) {
         printf("FAIL %s\n", err);
+        const char *show = getenv("OX_SHOW");
+        if (show) {
+            char names[1024];
+            snprintf(names, sizeof names, "%s", show);
+            for (char *nm = strtok(names, ","); nm; nm = strtok(NULL, ",")) {
+                const OtTensor *t = ox_get(x, nm);
+                if (!t) { printf("show %s: absent\n", nm); continue; }
+                printf("show %s: dtype %s nelem %zu dims [", nm,
+                       onnx_dtype_name(t->dtype), t->nelem);
+                for (int d = 0; d < t->ndim; d++)
+                    printf("%s%lld", d ? "," : "", (long long)t->dim[d]);
+                printf("]:");
+                for (size_t q = 0; q < t->nelem && q < 8; q++) {
+                    if (t->dtype == ONNX_INT64)
+                        printf(" %lld", (long long)((int64_t *)t->data)[q]);
+                    else if (t->dtype == ONNX_FLOAT)
+                        printf(" %.6g", ((float *)t->data)[q]);
+                    else
+                        printf(" %d", ((uint8_t *)t->data)[q]);
+                }
+                printf("\n");
+            }
+        }
         printf("onnx_run: FAILED\n");
         return 1;
     }
@@ -313,11 +336,13 @@ int main(int argc, char **argv) {
             }
         }
         int shown = 0, valshown = 0, compared = 0;
+        const char *fl = getenv("OX_FAILS");
+        int flimit = fl ? atoi(fl) : 8;
         for (int i = 0; i < nodes.n; i++) {
             Rec *r = &nodes.v[i];
             void *ref = load_bin(dump, r->file, rec_bytes(r));
             if (!ref) {
-                if (shown++ < 8) printf("FAIL %s: missing reference\n", r->name);
+                if (shown++ < flimit) printf("FAIL %s: missing reference\n", r->name);
                 fails++;
                 continue;
             }
@@ -332,7 +357,7 @@ int main(int argc, char **argv) {
                     printf("VAL %s diff %.3g\n", r->name, d);
             }
             if (!(d < 1e-4)) {
-                if (shown++ < 8) {
+                if (shown++ < flimit) {
                     printf("FAIL %s: diff %.3g (%s vs %s) our=[",
                            r->name, d, t ? onnx_dtype_name(t->dtype) : "absent", r->dtype);
                     if (t) for (int q = 0; q < t->ndim; q++) printf("%s%lld", q ? "," : "", (long long)t->dim[q]);
