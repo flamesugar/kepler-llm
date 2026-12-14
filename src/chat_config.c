@@ -73,6 +73,7 @@ void chatc_defaults(ChatConfig *c) {
     // old single-phrase behaviour in plain chat and holds the line in agent
     // and plan.
     c->dict_hold = -1;
+    c->dict_silence = 0;
     // Speaking costs seconds of CPU/GPU, so it is opt-in: the button works,
     // the automatic mode does not surprise anyone.
     c->speak = 0;
@@ -203,6 +204,9 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "dict_hold")) {
         if (!strcmp(val, "auto")) { c->dict_hold = -1; return 0; }
         return parse_bool(val, &c->dict_hold);
+    } else if (!strcmp(key, "dict_silence")) {
+        if (parse_int(val, 0, &c->dict_silence)) return 1;
+        if (c->dict_silence > 10000) c->dict_silence = 10000;
     } else if (!strcmp(key, "speak")) {
         return parse_bool(val, &c->speak);
     } else if (!strcmp(key, "speak_auto")) {
@@ -331,6 +335,7 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "place %s\n", c->place[0] ? c->place : "auto") < 0;
     bad |= fprintf(f, "dict_hold %s\n",
                    c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off") < 0;
+    bad |= fprintf(f, "dict_silence %d\n", c->dict_silence) < 0;
     if (fflush(f) || ferror(f)) bad = 1;
     if (fclose(f)) bad = 1;
     if (bad) { unlink(tmp); return -1; }
@@ -351,7 +356,7 @@ void chatc_print(FILE *f, const ChatConfig *c) {
                "snap_every %d\nkeep_days %d\nkeep_mb %d\nkeep_auto %s\n"
                "mouse %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n"
                "speak %s\nspeak_auto %s\nspeak_model %s\nspeak_max %d\n"
-               "place %s\ndict_hold %s\n",
+               "place %s\ndict_hold %s\ndict_silence %d\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
@@ -364,5 +369,6 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->speak ? "on" : "off", c->speak_auto ? "on" : "off",
             c->speak_model, c->speak_max,
             c->place[0] ? c->place : "auto",
-            c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off");
+            c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off",
+            c->dict_silence);
 }

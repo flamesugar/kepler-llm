@@ -3253,7 +3253,10 @@ static char *read_message_tty(Chat *c, const char *prompt) {
         }
 
         if (ch == 0x07) {                    // Ctrl+G: dictate into the line
-            char *spoken = chat_voice_record(15000, &c->cfg);
+            // A longer configured pause keeps the microphone open across
+            // sentences; allow a correspondingly longer single turn.
+            int max_ms = c->cfg.dict_silence > 700 ? 60000 : 15000;
+            char *spoken = chat_voice_record(max_ms, &c->cfg);
             if (spoken) {
                 for (const char *p = spoken; *p; p++)
                     le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));

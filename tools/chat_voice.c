@@ -149,7 +149,9 @@ char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
     chat_log("[voice: listening%s%s...]\n", src && *src ? " on " : "",
              src && *src ? src : "");
     AudioClip clip = {0};
-    int rc = audio_record_until_silence(cap, 16000, max_ms, 700, &clip);
+    int hang = cfg && cfg->dict_silence > 0 ? cfg->dict_silence : 700;
+    if (hang < 200) hang = 200;
+    int rc = audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
     audio_capture_close(cap);
     if (rc || clip.n == 0) {
         chat_log("[voice: no speech detected]\n");

@@ -163,6 +163,14 @@ int main(void) {
           "set: dict_hold auto");
     check(chatc_set(&c, "dict_hold", "maybe") == 1 && c.dict_hold == -1,
           "set: junk dict_hold rejected");
+    check(chatc_set(&c, "dict_silence", "1800") == 0 && c.dict_silence == 1800,
+          "set: dictation pause length");
+    check(chatc_set(&c, "dict_silence", "20000") == 0 && c.dict_silence == 10000,
+          "set: dictation pause capped at 10 s");
+    check(chatc_set(&c, "dict_silence", "-1") == 1 && c.dict_silence == 10000,
+          "set: negative dictation pause rejected");
+    check(chatc_set(&c, "dict_silence", "900") == 0 && c.dict_silence == 900,
+          "set: dictation pause for the save");
     check(chatc_set(&c, "dict_hold", "on") == 0 && c.dict_hold == 1,
           "set: dict_hold on for the save");
     check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
@@ -184,7 +192,7 @@ int main(void) {
           d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1 &&
           d.speak == 1 && d.speak_auto == 1 && d.speak_max == 800 &&
           !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1 &&
-          !strcmp(d.place, "sequential"),
+          d.dict_silence == 900 && !strcmp(d.place, "sequential"),
           "reload: values round-trip (path with a space, seed, mode, compaction)");
 
     // Fresh defaults: snapshot on, pruning configured but effectively off.
@@ -217,7 +225,8 @@ int main(void) {
     check(strstr(buf, "mode plan") && strstr(buf, "mouse off") &&
           strstr(buf, "temp 0.2") && strstr(buf, "lang ru") &&
           strstr(buf, "compact off") && strstr(buf, "compact_pct 75") &&
-          strstr(buf, "mcp off") && strstr(buf, "dict_hold auto"),
+          strstr(buf, "mcp off") && strstr(buf, "dict_hold auto") &&
+          strstr(buf, "dict_silence 0"),
           "print: key value lines");
 
     // Two saves in a row leave no temp file behind.
