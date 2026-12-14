@@ -220,6 +220,16 @@ def main():
         check(status == 400 and b"speed" in body,
               "speech rejects speed instead of silently ignoring it")
 
+        # Streaming takes the same validation path: a bad format is still a
+        # 400 before anything starts writing audio into the response.
+        status, body = post(port, "/v1/audio/speech",
+                            '{"input":"hi","response_format":"mp3","stream":true}')
+        check(status == 400 and b"not supported" in body,
+              "streamed speech validates the format first")
+        status, body = post(port, "/v1/audio/speech", '{"stream":true}')
+        check(status == 400 and b"input" in body,
+              "streamed speech without input is 400")
+
         raw = (b"POST /api/generate HTTP/1.1\r\nHost: localhost\r\n"
                b"Content-Length: 999999999\r\n\r\n")
         status, body = exchange(port, raw)

@@ -19,19 +19,10 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg);
 int chat_voice_asr_list(const ChatConfig *cfg);
 int chat_voice_asr_pull(const ChatConfig *cfg, const char *model);
 
-// Spoken replies (tools/chat_speak.c). `chat_speak_prepare` flattens markdown
-// into plain text for the voice; `chat_speak_sentences` goes one step further
-// and returns NULL-terminated sentence strings (caller frees with
-// chat_speak_free). Both take "en"/"ru" for the spoken table/code phrases.
-char *chat_speak_prepare(const char *markdown, const char *lang);
-char **chat_speak_sentences(const char *markdown, const char *lang, int *n);
-void chat_speak_free(char **v, int n);
-
-// Merge chunks shorter than `min` characters into a neighbour, in place.
-// The voice model clips or silences very short fragments even when the
-// reference runtime is fed the same ids, so the splitter output is joined
-// before synthesis rather than made longer by the tokenizer.
-void chat_speak_merge_short(char **v, int *n, int min);
+// Spoken replies (tools/chat_speak.c). The text side — markdown flattening
+// and sentence splitting — lives in include/speech_text.h so the HTTP server
+// cuts sentences the same way.
+#include "speech_text.h"
 
 // Queue a reply for background synthesis + playback: 0 queued, 1 busy or
 // empty, -1 thread failure. Errors inside the worker go to stderr as "speak:".

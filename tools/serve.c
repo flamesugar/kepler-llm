@@ -201,6 +201,7 @@ static void iso8601(char *buf, size_t cap) {
 static void handle_signal(int s) { (void)s; g_done = 1; }
 
 #include "serve_http.h"
+#include "speech_text.h"
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.1.5"
@@ -2218,6 +2219,82 @@ static void put_le32(uint8_t *p, unsigned long v) {
     p[3] = (uint8_t)((v >> 24) & 0xff);
 }
 
+// Streamed speech: headers go out first, then each sentence is synthesized
+// and written as soon as it is ready, so the client hears sentence 1 while
+// sentence 2 is still on the card. The body has no Content-Length and is
+// closed by the connection (same as the other streaming endpoints); a WAV
+// reader still wants sizes in the header, so they are the usual "unknown"
+// 0xffffffff, which ffmpeg, mpv and browsers accept.
+static int speech_stream(int fd, TtsEngine *t, const char *text, int pcm_out) {
+    int n = 0;
+    char **sent = speech_split(text, &n);
+    if (!sent) return reply_error(fd, 500, "Internal Server Error", "out of memory");
+    if (!n) {
+        speech_free(sent, n);
+        return reply_error(fd, 422, "Unprocessable Entity", "nothing to speak");
+    }
+    // Same rule as chat: the voice clips fragments that are too short.
+    speech_merge_short(sent, &n, 16);
+
+    int rate = tts_rate(t);
+    char ct[64], head[256];
+    if (pcm_out) snprintf(ct, sizeof ct, "audio/pcm; rate=%d", rate);
+    else         snprintf(ct, sizeof ct, "audio/wav");
+    snprintf(head, sizeof head,
+             "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nConnection: close\r\n\r\n", ct);
+    int rc = swrite_s(fd, head);
+    if (!rc) g_status = 200;
+    if (!rc && !pcm_out) {
+        uint8_t w[44];
+        memset(w, 0, sizeof w);
+        memcpy(w, "RIFF", 4);
+        put_le32(w + 4, 0xffffffffu);
+        memcpy(w + 8, "WAVEfmt ", 8);
+        put_le32(w + 16, 16);
+        put_le16(w + 20, 1);                    // PCM
+        put_le16(w + 22, 1);                    // mono
+        put_le32(w + 24, (unsigned long)rate);
+        put_le32(w + 28, (unsigned long)rate * 2);
+        put_le16(w + 32, 2);
+        put_le16(w + 34, 16);
+        memcpy(w + 36, "data", 4);
+        put_le32(w + 40, 0xffffffffu);
+        rc = swrite(fd, (const char *)w, sizeof w);
+    }
+
+    short buf[4096];
+    for (int i = 0; i < n && !rc; i++) {
+        float *pcm = NULL;
+        size_t ns = 0;
+        char err[512] = {0};
+        if (tts_synthesize(t, sent[i], &pcm, &ns, err, sizeof err)) {
+            // The status line is long gone, so the only honest signal left is
+            // a truncated body plus a log line; do not glue the next
+            // sentence on as if nothing happened.
+            fprintf(stderr, "serve: speech failed at '%s': %s\n",
+                    sent[i], err[0] ? err : "synthesis failed");
+            free(pcm);
+            rc = -1;
+            break;
+        }
+        for (size_t pos = 0; pos < ns && !rc; ) {
+            size_t k = ns - pos < sizeof buf / sizeof buf[0]
+                       ? ns - pos : sizeof buf / sizeof buf[0];
+            for (size_t q = 0; q < k; q++) {
+                double v = pcm[pos + q];
+                if (v > 1) v = 1;
+                if (v < -1) v = -1;
+                buf[q] = (short)lrint(v * 32767.0);
+            }
+            rc = swrite(fd, (const char *)buf, k * sizeof buf[0]);
+            pos += k;
+        }
+        free(pcm);
+    }
+    speech_free(sent, n);
+    return rc;
+}
+
 static int handle_speech(int fd, const char *body, size_t blen) {
     J obj = { body, body + blen };
     char *text = NULL;
@@ -2251,6 +2328,11 @@ static int handle_speech(int fd, const char *body, size_t blen) {
         free(text);
         return reply_error(fd, 503, "Service Unavailable",
                            g_tts_err[0] ? g_tts_err : "native TTS unavailable");
+    }
+    if (j_get_bool(&obj, "stream", 0)) {
+        int rc = speech_stream(fd, t, text, pcm_out);
+        free(text);
+        return rc;
     }
     float *pcm = NULL;
     size_t n = 0;

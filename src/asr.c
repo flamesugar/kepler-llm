@@ -161,8 +161,12 @@ typedef struct { float *pcm; long n; } Wave;
 
 static void wave_free(Wave *w) { free(w->pcm); w->pcm = NULL; w->n = 0; }
 
-static int read_u32(const uint8_t *p) {
-    return (int)(p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24));
+// Unsigned on purpose: a streamed WAV writes 0xffffffff for the RIFF and
+// data sizes, and signing that back to -1 made the reader report "audio too
+// short" for a perfectly good body.
+static uint32_t read_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
@@ -177,14 +181,14 @@ static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
     for (;;) {
         uint8_t ch[8];
         if (fread(ch, 1, 8, f) != 8) break;
-        long sz = read_u32(ch + 4);
+        long sz = (long)read_u32(ch + 4);
         if (!memcmp(ch, "fmt ", 4)) {
             uint8_t fbuf[40];
             long rd = sz > (long)sizeof fbuf ? (long)sizeof fbuf : sz;
             if (fread(fbuf, 1, (size_t)rd, f) != (size_t)rd) break;
             fmt = (int)(fbuf[0] | (fbuf[1] << 8));
             channels = (int)(fbuf[2] | (fbuf[3] << 8));
-            rate = read_u32(fbuf + 4);
+            rate = (int)read_u32(fbuf + 4);
             bits = (int)(fbuf[14] | (fbuf[15] << 8));
             if (sz > rd) fseek(f, sz - rd, SEEK_CUR);
         } else if (!memcmp(ch, "data", 4)) {
@@ -203,6 +207,13 @@ static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
                  path, fmt, bits, channels);
         return -1;
     }
+    // A streamed WAV carries placeholder sizes (0xffffffff) because the length
+    // is unknown when the header goes out; a truncated download looks the
+    // same. Trust the bytes that are actually in the file.
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    if (data_len <= 0 || data_off + data_len > fsz)
+        data_len = fsz > data_off ? fsz - data_off : 0;
     long frames = data_len / (2 * channels);
     int16_t *raw = malloc((size_t)frames * channels * sizeof(int16_t));
     float *mono = malloc((size_t)frames * sizeof(float));

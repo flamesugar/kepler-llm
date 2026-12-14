@@ -18,7 +18,7 @@ static int contains(const char *hay, const char *needle) {
 }
 
 static char *prep(const char *md, const char *lang) {
-    char *s = chat_speak_prepare(md, lang);
+    char *s = speech_prepare(md, lang);
     return s ? s : strdup("");
 }
 
@@ -76,32 +76,32 @@ static void test_sentences(void) {
     int n = 0;
     char **v;
 
-    v = chat_speak_sentences("Привет. Как дела? Хорошо!", "ru", &n);
+    v = speech_sentences("Привет. Как дела? Хорошо!", "ru", &n);
     check(v && n == 3, "split: three russian sentences");
     if (n == 3)
         check(!strcmp(v[0], "Привет.") && !strcmp(v[1], "Как дела?") &&
               !strcmp(v[2], "Хорошо!"), "split: sentence text is intact");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("Число 3.14 не делится. Да.", "ru", &n);
+    v = speech_sentences("Число 3.14 не делится. Да.", "ru", &n);
     check(v && n == 2, "split: a decimal point is not a sentence end");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("Это т.е. пояснение. Дальше.", "ru", &n);
+    v = speech_sentences("Это т.е. пояснение. Дальше.", "ru", &n);
     check(v && n == 2, "split: abbreviation does not split");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("Ждём… Потом идём.", "ru", &n);
+    v = speech_sentences("Ждём… Потом идём.", "ru", &n);
     check(v && n == 2, "split: ellipsis ends a sentence");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("---\n\n!!!\n", "en", &n);
+    v = speech_sentences("---\n\n!!!\n", "en", &n);
     check(v && n == 0, "split: punctuation-only text has nothing to say");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences(NULL, "en", &n);
+    v = speech_sentences(NULL, "en", &n);
     check(v && n == 0, "split: NULL markdown is empty, not a crash");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
     // A paragraph without a single full stop must still be chunked so the
     // vocoder never gets a minute-long input.
@@ -109,42 +109,42 @@ static void test_sentences(void) {
     size_t pos = 0;
     for (int i = 0; i < 60 && pos + 12 < sizeof longtext; i++)
         pos += (size_t)snprintf(longtext + pos, sizeof longtext - pos, "word%04d ", i);
-    v = chat_speak_sentences(longtext, "en", &n);
+    v = speech_sentences(longtext, "en", &n);
     check(v && n >= 2, "split: long text without stops is chunked");
     int bounded = 1;
     for (int i = 0; i < n; i++)
         if (strlen(v[i]) > 120) bounded = 0;
     check(bounded, "split: chunks stay under the hard cap");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("Друзья, поднимем бокал за этот вечер, за движок, "
+    v = speech_sentences("Друзья, поднимем бокал за этот вечер, за движок, "
                              "который мы собрали, и за голос, что заговорил.", "ru", &n);
     check(v && n >= 2, "split: a long sentence is cut into utterances");
     bounded = 1;
     for (int i = 0; i < n; i++)
         if (strlen(v[i]) > 120) bounded = 0;
     check(bounded, "split: soft breaks stay under the hard cap");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
     // The voice needs context: short fragments are joined before synthesis.
-    v = chat_speak_sentences("Сейчас проверю. Да.", "ru", &n);
+    v = speech_sentences("Сейчас проверю. Да.", "ru", &n);
     check(v && n == 2, "merge: short reply starts as its own sentence");
-    chat_speak_merge_short(v, &n, 16);
+    speech_merge_short(v, &n, 16);
     check(n == 1 && !strcmp(v[0], "Сейчас проверю. Да."),
           "merge: a trailing short sentence joins the previous one");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("Да. Это займёт пару минут.", "ru", &n);
-    chat_speak_merge_short(v, &n, 16);
+    v = speech_sentences("Да. Это займёт пару минут.", "ru", &n);
+    speech_merge_short(v, &n, 16);
     check(n == 1 && !strcmp(v[0], "Да. Это займёт пару минут."),
           "merge: a leading short sentence joins the next one");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 
-    v = chat_speak_sentences("Хорошо. Понятно. Сделаю это сейчас.", "ru", &n);
-    chat_speak_merge_short(v, &n, 20);
+    v = speech_sentences("Хорошо. Понятно. Сделаю это сейчас.", "ru", &n);
+    speech_merge_short(v, &n, 20);
     check(n == 1 && !strcmp(v[0], "Хорошо. Понятно. Сделаю это сейчас."),
           "merge: a run of short sentences collapses into one chunk");
-    chat_speak_free(v, n);
+    speech_free(v, n);
 }
 
 static void test_playback_api(void) {
