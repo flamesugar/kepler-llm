@@ -224,7 +224,18 @@ static int load_impl(QwModel *m, const char *path) {
 
     QwHparams *h = &m->hp;
     const char *a = gguf_str(&m->gguf, "general.architecture");
-    if (!a || !*a) a = "qwen35";
+    if (!a || !*a) {
+        // Old exports omitted the key. Do not guess the architecture: a wrong
+        // guess produces plausible-looking garbage instead of an error. The
+        // opt-in keeps those files loadable for experiments.
+        if (!getenv("KLLM_ARCH_ASSUME_QWEN35")) {
+            fprintf(stderr, "%s: GGUF has no general.architecture; refusing to "
+                            "guess (set KLLM_ARCH_ASSUME_QWEN35=1 to load it as "
+                            "qwen35)\n", path);
+            return -1;
+        }
+        a = "qwen35";
+    }
     if (strcmp(a, "qwen35")) {
         fprintf(stderr, "%s: architecture '%s' is not supported (this engine runs the "
                         "qwen35 hybrid: attention + gated delta net)\n", path, a);
