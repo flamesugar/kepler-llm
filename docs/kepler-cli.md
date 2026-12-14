@@ -752,7 +752,14 @@ CTC-выход; ни onnxruntime, ни Python в рабочем пути нет.
 (`KEPLER_ASR_ONNX`, по умолчанию int8 `v4_ctc.int8.onnx` из кэша Hugging Face),
 словарь (`KEPLER_ASR_VOCAB`) и матрица мел-фильтров
 (`KEPLER_ASR_MEL`, по умолчанию `~/.local/share/kepler/asr/gigaam_v4_mel.f32`;
-создаётся один раз `python3 tools/asr_export.py`). Отдельный бинарь
+создаётся один раз `python3 tools/asr_export.py`). Каталог модели может
+содержать `kepler.json` — тот же плоский формат, что у TTS: `graph` (файл
+графа внутри каталога), `vocab` и `mel` (пути относительно каталога модели
+или абсолютные), `audio_input`, `length_input`, `logits_output`. Без файла
+действуют исторические имена (`features`/`feature_lengths`/`e2e_log_probs`)
+и поиск в кэше Hugging Face, поэтому старые установки не меняются. Другой
+манифест задаётся через `KEPLER_ASR_MANIFEST`; битый JSON или имя, которого
+нет в графе, — ошибка загрузки. Отдельный бинарь
 `tools/asr_native FILE.wav` распознаёт файл напрямую и печатает время.
 Сейчас это CPU-базис: на Ivy Bridge фраза 4.5 с распознаётся примерно за
 6 с (было ~173 с до оптимизации). Ядра: SIMD-блоки `MatMulInteger`,

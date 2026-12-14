@@ -5,6 +5,7 @@
 // graph on src/onnx_exec.c -> greedy CTC decode with the model vocabulary.
 // No onnxruntime, no Python in the working path.
 #include "asr.h"
+#include "manifest.h"
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "onnx_gpu.h"
@@ -42,6 +43,9 @@ struct AsrEngine {
     int blank;               // CTC blank index
     double *ct[ASR_NFFT];    // cos/sin twiddles for a 320-point DFT
     double *st[ASR_NFFT];
+    char in_feat[64];        // graph edge names (kepler.json or default)
+    char in_len[64];
+    char out_logits[64];
     char slot_id[SLOT_ID_MAX];
     long long ram_mb;        // weights, as reported to the slot registry
     size_t dev_base;         // ONNX device pool before this engine ran
@@ -258,6 +262,22 @@ static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
     return 0;
 }
 
+static int has_value(const OnnxValue *v, int n, const char *name) {
+    for (int i = 0; i < n; i++)
+        if (v[i].name && !strcmp(v[i].name, name)) return 1;
+    return 0;
+}
+
+// Derive a sibling path ("<dir>/<file>") from a model path.
+static void sibling(const char *model, const char *file, char *out, size_t cap) {
+    const char *slash = strrchr(model, '/');
+    if (!slash) { snprintf(out, cap, "%s", file); return; }
+    size_t d = (size_t)(slash - model) + 1;
+    if (d >= cap) d = cap - 1;
+    memcpy(out, model, d);
+    snprintf(out + d, cap - d, "%s", file);
+}
+
 // ---- features -------------------------------------------------------------
 
 // GigaAM-v4 log-mel, returned as [ASR_NMEL][T] (mel-major), malloc'd.
@@ -307,17 +327,74 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     const char *m = model ? model : asr_default_model();
     if (!m) { snprintf(err, cap, "asr: no model (set KEPLER_ASR_ONNX)"); goto bad; }
     struct stat st;
-    if (stat(m, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(mpath, sizeof mpath, "%s/v4_ctc.int8.onnx", m);
+    int isdir = stat(m, &st) == 0 && S_ISDIR(st.st_mode);
+
+    // A model directory or the model's directory may carry a flat kepler.json
+    // that names the graph file, the graph edges and the side files. Without
+    // it the historical GigaAM names apply, so existing installs are untouched.
+    KeplerManifest mf;
+    memset(&mf, 0, sizeof mf);
+    char mferr[256];
+    char mpath2[512];
+    const char *mfp = getenv("KEPLER_ASR_MANIFEST");
+    if (!mfp || !*mfp) {
+        if (isdir) snprintf(mpath2, sizeof mpath2, "%s/kepler.json", m);
+        else sibling(m, "kepler.json", mpath2, sizeof mpath2);
+        mfp = mpath2;
+    }
+    if (manifest_load(&mf, mfp, mferr, sizeof mferr) < 0) {
+        snprintf(err, cap, "%s", mferr);
+        goto bad;
+    }
+    const char *v_ = manifest_get(&mf, "audio_input");
+    snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
+    v_ = manifest_get(&mf, "length_input");
+    snprintf(a->in_len, sizeof a->in_len, "%s", v_ && *v_ ? v_ : "feature_lengths");
+    v_ = manifest_get(&mf, "logits_output");
+    snprintf(a->out_logits, sizeof a->out_logits, "%s",
+             v_ && *v_ ? v_ : "e2e_log_probs");
+
+    if (isdir) {
+        v_ = manifest_get(&mf, "graph");
+        snprintf(mpath, sizeof mpath, "%s/%s", m,
+                 v_ && *v_ ? v_ : "v4_ctc.int8.onnx");
         m = mpath;
     }
-    const char *v = vocab ? vocab : asr_default_vocab();
-    const char *melp = mel ? mel : asr_default_mel();
+    char fpath[512];
+    const char *v = vocab ? vocab : NULL;
+    if (!v) v = manifest_get(&mf, "vocab");
+    if (v && *v && !vocab) {
+        if (*v != '/') { sibling(m, v, fpath, sizeof fpath); v = fpath; }
+    }
+    if (!v || !*v) v = asr_default_vocab();
+    char melpath[512];
+    const char *melp = mel ? mel : NULL;
+    if (!melp) melp = manifest_get(&mf, "mel");
+    if (melp && *melp && !mel) {
+        if (*melp != '/') { sibling(m, melp, melpath, sizeof melpath); melp = melpath; }
+    }
+    if (!melp || !*melp) melp = asr_default_mel();
     if (!v) { snprintf(err, cap, "asr: no vocab (set KEPLER_ASR_VOCAB)"); goto bad; }
     if (!melp) { snprintf(err, cap, "asr: no mel matrix (set KEPLER_ASR_MEL)"); goto bad; }
+    manifest_free(&mf);
 
     a->model = onnx_load(m, err, cap);
     if (!a->model) goto bad;
+    // A manifest that names an edge the graph does not have must fail here,
+    // not later as a confusing "node is missing its input".
+    if (!has_value(a->model->inputs, a->model->n_inputs, a->in_feat) ||
+        !has_value(a->model->inputs, a->model->n_inputs, a->in_len)) {
+        snprintf(err, cap, "asr: graph has no '%s'/'%s' inputs; this model "
+                           "needs a kepler.json naming its edges",
+                 a->in_feat, a->in_len);
+        goto bad;
+    }
+    if (!has_value(a->model->outputs, a->model->n_outputs, a->out_logits)) {
+        snprintf(err, cap, "asr: graph has no '%s' output; this model "
+                           "needs a kepler.json naming its edges",
+                 a->out_logits);
+        goto bad;
+    }
     a->exec = ox_create(a->model, err, cap);
     if (!a->exec) goto bad;
     // KEPLER_ASR_GPU=1 offloads the ONNX graph to the card; =0 forces the CPU
@@ -352,6 +429,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     }
     return a;
 bad:
+    manifest_free(&mf);
     asr_close(a);
     return NULL;
 }
@@ -460,8 +538,8 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
     int64_t dims_f[3] = { 1, ASR_NMEL, T };
     int64_t dims_l[1] = { 1 };
     int64_t len = T;
-    if (ox_set_input(a->exec, "features", ONNX_FLOAT, dims_f, 3, feat) ||
-        ox_set_input(a->exec, "feature_lengths", ONNX_INT64, dims_l, 1, &len)) {
+    if (ox_set_input(a->exec, a->in_feat, ONNX_FLOAT, dims_f, 3, feat) ||
+        ox_set_input(a->exec, a->in_len, ONNX_INT64, dims_l, 1, &len)) {
         free(feat);
         snprintf(err, cap, "asr: cannot bind graph inputs");
         return NULL;
@@ -475,7 +553,7 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
     if (runrc) return NULL;
     clock_gettime(CLOCK_MONOTONIC, &t3);
 
-    const OtTensor *lp = ox_get(a->exec, "e2e_log_probs");
+    const OtTensor *lp = ox_get(a->exec, a->out_logits);
     if (!lp || lp->dtype != ONNX_FLOAT || lp->ndim != 3) {
         snprintf(err, cap, "asr: no e2e_log_probs output");
         return NULL;
