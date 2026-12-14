@@ -274,6 +274,276 @@ for sa, sb, nm in ((0, 0, "mm_i8v_uu"), (0, 1, "mm_i8v_us")):
 TILE4_COMMON("mm_i8_bz", 0, 0, vec_a=True, fold_bz=True)
 
 
+def mm_i8_fs_pairs(P):
+    """mm_i8_fs with P row pairs (2P rows) per thread.
+
+    The kernel is not compute bound: every row block re-reads the whole
+    weight strip it owns, so with two rows per block B is scanned M/2 times.
+    Handling 2P rows per thread divides that traffic by P; the loop keeps one
+    B word per k live and multiplies it into 8P accumulators.
+
+    Register map: r19..r22 column indices, r23 batch*M, r26/r27 loop counter
+    and limit, r28 a scratch row index, r32..r35 the B word, r40.. the
+    accumulators, r72.. the A bytes (2P*4 = 8P registers).
+    """
+    name = "mm_i8_fs" if P == 1 else f"mm_i8_fs{P}"
+    NACC = 8 * P
+    A = lambda r, d: 72 + 4 * r + d
+    acc = lambda r, q: 40 + 4 * r + q
+    aptr = lambda r: 7 + r
+    e(f".visible .entry {name}(")
+    for pname, ptype in (("o_ptr", "u64"), ("a_ptr", "u64"), ("b_ptr", "u64"),
+                         ("bz_ptr", "u64"), ("sa_ptr", "u64"), ("sb_ptr", "u64"),
+                         ("M", "u32"), ("K", "u32"), ("N", "u32"),
+                         ("batch", "u32"), ("astride", "u32"), ("bstride", "u32"),
+                         ("ostride", "u32"), ("azp", "s32"), ("bscalar", "s32"),
+                         ("flags", "u32")):
+        e(f"    .param .{ptype} {pname},")
+    e("    .param .u32 dummy")
+    e(")")
+    e("{")
+    hdr_regs(ints=112, i64=24, f32=4, preds=24)
+    e("    ld.param.u32 %r6, [K];")
+    e("    ld.param.u32 %r7, [N];")
+    e("    ld.param.s32 %r8, [azp];")
+    e("    ld.param.s32 %r9, [bscalar];")
+    e("    ld.param.u32 %r10, [flags];")
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    mad.lo.u32 %r0, %r0, 256, %r1;")
+    e("    shl.b32 %r3, %r0, 2;")
+    e("    mov.u32 %r4, %ctaid.y;")
+    e(f"    mad.lo.u32 %r4, %r4, {2*P}, 0;")
+    e("    mov.u32 %r11, %ctaid.z;")
+    e("    setp.ge.u32 %p0, %r3, %r7;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r12, [M];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u32 %r13, [astride];")
+    e("    mad.lo.u32 %r14, %r11, %r13, 0;")
+    e("    cvt.u64.u32 %rd22, %r14;")           # batch offset into A
+    e("    add.u64 %rd1, %rd1, %rd22;")
+    e("    cvt.u64.u32 %rd23, %r6;")            # K as 64-bit
+    for r in range(2 * P):
+        e(f"    add.u32 %r28, %r4, {r};")
+        e("    min.u32 %r28, %r28, %r12;")
+        e(f"    cvt.u64.u32 %rd{aptr(r)}, %r28;")
+        e(f"    mul.lo.u64 %rd{aptr(r)}, %rd{aptr(r)}, %rd23;")
+        e(f"    add.u64 %rd{aptr(r)}, %rd{aptr(r)}, %rd1;")
+    e("    cvt.u64.u32 %rd5, %r3;")
+    e("    ld.param.u32 %r15, [bstride];")
+    e("    mad.lo.u32 %r16, %r11, %r15, 0;")
+    e("    cvt.u64.u32 %rd22, %r16;")
+    e("    add.u64 %rd5, %rd5, %rd22;")
+    e("    add.u64 %rd5, %rd5, %rd2;")
+    e("    cvt.u64.u32 %rd6, %r7;")
+    e("    ld.param.u32 %r17, [ostride];")
+    e("    mad.lo.u32 %r18, %r11, %r17, 0;")
+    for q in range(4):
+        e(f"    add.u32 %r{19+q}, %r3, {q};")
+        e(f"    setp.lt.u32 %p{q+1}, %r{19+q}, %r7;")
+    for i in range(NACC):
+        e(f"    mov.s32 %r{40+i}, 0;")
+    e("    mov.u32 %r26, 0;")
+    e("    and.b32 %r27, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r27;")
+    e("MM4:")
+    e("    setp.ge.u32 %p0, %r26, %r27;")
+    e("    @%p0 bra MMTAIL;")
+    for r in range(2 * P):
+        v = ", ".join(f"%r{A(r,d)}" for d in range(4))
+        e(f"    ld.global.v4.u8 {{{v}}}, [%rd{aptr(r)}];")
+    for r in range(2 * P):
+        e(f"    add.u64 %rd{aptr(r)}, %rd{aptr(r)}, 4;")
+    for d in range(4):
+        e("    ld.global.v4.u8 {%r32,%r33,%r34,%r35}, [%rd5];")
+        e("    add.u64 %rd5, %rd5, %rd6;")
+        for r in range(2 * P):
+            for q in range(4):
+                e(f"    mad.lo.s32 %r{acc(r,q)}, %r{A(r,d)}, %r{32+q}, %r{acc(r,q)};")
+    e("    add.u32 %r26, %r26, 4;")
+    e("    bra MM4;")
+    e("MMTAIL:")
+    e("    setp.ge.u32 %p0, %r26, %r6;")
+    e("    @%p0 bra MMDONE;")
+    for r in range(2 * P):
+        e(f"    ld.global.u8 %r{A(r,0)}, [%rd{aptr(r)}];")
+        e(f"    add.u64 %rd{aptr(r)}, %rd{aptr(r)}, 1;")
+    for q in range(4):
+        e(f"    mov.s32 %r{32+q}, 0;")
+        if q:
+            e(f"    add.u64 %rd22, %rd5, {q};")
+            e(f"    @%p{q+1} ld.global.u8 %r{32+q}, [%rd22];")
+        else:
+            e("    @%p1 ld.global.u8 %r32, [%rd5];")
+        for r in range(2 * P):
+            e(f"    mad.lo.s32 %r{acc(r,q)}, %r{A(r,0)}, %r{32+q}, %r{acc(r,q)};")
+    e("    add.u64 %rd5, %rd5, %rd6;")
+    e("    add.u32 %r26, %r26, 1;")
+    e("    bra MMTAIL;")
+    e("MMDONE:")
+    e("    ld.param.u32 %r12, [M];")
+    e("    mul.lo.u32 %r23, %r11, %r12;")       # batch*M
+    e("    ld.param.u64 %rd16, [sa_ptr];")
+    e("    ld.param.u64 %rd17, [sb_ptr];")
+    e("    ld.param.u64 %rd18, [bz_ptr];")
+    e("    mul.lo.s32 %r36, %r6, %r8;")
+    e("    and.b32 %r30, %r10, 1;")
+    e("    setp.ne.u32 %p5, %r30, 0;")
+    for q in range(4):
+        e("    mov.s32 %r33, %r9;")
+        e(f"    cvt.u64.u32 %rd22, %r{19+q};")
+        e("    add.u64 %rd22, %rd22, %rd18;")
+        e("    @%p5 ld.global.u8 %r33, [%rd22];")
+        e(f"    cvt.u64.u32 %rd22, %r{19+q};")
+        e("    shl.b64 %rd22, %rd22, 2;")
+        e("    add.u64 %rd22, %rd22, %rd17;")
+        e("    ld.global.s32 %r38, [%rd22];")
+        e("    mul.lo.s32 %r38, %r8, %r38;")
+        e("    mul.lo.s32 %r39, %r33, %r36;")
+        for r in range(2 * P):
+            e(f"    add.u32 %r28, %r4, {r};")
+            e("    min.u32 %r28, %r28, %r12;")
+            e("    add.u32 %r28, %r28, %r23;")
+            e("    cvt.u64.u32 %rd22, %r28;")
+            e("    shl.b64 %rd22, %rd22, 2;")
+            e("    add.u64 %rd22, %rd22, %rd16;")
+            e("    ld.global.s32 %r34, [%rd22];")
+            e("    mul.lo.s32 %r37, %r33, %r34;")
+            e(f"    sub.s32 %r{acc(r,q)}, %r{acc(r,q)}, %r37;")
+            e(f"    sub.s32 %r{acc(r,q)}, %r{acc(r,q)}, %r38;")
+            e(f"    add.s32 %r{acc(r,q)}, %r{acc(r,q)}, %r39;")
+        for r in range(2 * P):
+            e(f"    add.u32 %r28, %r4, {r};")
+            e("    min.u32 %r28, %r28, %r12;")
+            e("    mul.lo.u32 %r28, %r28, %r7;")
+            e("    add.u32 %r28, %r28, %r3;")
+            e("    add.u32 %r28, %r28, %r18;")
+            e("    cvt.u64.u32 %rd22, %r28;")
+            e("    shl.b64 %rd22, %rd22, 2;")
+            e("    add.u64 %rd22, %rd22, %rd0;")
+            e(f"    @%p{q+1} st.global.s32 [%rd22+{4*q}], %r{acc(r,q)};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+mm_i8_fs_pairs(1)
+mm_i8_fs_pairs(2)
+mm_i8_fs_pairs(4)
+
+
+def rowsum_u8():
+    """suma[batch*M + row] = sum of K u8 values of A[batch,row,:]."""
+    e(".visible .entry rowsum_u8(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 M,")
+    e("    .param .u32 K,")
+    e("    .param .u32 batch,")
+    e("    .param .u32 astride")
+    e(")")
+    e("{")
+    hdr_regs(ints=24, i64=8, f32=2, preds=4)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    add.u32 %r1, %r0, %r1;")
+    e("    ld.param.u32 %r3, [M];")
+    e("    ld.param.u32 %r4, [batch];")
+    e("    mul.lo.u32 %r5, %r3, %r4;")
+    e("    setp.ge.u32 %p0, %r1, %r5;")
+    e("    @%p0 ret;")
+    e("    div.u32 %r6, %r1, %r3;")          # batch
+    e("    rem.u32 %r7, %r1, %r3;")          # row
+    e("    ld.param.u32 %r8, [K];")
+    e("    ld.param.u32 %r9, [astride];")
+    e("    mad.lo.u32 %r10, %r6, %r9, 0;")
+    e("    mad.lo.u32 %r10, %r7, %r8, %r10;")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    cvt.u64.u32 %rd2, %r10;")
+    e("    add.u64 %rd2, %rd2, %rd1;")
+    e("    mov.s32 %r11, 0;")
+    e("    mov.u32 %r12, 0;")
+    e("RS:")
+    e("    setp.ge.u32 %p1, %r12, %r8;")
+    e("    @%p1 bra RSD;")
+    e("    ld.global.u8 %r13, [%rd2];")
+    e("    add.u64 %rd2, %rd2, 1;")
+    e("    add.s32 %r11, %r11, %r13;")
+    e("    add.u32 %r12, %r12, 1;")
+    e("    bra RS;")
+    e("RSD:")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    cvt.u64.u32 %rd3, %r1;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd0;")
+    e("    st.global.s32 [%rd3], %r11;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+rowsum_u8()
+
+
+def colsum_u8():
+    """sumb[batch*N + col] = sum of K u8 values of B[batch,:,col]."""
+    e(".visible .entry colsum_u8(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 K,")
+    e("    .param .u32 N,")
+    e("    .param .u32 batch,")
+    e("    .param .u32 bstride")
+    e(")")
+    e("{")
+    hdr_regs(ints=24, i64=8, f32=2, preds=4)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    add.u32 %r1, %r0, %r1;")
+    e("    ld.param.u32 %r3, [N];")
+    e("    ld.param.u32 %r4, [batch];")
+    e("    mul.lo.u32 %r5, %r3, %r4;")
+    e("    setp.ge.u32 %p0, %r1, %r5;")
+    e("    @%p0 ret;")
+    e("    div.u32 %r6, %r1, %r3;")
+    e("    rem.u32 %r7, %r1, %r3;")
+    e("    ld.param.u32 %r8, [K];")
+    e("    ld.param.u32 %r9, [bstride];")
+    e("    mad.lo.u32 %r10, %r6, %r9, 0;")
+    e("    add.u32 %r10, %r10, %r7;")
+    e("    ld.param.u64 %rd1, [b_ptr];")
+    e("    cvt.u64.u32 %rd2, %r10;")
+    e("    add.u64 %rd2, %rd2, %rd1;")
+    e("    cvt.u64.u32 %rd4, %r3;")
+    e("    mov.s32 %r11, 0;")
+    e("    mov.u32 %r12, 0;")
+    e("CS:")
+    e("    setp.ge.u32 %p1, %r12, %r8;")
+    e("    @%p1 bra CSD;")
+    e("    ld.global.u8 %r13, [%rd2];")
+    e("    add.u64 %rd2, %rd2, %rd4;")
+    e("    add.s32 %r11, %r11, %r13;")
+    e("    add.u32 %r12, %r12, 1;")
+    e("    bra CS;")
+    e("CSD:")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    cvt.u64.u32 %rd3, %r1;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd0;")
+    e("    st.global.s32 [%rd3], %r11;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+colsum_u8()
+
+
 def matmul_f32(kernel):
     """Batched MatMul, f32. Same tiling as MatMulInteger; K unrolled by 4."""
     e(f".visible .entry {kernel}(")
@@ -1415,5 +1685,5 @@ softmax(False)
 softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
-print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_f32, ew(4), where, reduce, scopy(4), unary(4), cast(12), gather, "
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_i8fs(3), rowsum, colsum, mm_f32, ew(4), where, reduce, scopy(4), unary(4), cast(12), gather, "
       f"dynquant(3), transpose(4), conv1d, softmax(2)")

@@ -38,6 +38,24 @@ int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
              unsigned long long bz, int M, int K, int N, int batch,
              int astride, int bstride, int ostride,
              int azp, int bscalar, int per_col, int a_u, int b_u);
+// MatMulInteger with zero points applied outside the inner loop. `sa` holds
+// sum(a) for every (batch,row), `sb` sum(b) for every column.
+int og_mm_i8_sums(unsigned long long o, unsigned long long a,
+                  unsigned long long b, unsigned long long bz,
+                  unsigned long long sa, unsigned long long sb,
+                  int M, int K, int N, int batch, int astride, int bstride,
+                  int ostride, int azp, int bscalar, int per_col, int rows);
+// Row sums of A[batch,M,K] u8 -> int32[batch*M].
+int og_rowsum_u8(unsigned long long o, unsigned long long a,
+                 int M, int K, int batch, int astride);
+// Column sums of u8 B[batch,K,N] -> int32[batch*N].
+int og_colsum_u8(unsigned long long o, unsigned long long b,
+                 int K, int N, int batch, int bstride);
+// Cache of column sums for constant weight tensors; drop it when a graph is
+// released so recyclced device blocks cannot alias a stale entry.
+int  og_colsum_get(unsigned long long b, int K, int N, int bstride,
+                   unsigned long long *out);
+void og_colsum_reset(void);
 int og_mm_f32(unsigned long long o, unsigned long long a, unsigned long long b,
               int M, int K, int N, int batch,
               int astride, int bstride, int ostride);

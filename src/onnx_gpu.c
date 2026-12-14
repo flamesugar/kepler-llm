@@ -14,6 +14,8 @@
 static void *fn_mm_i8[4];          // uu, us, su, ss (a_sign bit1, b_sign bit0)
 static void *fn_mm_i8v[2];         // uu, us with 4-byte vector loads of A
 static void *fn_mm_i8_bz;          // u8 A, per-column u8 bzp folded into B
+static void *fn_mm_i8_fs[3];       // u8 A/B with row/column sums, 2/4/8 rows per thread
+static void *fn_rowsum, *fn_colsum;
 static void *fn_mm_f32;
 static void *fn_ew[4];
 static void *fn_un[4];
@@ -39,7 +41,9 @@ int og_init(void) {
     if (gpu_init()) { inited = -1; return -1; }
     static const char *names[] = {
         "mm_i8_uu", "mm_i8_us", "mm_i8_su", "mm_i8_ss",
-        "mm_i8v_uu", "mm_i8v_us", "mm_i8_bz", "mm_f32",
+        "mm_i8v_uu", "mm_i8v_us", "mm_i8_bz",
+        "mm_i8_fs", "mm_i8_fs2", "mm_i8_fs4",
+        "rowsum_u8", "colsum_u8", "mm_f32",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
         "cast_i32_f32", "cast_u8_f32", "cast_i8_f32", "cast_bool_f32",
@@ -53,7 +57,9 @@ int og_init(void) {
     };
     static void *ptrs[] = {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3],
-        &fn_mm_i8v[0], &fn_mm_i8v[1], &fn_mm_i8_bz, &fn_mm_f32,
+        &fn_mm_i8v[0], &fn_mm_i8v[1], &fn_mm_i8_bz,
+        &fn_mm_i8_fs[0], &fn_mm_i8_fs[1], &fn_mm_i8_fs[2],
+        &fn_rowsum, &fn_colsum, &fn_mm_f32,
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
         &fn_cast_i32_f32, &fn_cast_u8_f32, &fn_cast_i8_f32, &fn_cast_bool_f32,
@@ -277,6 +283,74 @@ int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
                      &ostride, &azp, &bscalar, &flags };
     return gpu_kernel_launch(fn, gx, gy, (unsigned)batch,
                              256, 1, 1, 0, args);
+}
+
+int og_mm_i8_sums(unsigned long long o, unsigned long long a,
+                  unsigned long long b, unsigned long long bz,
+                  unsigned long long sa, unsigned long long sb,
+                  int M, int K, int N, int batch, int astride, int bstride,
+                  int ostride, int azp, int bscalar, int per_col, int rows) {
+    int idx = rows == 2 ? 0 : rows == 4 ? 1 : rows == 8 ? 2 : -1;
+    if (idx < 0 || !fn_mm_i8_fs[idx]) return -1;
+    unsigned gx = (unsigned)((N + 1023) / 1024);
+    unsigned gy = (unsigned)((M + rows - 1) / rows);
+    int flags = per_col ? 1 : 0;
+    unsigned dummy = 0;
+    void *args[] = { &o, &a, &b, &bz, &sa, &sb, &M, &K, &N, &batch, &astride,
+                     &bstride, &ostride, &azp, &bscalar, &flags, &dummy };
+    return gpu_kernel_launch(fn_mm_i8_fs[idx], gx, gy, (unsigned)batch,
+                             256, 1, 1, 0, args);
+}
+
+int og_rowsum_u8(unsigned long long o, unsigned long long a,
+                 int M, int K, int batch, int astride) {
+    if (!fn_rowsum) return -1;
+    unsigned g = (unsigned)(((size_t)M * (size_t)batch + 255) / 256);
+    void *args[] = { &o, &a, &M, &K, &batch, &astride };
+    return gpu_kernel_launch(fn_rowsum, g, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_colsum_u8(unsigned long long o, unsigned long long b,
+                 int K, int N, int batch, int bstride) {
+    if (!fn_colsum) return -1;
+    unsigned g = (unsigned)(((size_t)N * (size_t)batch + 255) / 256);
+    void *args[] = { &o, &b, &K, &N, &batch, &bstride };
+    return gpu_kernel_launch(fn_colsum, g, 1, 1, 256, 1, 1, 0, args);
+}
+
+// Column sums of weight tensors are invariant, and MatMulInteger runs twice
+// per layer per transcription, so the first call pays for the scan and later
+// ones hit the cache. Keyed by the device block, which is stable for graph
+// initializers; og_colsum_reset() drops everything when a graph goes away.
+typedef struct SumEnt {
+    unsigned long long b;
+    int K, N, bstride;
+    unsigned long long sum;
+} SumEnt;
+#define SUM_CACHE 256
+static SumEnt sum_cache[SUM_CACHE];
+static int sum_cache_n;
+
+void og_colsum_reset(void) { sum_cache_n = 0; }
+
+int og_colsum_get(unsigned long long b, int K, int N, int bstride,
+                  unsigned long long *out) {
+    for (int i = 0; i < sum_cache_n; i++) {
+        SumEnt *e = &sum_cache[i];
+        if (e->b == b && e->K == K && e->N == N && e->bstride == bstride) {
+            *out = e->sum;
+            return 0;
+        }
+    }
+    unsigned long long d;
+    if (og_dev_alloc((size_t)N * 4, &d)) return -1;
+    if (og_colsum_u8(d, b, K, N, 1, bstride)) return -1;
+    if (sum_cache_n < SUM_CACHE) {
+        SumEnt *e = &sum_cache[sum_cache_n++];
+        e->b = b; e->K = K; e->N = N; e->bstride = bstride; e->sum = d;
+    }
+    *out = d;
+    return 0;
 }
 
 int og_mm_f32(unsigned long long o, unsigned long long a, unsigned long long b,

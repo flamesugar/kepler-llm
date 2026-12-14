@@ -383,6 +383,7 @@ OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
 
 void ox_free(OnnxExec *x) {
     if (!x) return;
+    og_colsum_reset();
     og_print_stats();
     if (getenv("OX_PROF"))
         fprintf(stderr, "[ox_prof] device time: upload %.3f s, download %.3f s, "
@@ -2502,6 +2503,20 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
         fprintf(stderr, "[gp_mmi] %s upload a=%zu b=%zu (a_dev=%d b_dev=%d)\n",
                 n->name, a->nelem, b->nelem, a->dev_ok, b->dev_ok);
     if (ot_dev(x, a) || ot_dev(x, b)) return fail(err, cap, "gpu: cannot upload inputs");
+    // u8 x u8 with contiguous rows: hoist the zero-point sums out of the
+    // inner loop. Weights are constant, so their column sums are cached.
+    int fast = a->dtype == ONNX_UINT8 && b->dtype == ONNX_UINT8 &&
+               !(K & 3) && !(as & 3) && !bs;
+    unsigned long long sa = 0, sb = 0;
+    if (fast) {
+        if (og_dev_alloc((size_t)batch * M * 4, &sa) ||
+            og_rowsum_u8(sa, a->dv->ptr, M, K, batch, as) ||
+            og_colsum_get(b->dv->ptr, K, N, bs, &sb)) {
+            if (sa) og_dev_free(sa, (size_t)batch * M * 4);
+            sa = sb = 0;
+            fast = 0;
+        }
+    }
     int nd = a->ndim;
     int64_t od[OX_MAX_DIM];
     for (int i = 0; i < nd - 2; i++) od[i] = a->dim[i];
@@ -2516,9 +2531,15 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
         fprintf(stderr, "[mmi2] %s M=%d K=%d N=%d b=%d as=%d bs=%d os=%d "
                 "azp=%d bsc=%d per_col=%d\n", n->name, M, K, N, batch, as, bs,
                 os, azero, bzero, per_col);
-    if (og_mm_i8(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev,
-                 M, K, N, batch, as, bs, os, azero, bzero, per_col,
-                 a->dtype == ONNX_UINT8, b->dtype == ONNX_UINT8)) {
+    int rc = fast
+        ? og_mm_i8_sums(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev, sa, sb,
+                        M, K, N, batch, as, bs, os, azero, bzero, per_col,
+                        (getenv("OX_ROWSPT") ? atoi(getenv("OX_ROWSPT")) : 4))
+        : og_mm_i8(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev,
+                   M, K, N, batch, as, bs, os, azero, bzero, per_col,
+                   a->dtype == ONNX_UINT8, b->dtype == ONNX_UINT8);
+    if (fast) og_dev_free(sa, (size_t)batch * M * 4);
+    if (rc) {
         ot_release(o);
         return fail(err, cap, "gpu matmulinteger launch: %s", og_last_error());
     }
