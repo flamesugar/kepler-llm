@@ -68,6 +68,11 @@ void chatc_defaults(ChatConfig *c) {
     snprintf(c->asr_model, sizeof c->asr_model, "gigaam-v4-e2e-ctc");
     c->asr_cmd[0] = 0;
     c->asr_auto_pull = 0;
+    // Long dictation is the normal case for agent/plan, where the first half
+    // of a phrase would send the model down the wrong path. Auto keeps the
+    // old single-phrase behaviour in plain chat and holds the line in agent
+    // and plan.
+    c->dict_hold = -1;
     // Speaking costs seconds of CPU/GPU, so it is opt-in: the button works,
     // the automatic mode does not surprise anyone.
     c->speak = 0;
@@ -194,6 +199,9 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         snprintf(c->asr_cmd, sizeof c->asr_cmd, "%s", val);
     } else if (!strcmp(key, "asr_auto_pull")) {
         return parse_bool(val, &c->asr_auto_pull);
+    } else if (!strcmp(key, "dict_hold")) {
+        if (!strcmp(val, "auto")) { c->dict_hold = -1; return 0; }
+        return parse_bool(val, &c->dict_hold);
     } else if (!strcmp(key, "speak")) {
         return parse_bool(val, &c->speak);
     } else if (!strcmp(key, "speak_auto")) {
@@ -314,6 +322,8 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "speak %s\n", c->speak ? "on" : "off") < 0;
     bad |= fprintf(f, "speak_auto %s\n", c->speak_auto ? "on" : "off") < 0;
     bad |= fprintf(f, "speak_max %d\n", c->speak_max) < 0;
+    bad |= fprintf(f, "dict_hold %s\n",
+                   c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off") < 0;
     if (fflush(f) || ferror(f)) bad = 1;
     if (fclose(f)) bad = 1;
     if (bad) { unlink(tmp); return -1; }
@@ -333,7 +343,8 @@ void chatc_print(FILE *f, const ChatConfig *c) {
                "compact %s\ncompact_pct %d\nmcp %s\nlog %s\nsnap %s\n"
                "snap_every %d\nkeep_days %d\nkeep_mb %d\nkeep_auto %s\n"
                "mouse %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n"
-               "speak %s\nspeak_auto %s\nspeak_model %s\nspeak_max %d\n",
+               "speak %s\nspeak_auto %s\nspeak_model %s\nspeak_max %d\n"
+               "dict_hold %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
@@ -344,5 +355,6 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc",
             c->asr_cmd, c->asr_auto_pull ? "on" : "off",
             c->speak ? "on" : "off", c->speak_auto ? "on" : "off",
-            c->speak_model, c->speak_max);
+            c->speak_model, c->speak_max,
+            c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off");
 }

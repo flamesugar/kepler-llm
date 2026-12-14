@@ -71,6 +71,8 @@ int main(void) {
     check(!strcmp(c.lang, "en"), "defaults: interface language");
     check(c.speak == 0 && c.speak_auto == 0 && c.speak_max == 0,
           "defaults: spoken replies are opt-in");
+    check(c.dict_hold == -1,
+          "defaults: dictation holds the line in agent/plan (auto)");
 
     // Missing files are fine.
     check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");
@@ -143,6 +145,16 @@ int main(void) {
           "set: speak_max");
     check(chatc_set(&c, "speak_max", "abc") == 1 && c.speak_max == 800,
           "set: junk speak_max rejected");
+    check(chatc_set(&c, "dict_hold", "on") == 0 && c.dict_hold == 1,
+          "set: dict_hold on");
+    check(chatc_set(&c, "dict_hold", "off") == 0 && c.dict_hold == 0,
+          "set: dict_hold off");
+    check(chatc_set(&c, "dict_hold", "auto") == 0 && c.dict_hold == -1,
+          "set: dict_hold auto");
+    check(chatc_set(&c, "dict_hold", "maybe") == 1 && c.dict_hold == -1,
+          "set: junk dict_hold rejected");
+    check(chatc_set(&c, "dict_hold", "on") == 0 && c.dict_hold == 1,
+          "set: dict_hold on for the save");
     check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
 
     snprintf(c.model, sizeof c.model, "%s/my model.gguf", dir);
@@ -161,7 +173,7 @@ int main(void) {
           d.mcp == 1 && d.snap == 0 && d.snap_every == 9 &&
           d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1 &&
           d.speak == 1 && d.speak_auto == 1 && d.speak_max == 800 &&
-          !strcmp(d.speak_model, "/tmp/tts"),
+          !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1,
           "reload: values round-trip (path with a space, seed, mode, compaction)");
 
     // Fresh defaults: snapshot on, pruning configured but effectively off.
@@ -194,7 +206,7 @@ int main(void) {
     check(strstr(buf, "mode plan") && strstr(buf, "mouse off") &&
           strstr(buf, "temp 0.2") && strstr(buf, "lang ru") &&
           strstr(buf, "compact off") && strstr(buf, "compact_pct 75") &&
-          strstr(buf, "mcp off"),
+          strstr(buf, "mcp off") && strstr(buf, "dict_hold auto"),
           "print: key value lines");
 
     // Two saves in a row leave no temp file behind.

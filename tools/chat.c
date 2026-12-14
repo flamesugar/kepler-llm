@@ -3133,6 +3133,7 @@ static char *read_message_tty(Chat *c, const char *prompt) {
     LineEdit e;
     le_init(&e);
     int pal = 0, psel = 0;
+    int dict_parts = 0;      // Ctrl+G insertions in the current input line
     if (ui_on()) {
         cui_set_input(g_cui, "", 0, 0);
         cui_clear_palette(g_cui);
@@ -3193,6 +3194,7 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             le_clear(&e);
             le_reset(&e);
             pal = 0;
+            dict_parts = 0;
             if (ui_on()) {
                 cui_clear_palette(g_cui);
                 cui_set_input(g_cui, "", 0, 0);
@@ -3221,6 +3223,16 @@ static char *read_message_tty(Chat *c, const char *prompt) {
                 for (const char *p = spoken; *p; p++)
                     le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));
                 free(spoken);
+                dict_parts++;
+                // Holding the line in agent/plan keeps a long request whole:
+                // Enter is the only thing that sends it, and the status line
+                // says how to add the next phrase.
+                int hold = c->cfg.dict_hold;
+                if (hold < 0) hold = c->mode != MODE_CHAT;
+                if (hold)
+                    chat_log(trc("[dictation: part %d, Enter sends, Ctrl+G adds more]\n",
+                                 "[диктовка: часть %d, Enter — отправить, "
+                                 "Ctrl+G — ещё]\n"), dict_parts);
                 if (ui_on())
                     cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
             }
@@ -3290,6 +3302,7 @@ static char *read_message_tty(Chat *c, const char *prompt) {
                 le_clear(&e);
                 le_reset(&e);
                 pal = 0;
+                dict_parts = 0;
                 if (ui_on()) {
                     cui_clear_palette(g_cui);
                     cui_set_input(g_cui, "", 0, 0);
