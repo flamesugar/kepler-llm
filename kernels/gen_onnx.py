@@ -596,6 +596,79 @@ reduce_last()
 
 
 
+def scopy_kernel(esize, name):
+    """Strided N-D copy (up to 6 axes, leading axes padded with 1s).
+
+    The destination is addressed by the same flat iteration order as the
+    extents, so one kernel covers Slice, Split, Concat, Pad and Expand: only
+    the base pointers and the per-axis strides differ.
+    """
+    ldty = {1: "u8", 2: "u16", 4: "u32", 8: "u64"}[esize]
+    params = ["    .param .u64 d_ptr", "    .param .u64 s_ptr",
+              "    .param .u32 total"]
+    params += [f"    .param .u32 ds{i}" for i in range(6)]
+    params += [f"    .param .u32 ss{i}" for i in range(6)]
+    params += [f"    .param .u32 ex{i}" for i in range(6)]
+    e(f".visible .entry {name}(")
+    for i, p in enumerate(params):
+        e(p + ("," if i + 1 < len(params) else ""))
+    e(")")
+    e("{")
+    hdr_regs(ints=48, i64=12, f32=2, preds=4)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    add.u32 %r1, %r0, %r1;")
+    e("    ld.param.u32 %r2, [total];")
+    e("    setp.ge.u32 %p0, %r1, %r2;")
+    e("    @%p0 ret;")
+    e("    mov.u32 %r3, %r1;")            # remaining flat index
+    e("    mov.u32 %r4, 0;")              # dst element offset
+    e("    mov.u32 %r5, 0;")              # src element offset
+    for i in range(5, -1, -1):
+        e(f"    ld.param.u32 %r6, [ex{i}];")
+        e("    div.u32 %r7, %r3, %r6;")
+        e("    mul.lo.u32 %r8, %r7, %r6;")
+        e("    sub.u32 %r9, %r3, %r8;")   # index along axis i
+        e("    mov.u32 %r3, %r7;")
+        e(f"    ld.param.u32 %r10, [ds{i}];")
+        e("    mad.lo.u32 %r4, %r9, %r10, %r4;")
+        e(f"    ld.param.u32 %r10, [ss{i}];")
+        e("    mad.lo.u32 %r5, %r9, %r10, %r5;")
+    e("    ld.param.u64 %rd0, [d_ptr];")
+    e("    ld.param.u64 %rd1, [s_ptr];")
+    if esize == 8:
+        e("    cvt.u64.u32 %rd2, %r5;")
+        e("    shl.b64 %rd2, %rd2, 3;")
+        e("    add.u64 %rd2, %rd2, %rd1;")
+        e("    ld.global.u64 %rd3, [%rd2];")
+        e("    cvt.u64.u32 %rd4, %r4;")
+        e("    shl.b64 %rd4, %rd4, 3;")
+        e("    add.u64 %rd4, %rd4, %rd0;")
+        e("    st.global.u64 [%rd4], %rd3;")
+    else:
+        shift = {1: 0, 2: 1, 4: 2}[esize]
+        e("    cvt.u64.u32 %rd2, %r5;")
+        if shift:
+            e(f"    shl.b64 %rd2, %rd2, {shift};")
+        e("    add.u64 %rd2, %rd2, %rd1;")
+        e(f"    ld.global.{ldty} %r11, [%rd2];")
+        e("    cvt.u64.u32 %rd4, %r4;")
+        if shift:
+            e(f"    shl.b64 %rd4, %rd4, {shift};")
+        e("    add.u64 %rd4, %rd4, %rd0;")
+        e(f"    st.global.{ldty} [%rd4], %r11;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+scopy_kernel(1, "scopy_1")
+scopy_kernel(2, "scopy_2")
+scopy_kernel(4, "scopy_4")
+scopy_kernel(8, "scopy_8")
+
+
 def unary_f32(kernel, body, out_dtype="f32"):
     e(f".visible .entry {kernel}(")
     e("    .param .u64 o_ptr,")
@@ -1297,5 +1370,5 @@ softmax(False)
 softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
-print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), where, reduce, unary(4), cast(12), gather, "
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), where, reduce, scopy(4), unary(4), cast(12), gather, "
       f"dynquant(3), transpose(4), conv1d, softmax(2)")

@@ -86,6 +86,9 @@ int  gpu_graph_launch(GpuGraphSet *s, int slot);
 int  gpu_graph_active(const GpuGraphSet *s, int slot);
 void gpu_graph_free(GpuGraphSet *s);
 int  gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n);
+// Page-locked host memory (cuMemAllocHost).
+int  gpu_host_alloc(size_t bytes, void **out);
+void gpu_host_free(void *p);
 int  gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n);
 int  gpu_stream_sync(void);
 

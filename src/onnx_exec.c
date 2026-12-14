@@ -119,6 +119,14 @@ static void ot_release(OtTensor *t) {
 }
 
 // ---- device residency -----------------------------------------------------
+// Coarse accounting of where a GPU node's wall time goes (OX_PROF only).
+static double g_t_dev, g_t_new, g_t_host;
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+static int prof_on(void) { static int v = -1; if (v < 0) v = getenv("OX_PROF") != NULL; return v; }
 
 static size_t ot_bytes(const OtTensor *t) {
     return t->nelem * dtype_size(t->dtype);
@@ -129,7 +137,9 @@ static int ot_host(OnnxExec *x, OtTensor *t) {
     (void)x;
     if (t->host_ok) return 0;
     if (!t->dev_ok || !t->dv) return -1;
+    double t0 = prof_on() ? now_s() : 0;
     if (og_download(t->data, t->dv->ptr, ot_bytes(t))) return -1;
+    if (prof_on()) g_t_host += now_s() - t0;
     t->host_ok = 1;
     return 0;
 }
@@ -139,6 +149,7 @@ static int ot_dev(OnnxExec *x, OtTensor *t) {
     (void)x;
     if (t->dev_ok) return 0;
     if (!t->host_ok) return -1;
+    double t0 = prof_on() ? now_s() : 0;
     if (!t->dv) {
         t->dv = calloc(1, sizeof *t->dv);
         if (!t->dv) return -1;
@@ -159,6 +170,7 @@ static int ot_dev(OnnxExec *x, OtTensor *t) {
                     og_last_error());
         return -1;
     }
+    if (prof_on()) g_t_dev += now_s() - t0;
     t->dev_ok = 1;
     return 0;
 }
@@ -170,6 +182,7 @@ static OtTensor *ot_new_dev(int dtype, int ndim, const int64_t *dims) {
     if (!o->dv) { ot_release(o); return NULL; }
     o->dv->bytes = ot_bytes(o);
     o->dv->refs = 1;
+    double tn = prof_on() ? now_s() : 0;
     if (og_dev_alloc(o->dv->bytes, &o->dv->ptr)) {
         if (getenv("OX_GPU_DEBUG"))
             fprintf(stderr, "[gpu] alloc %zu failed, dev bytes %zu\n",
@@ -177,6 +190,7 @@ static OtTensor *ot_new_dev(int dtype, int ndim, const int64_t *dims) {
         ot_release(o);
         return NULL;
     }
+    if (prof_on()) g_t_new += now_s() - tn;
     o->dev_ok = 1;
     o->host_ok = 0;
     return o;
@@ -369,6 +383,10 @@ OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
 
 void ox_free(OnnxExec *x) {
     if (!x) return;
+    og_print_stats();
+    if (getenv("OX_PROF"))
+        fprintf(stderr, "[ox_prof] device time: upload %.3f s, download %.3f s, "
+                "alloc %.3f s\n", g_t_dev, g_t_host, g_t_new);
     for (size_t b = 0; b < x->nbuckets; b++) {
         Entry *e = x->buckets[b];
         while (e) {
@@ -2143,6 +2161,209 @@ static int gp_reduce(OnnxExec *x, const OnnxNode *n, int kind,
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
 
+// Launch one strided copy over the extents od[nd]. Strides are in elements.
+static int gpu_scopy_launch(unsigned long long dptr, unsigned long long sptr,
+                            int esize, size_t total, const int64_t *od, int nd,
+                            const size_t *ds, const size_t *ss) {
+    if (!total) return 0;
+    if (total > 0x7fffffff) return -1;
+    int ex[6] = {1, 1, 1, 1, 1, 1}, d6[6] = {0}, s6[6] = {0};
+    for (int i = 0; i < nd; i++) {
+        int k = 6 - nd + i;
+        if (ds[i] > 0x7fffffff || ss[i] > 0x7fffffff) return -1;
+        ex[k] = (int)od[i];
+        d6[k] = (int)ds[i];
+        s6[k] = (int)ss[i];
+    }
+    return og_scopy(esize, dptr, sptr, (int)total, d6, s6, ex);
+}
+
+// Bring a small integer tensor (shape/axes/indices) to the host so the CPU can
+// read it; these are metadata, so bouncing them is cheap.
+static int need_host(OnnxExec *x, OtTensor *t) {
+    return t ? ot_host(x, t) : 0;
+}
+
+static int gp_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    if (a->nelem < 1024) return 0;
+    OtTensor *starts = map_find(x, n->inputs[1])->t;
+    OtTensor *ends = map_find(x, n->inputs[2])->t;
+    OtTensor *axes = n->n_inputs > 3 && n->inputs[3][0]
+                     ? map_find(x, n->inputs[3])->t : NULL;
+    OtTensor *st = n->n_inputs > 4 && n->inputs[4][0]
+                   ? map_find(x, n->inputs[4])->t : NULL;
+    if (need_host(x, starts) || need_host(x, ends) || need_host(x, axes) ||
+        need_host(x, st)) return 0;
+    int nd = a->ndim;
+    int64_t begin[OX_MAX_DIM] = {0}, stepv[OX_MAX_DIM], count[OX_MAX_DIM];
+    for (int i = 0; i < nd; i++) { stepv[i] = 1; count[i] = a->dim[i]; }
+    for (size_t i = 0; i < starts->nelem; i++) {
+        int64_t ax = axes ? i64_at(axes, i) : (int64_t)i;
+        if (ax < 0) ax += nd;
+        if (ax < 0 || ax >= nd) return 0;
+        int64_t step = st ? i64_at(st, i) : 1;
+        if (step <= 0) return 0;                  // negative steps stay on CPU
+        int64_t dim = a->dim[ax];
+        int64_t s = slice_norm(i64_at(starts, i), dim, step);
+        int64_t e = slice_norm(i64_at(ends, i), dim, step);
+        int64_t c = e > s ? (e - s + step - 1) / step : 0;
+        begin[ax] = s; stepv[ax] = step; count[ax] = c;
+    }
+    int64_t od[OX_MAX_DIM];
+    for (int i = 0; i < nd; i++) od[i] = count[i];
+    size_t as[OX_MAX_DIM], os[OX_MAX_DIM], ss[OX_MAX_DIM];
+    strides_of(a->dim, nd, as);
+    strides_of(od, nd, os);
+    size_t base = 0;
+    for (int i = 0; i < nd; i++) {
+        base += (size_t)begin[i] * as[i];
+        ss[i] = as[i] * (size_t)stepv[i];
+    }
+    int es = (int)dtype_size(a->dtype);
+    if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload slice input");
+    OtTensor *o = ot_new_dev(a->dtype, nd, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    if (gpu_scopy_launch(o->dv->ptr, a->dv->ptr + base * (size_t)es, es,
+                         o->nelem, od, nd, os, ss)) {
+        ot_release(o);
+        return fail(err, cap, "gpu slice: launch");
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
+static int gp_split(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    if (a->nelem < 1024) return 0;
+    int64_t axis = 0;
+    attr_i(n, "axis", &axis);
+    if (axis < 0) axis += a->ndim;
+    OtTensor *sizes = n->n_inputs > 1 && n->inputs[1][0]
+                      ? map_find(x, n->inputs[1])->t : NULL;
+    if (need_host(x, sizes)) return 0;
+    int nout = n->n_outputs;
+    size_t outer = 1, inner = 1;
+    for (int i = 0; i < axis; i++) outer *= (size_t)a->dim[i];
+    for (int i = (int)axis + 1; i < a->ndim; i++) inner *= (size_t)a->dim[i];
+    int64_t def = 0;
+    if (!sizes) {
+        int64_t nout_attr = nout;
+        attr_i(n, "num_outputs", &nout_attr);
+        if (nout_attr && !(a->dim[axis] % nout_attr))
+            def = a->dim[axis] / nout_attr;
+    }
+    size_t as[OX_MAX_DIM];
+    strides_of(a->dim, a->ndim, as);
+    int es = (int)dtype_size(a->dtype);
+    if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload split input");
+    int64_t off = 0;
+    for (int j = 0; j < nout; j++) {
+        int64_t part = sizes ? i64_at(sizes, j) : def ? def
+                        : (j == nout - 1 ? a->dim[axis] - off : 0);
+        if (part < 0) part = a->dim[axis] - off;
+        int64_t od[OX_MAX_DIM];
+        for (int i = 0; i < a->ndim; i++) od[i] = a->dim[i];
+        od[axis] = part;
+        size_t os[OX_MAX_DIM];
+        strides_of(od, a->ndim, os);
+        OtTensor *o = ot_new_dev(a->dtype, a->ndim, od);
+        if (!o) return fail(err, cap, "gpu: out of memory");
+        if (gpu_scopy_launch(o->dv->ptr,
+                             a->dv->ptr + (size_t)off * inner * (size_t)es, es,
+                             o->nelem, od, a->ndim, os, as)) {
+            ot_release(o);
+            return fail(err, cap, "gpu split: launch");
+        }
+        if (gp_put(x, n->outputs[j], o, err, cap)) return -1;
+        off += part;
+    }
+    return 1;
+}
+
+static int gp_concat(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *first = map_find(x, n->inputs[0])->t;
+    size_t total = 0;
+    for (int j = 0; j < n->n_inputs; j++)
+        total += map_find(x, n->inputs[j])->t->nelem;
+    if (total < 1024) return 0;
+    int64_t axis = 0;
+    if (!attr_i(n, "axis", &axis)) return 0;
+    int nd = first->ndim;
+    if (axis < 0) axis += nd;
+    int64_t od[OX_MAX_DIM];
+    for (int i = 0; i < nd; i++) od[i] = first->dim[i];
+    od[axis] = 0;
+    for (int j = 0; j < n->n_inputs; j++)
+        od[axis] += map_find(x, n->inputs[j])->t->dim[axis];
+    size_t os[OX_MAX_DIM];
+    strides_of(od, nd, os);
+    int es = (int)dtype_size(first->dtype);
+    OtTensor *o = ot_new_dev(first->dtype, nd, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    size_t off = 0;
+    for (int j = 0; j < n->n_inputs; j++) {
+        OtTensor *t = map_find(x, n->inputs[j])->t;
+        size_t ts[OX_MAX_DIM];
+        strides_of(t->dim, nd, ts);
+        if (ot_dev(x, t)) {
+            ot_release(o);
+            return fail(err, cap, "gpu: cannot upload concat input");
+        }
+        if (gpu_scopy_launch(o->dv->ptr + off * (size_t)es, t->dv->ptr, es,
+                             t->nelem, t->dim, nd, os, ts)) {
+            ot_release(o);
+            return fail(err, cap, "gpu concat: launch");
+        }
+        off += (size_t)t->dim[axis] * (nd ? os[axis] : 1);
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
+static int gp_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    if (a->nelem < 1024) return 0;
+    OtTensor *pads = map_find(x, n->inputs[1])->t;
+    OtTensor *val = n->n_inputs > 2 && n->inputs[2][0]
+                    ? map_find(x, n->inputs[2])->t : NULL;
+    const OnnxAttr *mode = onnx_attr(n, "mode");
+    if (mode && mode->s && strcmp(mode->s, "constant")) return 0;
+    if (need_host(x, pads) || need_host(x, val)) return 0;
+    int nd = a->ndim;
+    if (pads->nelem != (size_t)(2 * nd)) return 0;
+    // A non-zero constant pad value stays on the CPU for now.
+    if (val && val->nelem) return 0;
+    for (int i = 0; i < nd; i++)
+        if (i64_at(pads, i) < 0 || i64_at(pads, nd + i) < 0) return 0;
+    int64_t od[OX_MAX_DIM];
+    for (int i = 0; i < nd; i++)
+        od[i] = a->dim[i] + i64_at(pads, i) + i64_at(pads, nd + i);
+    size_t os[OX_MAX_DIM];
+    strides_of(od, nd, os);
+    int es = (int)dtype_size(a->dtype);
+    if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload pad input");
+    OtTensor *o = ot_new_dev(a->dtype, nd, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    int ex6[6] = {1, 1, 1, 1, 1, 1}, os6[6] = {0};
+    for (int i = 0; i < nd; i++) {
+        int k = 6 - nd + i;
+        ex6[k] = (int)od[i];
+        os6[k] = (int)os[i];
+    }
+    if (og_fill(es, o->dv->ptr, (int)o->nelem, os6, ex6)) {
+        ot_release(o);
+        return fail(err, cap, "gpu pad: fill");
+    }
+    size_t base = 0, as[OX_MAX_DIM];
+    strides_of(a->dim, nd, as);
+    for (int i = 0; i < nd; i++) base += (size_t)i64_at(pads, i) * os[i];
+    if (gpu_scopy_launch(o->dv->ptr + base * (size_t)es, a->dv->ptr, es,
+                         a->nelem, a->dim, nd, os, as)) {
+        ot_release(o);
+        return fail(err, cap, "gpu pad: launch");
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
 static int gp_unary(OnnxExec *x, const OnnxNode *n, int kind,
                     char *err, size_t cap) {
     OtTensor *a = map_find(x, n->inputs[0])->t;
@@ -2484,7 +2705,10 @@ static int gp_softmax(OnnxExec *x, const OnnxNode *n, int islog,
 static int gp_view(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const char *op = n->op_type;
     OtTensor *a = map_find(x, n->inputs[0])->t;
-    if (!a->dev_ok || a->host_ok) return 0;      // CPU path is already cheap
+    // A host copy may exist because an earlier CPU-only op had to read this
+    // tensor; the device buffer is still current, so keep the chain on the
+    // card instead of bouncing the whole tensor through the host again.
+    if (!a->dev_ok) return 0;
     int64_t od[OX_MAX_DIM];
     int nd;
     if (!strcmp(op, "Reshape")) {
@@ -2563,6 +2787,10 @@ static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "ReduceSum")) return gp_reduce(x, n, 1, err, cap);
     if (!strcmp(op, "ReduceMin")) return gp_reduce(x, n, 2, err, cap);
     if (!strcmp(op, "ReduceMax")) return gp_reduce(x, n, 3, err, cap);
+    if (!strcmp(op, "Slice")) return gp_slice(x, n, err, cap);
+    if (!strcmp(op, "Split")) return gp_split(x, n, err, cap);
+    if (!strcmp(op, "Concat")) return gp_concat(x, n, err, cap);
+    if (!strcmp(op, "Pad")) return gp_pad(x, n, err, cap);
     if (!strcmp(op, "Cast")) return gp_cast(x, n, err, cap);
     if (!strcmp(op, "MatMul")) return gp_matmul(x, n, err, cap);
     if (!strcmp(op, "MatMulInteger")) return gp_matmulinteger(x, n, err, cap);
@@ -2592,8 +2820,12 @@ static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (getenv("OX_FB"))
         fprintf(stderr, "[ox_fb] %s %s\n", n->op_type ? n->op_type : "?",
                 n->name ? n->name : "?");
-    // CPU fallback: make every input visible on the host.
-    for (int i = 0; i < n->n_inputs; i++) {
+    // CPU fallback: make every input visible on the host. Shape only reads the
+    // tensor's dims, so downloading its input would move megabytes for a
+    // handful of integers.
+    const char *opn = n->op_type ? n->op_type : "";
+    int meta_only = !strcmp(opn, "Shape") || !strcmp(opn, "Size");
+    for (int i = 0; i < n->n_inputs && !meta_only; i++) {
         if (!n->inputs[i] || !n->inputs[i][0]) continue;
         Entry *e = map_find(x, n->inputs[i]);
         if (e && ot_host(x, e->t))
@@ -2775,6 +3007,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         msg[0] = 0;
         struct timespec a, b;
         if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+        size_t up0 = og_up_bytes(), dn0 = og_dn_bytes();
         if (run_node(x, n, msg, sizeof msg)) {
             return fail(err, errcap, "node %d (%s, %s): %s", i,
                         n->op_type ? n->op_type : "?",
@@ -2787,8 +3020,9 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             double dt = (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
             const char *op = n->op_type ? n->op_type : "?";
             if (getenv("OX_TRACE"))
-                fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms\n", i, op,
-                        n->name ? n->name : "?", dt * 1e3);
+                fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up %zu dn %zu\n", i, op,
+                        n->name ? n->name : "?", dt * 1e3, og_up_bytes() - up0,
+                        og_dn_bytes() - dn0);
             // Fold every node that had to fall back to the CPU into one
             // pseudo-op, otherwise its cost hides inside the node's op type.
             char fbk[24];

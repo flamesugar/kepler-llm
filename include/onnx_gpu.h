@@ -25,6 +25,11 @@ int  og_dev_copy(unsigned long long dst, unsigned long long src, size_t n);
 void og_sync(void);
 int  og_device_name(char *out, int cap);
 const char *og_last_error(void);
+// Print allocator/transfer counters when OX_GPU_STATS is set.
+void og_print_stats(void);
+size_t og_up_bytes(void);
+size_t og_dn_bytes(void);
+long og_up_count(void);
 
 // Operator launches. Return 0 on success.
 // Batched form: A is [batch,M,K] with strides in elements, B is either shared
@@ -49,6 +54,15 @@ int og_where(unsigned long long o, unsigned long long c, unsigned long long a,
              int oc, int oa, int ob,
              const int *od, const int *cs, const int *as, const int *bs,
              int nd);
+// Strided N-D copy/fill: iterate `total` elements over extents ex[6] (leading
+// axes padded with 1s), reading src + sum(idx*ss) and writing dst + sum(idx*ds).
+// Element size must be 1, 2, 4 or 8 bytes. All-zero ss broadcasts one source
+// element, which is how a zero fill is done.
+int og_scopy(int esize, unsigned long long dst, unsigned long long src, int total,
+             const int *ds, const int *ss, const int *ex);
+// Fill `total` elements with zero (scopy from a pinned zero element).
+int og_fill(int esize, unsigned long long dst, int total, const int *ds,
+            const int *ex);
 // Last-axis reduce. kind: 0 mean, 1 sum, 2 min, 3 max.
 int og_reduce(int kind, unsigned long long o, unsigned long long a,
               int rows, int cols);

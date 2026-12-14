@@ -57,6 +57,8 @@ static CUstream (*cuStreamCreate)(CUstream*, unsigned);
 static CUresult (*cuStreamDestroy)(CUstream);
 static CUresult (*cuStreamSynchronize)(CUstream);
 static CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
+static CUresult (*cuMemAllocHost)(void **, size_t);
+static CUresult (*cuMemFreeHost)(void *);
 static CUresult (*cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
 static CUresult (*cuStreamBeginCapture)(CUstream, int);
 static CUresult (*cuStreamEndCapture)(CUstream, CUgraph*);
@@ -365,6 +367,9 @@ int gpu_init(void) {
     cuStreamSynchronize = dlsym(culib, "cuStreamSynchronize");
     cuMemcpyHtoDAsync = dlsym(culib, "cuMemcpyHtoDAsync_v2");
     cuMemcpyDtoHAsync = dlsym(culib, "cuMemcpyDtoHAsync_v2");
+    cuMemAllocHost = dlsym(culib, "cuMemAllocHost_v2");
+    if (!cuMemAllocHost) cuMemAllocHost = dlsym(culib, "cuMemAllocHost");
+    cuMemFreeHost = dlsym(culib, "cuMemFreeHost");
     cuStreamBeginCapture = dlsym(culib, "cuStreamBeginCapture");
     cuStreamEndCapture = dlsym(culib, "cuStreamEndCapture");
     cuGraphInstantiate = dlsym(culib, "cuGraphInstantiate");
@@ -973,6 +978,18 @@ int gpu_mem_alloc(size_t bytes, unsigned long long *out) {
     return 0;
 }
 void gpu_mem_free(unsigned long long p) { if (p) cuMemFree(p); }
+// Page-locked host memory for copy staging. Pinning lets the driver DMA
+// straight out of it instead of bouncing through its own staging buffer.
+int gpu_host_alloc(size_t bytes, void **out) {
+    if (!cuMemAllocHost) return -1;
+    CUresult r = cuMemAllocHost(out, bytes);
+    if (r) { snprintf(errbuf, sizeof errbuf, "MemAllocHost(%zu)=%d", bytes, (int)r); return -1; }
+    return 0;
+}
+void gpu_host_free(void *p) {
+    if (p && cuMemFreeHost) cuMemFreeHost(p);
+}
+
 int gpu_mem_h2d(unsigned long long dst, const void *src, size_t n) {
     CUresult r = cuMemcpyHtoD(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D(%zu)=%d", n, r); return -1; }

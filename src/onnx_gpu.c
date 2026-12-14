@@ -25,6 +25,8 @@ static void *fn_tr[4];             // 1,2,4,8-byte elements
 static void *fn_conv1d;
 static void *fn_softmax, *fn_logsoftmax;
 static void *fn_where, *fn_reduce;
+static void *fn_scopy[4];              // 1,2,4,8-byte elements
+static unsigned long long zero_scratch;
 static void *fn_gather;
 static unsigned long long dq_scratch;   // two f32: [mn, mx]
 static int inited;
@@ -44,6 +46,7 @@ int og_init(void) {
         "dq_scan", "dq_finish", "dq_quant",
         "tr_1", "tr_2", "tr_4", "tr_8", "conv1d",
         "softmax_last", "logsoftmax_last", "gather", "where_f32", "reduce_last",
+        "scopy_1", "scopy_2", "scopy_4", "scopy_8",
     };
     static void *ptrs[] = {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3], &fn_mm_f32,
@@ -56,6 +59,7 @@ int og_init(void) {
         &fn_dq_scan, &fn_dq_finish, &fn_dq_quant,
         &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d,
         &fn_softmax, &fn_logsoftmax, &fn_gather, &fn_where, &fn_reduce,
+        &fn_scopy[0], &fn_scopy[1], &fn_scopy[2], &fn_scopy[3],
     };
     char path[512];
     snprintf(path, sizeof path, "%s/onnx.ptx", kllm_kernels_dir());
@@ -69,6 +73,15 @@ int og_init(void) {
         inited = -1;
         return -1;
     }
+    // A single zero element used as the broadcast source for Pad fills.
+    if (og_dev_alloc(8, &zero_scratch)) {
+        inited = -1;
+        return -1;
+    }
+    {
+        unsigned long long z = 0;
+        if (gpu_mem_h2d(zero_scratch, &z, 8)) { inited = -1; return -1; }
+    }
     inited = 1;
     return 0;
 }
@@ -79,13 +92,27 @@ int og_ready(void) { return inited > 0; }
 // elementwise-heavy graphs. Keep a size-tagged free list and reuse blocks.
 typedef struct DBlk {
     unsigned long long ptr;
-    size_t bytes;
+    size_t cap;                 // driver allocation size
     struct DBlk *next;
 } DBlk;
 
 static DBlk *pool;
 static size_t pool_bytes, live_bytes;
-#define POOL_MIN   (4u << 10)
+static long st_alloc, st_free, st_poolhit, st_up, st_up_async, st_dn, st_copy, st_launch;
+static size_t st_upb, st_dnb;
+
+size_t og_up_bytes(void) { return st_upb; }
+size_t og_dn_bytes(void) { return st_dnb; }
+long og_up_count(void) { return st_up; }
+
+void og_print_stats(void) {
+    if (!getenv("OX_GPU_STATS")) return;
+    fprintf(stderr, "[og_stats] alloc %ld free %ld poolhit %ld up %ld (%zu B) dn %ld (%zu B) "
+            "copy %ld launch %ld live %zu pool %zu async %ld\n", st_alloc, st_free, st_poolhit,
+            st_up, st_upb, st_dn, st_dnb, st_copy, st_launch, live_bytes,
+            pool_bytes, st_up_async);
+}
+
 #define POOL_CAP   (192u << 20)
 
 size_t og_dev_bytes(void) { return live_bytes + pool_bytes; }
@@ -94,69 +121,128 @@ static void pool_trim(size_t need) {
     while (pool && pool_bytes + need > POOL_CAP) {
         DBlk *b = pool;
         pool = b->next;
-        pool_bytes -= b->bytes;
+        pool_bytes -= b->cap;
+        st_free++;
         gpu_mem_free(b->ptr);
         free(b);
     }
 }
 
-int og_dev_alloc(size_t bytes, unsigned long long *out) {
-    if (!bytes) bytes = 1;
-    if (bytes >= POOL_MIN) {
-        DBlk **pp = &pool;
-        while (*pp && (*pp)->bytes < bytes) pp = &(*pp)->next;
-        if (*pp) {
-            DBlk *b = *pp;
-            *pp = b->next;
-            pool_bytes -= b->bytes;
-            live_bytes += b->bytes;
-            *out = b->ptr;
-            free(b);
-            return 0;
-        }
-        // No fit: bound the cache before asking the driver for more.
-        pool_trim(0);
+// Size classes: round every driver allocation to a power of two up to 1 MB and
+// to 1 MB multiples above. Activations of a transformer have only a handful of
+// distinct sizes, so after the first few nodes almost every request is served
+// from the pool; a cuMemAlloc/cuMemFree pair costs far more than a launch and
+// also synchronises the context, which used to dominate the small-op cost.
+static size_t drv_size(size_t n) {
+    if (n < 256) return 256;
+    if (n <= (1u << 20)) {
+        size_t p = 256;
+        while (p < n) p <<= 1;
+        return p;
     }
-    if (gpu_mem_alloc(bytes, out)) {
-        if (bytes < POOL_MIN) return -1;
+    return (n + (1u << 20) - 1) & ~((size_t)(1u << 20) - 1);
+}
+
+#define POOL_MAX_BLK (64u << 20)
+
+int og_dev_alloc(size_t bytes, unsigned long long *out) {
+    size_t want = drv_size(bytes ? bytes : 1);
+    DBlk **best = NULL;
+    size_t bestcap = (size_t)-1;
+    for (DBlk **pp = &pool; *pp; pp = &(*pp)->next) {
+        if ((*pp)->cap >= want && (*pp)->cap < bestcap) {
+            best = pp;
+            bestcap = (*pp)->cap;
+        }
+    }
+    if (best) {
+        DBlk *b = *best;
+        *best = b->next;
+        pool_bytes -= b->cap;
+        live_bytes += b->cap;
+        *out = b->ptr;
+        free(b);
+        st_poolhit++;
+        return 0;
+    }
+    if (gpu_mem_alloc(want, out)) {
         // Out of memory: drop the cache and retry once.
         while (pool) {
             DBlk *b = pool;
             pool = b->next;
-            pool_bytes -= b->bytes;
+            pool_bytes -= b->cap;
             gpu_mem_free(b->ptr);
             free(b);
         }
-        if (gpu_mem_alloc(bytes, out)) return -1;
+        if (gpu_mem_alloc(want, out)) return -1;
     }
-    live_bytes += bytes;
+    st_alloc++;
+    live_bytes += want;
     return 0;
 }
 
 void og_dev_free(unsigned long long p, size_t bytes) {
     if (!p) return;
-    if (bytes < POOL_MIN) {
-        gpu_mem_free(p);
-        if (live_bytes >= bytes) live_bytes -= bytes;
-        return;
-    }
-    if (live_bytes >= bytes) live_bytes -= bytes;
-    if (pool_bytes + bytes > POOL_CAP) {
+    size_t cap = drv_size(bytes);
+    if (live_bytes >= cap) live_bytes -= cap;
+    if (cap > POOL_MAX_BLK || pool_bytes + cap > POOL_CAP) {
+        st_free++;
         gpu_mem_free(p);
         return;
     }
     DBlk *b = malloc(sizeof *b);
-    if (!b) { gpu_mem_free(p); return; }
+    if (!b) { st_free++; gpu_mem_free(p); return; }
     b->ptr = p;
-    b->bytes = bytes;
+    b->cap = cap;
     b->next = pool;
     pool = b;
-    pool_bytes += bytes;
+    pool_bytes += cap;
 }
+// Uploads go through a small ring of page-locked buffers and are queued on the
+// same stream as the kernels. A synchronous cuMemcpyHtoD waits for every
+// pending kernel before it starts, so one upload per node used to drain the
+// pipeline (~0.8 s of the 1.2 s GigaAM pass); the bounce also means the host
+// tensor can be freed as soon as the copy is queued.
+#define UP_RING_SLOTS  8
+#define UP_SLOT_BYTES  (8u << 20)
+static char *up_ring;
+static int up_ring_ok, up_slot, up_inflight;
+
+static int up_ring_init(void) {
+    if (up_ring_ok) return 0;
+    if (up_ring_ok < 0) return -1;
+    if (!gpu_host_alloc((size_t)UP_RING_SLOTS * UP_SLOT_BYTES, (void **)&up_ring)) {
+        up_ring_ok = 1;
+        return 0;
+    }
+    up_ring_ok = -1;
+    return -1;
+}
+
 int og_upload(unsigned long long dst, const void *src, size_t n) {
-    return gpu_mem_h2d(dst, src, n);
+    st_up++; st_upb += n;
+    if (up_ring_init()) return gpu_mem_h2d(dst, src, n);
+    const char *p = src;
+    while (n) {
+        size_t chunk = n < UP_SLOT_BYTES ? n : UP_SLOT_BYTES;
+        if (up_inflight == UP_RING_SLOTS) {
+            if (gpu_stream_sync()) return -1;
+            up_inflight = 0;
+        }
+        char *slot = up_ring + (size_t)up_slot * UP_SLOT_BYTES;
+        memcpy(slot, p, chunk);
+        if (gpu_mem_h2d_async(dst, slot, chunk)) return -1;
+        up_slot = (up_slot + 1) % UP_RING_SLOTS;
+        up_inflight++;
+        st_up_async++;
+        p += chunk;
+        dst += chunk;
+        n -= chunk;
+    }
+    return 0;
 }
 int og_download(void *dst, unsigned long long src, size_t n) {
+    st_dn++; st_dnb += n;
     return gpu_mem_d2h(dst, src, n);
 }
 int og_dev_copy(unsigned long long dst, unsigned long long src, size_t n) {
@@ -229,6 +315,28 @@ int og_where(unsigned long long o, unsigned long long c, unsigned long long a,
                      (int *)&bs[3], (int *)&bs[4], (int *)&bs[5], &nd };
     unsigned gx = (unsigned)rows * (unsigned)colblocks;
     return gpu_kernel_launch(fn_where, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_scopy(int esize, unsigned long long dst, unsigned long long src, int total,
+             const int *ds, const int *ss, const int *ex) {
+    int idx = esize == 1 ? 0 : esize == 2 ? 1 : esize == 4 ? 2 : esize == 8 ? 3 : -1;
+    if (idx < 0) return -1;
+    void *args[] = { &dst, &src, &total,
+                     (int *)&ds[0], (int *)&ds[1], (int *)&ds[2], (int *)&ds[3],
+                     (int *)&ds[4], (int *)&ds[5],
+                     (int *)&ss[0], (int *)&ss[1], (int *)&ss[2], (int *)&ss[3],
+                     (int *)&ss[4], (int *)&ss[5],
+                     (int *)&ex[0], (int *)&ex[1], (int *)&ex[2], (int *)&ex[3],
+                     (int *)&ex[4], (int *)&ex[5] };
+    unsigned gx = (unsigned)(((size_t)total + 255) / 256);
+    st_copy++;
+    return gpu_kernel_launch(fn_scopy[idx], gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_fill(int esize, unsigned long long dst, int total, const int *ds,
+            const int *ex) {
+    static const int zeros[6] = {0, 0, 0, 0, 0, 0};
+    return og_scopy(esize, dst, zero_scratch, total, ds, zeros, ex);
 }
 
 int og_reduce(int kind, unsigned long long o, unsigned long long a,
