@@ -1,0 +1,138 @@
+// test_vision — the Qwen3.5-VL CLIP tower on a deterministic fixture.
+//
+// The encoder was checked against llama.cpp when it was written, but that
+// comparison lived outside the repo. A model file is not in git either, so
+// this test uses the mmproj next to the models when present and otherwise
+// reports a skip. What it pins down is what breaks silently: the projector
+// width, the patch/merge geometry, preprocessing to a multiple of
+// patch*merge, finite and repeatable embeddings, and a difference between two
+// different images (a constant encoder would otherwise look healthy).
+#include "vision.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+
+static void check(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); fails++; }
+    else     printf("ok   %s\n", what);
+}
+
+static unsigned char *pattern(int w, int h, int variant) {
+    unsigned char *rgb = malloc((size_t)w * h * 3);
+    if (!rgb) return NULL;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            for (int c = 0; c < 3; c++) {
+                int v;
+                if (variant == 0) v = (x * 7 + y * 13 + c * 29) & 255;
+                else v = ((x / 8 + y / 8 + c) % 2) ? 0 : 255;
+                rgb[((size_t)y * w + x) * 3 + c] = (unsigned char)v;
+            }
+    return rgb;
+}
+
+static int all_finite(const float *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(p[i])) return 0;
+    return 1;
+}
+
+int main(void) {
+    const char *mmproj = getenv("KEPLER_VISION_MMPROJ");
+    char path[512];
+    if (!mmproj || !*mmproj) {
+        const char *home = getenv("HOME");
+        if (!home) { printf("vision: no HOME, skipped\n"); return 0; }
+        snprintf(path, sizeof path,
+                 "%s/models/qwen35vl/mmproj-0.8B-F16.gguf", home);
+        mmproj = path;
+    }
+    FILE *f = fopen(mmproj, "rb");
+    if (!f) {
+        printf("vision: mmproj not found (%s), skipped\n", mmproj);
+        return 0;
+    }
+    fclose(f);
+
+    check(vision_load("/nonexistent/mmproj.gguf") == NULL,
+          "missing mmproj fails");
+    check(vision_error() != NULL && *vision_error(), "error has a reason");
+
+    VisionEngine *v = vision_load(mmproj);
+    check(v != NULL, "mmproj loads");
+    if (!v) {
+        printf("vision: %s\n", vision_error());
+        printf("test_vision: %d failure(s)\n", fails);
+        return 1;
+    }
+
+    int dim = vision_text_dim(v);
+    int patch = vision_patch_size(v);
+    int merge = vision_merge(v);
+    int img = vision_image_size(v);
+    check(dim > 0, "projector width is positive");
+    check(patch > 0 && merge > 0 && img > 0, "geometry is positive");
+    check(vision_ram_mb(v) > 0, "weights are accounted");
+
+    // Target size snaps to a multiple of patch*merge and scales tiny inputs up.
+    int tw = 0, th = 0, align = patch * merge;
+    vision_target_size(v, 64, 48, &tw, &th);
+    check(tw > 0 && th > 0, "target size is positive");
+    check(tw % align == 0 && th % align == 0,
+          "target size is a multiple of patch*merge");
+    int tiny_w = 0, tiny_h = 0;
+    vision_target_size(v, 3, 2, &tiny_w, &tiny_h);
+    check(tiny_w >= align && tiny_h >= align, "tiny input is scaled up");
+
+    // The same pixels must encode to the same floats on every run.
+    int w = 64, h = 48;
+    unsigned char *rgb0 = pattern(w, h, 0), *rgb1 = pattern(w, h, 1);
+    check(rgb0 && rgb1, "fixtures allocated");
+    if (rgb0 && rgb1) {
+        float *pix0 = NULL, *pix1 = NULL;
+        int tw0 = 0, th0 = 0, tw1 = 0, th1 = 0;
+        check(vision_preprocess(v, rgb0, w, h, &pix0, &tw0, &th0) == 0,
+              "preprocess fixture 0");
+        check(tw0 % align == 0 && th0 % align == 0,
+              "preprocessed size is aligned");
+        size_t npix = (size_t)3 * (size_t)tw0 * (size_t)th0;
+        check(pix0 && all_finite(pix0, npix), "pixels are finite");
+
+        float *e0 = NULL, *e0b = NULL, *e1 = NULL;
+        int n0 = 0, n0b = 0, n1 = 0;
+        check(vision_encode(v, pix0, tw0, th0, &e0, &n0) == 0,
+              "encode fixture 0");
+        int want = (tw0 / align) * (th0 / align);
+        check(n0 == want, "token count matches the merged patch grid");
+        size_t ne = (size_t)n0 * (size_t)dim;
+        check(e0 && all_finite(e0, ne), "embedding is finite");
+
+        check(vision_encode(v, pix0, tw0, th0, &e0b, &n0b) == 0 &&
+              n0b == n0 && e0b && !memcmp(e0, e0b, ne * sizeof *e0),
+              "same pixels encode to the same embedding");
+
+        check(vision_preprocess(v, rgb1, w, h, &pix1, &tw1, &th1) == 0,
+              "preprocess fixture 1");
+        check(vision_encode(v, pix1, tw1, th1, &e1, &n1) == 0 &&
+              n1 == (tw1 / align) * (th1 / align),
+              "encode fixture 1");
+        int diff = 0;
+        if (e1 && n1 == n0)
+            for (size_t i = 0; i < ne; i++)
+                if (e1[i] != e0[i]) { diff = 1; break; }
+        check(diff, "different images encode differently");
+
+        free(e0); free(e0b); free(e1);
+        free(pix0); free(pix1);
+    }
+    free(rgb0); free(rgb1);
+    vision_free(v);
+
+    printf(fails ? "test_vision: %d failure(s)\n"
+                 : "test_vision: all checks passed\n", fails);
+    return fails ? 1 : 0;
+}

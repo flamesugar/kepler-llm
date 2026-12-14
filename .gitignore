@@ -64,6 +64,7 @@ tests/test_speak
 tests/test_slots
 tests/test_slot_pool
 tests/test_manifest
+tests/test_vision
 
 # Distribution
 dist/
