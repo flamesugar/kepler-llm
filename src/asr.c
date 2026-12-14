@@ -346,7 +346,12 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         snprintf(err, cap, "%s", mferr);
         goto bad;
     }
-    const char *v_ = manifest_get(&mf, "audio_input");
+    const char *v_ = manifest_get(&mf, "kind");
+    if (v_ && *v_ && strcmp(v_, "asr")) {
+        snprintf(err, cap, "asr: %s: manifest kind '%s', expected 'asr'", mfp, v_);
+        goto bad;
+    }
+    v_ = manifest_get(&mf, "audio_input");
     snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
     v_ = manifest_get(&mf, "length_input");
     snprintf(a->in_len, sizeof a->in_len, "%s", v_ && *v_ ? v_ : "feature_lengths");

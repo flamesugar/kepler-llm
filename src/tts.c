@@ -753,10 +753,35 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     const char *m = model ? model : tts_default_model();
     if (!m) { snprintf(err, cap, "tts: no model (set KEPLER_TTS_ONNX)"); goto bad; }
     struct stat st;
-    if (stat(m, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(mpath, sizeof mpath, "%s/model.onnx", m);
-        if (stat(mpath, &st) != 0)
-            snprintf(mpath, sizeof mpath, "%s/model_zero.onnx", m);
+    int isdir = stat(m, &st) == 0 && S_ISDIR(st.st_mode);
+
+    // Read kepler.json before touching the graph: it can name the graph file
+    // and says which pipeline the directory belongs to.
+    char mpath2[512], mferr[256];
+    const char *mfp = getenv("KEPLER_TTS_MANIFEST");
+    if (!mfp || !*mfp) {
+        if (isdir) snprintf(mpath2, sizeof mpath2, "%s/kepler.json", m);
+        else sibling(m, "kepler.json", mpath2, sizeof mpath2);
+        mfp = mpath2;
+    }
+    if (manifest_load(&mf, mfp, mferr, sizeof mferr) < 0) {
+        snprintf(err, cap, "%s", mferr);
+        goto bad;
+    }
+    const char *kind = manifest_get(&mf, "kind");
+    if (kind && *kind && strcmp(kind, "tts")) {
+        snprintf(err, cap, "tts: %s: manifest kind '%s', expected 'tts'", mfp, kind);
+        goto bad;
+    }
+    if (isdir) {
+        const char *graph = manifest_get(&mf, "graph");
+        if (graph && *graph) {
+            snprintf(mpath, sizeof mpath, "%s/%s", m, graph);
+        } else {
+            snprintf(mpath, sizeof mpath, "%s/model.onnx", m);
+            if (stat(mpath, &st) != 0)
+                snprintf(mpath, sizeof mpath, "%s/model_zero.onnx", m);
+        }
         m = mpath;
     }
     if (stat(m, &st) != 0) { snprintf(err, cap, "tts: no model at %s", m); goto bad; }
@@ -788,18 +813,9 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     t->mms = vocab_is_mms(&t->vocab);
     if (stat(c, &st) == 0) t->rate = config_rate(c);
 
-    // kepler.json next to the model names the edges of the graph. Historical
-    // exports used input_ids/attention_mask/sid, so those remain the defaults;
-    // a new checkpoint only needs a manifest when it differs.
-    char mpath2[512];
-    const char *mfp = getenv("KEPLER_TTS_MANIFEST");
-    if (!mfp || !*mfp) {
-        sibling(m, "kepler.json", mpath2, sizeof mpath2);
-        mfp = mpath2;
-    }
-    char mferr[256];
-    int mfrc = manifest_load(&mf, mfp, mferr, sizeof mferr);
-    if (mfrc < 0) { snprintf(err, cap, "%s", mferr); goto bad; }
+    // kepler.json names the edges of the graph. Historical exports used
+    // input_ids/attention_mask/sid, so those remain the defaults; a new
+    // checkpoint only needs a manifest when it differs.
     const char *v_ = manifest_get(&mf, "text_input");
     snprintf(t->in_ids, sizeof t->in_ids, "%s", v_ && *v_ ? v_ : "input_ids");
     v_ = manifest_get(&mf, "mask_input");
