@@ -92,6 +92,7 @@ typedef struct {
 
     uint8_t *blob;          // whole file; raw pointers above point into it
     size_t blob_size;
+    int blob_mmapped;       // 1 = blob is an mmap of the file, 0 = owned copy
 } OnnxModel;
 
 // Parse `path`. On failure returns NULL and writes a human-readable reason.

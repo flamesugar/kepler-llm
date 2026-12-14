@@ -170,8 +170,15 @@ int main(void) {
         check(g->n_inputs == 1 && g->inputs[0].dtype == ONNX_FLOAT &&
               g->inputs[0].n_dims == 1 && g->inputs[0].dims[0] == 2,
               "parse: input shape");
+        check(g->blob_mmapped == 1, "parse: weights are mapped, not copied");
         onnx_free(g);
     }
+
+    // Mapping the same file again must work after the first handle is gone
+    // (the page cache serves it; no state is left behind).
+    OnnxModel *again = onnx_load(path, err, sizeof err);
+    check(again != NULL, "parse: second load of the same file");
+    if (again) onnx_free(again);
 
     check(onnx_dtype_size(ONNX_FLOAT) == 4, "dtype: f32 size");
     check(onnx_dtype_size(ONNX_INT8) == 1, "dtype: i8 size");
