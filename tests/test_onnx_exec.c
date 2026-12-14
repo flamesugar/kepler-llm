@@ -100,6 +100,26 @@ static Buf node_int_attr(const char *op, const char *in0, const char *in1,
     return n;
 }
 
+// Conv1d fixture node: pads [2,2] and dilations [2].
+static Buf node_conv(const char *const *in, int nin, const char *out) {
+    Buf n = {0}, a1 = {0}, a2 = {0};
+    for (int i = 0; i < nin; i++) fld_str(&n, 1, in[i]);
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, "Conv");
+    fld_str(&a1, 1, "pads");
+    fld_varint(&a1, 8, 2);
+    fld_varint(&a1, 8, 2);
+    fld_varint(&a1, 20, 7);
+    fld_msg(&n, 5, &a1);
+    fld_str(&a2, 1, "dilations");
+    fld_varint(&a2, 8, 2);
+    fld_varint(&a2, 20, 7);
+    fld_msg(&n, 5, &a2);
+    free(a1.p); free(a2.p);
+    return n;
+}
+
 // A node with several string inputs and no attributes.
 static Buf node_ins(const char *op, const char *const *in, int nin, const char *out) {
     Buf n = {0};
@@ -136,12 +156,21 @@ static char *write_tmp(const void *p, size_t n) {
 #define MI_N 20
 static uint8_t mi_a[MI_M][MI_K], mi_b[MI_K][MI_N], mi_bzp[MI_N], mi_azp = 3;
 
+// Conv1d fixture: [1,2,16] * [3,2,3] with pad 2, dilation 2 -> [1,3,16].
+// Lout is a multiple of four, so the GPU im2col+GEMM path is exercised.
+static float cv_a[32];
+static const float cv_w[18] = { 0.1f, 0.2f, 0.3f, -0.4f, 0.5f, -0.6f,
+                                0.7f, -0.8f, 0.9f, 0.15f, -0.25f, 0.35f,
+                                -0.45f, 0.55f, -0.65f, 0.75f, -0.85f, 0.95f };
+static const float cv_b[3] = { 0.11f, -0.22f, 0.33f };
+
 static void mi_fill(void) {
     for (int i = 0; i < MI_M; i++)
         for (int k = 0; k < MI_K; k++) mi_a[i][k] = (uint8_t)((i * 37 + k * 53 + 11) % 256);
     for (int k = 0; k < MI_K; k++)
         for (int j = 0; j < MI_N; j++) mi_b[k][j] = (uint8_t)((k * 29 + j * 47 + 7) % 256);
     for (int j = 0; j < MI_N; j++) mi_bzp[j] = (uint8_t)((j * 13 + 2) % 64);
+    for (int i = 0; i < 32; i++) cv_a[i] = (float)((i * 7 + 3) % 19 - 9) / 10.0f;
 }
 
 static Buf build_model(void) {
@@ -152,6 +181,8 @@ static Buf build_model(void) {
     Shape se = {{0, 3}, 2}, seo = {{3, 0}, 2}, sc = {{2, 3}, 2};
     Shape saxs = {{1}, 1};
     Shape scum = {{2, 3}, 2};
+    Shape scv = {{1, 2, 16}, 3}, swv = {{3, 2, 3}, 3}, sbv = {{3}, 1};
+    Shape soutv = {{1, 3, 16}, 3};
     float w[4] = { 1.0f, 10.0f, 100.0f, 1000.0f };
     int64_t shape_r[2] = { 2, 4 };
     int32_t cum_axis = -1;
@@ -162,6 +193,8 @@ static Buf build_model(void) {
     Buf mibz_t = tensor_proto("mibz", ONNX_UINT8, &sbz, mi_bzp, sizeof mi_bzp);
     Buf miaz_t = tensor_proto("miaz", ONNX_UINT8, &saz, &mi_azp, 1);
     Buf cum_ax_t = tensor_proto("cum_axis", ONNX_INT32, &saxs, &cum_axis, sizeof cum_axis);
+    Buf cvw_t = tensor_proto("cvw", ONNX_FLOAT, &swv, cv_w, sizeof cv_w);
+    Buf cvb_t = tensor_proto("cvb", ONNX_FLOAT, &sbv, cv_b, sizeof cv_b);
     Buf in_a = value_info("a", ONNX_FLOAT, &sa);
     Buf in_b = value_info("b", ONNX_FLOAT, &sa);
     Buf in_mia = value_info("mia", ONNX_UINT8, &sa2);
@@ -171,6 +204,8 @@ static Buf build_model(void) {
     Buf out_empty = value_info("empty_t", ONNX_INT64, &seo);
     Buf in_cum = value_info("cum", ONNX_FLOAT, &sc);
     Buf out_cum = value_info("cum_out", ONNX_FLOAT, &scum);
+    Buf in_cv = value_info("cv", ONNX_FLOAT, &scv);
+    Buf out_cv = value_info("cvout", ONNX_FLOAT, &soutv);
 
     Buf n_concat = node_int_attr("Concat", "a", "b", "c", "axis", -1);
     Buf n_reshape = node_int_attr("Reshape", "c", "shape_r", "r", NULL, 0);
@@ -181,6 +216,8 @@ static Buf build_model(void) {
     Buf n_tr = node_ins("Transpose", tr_in, 1, "empty_t");
     const char *cum_in[2] = { "cum", "cum_axis" };
     Buf n_cum = node_ins("CumSum", cum_in, 2, "cum_out");
+    const char *cv_in[3] = { "cv", "cvw", "cvb" };
+    Buf n_cv = node_conv(cv_in, 3, "cvout");
 
     Buf graph = {0}, model = {0}, opset = {0};
     fld_msg(&graph, 1, &n_concat);
@@ -189,21 +226,26 @@ static Buf build_model(void) {
     fld_msg(&graph, 1, &n_mi);
     fld_msg(&graph, 1, &n_tr);
     fld_msg(&graph, 1, &n_cum);
+    fld_msg(&graph, 1, &n_cv);
     fld_msg(&graph, 5, &shape_t);
     fld_msg(&graph, 5, &w_t);
     fld_msg(&graph, 5, &miw_t);
     fld_msg(&graph, 5, &mibz_t);
     fld_msg(&graph, 5, &miaz_t);
     fld_msg(&graph, 5, &cum_ax_t);
+    fld_msg(&graph, 5, &cvw_t);
+    fld_msg(&graph, 5, &cvb_t);
     fld_msg(&graph, 11, &in_a);
     fld_msg(&graph, 11, &in_b);
     fld_msg(&graph, 11, &in_mia);
     fld_msg(&graph, 11, &in_empty);
     fld_msg(&graph, 11, &in_cum);
+    fld_msg(&graph, 11, &in_cv);
     fld_msg(&graph, 12, &out_m);
     fld_msg(&graph, 12, &out_mi);
     fld_msg(&graph, 12, &out_empty);
     fld_msg(&graph, 12, &out_cum);
+    fld_msg(&graph, 12, &out_cv);
 
     fld_varint(&model, 1, 8);
     fld_msg(&model, 7, &graph);
@@ -214,6 +256,7 @@ static Buf build_model(void) {
     free(miw_t.p); free(mibz_t.p); free(miaz_t.p); free(in_mia.p); free(out_mi.p);
     free(cum_ax_t.p); free(in_empty.p); free(out_empty.p); free(in_cum.p); free(out_cum.p);
     free(n_concat.p); free(n_reshape.p); free(n_matmul.p); free(n_mi.p);
+    free(cvw_t.p); free(cvb_t.p); free(in_cv.p); free(out_cv.p); free(n_cv.p);
     free(n_tr.p); free(n_cum.p);
     free(graph.p); free(opset.p);
     return model;
@@ -252,6 +295,20 @@ int main(void) {
     int64_t dc[2] = { 2, 3 };
     float cum[6] = { 1, 2, 3, 10, 20, 30 };
     check(ox_set_input(x, "cum", ONNX_FLOAT, dc, 2, cum) == 0, "exec: cumsum input");
+    int64_t dcv[3] = { 1, 2, 16 };
+    check(ox_set_input(x, "cv", ONNX_FLOAT, dcv, 3, cv_a) == 0, "exec: conv input");
+    float cv_ref[48];
+    for (int m = 0; m < 3; m++)
+        for (int l = 0; l < 16; l++) {
+            float acc = cv_b[m];
+            for (int c = 0; c < 2; c++)
+                for (int k = 0; k < 3; k++) {
+                    int pos = l - 2 + k * 2;
+                    if (pos >= 0 && pos < 16)
+                        acc += cv_a[c * 16 + pos] * cv_w[(m * 2 + c) * 3 + k];
+                }
+            cv_ref[m * 16 + l] = acc;
+        }
     // The checks below inspect intermediates, so keep them after their last
     // consumer. A second run without that flag exercises the default release
     // path and proves those values are dropped again.
@@ -295,6 +352,11 @@ int main(void) {
         check(close_enough(co->data, want, 6), "exec: cumsum int32 axis values");
     }
 
+    const OtTensor *cvo = ox_get(x, "cvout");
+    check(cvo != NULL, "exec: conv present");
+    if (cvo) check(cvo->nelem == 48 && close_enough(cvo->data, cv_ref, 48),
+                   "exec: conv values");
+
     const OtTensor *mi = ox_get(x, "mi");
     check(mi != NULL, "exec: matmulint present");
     if (mi) {
@@ -325,7 +387,21 @@ int main(void) {
         check(ok, "exec: matmulint values with zero points");
     }
 
+    // Same graph on the card when this machine has one; the kernels above are
+    // shared with TTS, so a wrong sign in the im2col or the ConvTranspose
+    // gather must fail here rather than only in the audio.
+    char gerr[256] = "";
+    if (ox_set_gpu(x, 1, gerr, sizeof gerr) == 0) {
+        check(ox_run(x, err, sizeof err) == 0, "gpu: run");
+        const OtTensor *gc = ox_get(x, "cvout");
+        check(gc && close_enough(gc->data, cv_ref, 48), "gpu: conv matches cpu");
+        char off[256];
+        ox_set_gpu(x, 0, off, sizeof off);
+    } else {
+        printf("skip gpu checks: %s\n", gerr);
+    }
     ox_free(x);
+
     onnx_free(g);
     unlink(path);
     free(m.p);

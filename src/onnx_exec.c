@@ -2840,7 +2840,7 @@ static int gp_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
 
-static int gp_unary(OnnxExec *x, const OnnxNode *n, int kind,
+static int gp_unary(OnnxExec *x, const OnnxNode *n, int kind, float alpha,
                     char *err, size_t cap) {
     OtTensor *a = map_find(x, n->inputs[0])->t;
     if (a->dtype != ONNX_FLOAT) return 0;
@@ -2849,9 +2849,9 @@ static int gp_unary(OnnxExec *x, const OnnxNode *n, int kind,
     int dt = kind == 3 ? ONNX_BOOL : ONNX_FLOAT;
     OtTensor *o = ot_new_dev(dt, a->ndim, a->dim);
     if (!o) return fail(err, cap, "gpu: out of memory");
-    if (og_unary(kind, o->dv->ptr, a->dv->ptr, (int)a->nelem)) {
+    if (og_unary(kind, o->dv->ptr, a->dv->ptr, (int)a->nelem, alpha)) {
         ot_release(o);
-        return fail(err, cap, "gpu unary launch");
+        return fail(err, cap, "gpu unary launch: %s", og_last_error());
     }
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
@@ -3191,6 +3191,56 @@ static int gp_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         if (ot_dev(x, bias)) return fail(err, cap, "gpu: cannot upload bias");
         biasdev = bias->dv->ptr;
     }
+    // A plain Conv1d is a matrix product once the input is expanded to
+    // [C*K, Lout]: the weight is already [M, C*K], and the tuned f32 GEMM
+    // reaches ~50 G MAC/s where the direct kernel is memory-bound at ~7.
+    // Depthwise/grouped convs and short outputs keep the direct kernel.
+    if (group == 1 && N == 1 && (Lout & 3) == 0 && Cg * K >= 32 && M >= 8 &&
+        Cg * K <= 0x7fffffff / 1024) {
+        int64_t tile = Lout < 1024 ? Lout : 1024;
+        int64_t cd[2] = { Cg * K, tile };
+        int64_t td[3] = { 1, M, tile };
+        OtTensor *col = ot_new_dev(ONNX_FLOAT, 2, cd);
+        OtTensor *tmp = col ? ot_new_dev(ONNX_FLOAT, 3, td) : NULL;
+        if (col && tmp) {
+            int64_t od2[3] = { 1, M, Lout };
+            OtTensor *o = ot_new_dev(ONNX_FLOAT, 3, od2);
+            int ok = o != NULL;
+            for (int64_t c0 = 0; ok && c0 < Lout; c0 += tile) {
+                int64_t tw = Lout - c0 < tile ? Lout - c0 : tile;
+                if (og_conv_col(col->dv->ptr, a->dv->ptr, (int)L, (int)tw,
+                                (int)K, (int)C, (int)stride, (int)dil,
+                                (int)pad, (int)c0) ||
+                    og_mm_f32(tmp->dv->ptr, w->dv->ptr, col->dv->ptr,
+                              (int)M, (int)(Cg * K), (int)tw, 1,
+                              (int)(M * Cg * K), 0, (int)(M * tw))) {
+                    ok = 0;
+                    break;
+                }
+                // The GEMM writes dense [M, tw] rows; scatter them into the
+                // full [M, Lout] output at this tile's column offset.
+                int64_t dims[2] = { M, tw };
+                size_t ds[2] = { (size_t)Lout, 1 }, ss[2] = { (size_t)tw, 1 };
+                if (gpu_scopy_launch(o->dv->ptr + (unsigned long long)c0 * 4,
+                                     tmp->dv->ptr, 4, (size_t)(M * tw), dims,
+                                     2, ds, ss)) {
+                    ok = 0;
+                }
+            }
+            if (ok && biasdev && o->nelem &&
+                og_bias_col(o->dv->ptr, biasdev, (int)Lout,
+                            (int)(M * Lout))) {
+                ok = 0;
+            }
+            ot_release(col);
+            ot_release(tmp);
+            if (ok) return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+            if (o) ot_release(o);
+        } else {
+            if (col) ot_release(col);
+            if (tmp) ot_release(tmp);
+        }
+    }
     int64_t od[3] = {N, M, Lout};
     OtTensor *o = ot_new_dev(ONNX_FLOAT, 3, od);
     if (!o) return fail(err, cap, "gpu: out of memory");
@@ -3199,6 +3249,50 @@ static int gp_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                   (int)Cg, (int)group, (int)stride, (int)dil, (int)pad)) {
         ot_release(o);
         return fail(err, cap, "gpu conv launch");
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
+static int gp_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    OtTensor *w = map_find(x, n->inputs[1])->t;
+    if (a->dtype != ONNX_FLOAT || w->dtype != ONNX_FLOAT) return 0;
+    if (a->ndim != 3 || w->ndim != 3) return 0;
+    int64_t N = a->dim[0], Cin = a->dim[1], L = a->dim[2];
+    int64_t Cg = w->dim[0], mg = w->dim[1], K = w->dim[2];
+    int64_t group = 1, stride = 1, dil = 1, pad = 0, opad = 0;
+    attr_i(n, "group", &group);
+    const OnnxAttr *st = onnx_attr(n, "strides");
+    if (st && st->n_ints) stride = st->ints[0];
+    const OnnxAttr *dl = onnx_attr(n, "dilations");
+    if (dl && dl->n_ints) dil = dl->ints[0];
+    const OnnxAttr *pd = onnx_attr(n, "pads");
+    if (pd && pd->n_ints) pad = pd->ints[0];
+    const OnnxAttr *op = onnx_attr(n, "output_padding");
+    if (op && op->n_ints) opad = op->ints[0];
+    if (Cin != Cg * group || group <= 0 || stride <= 0 || dil <= 0) return 0;
+    int64_t M = mg * group;
+    int64_t Lout = (L - 1) * stride - 2 * pad + dil * (K - 1) + opad + 1;
+    if (Lout <= 0) return 0;
+    if (N * M * Lout > 0x3fffffff) return 0;
+    OtTensor *bias = n->n_inputs > 2 && n->inputs[2][0]
+                     ? map_find(x, n->inputs[2])->t : NULL;
+    if (ot_dev(x, a) || ot_dev(x, w))
+        return fail(err, cap, "gpu: cannot upload convtranspose inputs");
+    unsigned long long biasdev = 0;
+    if (bias && bias->nelem) {
+        if (ot_dev(x, bias)) return fail(err, cap, "gpu: cannot upload bias");
+        biasdev = bias->dv->ptr;
+    }
+    int64_t od[3] = {N, M, Lout};
+    OtTensor *o = ot_new_dev(ONNX_FLOAT, 3, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    if (og_convt1d(o->dv->ptr, a->dv->ptr, w->dv->ptr, biasdev, biasdev != 0,
+                   (int)N, (int)Cin, (int)L, (int)Cg, (int)mg, (int)M,
+                   (int)Lout, (int)K, (int)group, (int)stride, (int)dil,
+                   (int)pad)) {
+        ot_release(o);
+        return fail(err, cap, "gpu convtranspose launch: %s", og_last_error());
     }
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
@@ -3312,10 +3406,21 @@ static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "Sub")) return gp_ew(x, n, 1, err, cap);
     if (!strcmp(op, "Mul")) return gp_ew(x, n, 2, err, cap);
     if (!strcmp(op, "Div")) return gp_ew(x, n, 3, err, cap);
-    if (!strcmp(op, "Sqrt")) return gp_unary(x, n, 0, err, cap);
-    if (!strcmp(op, "Reciprocal")) return gp_unary(x, n, 1, err, cap);
-    if (!strcmp(op, "Sigmoid")) return gp_unary(x, n, 2, err, cap);
-    if (!strcmp(op, "IsNaN")) return gp_unary(x, n, 3, err, cap);
+    if (!strcmp(op, "Sqrt")) return gp_unary(x, n, 0, 0, err, cap);
+    if (!strcmp(op, "Reciprocal")) return gp_unary(x, n, 1, 0, err, cap);
+    if (!strcmp(op, "Sigmoid")) return gp_unary(x, n, 2, 0, err, cap);
+    if (!strcmp(op, "IsNaN")) return gp_unary(x, n, 3, 0, err, cap);
+    if (!strcmp(op, "Tanh")) return gp_unary(x, n, 4, 0, err, cap);
+    if (!strcmp(op, "Exp")) return gp_unary(x, n, 5, 0, err, cap);
+    if (!strcmp(op, "Neg")) return gp_unary(x, n, 6, 0, err, cap);
+    if (!strcmp(op, "Ceil")) return gp_unary(x, n, 7, 0, err, cap);
+    if (!strcmp(op, "Relu")) return gp_unary(x, n, 8, 0, err, cap);
+    if (!strcmp(op, "LeakyRelu")) {
+        double alpha = 0.01;
+        const OnnxAttr *al = onnx_attr(n, "alpha");
+        if (al) alpha = al->f;
+        return gp_unary(x, n, 9, (float)alpha, err, cap);
+    }
     if (!strcmp(op, "Where")) return gp_where(x, n, err, cap);
     if (!strcmp(op, "ReduceMean")) return gp_reduce(x, n, 0, err, cap);
     if (!strcmp(op, "ReduceSum")) return gp_reduce(x, n, 1, err, cap);
@@ -3326,6 +3431,7 @@ static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "Concat")) return gp_concat(x, n, err, cap);
     if (!strcmp(op, "Pad")) return gp_pad(x, n, err, cap);
     if (!strcmp(op, "Cast")) return gp_cast(x, n, err, cap);
+    if (!strcmp(op, "ConvTranspose")) return gp_convt(x, n, err, cap);
     if (!strcmp(op, "MatMul")) return gp_matmul(x, n, err, cap);
     if (!strcmp(op, "MatMulInteger")) return gp_matmulinteger(x, n, err, cap);
     if (!strcmp(op, "DynamicQuantizeLinear")) return gp_dynquant(x, n, err, cap);

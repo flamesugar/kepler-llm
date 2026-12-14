@@ -19,7 +19,7 @@ static void *fn_rowsum, *fn_colsum;
 static void *fn_mm_f32, *fn_mm_f32_t[4];  // rows: 4, 5, 6, 8
 static void *fn_mm_f32_w5;              // warp-shared B tile
 static void *fn_ew[4];
-static void *fn_un[4];
+static void *fn_un[10];
 static void *fn_cast_i32_f32, *fn_cast_u8_f32, *fn_cast_i8_f32;
 static void *fn_cast_bool_f32, *fn_cast_i64_f32;
 static void *fn_cast_f32_i32, *fn_cast_f32_u8, *fn_cast_f32_i8;
@@ -27,7 +27,7 @@ static void *fn_cast_f32_bool, *fn_cast_f32_i64;
 static void *fn_cast_u8_i32, *fn_cast_i32_u8, *fn_cast_i32_bool, *fn_cast_u8_bool;
 static void *fn_dq_scan, *fn_dq_finish, *fn_dq_quant;
 static void *fn_tr[4];             // 1,2,4,8-byte elements
-static void *fn_conv1d;
+static void *fn_conv1d, *fn_convt1d, *fn_conv_col, *fn_bias_col;
 static void *fn_softmax, *fn_logsoftmax;
 static void *fn_where, *fn_reduce, *fn_reduce_axis;
 static void *fn_scopy[4];              // 1,2,4,8-byte elements
@@ -48,12 +48,13 @@ int og_init(void) {
         "mm_f32_t6", "mm_f32_t8", "mm_f32_w5",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
+        "u_tanh", "u_exp", "u_neg", "u_ceil", "u_relu", "u_leaky",
         "cast_i32_f32", "cast_u8_f32", "cast_i8_f32", "cast_bool_f32",
         "cast_i64_f32", "cast_f32_i32", "cast_f32_u8", "cast_f32_i8",
         "cast_f32_bool", "cast_f32_i64", "cast_u8_i32", "cast_i32_u8",
         "cast_i32_bool", "cast_u8_bool",
         "dq_scan", "dq_finish", "dq_quant",
-        "tr_1", "tr_2", "tr_4", "tr_8", "conv1d",
+        "tr_1", "tr_2", "tr_4", "tr_8", "conv1d", "convt1d", "conv_col", "bias_col",
         "softmax_last", "logsoftmax_last", "gather", "where_f32", "reduce_last",
         "reduce_axis",
         "scopy_1", "scopy_2", "scopy_4", "scopy_8",
@@ -67,12 +68,15 @@ int og_init(void) {
         &fn_mm_f32_w5,
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
+        &fn_un[4], &fn_un[5], &fn_un[6], &fn_un[7], &fn_un[8],
+        &fn_un[9],
         &fn_cast_i32_f32, &fn_cast_u8_f32, &fn_cast_i8_f32, &fn_cast_bool_f32,
         &fn_cast_i64_f32, &fn_cast_f32_i32, &fn_cast_f32_u8, &fn_cast_f32_i8,
         &fn_cast_f32_bool, &fn_cast_f32_i64, &fn_cast_u8_i32, &fn_cast_i32_u8,
         &fn_cast_i32_bool, &fn_cast_u8_bool,
         &fn_dq_scan, &fn_dq_finish, &fn_dq_quant,
-        &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d,
+        &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d, &fn_convt1d,
+        &fn_conv_col, &fn_bias_col,
         &fn_softmax, &fn_logsoftmax, &fn_gather, &fn_where, &fn_reduce,
         &fn_reduce_axis,
         &fn_scopy[0], &fn_scopy[1], &fn_scopy[2], &fn_scopy[3],
@@ -505,10 +509,11 @@ int og_ew(int kind, unsigned long long o, unsigned long long a,
     return gpu_kernel_launch(fn_ew[kind], gx, 1, 1, 256, 1, 1, 0, args);
 }
 
-int og_unary(int kind, unsigned long long o, unsigned long long a, int n) {
-    if (kind < 0 || kind > 3) return -1;
+int og_unary(int kind, unsigned long long o, unsigned long long a, int n,
+             float alpha) {
+    if (kind < 0 || kind > 9) return -1;
     unsigned gx = (unsigned)((n + 255) / 256);
-    void *args[] = { &o, &a, &n };
+    void *args[] = { &o, &a, &n, &alpha };
     return gpu_kernel_launch(fn_un[kind], gx, 1, 1, 256, 1, 1, 0, args);
 }
 
@@ -634,6 +639,36 @@ int og_conv1d(unsigned long long o, unsigned long long a, unsigned long long w,
     void *args[] = { &o, &a, &w, &bias, &N, &C, &L, &M, &Lout, &K, &Cg,
                      &group, &stride, &dil, &pad, &has_bias, &total };
     return gpu_kernel_launch(fn_conv1d, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_conv_col(unsigned long long col, unsigned long long a, int L, int Lout,
+                int K, int C, int stride, int dil, int pad, int l0) {
+    int total = C * K * Lout;
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &a, &col, &L, &Lout, &K, &C, &stride, &dil, &pad, &l0,
+                     &total };
+    return gpu_kernel_launch(fn_conv_col, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_bias_col(unsigned long long o, unsigned long long bias, int Lout,
+                int total) {
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &bias, &Lout, &total };
+    return gpu_kernel_launch(fn_bias_col, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_convt1d(unsigned long long o, unsigned long long a,
+               unsigned long long w, unsigned long long bias, int has_bias,
+               int N, int Cin, int L, int Cg, int mg, int M, int Lout,
+               int K, int group, int stride, int dil, int pad) {
+    int total = N * M * Lout;
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &a, &w, &bias, &N, &Cin, &L, &Cg, &mg, &M, &Lout,
+                     &K, &group, &stride, &dil, &pad, &has_bias, &total };
+    return gpu_kernel_launch(fn_convt1d, gx, 1, 1, 256, 1, 1, 0, args);
 }
 
 int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,

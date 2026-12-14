@@ -74,8 +74,10 @@ int og_ew(int kind, unsigned long long o, unsigned long long a,
           unsigned long long b, int rows, int cols, int colblocks,
           int ola, int olb, const int *od, const int *astr, const int *bstr,
           int nd);
-// kind: 0 sqrt, 1 reciprocal, 2 sigmoid, 3 isnan.
-int og_unary(int kind, unsigned long long o, unsigned long long a, int n);
+// kind: 0 sqrt, 1 reciprocal, 2 sigmoid, 3 isnan, 4 tanh, 5 exp,
+// 6 neg, 7 ceil, 8 relu, 9 leaky (alpha used).
+int og_unary(int kind, unsigned long long o, unsigned long long a, int n,
+             float alpha);
 // Where(cond, x, y) with numpy broadcasting; cond is one byte per element.
 int og_where(unsigned long long o, unsigned long long c, unsigned long long a,
              unsigned long long b, int rows, int cols, int colblocks,
@@ -109,6 +111,14 @@ int og_conv1d(unsigned long long o, unsigned long long a, unsigned long long w,
               unsigned long long bias, int has_bias, int N, int C, int L,
               int M, int Lout, int K, int Cg, int group, int stride, int dil,
               int pad);
+int og_conv_col(unsigned long long col, unsigned long long a, int L, int Lout,
+                int K, int C, int stride, int dil, int pad, int l0);
+int og_bias_col(unsigned long long o, unsigned long long bias, int Lout,
+                int total);
+int og_convt1d(unsigned long long o, unsigned long long a,
+               unsigned long long w, unsigned long long bias, int has_bias,
+               int N, int Cin, int L, int Cg, int mg, int M, int Lout,
+               int K, int group, int stride, int dil, int pad);
 int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
                int rows, int cols);
 // Gather along one axis; indices are 1-D or scalar, int32 or int64.

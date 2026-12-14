@@ -1393,7 +1393,8 @@ def unary_f32(kernel, body, out_dtype="f32"):
     e(f".visible .entry {kernel}(")
     e("    .param .u64 o_ptr,")
     e("    .param .u64 a_ptr,")
-    e("    .param .u32 n")
+    e("    .param .u32 n,")
+    e("    .param .f32 alpha")
     e(")")
     e("{")
     hdr_regs(ints=16, i64=8, f32=6, preds=4)
@@ -1438,6 +1439,31 @@ unary_f32("u_isnan", [
     "setp.neu.f32 %p1, %f0, %f0;",
     "selp.u32 %r3, 1, 0, %p1;",
 ], out_dtype="u8")
+
+# tanh via 2*sigmoid(2x)-1: no overflow, unlike (e^2x-1)/(e^2x+1).
+unary_f32("u_tanh", [
+    "mul.f32 %f0, %f0, 0f40000000;",
+    "neg.f32 %f0, %f0;",
+    "mul.f32 %f0, %f0, 0f3FB8AA3B;",
+    "ex2.approx.f32 %f0, %f0;",
+    "add.f32 %f0, %f0, 0f3F800000;",
+    "mov.f32 %f1, 0f40000000;",
+    "div.rn.f32 %f0, %f1, %f0;",
+    "sub.f32 %f0, %f0, 0f3F800000;",
+])
+unary_f32("u_exp", [
+    "mul.f32 %f0, %f0, 0f3FB8AA3B;",
+    "ex2.approx.f32 %f0, %f0;",
+])
+unary_f32("u_neg", ["neg.f32 %f0, %f0;"])
+unary_f32("u_ceil", ["cvt.rpi.f32.f32 %f0, %f0;"])
+unary_f32("u_relu", ["max.f32 %f0, %f0, 0f00000000;"])
+unary_f32("u_leaky", [
+    "ld.param.f32 %f1, [alpha];",
+    "setp.lt.f32 %p1, %f0, 0f00000000;",
+    "mul.f32 %f1, %f0, %f1;",
+    "selp.f32 %f0, %f1, %f0, %p1;",
+])
 
 
 def cast_kernel(kernel, load, store, conv=None, sb=4, db=4):
@@ -1956,6 +1982,258 @@ def conv1d():
 conv1d()
 
 
+# ConvTranspose1d, output-centric: one thread per output element. The gather
+# form touches only the K/stride taps that land on the upsampled grid, so the
+# wasted scatter work of the CPU loop (K taps per input) disappears.
+def convt1d():
+    e(".visible .entry convt1d(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 w_ptr,")
+    e("    .param .u64 bias_ptr,")
+    e("    .param .u32 N,")
+    e("    .param .u32 Cin,")
+    e("    .param .u32 L,")
+    e("    .param .u32 Cg,")
+    e("    .param .u32 mg,")
+    e("    .param .u32 M,")
+    e("    .param .u32 Lout,")
+    e("    .param .u32 K,")
+    e("    .param .u32 group,")
+    e("    .param .u32 stride,")
+    e("    .param .u32 dil,")
+    e("    .param .u32 pad,")
+    e("    .param .u32 has_bias,")
+    e("    .param .u32 total")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<48>;")
+    e("    .reg .b64 %rd<20>;")
+    e("    .reg .f32 %f<8>;")
+    e("    .reg .pred %p<8>;")
+    e("    ld.param.u32 %r0, [total];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    # idx -> n, m, l over [N, M, Lout]
+    e("    ld.param.u32 %r3, [Lout];")
+    e("    ld.param.u32 %r4, [M];")
+    e("    mul.lo.u32 %r5, %r3, %r4;")
+    e("    div.u32 %r6, %r1, %r5;")         # n
+    e("    mul.lo.u32 %r7, %r6, %r5;")
+    e("    sub.u32 %r7, %r1, %r7;")
+    e("    div.u32 %r8, %r7, %r3;")         # m
+    e("    mul.lo.u32 %r9, %r8, %r3;")
+    e("    sub.u32 %r9, %r7, %r9;")         # l
+    e("    ld.param.u32 %r10, [mg];")
+    e("    div.u32 %r11, %r8, %r10;")       # g = m / mg
+    e("    mul.lo.u32 %r12, %r11, %r10;")
+    e("    sub.u32 %r12, %r8, %r12;")       # co = m - g*mg
+    e("    ld.param.u32 %r13, [Cg];")
+    e("    ld.param.u32 %r14, [Cin];")
+    e("    ld.param.u32 %r15, [L];")
+    e("    ld.param.u32 %r16, [K];")
+    e("    ld.param.u32 %r17, [stride];")
+    e("    ld.param.u32 %r18, [dil];")
+    e("    ld.param.u32 %r19, [pad];")
+    e("    mov.f32 %f0, 0f00000000;")
+    e("    ld.param.u32 %r20, [has_bias];")
+    e("    setp.ne.u32 %p1, %r20, 0;")
+    e("    @!%p1 bra CTNB;")
+    e("    ld.param.u64 %rd6, [bias_ptr];")
+    e("    cvt.u64.u32 %rd7, %r8;")
+    e("    shl.b64 %rd7, %rd7, 2;")
+    e("    add.u64 %rd6, %rd6, %rd7;")
+    e("    ld.global.f32 %f0, [%rd6];")
+    e("CTNB:")
+    # Per-ci byte steps: input L*4, weight mg*K*4.
+    e("    shl.b32 %r21, %r15, 2;")
+    e("    cvt.u64.u32 %rd8, %r21;")         # a step in bytes
+    e("    mul.lo.u32 %r22, %r10, %r16;")
+    e("    shl.b32 %r22, %r22, 2;")
+    e("    cvt.u64.u32 %rd9, %r22;")         # w step in bytes
+    e("    mov.u32 %r23, 0;")                # k
+    e("CTK:")
+    e("    setp.ge.u32 %p2, %r23, %r16;")
+    e("    @%p2 bra CTDONE;")
+    e("    mul.lo.u32 %r24, %r23, %r18;")
+    e("    sub.u32 %r24, %r9, %r24;")
+    e("    add.u32 %r24, %r24, %r19;")       # pos = l + pad - k*dil
+    e("    setp.lt.s32 %p3, %r24, 0;")
+    e("    @%p3 bra CTSKIP;")
+    e("    rem.s32 %r25, %r24, %r17;")
+    e("    setp.ne.s32 %p3, %r25, 0;")
+    e("    @%p3 bra CTSKIP;")
+    e("    div.u32 %r25, %r24, %r17;")       # li
+    e("    setp.ge.u32 %p3, %r25, %r15;")
+    e("    @%p3 bra CTSKIP;")
+    # a base index = (n*Cin + g*Cg)*L + li
+    e("    mul.lo.u32 %r26, %r11, %r13;")
+    e("    mad.lo.u32 %r26, %r6, %r14, %r26;")
+    e("    mul.lo.u32 %r26, %r26, %r15;")
+    e("    add.u32 %r26, %r26, %r25;")
+    # w base index = (g*Cg*mg + co)*K + k
+    e("    mul.lo.u32 %r27, %r11, %r13;")
+    e("    mul.lo.u32 %r27, %r27, %r10;")
+    e("    add.u32 %r27, %r27, %r12;")
+    e("    mul.lo.u32 %r27, %r27, %r16;")
+    e("    add.u32 %r27, %r27, %r23;")
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    cvt.u64.u32 %rd1, %r26;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd0, %rd0, %rd1;")
+    e("    ld.param.u64 %rd2, [w_ptr];")
+    e("    cvt.u64.u32 %rd3, %r27;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd2, %rd2, %rd3;")
+    e("    mov.u32 %r28, 0;")                # ci
+    e("CTCI:")
+    e("    setp.ge.u32 %p4, %r28, %r13;")
+    e("    @%p4 bra CTCIDONE;")
+    e("    ld.global.f32 %f1, [%rd0];")
+    e("    ld.global.f32 %f2, [%rd2];")
+    e("    fma.rn.f32 %f0, %f1, %f2, %f0;")
+    e("    add.u64 %rd0, %rd0, %rd8;")
+    e("    add.u64 %rd2, %rd2, %rd9;")
+    e("    add.u32 %r28, %r28, 1;")
+    e("    bra CTCI;")
+    e("CTCIDONE:")
+    e("CTSKIP:")
+    e("    add.u32 %r23, %r23, 1;")
+    e("    bra CTK;")
+    e("CTDONE:")
+    e("    ld.param.u64 %rd4, [o_ptr];")
+    e("    cvt.u64.u32 %rd5, %r1;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    add.u64 %rd5, %rd5, %rd4;")
+    e("    st.global.f32 [%rd5], %f0;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+convt1d()
+
+
+# im2col for a batched Conv1d with group == 1 and batch 1: the output is the
+# [C*K, Lout] matrix that the existing f32 GEMM consumes, so a convolution
+# becomes one im2col pass plus the tuned MatMul kernel.
+def conv_col():
+    e(".visible .entry conv_col(")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 col_ptr,")
+    e("    .param .u32 L,")
+    e("    .param .u32 Lout,")
+    e("    .param .u32 K,")
+    e("    .param .u32 C,")
+    e("    .param .u32 stride,")
+    e("    .param .u32 dil,")
+    e("    .param .u32 pad,")
+    e("    .param .u32 l0,")
+    e("    .param .u32 total")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<32>;")
+    e("    .reg .b64 %rd<8>;")
+    e("    .reg .f32 %f<4>;")
+    e("    .reg .pred %p<4>;")
+    e("    ld.param.u32 %r0, [total];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [Lout];")
+    e("    div.u32 %r4, %r1, %r3;")         # kidx = c*K + k
+    e("    mul.lo.u32 %r5, %r4, %r3;")
+    e("    sub.u32 %r5, %r1, %r5;")         # lout within the tile
+    e("    ld.param.u32 %r15, [l0];")
+    e("    add.u32 %r5, %r5, %r15;")        # global lout
+    e("    ld.param.u32 %r6, [K];")
+    e("    div.u32 %r7, %r4, %r6;")         # c
+    e("    mul.lo.u32 %r8, %r7, %r6;")
+    e("    sub.u32 %r8, %r4, %r8;")         # k
+    e("    ld.param.u32 %r9, [stride];")
+    e("    ld.param.u32 %r10, [dil];")
+    e("    ld.param.u32 %r11, [pad];")
+    e("    ld.param.u32 %r12, [L];")
+    e("    mul.lo.u32 %r13, %r5, %r9;")
+    e("    sub.u32 %r13, %r13, %r11;")
+    e("    mad.lo.u32 %r13, %r8, %r10, %r13;")   # pos
+    e("    setp.lt.s32 %p1, %r13, 0;")
+    e("    @%p1 bra COLZERO;")
+    e("    setp.ge.u32 %p1, %r13, %r12;")
+    e("    @%p1 bra COLZERO;")
+    e("    mul.lo.u32 %r14, %r7, %r12;")
+    e("    add.u32 %r14, %r14, %r13;")
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    cvt.u64.u32 %rd1, %r14;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    ld.global.f32 %f0, [%rd1];")
+    e("    bra COLSTORE;")
+    e("COLZERO:")
+    e("    mov.f32 %f0, 0f00000000;")
+    e("COLSTORE:")
+    e("    ld.param.u64 %rd2, [col_ptr];")
+    e("    cvt.u64.u32 %rd3, %r1;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    st.global.f32 [%rd3], %f0;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+conv_col()
+
+
+# O[m, l] += bias[m] after the GEMM produced [M, Lout] on the card.
+def bias_col():
+    e(".visible .entry bias_col(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 Lout,")
+    e("    .param .u32 total")
+    e(")")
+    e("{")
+    e("    .reg .b32 %r<16>;")
+    e("    .reg .b64 %rd<8>;")
+    e("    .reg .f32 %f<4>;")
+    e("    .reg .pred %p<4>;")
+    e("    ld.param.u32 %r0, [total];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [Lout];")
+    e("    div.u32 %r4, %r1, %r3;")         # m
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    cvt.u64.u32 %rd3, %r4;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    ld.global.f32 %f0, [%rd3];")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    cvt.u64.u32 %rd1, %r1;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    ld.global.f32 %f1, [%rd1];")
+    e("    add.f32 %f1, %f1, %f0;")
+    e("    st.global.f32 [%rd1], %f1;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+bias_col()
+
+
 def softmax(log):
     nm = "logsoftmax_last" if log else "softmax_last"
     e(f".visible .entry {nm}(")
@@ -2090,5 +2368,5 @@ softmax(False)
 softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
-print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_i8fs(3), mm_i8fs82, mm_i8fs161, rowsum, colsum, mm_f32, ew(4), where, reduce, scopy(4), unary(4), cast(12), gather, "
-      f"dynquant(3), transpose(4), conv1d, softmax(2)")
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_i8fs(3), mm_i8fs82, mm_i8fs161, rowsum, colsum, mm_f32, ew(4), where, reduce, scopy(4), unary(10), cast(12), gather, "
+      f"dynquant(3), transpose(4), conv1d, convt1d, softmax(2)")
