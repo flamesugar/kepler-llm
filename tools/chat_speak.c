@@ -46,7 +46,7 @@ typedef struct {
 static int speak_chunk(void *ctx, const float *pcm, size_t n) {
     SpeakSink *s = ctx;
     short buf[1600];
-    if (*s->first < 0 && getenv("TTS_TIMING")) *s->first = since(s->t0);
+    if (*s->first < 0) *s->first = since(s->t0);
     for (size_t pos = 0; pos < n; ) {
         if (stop_requested()) return 1;
         size_t k = n - pos < sizeof buf / sizeof buf[0]
@@ -154,7 +154,7 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
     int rc = 0;
     double first = -1;
     struct timespec t0;
-    if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t0);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int i = 0; i < n && !stop_requested(); i++) {
         char err[256] = "";
         SpeakSink sink = { ao, 0, &first, &t0 };
@@ -199,11 +199,13 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
         }
     }
     audio_output_close(ao);
-    if (getenv("TTS_TIMING")) {
-        fprintf(stderr, "[speak_t] first %.3f s, total %.3f s, %d sentence(s)%s\n",
-                first < 0 ? 0.0 : first, since(&t0), n,
-                stop_requested() ? ", stopped" : "");
-    }
+    // This is the stat row the chat panel was missing: how long the reply
+    // waited for its first sound, and how long the whole utterance took.
+    // It stays on by default because it is one line per spoken reply, unlike
+    // the per-sentence TTS_TIMING trace.
+    chat_log("[speak] first audio %.2f s, total %.2f s, %d sentence(s)%s\n",
+             first < 0 ? 0.0 : first, since(&t0), n,
+             stop_requested() ? ", stopped" : "");
     speech_free(sent, n);
     return rc;
 }

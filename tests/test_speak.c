@@ -6,6 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+// chat_speak.c reports playback timing through chat_log(), which lives in
+// tools/chat.c. This test links the speech modules only, so the reporter is
+// a no-op here.
+int chat_log(const char *fmt, ...) { (void)fmt; return 0; }
+
 static int fails;
 
 static void check(int ok, const char *what) {
@@ -113,16 +118,25 @@ static void test_sentences(void) {
     check(v && n >= 2, "split: long text without stops is chunked");
     int bounded = 1;
     for (int i = 0; i < n; i++)
-        if (strlen(v[i]) > 120) bounded = 0;
+        if (strlen(v[i]) > 240) bounded = 0;
     check(bounded, "split: chunks stay under the hard cap");
     speech_free(v, n);
 
+    // An ordinary multi-clause sentence (~100 characters) stays one utterance;
+    // the streaming decoder handles it without the old 36-character cut.
     v = speech_sentences("Друзья, поднимем бокал за этот вечер, за движок, "
                              "который мы собрали, и за голос, что заговорил.", "ru", &n);
-    check(v && n >= 2, "split: a long sentence is cut into utterances");
+    check(v && n == 1, "split: a normal long sentence stays whole");
+    speech_free(v, n);
+
+    v = speech_sentences("Друзья, поднимем бокал за этот вечер, за движок, "
+                             "который мы собрали, и за голос, что заговорил. "
+                             "Друзья, поднимем бокал за этот вечер, за движок, "
+                             "который мы собрали, и за голос, что заговорил.", "ru", &n);
+    check(v && n >= 2, "split: a run-on sentence is still cut into utterances");
     bounded = 1;
     for (int i = 0; i < n; i++)
-        if (strlen(v[i]) > 120) bounded = 0;
+        if (strlen(v[i]) > 240) bounded = 0;
     check(bounded, "split: soft breaks stay under the hard cap");
     speech_free(v, n);
 

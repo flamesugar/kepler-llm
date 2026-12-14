@@ -336,9 +336,12 @@ char **speech_split(const char *clean, int *out_n) {
             punct = 1;
             plen = 3;
         }
-        // A soft break inside a long sentence: the vocoder holds roughly
-        // 90 MB of device memory per second of audio, so an utterance must
-        // stay near four seconds. Commas and dashes make the cut natural.
+        // Safety net for graphs without a streaming decoder suffix: one
+        // whole-graph run scales its device buffers with duration. The
+        // streaming VITS path keeps a long utterance flat (10 s of speech
+        // peaked at ~478 MiB), so normal sentences are no longer cut at
+        // ~36 characters; only a run-on without punctuation is bounded here.
+        // Commas and dashes make the cut natural.
         if (c == ',' || c == ';' || c == ':') soft = i + 1;
         if (c == 0xe2 && i + 2 < len && (unsigned char)clean[i + 1] == 0x80 &&
             (unsigned char)clean[i + 2] == 0x94) soft = i + 3;   // —
@@ -364,17 +367,17 @@ char **speech_split(const char *clean, int *out_n) {
                 continue;
             }
         }
-        // About 36 characters (72 bytes, ~3 s of speech) is what a 2 GB card
-        // can take next to the desktop and the weights; a word may overshoot
-        // the cap by its own length. Prefer the last comma if it is not too
-        // far back; otherwise cut at the space.
-        if (c == ' ' && i - seg >= 72) {
-            size_t cut = (soft > seg + 36 && soft <= i) ? soft : i;
+        // ~220 bytes (about 110 Cyrillic characters, ~8 s of speech: the
+        // old fallback limit for a full-graph run). A word may overshoot by
+        // its own length. Prefer the last comma if it is not too far back;
+        // otherwise cut at the space.
+        if (c == ' ' && i - seg >= 220) {
+            size_t cut = (soft > seg + 60 && soft <= i) ? soft : i;
             if (sent_push(&s, clean + seg, cut - seg)) goto oom;
             seg = cut;
             soft = 0;
         }
-        // No spaces at all (a long URL): a hard cap keeps the graph small.
+        // No spaces at all (a long URL): the same cap keeps the graph small.
         if (i - seg >= 220) {
             if (sent_push(&s, clean + seg, i - seg)) goto oom;
             seg = i;
