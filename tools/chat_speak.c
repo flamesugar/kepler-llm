@@ -30,6 +30,42 @@ typedef struct {
     pthread_t thread;
 } SpeakState;
 
+static int stop_requested(void);
+static double since(const struct timespec *t0);
+
+// Streaming sink: the TTS decoder hands us PCM as soon as a chunk is ready,
+// so playback starts before the full sentence exists and the whole waveform
+// never has to sit in RAM.
+typedef struct {
+    AudioOutput *ao;
+    int failed;
+    double *first;
+    const struct timespec *t0;
+} SpeakSink;
+
+static int speak_chunk(void *ctx, const float *pcm, size_t n) {
+    SpeakSink *s = ctx;
+    short buf[1600];
+    if (*s->first < 0 && getenv("TTS_TIMING")) *s->first = since(s->t0);
+    for (size_t pos = 0; pos < n; ) {
+        if (stop_requested()) return 1;
+        size_t k = n - pos < sizeof buf / sizeof buf[0]
+                   ? n - pos : sizeof buf / sizeof buf[0];
+        for (size_t q = 0; q < k; q++) {
+            float v = pcm[pos + q];
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            buf[q] = (short)lrintf(v * 32767.0f);
+        }
+        if (audio_output_write(s->ao, buf, (int)k)) {
+            s->failed = 1;
+            return 1;
+        }
+        pos += k;
+    }
+    return 0;
+}
+
 static SpeakState g_s = {
     .m = PTHREAD_MUTEX_INITIALIZER,
     .cv = PTHREAD_COND_INITIALIZER,
@@ -120,10 +156,11 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
     struct timespec t0;
     if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t0);
     for (int i = 0; i < n && !stop_requested(); i++) {
-        float *pcm = NULL;
-        size_t ns = 0;
         char err[256] = "";
-        if (tts_synthesize(tts, sent[i], &pcm, &ns, err, sizeof err)) {
+        SpeakSink sink = { ao, 0, &first, &t0 };
+        int srr = tts_synthesize_stream(tts, sent[i], speak_chunk, &sink,
+                                        err, sizeof err);
+        if (srr < 0) {
             // A failed run can leave the executor half-filled (OOM in the
             // middle of the graph), so drop it instead of reusing it for the
             // next sentence; the next request opens a fresh engine.
@@ -131,36 +168,24 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
             if (strstr(err, "out of memory"))
                 fprintf(stderr, "speak: not enough VRAM for the voice while the model "
                                 "is loaded (a remote or CPU model leaves the card free)\n");
-            free(pcm);
             tts_close(tts);
             *slot = NULL;
             cur[0] = 0;
             rc = -1;
             break;
         }
-        short buf[1600];
-        size_t pos = 0;
-        while (pos < ns && !stop_requested()) {
-            size_t k = ns - pos < sizeof buf / sizeof buf[0]
-                       ? ns - pos : sizeof buf / sizeof buf[0];
-            for (size_t q = 0; q < k; q++) {
-                float v = pcm[pos + q];
-                if (v > 1.0f) v = 1.0f;
-                if (v < -1.0f) v = -1.0f;
-                buf[q] = (short)lrintf(v * 32767.0f);
-            }
-            if (audio_output_write(ao, buf, (int)k)) {
-                fprintf(stderr, "speak: %s\n", audio_output_error());
-                rc = -1;
-                break;
-            }
-            pos += k;
-            if (first < 0 && getenv("TTS_TIMING")) first = since(&t0);
+        if (sink.failed) {
+            fprintf(stderr, "speak: %s\n", audio_output_error());
+            rc = -1;
+            break;
         }
-        free(pcm);
-        // A short breath between chunks: the graph cannot synthesize a whole
-        // long sentence at once on this card, and without the gap the last
-        // word of one chunk and the first of the next run together.
+        if (srr == 1) {
+            if (stop_requested()) break;
+            rc = -1;
+            break;
+        }
+        // A short breath between sentences so the reply does not run the
+        // last word of one sentence into the first word of the next.
         if (i + 1 < n && !stop_requested()) {
             short silence[1600] = {0};
             int gap = rate / 8;             // 125 ms

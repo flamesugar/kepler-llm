@@ -7,6 +7,7 @@
 #include "asr.h"
 #include "onnx.h"
 #include "onnx_exec.h"
+#include "onnx_gpu.h"
 #include "clocksub.h"
 #include "slots.h"
 
@@ -43,6 +44,8 @@ struct AsrEngine {
     double *st[ASR_NFFT];
     char slot_id[SLOT_ID_MAX];
     long long ram_mb;        // weights, as reported to the slot registry
+    size_t dev_base;         // ONNX device pool before this engine ran
+    long long vram_peak_mb;  // measured high-water for slot accounting
 };
 
 // ---- path discovery -------------------------------------------------------
@@ -326,6 +329,8 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     } else if (ge) {
         ox_set_gpu(a->exec, 0, err, cap);
     }
+    ox_track_peak(a->exec, 1);
+    a->dev_base = og_dev_bytes();
     if (load_vocab(a, v, err, cap)) goto bad;
     if (load_mel(a, melp, err, cap)) goto bad;
     if (build_dft(a, err, cap)) goto bad;
@@ -373,7 +378,22 @@ long long asr_ram_mb(const AsrEngine *a) { return a ? a->ram_mb : 0; }
 
 long long asr_vram_mb(const AsrEngine *a) {
     if (!a || !a->exec) return 0;
-    return (long long)((ox_dev_bytes(a->exec) + ((1ull << 20) - 1)) >> 20);
+    long long mb = a->vram_peak_mb;
+    size_t bytes = ox_dev_bytes(a->exec);
+    long long live = (long long)((bytes + ((1ull << 20) - 1)) >> 20);
+    return mb > live ? mb : live;
+}
+
+// The executor reports live tensors; the backend pool keeps freed blocks for
+// reuse, so the honest per-run cost is the allocator high-water above what the
+// shared ONNX pool held before this engine opened.
+static void asr_note_peak(AsrEngine *a) {
+    size_t live = ox_dev_peak(a->exec);
+    size_t g = og_dev_peak_bytes();
+    size_t used = g > a->dev_base ? g - a->dev_base : 0;
+    if (live > used) used = live;
+    long long mb = (long long)((used + ((1ull << 20) - 1)) >> 20);
+    if (mb > a->vram_peak_mb) a->vram_peak_mb = mb;
 }
 
 // ---- CTC decode -----------------------------------------------------------
@@ -448,7 +468,11 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
     }
     free(feat);
     clock_gettime(CLOCK_MONOTONIC, &t2);
-    if (ox_run(a->exec, err, cap)) return NULL;
+    ox_reset_peak(a->exec);
+    og_dev_peak_reset();
+    int runrc = ox_run(a->exec, err, cap);
+    asr_note_peak(a);
+    if (runrc) return NULL;
     clock_gettime(CLOCK_MONOTONIC, &t3);
 
     const OtTensor *lp = ox_get(a->exec, "e2e_log_probs");

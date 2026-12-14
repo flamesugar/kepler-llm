@@ -2342,11 +2342,38 @@ static void put_le32(uint8_t *p, unsigned long v) {
 }
 
 // Streamed speech: headers go out first, then each sentence is synthesized
-// and written as soon as it is ready, so the client hears sentence 1 while
-// sentence 2 is still on the card. The body has no Content-Length and is
-// closed by the connection (same as the other streaming endpoints); a WAV
-// reader still wants sizes in the header, so they are the usual "unknown"
-// 0xffffffff, which ffmpeg, mpv and browsers accept.
+// and written as soon as it is ready. The native TTS decoder itself streams
+// in chunks, so the client hears the first part of a long sentence while the
+// rest is still on the card. The body has no Content-Length and is closed by
+// the connection (same as the other streaming endpoints); a WAV reader still
+// wants sizes in the header, so they are the usual "unknown" 0xffffffff,
+// which ffmpeg, mpv and browsers accept.
+typedef struct {
+    int fd;
+    int failed;
+} SpeechSink;
+
+static int speech_chunk(void *ctx, const float *pcm, size_t n) {
+    SpeechSink *s = ctx;
+    short buf[4096];
+    for (size_t pos = 0; pos < n; ) {
+        size_t k = n - pos < sizeof buf / sizeof buf[0]
+                   ? n - pos : sizeof buf / sizeof buf[0];
+        for (size_t q = 0; q < k; q++) {
+            double v = pcm[pos + q];
+            if (v > 1) v = 1;
+            if (v < -1) v = -1;
+            buf[q] = (short)lrint(v * 32767.0);
+        }
+        if (swrite(s->fd, (const char *)buf, k * sizeof buf[0])) {
+            s->failed = 1;
+            return 1;
+        }
+        pos += k;
+    }
+    return 0;
+}
+
 static int speech_stream(int fd, TtsEngine *t, const char *text, int pcm_out) {
     int n = 0;
     char **sent = speech_split(text, &n);
@@ -2384,34 +2411,21 @@ static int speech_stream(int fd, TtsEngine *t, const char *text, int pcm_out) {
         rc = swrite(fd, (const char *)w, sizeof w);
     }
 
-    short buf[4096];
     for (int i = 0; i < n && !rc; i++) {
-        float *pcm = NULL;
-        size_t ns = 0;
         char err[512] = {0};
-        if (tts_synthesize(t, sent[i], &pcm, &ns, err, sizeof err)) {
+        SpeechSink sink = { fd, 0 };
+        int srr = tts_synthesize_stream(t, sent[i], speech_chunk, &sink,
+                                        err, sizeof err);
+        if (srr < 0) {
             // The status line is long gone, so the only honest signal left is
             // a truncated body plus a log line; do not glue the next
             // sentence on as if nothing happened.
             fprintf(stderr, "serve: speech failed at '%s': %s\n",
                     sent[i], err[0] ? err : "synthesis failed");
-            free(pcm);
             rc = -1;
             break;
         }
-        for (size_t pos = 0; pos < ns && !rc; ) {
-            size_t k = ns - pos < sizeof buf / sizeof buf[0]
-                       ? ns - pos : sizeof buf / sizeof buf[0];
-            for (size_t q = 0; q < k; q++) {
-                double v = pcm[pos + q];
-                if (v > 1) v = 1;
-                if (v < -1) v = -1;
-                buf[q] = (short)lrint(v * 32767.0);
-            }
-            rc = swrite(fd, (const char *)buf, k * sizeof buf[0]);
-            pos += k;
-        }
-        free(pcm);
+        if (sink.failed) rc = -1;
     }
     speech_free(sent, n);
     return rc;

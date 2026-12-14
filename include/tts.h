@@ -38,9 +38,24 @@ int tts_rate(const TtsEngine *t);
 
 // Synthesise UTF-8 text into mono float PCM in [-1, 1]. On success returns 0
 // and a malloc'd buffer (caller frees) with *n samples. Empty or unspeakable
-// text is an error, not silence.
+// text is an error, not silence. This is the batch wrapper over the streaming
+// path below and keeps the whole utterance in RAM.
 int tts_synthesize(TtsEngine *t, const char *text,
                    float **pcm, size_t *n, char *err, size_t cap);
+
+// Streaming synthesis. The decoder suffix of a VITS graph is cut at the first
+// purely local convolution/activation node and run chunk by chunk with enough
+// latent overlap for an exact waveform, so PCM can be played or sent while the
+// rest of the utterance is still synthesising. The callback receives mono
+// float samples in [-1, 1] (valid only for the duration of the call); a
+// nonzero return stops synthesis cleanly. Returns 0 when the utterance is
+// complete, 1 when the callback stopped it, -1 on an error. The split is
+// derived from the graph, not from a device backend, so CPU, GPU and future
+// accelerators use the same path; graphs without a local suffix fall back to
+// a full run and one callback.
+typedef int (*TtsChunkFn)(void *ctx, const float *pcm, size_t n);
+int tts_synthesize_stream(TtsEngine *t, const char *text,
+                          TtsChunkFn cb, void *ctx, char *err, size_t cap);
 
 // Pure text -> token ids helper, no model needed. Replicates the vocabulary's
 // tokenizer normaliser (lowercase, drop unsupported characters, trim spaces,
