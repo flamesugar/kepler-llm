@@ -22,6 +22,7 @@ typedef struct {
     // [runtime]
     int  reserve_mb;           // VRAM kept free for the driver / other apps
     unsigned long long seed;
+    char place[16];            // auto | voice_gpu | voice_cpu | llm_cpu | sequential
 
     // [sampling]
     float temp, top_p, min_p, repeat_penalty;
@@ -42,6 +43,16 @@ int  kc_ctx_auto(const char *path, KeplerConfig *c); // c->ctx <= 0: largest fit
 void kc_print(FILE *f, const KeplerConfig *c);
 void kc_export_kv(const KeplerConfig *c);          // KLLM_KV_K/V for the forward path
 const char *kc_backend_cpu(const KeplerConfig *c); // non-NULL reason when the CPU path must be forced
+
+int  kc_place_valid(const char *name);
+// Placement profile (§8.14.5): which device each modality prefers. `place`
+// is the requested profile (CLI > KEPLER_PLACE > config); `out` receives the
+// resolved one ("auto" becomes voice_gpu on a CUDA host, else llm_cpu).
+// Sets KEPLER_ASR_GPU/KEPLER_TTS_GPU (and KLLM_CPU for llm_cpu) only when the
+// user did not already set them, so explicit debug overrides still win.
+int  kc_place_apply(KeplerConfig *c, const char *place, char *out, size_t cap,
+                    char *err, size_t errcap);
+void kc_place_layout(const char *resolved, char *out, size_t cap);
 
 typedef struct {
     char path[512];

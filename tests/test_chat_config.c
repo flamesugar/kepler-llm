@@ -73,6 +73,7 @@ int main(void) {
           "defaults: spoken replies are opt-in");
     check(c.dict_hold == -1,
           "defaults: dictation holds the line in agent/plan (auto)");
+    check(!strcmp(c.place, "auto"), "defaults: device layout auto");
 
     // Missing files are fine.
     check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");
@@ -81,8 +82,10 @@ int main(void) {
     ChatConfig b, cb;
     chatc_defaults(&b);
     b.temp = 0.42f; b.top_k = 7;
+    snprintf(b.place, sizeof b.place, "voice_cpu");
     check(chatc_load_from(&cb, &b) == 0 && cb.temp > 0.41f && cb.temp < 0.43f &&
-          cb.top_k == 7, "load: base values survive missing files");
+          cb.top_k == 7 && !strcmp(cb.place, "voice_cpu"),
+          "load: base values survive missing files");
 
     put(sys, "temp 0.30\nmode agent\nmax_steps 3\ncompact off\ncompact_pct 75\n"
              "mcp off\nmouse off\nunknown_key x\n");
@@ -145,6 +148,13 @@ int main(void) {
           "set: speak_max");
     check(chatc_set(&c, "speak_max", "abc") == 1 && c.speak_max == 800,
           "set: junk speak_max rejected");
+    check(chatc_set(&c, "place", "voice_cpu") == 0 &&
+          !strcmp(c.place, "voice_cpu"), "set: device layout");
+    check(chatc_set(&c, "place", "bogus") == 1 &&
+          !strcmp(c.place, "voice_cpu"),
+          "set: unknown device layout rejected without changes");
+    check(chatc_set(&c, "place", "sequential") == 0 &&
+          !strcmp(c.place, "sequential"), "set: sequential layout");
     check(chatc_set(&c, "dict_hold", "on") == 0 && c.dict_hold == 1,
           "set: dict_hold on");
     check(chatc_set(&c, "dict_hold", "off") == 0 && c.dict_hold == 0,
@@ -173,7 +183,8 @@ int main(void) {
           d.mcp == 1 && d.snap == 0 && d.snap_every == 9 &&
           d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1 &&
           d.speak == 1 && d.speak_auto == 1 && d.speak_max == 800 &&
-          !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1,
+          !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1 &&
+          !strcmp(d.place, "sequential"),
           "reload: values round-trip (path with a space, seed, mode, compaction)");
 
     // Fresh defaults: snapshot on, pruning configured but effectively off.

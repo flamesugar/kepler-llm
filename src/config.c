@@ -34,6 +34,7 @@ void kc_defaults(KeplerConfig *c) {
     c->threads = 0;
     c->reserve_mb = 0;         // 0 = auto: clamp(5% VRAM, 64, 512) MB
     c->seed = 1234;
+    copy_str(c->place, sizeof c->place, "auto");
     c->temp = 0.7f;
     c->top_k = 20;
     c->top_p = 0.8f;
@@ -133,6 +134,9 @@ int kc_set(KeplerConfig *c, const char *key, const char *val) {
         c->reserve_mb = atoi(val);
     } else if (!strcmp(key, "runtime.seed") || !strcmp(key, "seed")) {
         c->seed = strtoull(val, NULL, 10);
+    } else if (!strcmp(key, "runtime.place") || !strcmp(key, "place")) {
+        if (!kc_place_valid(val)) return -1;
+        copy_str(c->place, sizeof c->place, val);
     } else if (!strcmp(key, "sampling.temperature") || !strcmp(key, "temperature") || !strcmp(key, "temp")) {
         c->temp = (float)atof(val);
     } else if (!strcmp(key, "sampling.top_k") || !strcmp(key, "top_k")) {
@@ -162,6 +166,68 @@ const char *kc_backend_cpu(const KeplerConfig *c) {
     if (!strcmp(c->backend, "cpu")) return "config backend=cpu";
     if (c->n_gpu_layers == 0) return "config n_gpu_layers=0";
     return NULL;
+}
+
+// ---------------------------------------------------------------- placement
+
+int kc_place_valid(const char *name) {
+    return name && (!strcmp(name, "auto") || !strcmp(name, "voice_gpu") ||
+                    !strcmp(name, "voice_cpu") || !strcmp(name, "llm_cpu") ||
+                    !strcmp(name, "sequential"));
+}
+
+static int has_gpu_device(void) {
+    // Stateless probe: does not create a context or upload anything.
+    return gpu_device_count() > 0;
+}
+
+void kc_place_layout(const char *resolved, char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!resolved) resolved = "auto";
+    if (!strcmp(resolved, "voice_gpu"))
+        snprintf(out, cap, "llm=config asr=cpu tts=gpu");
+    else if (!strcmp(resolved, "voice_cpu"))
+        snprintf(out, cap, "llm=config asr=cpu tts=cpu");
+    else if (!strcmp(resolved, "llm_cpu"))
+        snprintf(out, cap, "llm=cpu asr=cpu tts=cpu");
+    else if (!strcmp(resolved, "sequential"))
+        snprintf(out, cap, "llm=config asr=gpu tts=gpu");
+    else
+        snprintf(out, cap, "%s", resolved);
+}
+
+int kc_place_apply(KeplerConfig *c, const char *place, char *out, size_t cap,
+                   char *err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    const char *name = place;
+    if (!name || !*name) name = getenv("KEPLER_PLACE");
+    if (!name || !*name) name = c ? c->place : NULL;
+    if (!name || !*name) name = "auto";
+    if (!kc_place_valid(name)) {
+        if (err && errcap)
+            snprintf(err, errcap,
+                     "unknown place '%s' (use auto, voice_gpu, voice_cpu, llm_cpu, sequential)",
+                     name);
+        return -1;
+    }
+    const char *res = name;
+    if (!strcmp(name, "auto"))
+        res = has_gpu_device() ? "voice_gpu" : "llm_cpu";
+    if (c) copy_str(c->place, sizeof c->place, res);
+    if (out && cap) snprintf(out, cap, "%s", res);
+
+    // The profile is the default; an explicit KEPLER_*_GPU from the user is a
+    // debug override and stays untouched. llm_cpu is the one profile that
+    // also has to force the text model off the card.
+    int asr_gpu = !strcmp(res, "sequential");
+    int tts_gpu = !strcmp(res, "voice_gpu") || !strcmp(res, "sequential");
+    if (!getenv("KEPLER_ASR_GPU"))
+        setenv("KEPLER_ASR_GPU", asr_gpu ? "1" : "0", 1);
+    if (!getenv("KEPLER_TTS_GPU"))
+        setenv("KEPLER_TTS_GPU", tts_gpu ? "1" : "0", 1);
+    if (!strcmp(res, "llm_cpu") && !getenv("KLLM_CPU"))
+        setenv("KLLM_CPU", "1", 1);
+    return 0;
 }
 
 // ---------------------------------------------------------------- load/save
@@ -252,6 +318,7 @@ int kc_save(const KeplerConfig *c, const char *path) {
     fprintf(f, "threads = %d\n", c->threads);
     fprintf(f, "reserve_mb = %d\n", c->reserve_mb);
     fprintf(f, "seed = %llu\n", c->seed);
+    fprintf(f, "place = %s\n", c->place[0] ? c->place : "auto");
     fprintf(f, "\n[sampling]\n");
     fprintf(f, "temperature = %.2f\n", c->temp);
     fprintf(f, "top_k = %d\n", c->top_k);
@@ -275,8 +342,10 @@ void kc_print(FILE *f, const KeplerConfig *c) {
     fprintf(f, "[model]\n  dir = %s\n  file = %s\n  ctx = %s\n", c->model_dir, c->model, ctxs);
     fprintf(f, "  backend = %s\n  n_gpu_layers = %d\n  kv_k = %s\n  kv_v = %s\n  flash = %s\n",
             c->backend, c->n_gpu_layers, c->kv_k, c->kv_v, c->flash ? "on" : "off");
-    fprintf(f, "[runtime]\n  threads = %d\n  reserve_mb = %d\n  seed = %llu\n",
-            c->threads, c->reserve_mb, c->seed);
+    fprintf(f, "[runtime]\n  threads = %d\n  reserve_mb = %d\n  seed = %llu\n"
+            "  place = %s\n",
+            c->threads, c->reserve_mb, c->seed,
+            c->place[0] ? c->place : "auto");
     fprintf(f, "[sampling]\n  temperature = %.2f\n  top_k = %d\n  top_p = %.2f\n  min_p = %.2f\n",
             c->temp, c->top_k, c->top_p, c->min_p);
     fprintf(f, "  repeat_penalty = %.3f\n  repeat_last = %d\n  n_predict = %d\n",

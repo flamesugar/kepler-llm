@@ -443,6 +443,9 @@ static void usage(const char *a0) {
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
         "      --max-steps N    hard ceiling on tool rounds per turn (default 0 = no ceiling)\n"
         "      --settings       open the settings panel and exit (no model needed)\n"
+        "      --place P        device layout: auto (default), voice_gpu, voice_cpu,\n"
+        "                       llm_cpu, sequential (same as [runtime] place /\n"
+        "                       KEPLER_PLACE)\n"
         "      --lang en|ru     interface language (also stored in chat.conf)\n"
         "      --repl           force the interactive loop even without a TTY\n"
         "      --image FILE     attach an image to the prompt (needs --mmproj or a\n"
@@ -1523,6 +1526,11 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     if (c->show_all) av[n++] = "--show-all";
     if (c->raw_greedy) av[n++] = "--raw-greedy";
     if (!c->stats_on) av[n++] = "--no-stats";
+    // A profile from the environment keeps priority across the exec; a value
+    // from chat.conf/--place is carried explicitly.
+    if (!getenv("KEPLER_PLACE") && c->cfg.place[0]) {
+        av[n++] = "--place"; av[n++] = c->cfg.place;
+    }
     snprintf(nb, sizeof nb, "%d", c->npred);        av[n++] = "--n-predict"; av[n++] = nb;
     snprintf(tb, sizeof tb, "%.4f", c->sp.temp);    av[n++] = "--temp"; av[n++] = tb;
     snprintf(kb, sizeof kb, "%d", c->sp.top_k);     av[n++] = "--top-k"; av[n++] = kb;
@@ -1639,22 +1647,28 @@ static void open_settings(Chat *c) {
     cfg_from_chat(c);
     int old_ctx = c->ctx;
     char old_model[sizeof c->cfg.model];
+    char old_place[sizeof c->cfg.place];
     snprintf(old_model, sizeof old_model, "%s", c->model ? c->model : "");
+    snprintf(old_place, sizeof old_place, "%s", c->cfg.place);
     int saved = 0;
     int changed = settings_panel(&c->cfg, c, &saved);
     int reload_model = !same_model(c->cfg.model, old_model);
     int reload_ctx = c->cfg.ctx > 0 && c->cfg.ctx != old_ctx;
+    int reload_place = strcmp(c->cfg.place, old_place) != 0;
     if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
     mouse_set(c->cfg.mouse);
-    if (reload_model || reload_ctx) {
+    if (reload_model || reload_ctx || reload_place) {
         const char *m = reload_model ? c->cfg.model : c->model;
         int nc = reload_ctx ? c->cfg.ctx : c->ctx;
         if (reload_model && reload_ctx)
             chat_log("[%s %s, ctx %d ...]\n", trc("reloading", "перезапуск"), m, nc);
         else if (reload_model)
             chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), m);
-        else
+        else if (reload_ctx)
             chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), nc);
+        else
+            chat_log("[%s place %s ...]\n", trc("reloading with", "перезапуск с"),
+                     c->cfg.place);
         reexec_self(c, m, nc);
     }
     chat_apply_cfg(c);
@@ -3382,6 +3396,7 @@ static const SRow g_srows[] = {
     { "asr_auto_pull", "download voice model on use", "скачивать модель речи", 3, 0, 0, 0, 0, 0, 0 },
     { "speak",       "speak replies",        "озвучка ответов",   3, 0, 0, 0, 0, 0, 0 },
     { "speak_auto",  "auto-speak replies",   "озвучивать автоматически", 3, 0, 0, 0, 0, 0, 0 },
+    { "place",       "device layout",        "раскладка",         7, 0, 0, 0, 0, 0, 0 },
     { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
     { "top_k",       "top_k",                "top_k",             2, 0, 0, 0, 0, 1000, 1 },
     { "top_p",       "top_p",                "top_p",             1, 0.0f, 1.0f, 0.05f, 0, 0, 0 },
@@ -3446,6 +3461,8 @@ static void srow_text(const ChatConfig *c, int row, char *out, size_t cap) {
         snprintf(out, cap, "%s", c->lang[0] ? c->lang : "en");
     } else if (r->kind == 6) {
         snprintf(out, cap, "%s", c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc");
+    } else if (r->kind == 7) {
+        snprintf(out, cap, "%s", c->place[0] ? c->place : "auto");
     } else if (r->kind == 1) {
         float *p = sfloat((ChatConfig *)c, r->key);
         snprintf(out, cap, "%.2f", p ? *p : 0.0f);
@@ -3486,6 +3503,15 @@ static void srow_step(ChatConfig *c, Chat *chat, int row, int dir) {
             if (!strcmp(c->asr_model, g_asr_models[i])) at = i;
         at = (at + dir + ASR_MODEL_N) % ASR_MODEL_N;
         snprintf(c->asr_model, sizeof c->asr_model, "%s", g_asr_models[at]);
+    } else if (r->kind == 7) {
+        static const char *places[] = {
+            "auto", "voice_gpu", "voice_cpu", "llm_cpu", "sequential"
+        };
+        int n = (int)(sizeof places / sizeof places[0]), at = 0;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(c->place, places[i])) at = i;
+        at = (at + dir + n) % n;
+        snprintf(c->place, sizeof c->place, "%s", places[at]);
     } else if (r->kind == 1) {
         float *p = sfloat(c, r->key);
         if (!p) return;
@@ -3505,7 +3531,7 @@ static void srow_toggle(ChatConfig *c, Chat *chat, int row) {
     const SRow *r = &g_srows[row];
     if (r->kind == 0 || r->kind == 5) srow_step(c, chat, row, 1);
     else if (r->kind == 4) srow_step(c, chat, row, 1);
-    else if (r->kind == 6) srow_step(c, chat, row, 1);
+    else if (r->kind == 6 || r->kind == 7) srow_step(c, chat, row, 1);
     else if (r->kind == 3) {
         int *p = sbool(c, r->key);
         if (p) *p = !*p;
@@ -4427,6 +4453,7 @@ int main(int argc, char **argv) {
     ChatConfig base;
     chatc_defaults(&base);
     snprintf(base.model, sizeof base.model, "%s", kc.model);
+    snprintf(base.place, sizeof base.place, "%s", kc.place);
     base.ctx = kc.ctx;
     base.temp = kc.temp;
     base.top_k = kc.top_k;
@@ -4443,7 +4470,7 @@ int main(int argc, char **argv) {
     if (!model && kc.model[0]) model = kc.model;
     const char *prompt = NULL, *sys = NULL;
     const char *image_path = NULL, *mmproj_path = NULL, *mic_file = NULL;
-    const char *asr_pull = NULL;
+    const char *asr_pull = NULL, *place_arg = NULL;
     int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0, asr_list = 0;
 
     Chat c; memset(&c, 0, sizeof c);
@@ -4545,6 +4572,10 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--no-stats"))                      { c.stats_on = 0; }
+        else if (!strcmp(a, "--place"))                         {
+            if (!*v) { fprintf(stderr, "chat: --place needs a profile\n"); return 1; }
+            place_arg = v; i++;
+        }
         else if (!strcmp(a, "--config") && i + 1 < argc)        { i++; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help"))      { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", a); usage(argv[0]); return 1; }
@@ -4554,6 +4585,18 @@ int main(int argc, char **argv) {
     // shows what this session actually uses.
     g_lang_ru = !strcmp(c.cfg.lang, "ru");
     cfg_from_chat(&c);
+
+    // Device layout: CLI > KEPLER_PLACE > chat.conf > kepler.conf. Apply before
+    // the model or any voice engine opens, because the env knobs are read then.
+    const char *want_place = place_arg;
+    if (!want_place && !getenv("KEPLER_PLACE") && c.cfg.place[0])
+        want_place = c.cfg.place;
+    char resolved_place[16] = "", place_err[192] = "";
+    if (kc_place_apply(&kc, want_place, resolved_place, sizeof resolved_place,
+                       place_err, sizeof place_err)) {
+        fprintf(stderr, "chat: %s\n", place_err);
+        return 1;
+    }
 
     if (asr_list || asr_pull)
         return asr_list ? chat_voice_asr_list(&c.cfg)
@@ -4693,19 +4736,21 @@ int main(int argc, char **argv) {
     mcp_sync(&c);
     if (interactive) mcp_offer(&c);
 
-    // Placement is not scheduled yet (PLAN §8.14.5): with the model on this
-    // card, voice synthesis has either no VRAM (KEPLER_TTS_GPU=1) or the CPU
-    // (slow). One line up front is better than a failed Ctrl+T later.
+    // One line up front says where each modality will go. A profile is a
+    // preference: an explicit KEPLER_*_GPU still wins, and a model that does
+    // not fit fails loudly instead of quietly moving to the CPU mid-answer.
+    if (interactive) {
+        char layout[128];
+        kc_place_layout(resolved_place, layout, sizeof layout);
+        chat_log("[place: %s (%s)]\n", resolved_place, layout);
+    }
     if (interactive && (c.cfg.speak || c.cfg.speak_auto) && c.rt &&
         rt_gpu_active(c.rt)) {
         const char *tg = getenv("KEPLER_TTS_GPU");
         int tts_gpu = tg && *tg && *tg != '0';
         if (tts_gpu)
-            chat_log("[speak: LLM and voice share the card; TTS needs about 1 GB "
-                     "and may run out of VRAM]\n");
-        else
-            chat_log("[speak: the model holds the card, so voice runs on the CPU "
-                     "and is slow; a remote/CPU model frees it for TTS]\n");
+            chat_log("[speak: LLM and TTS share the card; if synthesis runs out "
+                     "of VRAM, use --place voice_cpu or a remote/CPU model]\n");
     }
 
     if (!interactive) {

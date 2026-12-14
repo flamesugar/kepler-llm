@@ -61,6 +61,7 @@ static void help(FILE *f) {
 "run options:\n"
 "  -m, --model PATH   --port N   --ctx N|auto   --chat   --foreground   --force\n"
 "  --n-gpu-layers N, -ngl N   last N layers on GPU (0=CPU, default auto)\n"
+"  --place P   device layout: auto|voice_gpu|voice_cpu|llm_cpu|sequential\n"
 "\n"
 "chat options (after `kepler chat`):\n"
 "  --mode chat|agent|plan   --allow-tools   --max-steps N   -n N   --greedy\n"
@@ -523,12 +524,14 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
 static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int force_chat) {
     int port = c->port, ctx = c->ctx, chat = force_chat, fg = 0, force = 0;
     const char *pass[64]; int npass = 0;   // forwarded to tools/chat unchanged
+    const char *place = NULL;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chat")) chat = 1;
         else if (!strcmp(argv[i], "--foreground") || !strcmp(argv[i], "-f")) fg = 1;
         else if (!strcmp(argv[i], "--force")) force = 1;
+        else if (!strcmp(argv[i], "--place") && i + 1 < argc) place = argv[++i];
         else if ((!strcmp(argv[i], "--n-gpu-layers") || !strcmp(argv[i], "-ngl")) && i + 1 < argc)
             c->n_gpu_layers = atoi(argv[++i]);
         else if (npass < (int)(sizeof pass / sizeof pass[0])) pass[npass++] = argv[i];
@@ -659,12 +662,13 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     r.port = port;
     r.started = (long long)time(NULL);
 
-    char *args[16];
+    char *args[20];
     int n = 0;
     args[n++] = (char *)binpath;
     args[n++] = "--model"; args[n++] = path;
     args[n++] = "--port"; args[n++] = port_s;
     args[n++] = "--ctx"; args[n++] = ctx_s;
+    if (place) { args[n++] = "--place"; args[n++] = (char *)place; }
     args[n] = NULL;
     if (why_cpu) setenv("KLLM_CPU", "1", 1);
     else unsetenv("KLLM_CPU");

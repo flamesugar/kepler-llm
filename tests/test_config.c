@@ -38,6 +38,10 @@ int main(void) {
     ok(kc_set(&c, "model.ctx", "4096") == 0 && c.ctx == 4096, "set model.ctx");
     ok(kc_set(&c, "sampling.temperature", "0.25") == 0 && c.temp > 0.24f, "set sampling.temperature");
     ok(kc_set(&c, "runtime.reserve_mb", "512") == 0 && c.reserve_mb == 512, "set runtime.reserve_mb");
+    ok(kc_set(&c, "runtime.place", "voice_cpu") == 0 &&
+       !strcmp(c.place, "voice_cpu"), "set runtime.place");
+    ok(kc_set(&c, "runtime.place", "bogus") == -1 &&
+       !strcmp(c.place, "voice_cpu"), "unknown place rejected");
     ok(kc_set(&c, "model.flash", "off") == 0 && c.flash == 0, "set model.flash=off");
     ok(kc_set(&c, "nonsense.key", "1") == -1, "unknown key rejected");
 
@@ -46,7 +50,8 @@ int main(void) {
     KeplerConfig d;
     kc_defaults(&d);
     ok(kc_load(&d, tmp) == 0, "load config");
-    ok(d.ctx == 4096 && d.reserve_mb == 512 && d.flash == 0, "round-trip values");
+    ok(d.ctx == 4096 && d.reserve_mb == 512 && d.flash == 0 &&
+       !strcmp(d.place, "voice_cpu"), "round-trip values");
     ok(d.temp > 0.24f && d.temp < 0.26f, "round-trip float");
 
     FILE *f = fopen(tmp, "w");
@@ -56,6 +61,54 @@ int main(void) {
     kc_defaults(&e);
     ok(kc_load(&e, tmp) == 0 && e.ctx == 777 && !strcmp(e.backend, "cpu"), "parse section file");
     ok(kc_backend_cpu(&e) != NULL, "cpu backend detected");
+
+    // Placement profiles set the per-modality env knobs unless the user
+    // already set them; an invalid profile is an explicit error.
+    {
+        const char *names[] = { "KEPLER_ASR_GPU", "KEPLER_TTS_GPU",
+                                "KEPLER_PLACE", "KLLM_CPU" };
+        char *saved[4];
+        for (int i = 0; i < 4; i++) {
+            const char *v = getenv(names[i]);
+            saved[i] = v ? strdup(v) : NULL;
+            unsetenv(names[i]);
+        }
+        char out[16], err[128];
+        KeplerConfig p;
+        kc_defaults(&p);
+        ok(kc_place_apply(&p, "voice_gpu", out, sizeof out,
+                          err, sizeof err) == 0 &&
+           !strcmp(out, "voice_gpu") && !strcmp(getenv("KEPLER_ASR_GPU"), "0") &&
+           !strcmp(getenv("KEPLER_TTS_GPU"), "1") && !getenv("KLLM_CPU"),
+           "place: voice_gpu sets ASR cpu, TTS gpu");
+        setenv("KEPLER_TTS_GPU", "0", 1);
+        ok(kc_place_apply(&p, "voice_gpu", out, sizeof out,
+                          err, sizeof err) == 0 &&
+           !strcmp(getenv("KEPLER_TTS_GPU"), "0"),
+           "place: explicit KEPLER_TTS_GPU override wins");
+        unsetenv("KEPLER_TTS_GPU");
+        ok(kc_place_apply(&p, "llm_cpu", out, sizeof out,
+                          err, sizeof err) == 0 &&
+           !strcmp(out, "llm_cpu") && !strcmp(getenv("KLLM_CPU"), "1") &&
+           !strcmp(getenv("KEPLER_ASR_GPU"), "0") &&
+           !strcmp(getenv("KEPLER_TTS_GPU"), "0"),
+           "place: llm_cpu forces CPU for all modalities");
+        unsetenv("KEPLER_ASR_GPU");
+        unsetenv("KEPLER_TTS_GPU");
+        ok(kc_place_apply(&p, "sequential", out, sizeof out,
+                          err, sizeof err) == 0 &&
+           !strcmp(getenv("KEPLER_ASR_GPU"), "1") &&
+           !strcmp(getenv("KEPLER_TTS_GPU"), "1"),
+           "place: sequential prefers GPU for ASR and TTS");
+        unsetenv("KLLM_CPU");
+        ok(kc_place_apply(&p, "bogus", out, sizeof out,
+                          err, sizeof err) == -1 && err[0],
+           "place: unknown profile is an explicit error");
+        for (int i = 0; i < 4; i++) {
+            if (saved[i]) { setenv(names[i], saved[i], 1); free(saved[i]); }
+            else unsetenv(names[i]);
+        }
+    }
 
     const char *model = getenv("KLLM_MODEL");
     if (!model) model = "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";

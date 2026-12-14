@@ -2537,6 +2537,9 @@ int main(int argc, char **argv) {
                    "      --host H       bind address (default from kepler.conf: 127.0.0.1;\n"
                    "                     use 0.0.0.0 to expose the server on the LAN)\n"
                    "      --config FILE  alternate kepler.conf\n"
+                   "      --place P      device layout: auto (default), voice_gpu, voice_cpu,\n"
+                   "                     llm_cpu, sequential (same as [runtime] place /\n"
+                   "                     KEPLER_PLACE)\n"
                    "      --chat-mode M  tool-call format: auto (default), qwen, json, generic\n"
                    "      --prefix-cache DIR  keep the system+tools KV state across restarts\n"
                    "                     (default $XDG_CACHE_HOME/kepler/prefix, 32 files;\n"
@@ -2556,10 +2559,21 @@ int main(int argc, char **argv) {
 
     KeplerConfig kc;
     kc_defaults(&kc);
-    for (int i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "--config") && i + 1 < argc) { setenv("KEPLER_CONFIG", argv[++i], 1); }
+    const char *place_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+            setenv("KEPLER_CONFIG", argv[++i], 1);
+        } else if (!strcmp(argv[i], "--place") && i + 1 < argc) {
+            place_arg = argv[++i];
+        }
+    }
     kc_load_default(&kc);
     kc_export_kv(&kc);
+    char place[16] = "", place_err[192] = "";
+    if (kc_place_apply(&kc, place_arg, place, sizeof place, place_err, sizeof place_err)) {
+        fprintf(stderr, "serve: %s\n", place_err);
+        return 1;
+    }
     if (!getenv("KLLM_CPU") && kc_backend_cpu(&kc)) setenv("KLLM_CPU", "1", 1);
 
     const char *model = getenv("KLLM_MODEL");
@@ -2581,6 +2595,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) { host = argv[++i]; }
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { ctx = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) { i++; }
+        else if (!strcmp(argv[i], "--place") && i + 1 < argc) { i++; }
         else if (!strcmp(argv[i], "--chat-mode") && i + 1 < argc) { g_chat_auto = argv[++i]; }
         else if (!strcmp(argv[i], "--prefix-cache") && i + 1 < argc) { setenv("KLLM_PREFIX_DIR", argv[++i], 1); }
         else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) { mmproj = argv[++i]; }
@@ -2643,6 +2658,9 @@ int main(int argc, char **argv) {
 
     int srv = srv_listen(host, port);
     if (srv < 0) { fprintf(stderr, "serve: cannot listen on %s:%d\n", host, port); rt_free(g_rt); return 1; }
+    char layout[128];
+    kc_place_layout(place, layout, sizeof layout);
+    fprintf(stderr, "serve: place=%s (%s)\n", place, layout);
     fprintf(stderr, "serve: model=%s host=%s port=%d ctx=%d backend=%s prefix=%s\n",
             g_model_name, host, port, ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu",
             g_pfx_dir[0] ? g_pfx_dir : "off");
