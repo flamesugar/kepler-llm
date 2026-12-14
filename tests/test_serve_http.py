@@ -11,8 +11,10 @@ Needs a model, so it is a local check (CI skips it):
     KLLM_MODEL=/path/model.gguf make serve-test
     python3 tests/test_serve_http.py /path/model.gguf
 """
+import base64
 import json
 import os
+import struct
 import shutil
 import socket
 import subprocess
@@ -226,6 +228,28 @@ def main():
             check("response" in obj, "generation body has a response field")
         except (ValueError, UnicodeDecodeError):
             check(False, "generation body is JSON")
+
+        # OpenAI-style input_audio: the server transcribes the part and puts
+        # the text into the prompt. Silence is enough to exercise the path;
+        # a missing ASR engine leaves a marker instead of failing the turn.
+        pcm = b"\0\0" * 3200                    # 0.2 s, 16 kHz mono
+        wav = (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " +
+               struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) +
+               b"data" + struct.pack("<I", len(pcm)) + pcm)
+        req = json.dumps({
+            "model": "test", "max_tokens": 1,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "Say hi"},
+                {"type": "input_audio", "input_audio": {
+                    "data": base64.b64encode(wav).decode(), "format": "wav"}},
+            ]}],
+        })
+        status, body = post(port, "/v1/chat/completions", req)
+        try:
+            ok = status == 200 and "choices" in json.loads(body.decode())
+        except (ValueError, UnicodeDecodeError):
+            ok = False
+        check(ok, "input_audio in chat/completions is accepted")
 
         # Slowloris: a header or body dribbled byte by byte must still hit the
         # total deadline (1 s header, 2 s body), not pin the accept loop.

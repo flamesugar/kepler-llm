@@ -711,8 +711,69 @@ static char *img_from_url(const char *url, ImgTemps *t) {
     return NULL;
 }
 
+static AsrEngine *serve_asr(void);   // lazily opened, defined next to main
+
+// input_audio arrives as base64 PCM in a container the client names. Write it
+// to a temp WAV (the ASR engine reads a path) and hand back the transcript.
+static char *audio_temp(const unsigned char *b, size_t n) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    char tmpl[PATH_MAX];
+    snprintf(tmpl, sizeof tmpl, "%s/kepler-api-audio-XXXXXX.wav",
+             rt && *rt ? rt : "/tmp");
+    int fd = mkstemps(tmpl, 4);
+    if (fd < 0) return NULL;
+    size_t off = 0;
+    int bad = 0;
+    while (off < n) {
+        ssize_t w = write(fd, b + off, n - off);
+        if (w <= 0) { bad = 1; break; }
+        off += (size_t)w;
+    }
+    if (close(fd)) bad = 1;
+    if (bad) { unlink(tmpl); return NULL; }
+    return strdup(tmpl);
+}
+
+static void audio_part(SB *b, J *el) {
+    J a;
+    if (j_find_key(el, "input_audio", &a) && j_find_key(el, "audio", &a)) return;
+    char *data = NULL, *fmt = NULL;
+    j_get_str(&a, "data", &data);
+    j_get_str(&a, "format", &fmt);       // advisory: the bytes carry the container
+    free(fmt);
+    if (!data) return;
+    const char *d = data;
+    const char *comma = strstr(data, ";base64,");   // tolerate data URLs
+    if (comma) d = comma + 8;
+    size_t n = 0;
+    unsigned char *raw = b64_decode(d, strlen(d), &n);
+    free(data);
+    if (!raw || !n) {
+        free(raw);
+        sb_s(b, "[audio: could not decode]");
+        return;
+    }
+    char *path = audio_temp(raw, n);
+    free(raw);
+    if (!path) { sb_s(b, "[audio: could not store]"); return; }
+    AsrEngine *asr = serve_asr();
+    char err[256] = {0};
+    char *text = asr ? asr_transcribe_wav(asr, path, err, sizeof err) : NULL;
+    unlink(path);
+    free(path);
+    if (text) {
+        sb_s(b, text);
+        free(text);
+    } else {
+        fprintf(stderr, "serve: input_audio: %s\n",
+                asr ? (err[0] ? err : "transcription failed") : "ASR unavailable");
+        sb_s(b, "[audio: transcription unavailable]");
+    }
+}
+
 // Message content as one string. `content` may be a plain string or an OpenAI
-// content array; image parts become RT_IMG markers pointing at temp files.
+// content array; image parts become RT_IMG markers pointing at temp files
+// and input_audio parts are transcribed into text in place.
 // Ollama's `images` array (bare base64) is appended the same way. Returns NULL
 // for an empty message.
 static char *msg_content(J *m, ImgTemps *t) {
@@ -732,6 +793,8 @@ static char *msg_content(J *m, ImgTemps *t) {
                     char *txt = NULL;
                     j_get_str(&el, "text", &txt);
                     if (txt) { sb_s(&b, txt); free(txt); }
+                } else if (!strcmp(type, "input_audio") || !strcmp(type, "audio")) {
+                    audio_part(&b, &el);
                 } else if (!strcmp(type, "image_url") || !strcmp(type, "input_image") ||
                            !strcmp(type, "image")) {
                     J iu;
