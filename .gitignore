@@ -28,6 +28,7 @@ tools/tokenize
 tools/vision_probe
 tools/audio_probe
 tools/onnx_probe
+tools/model_info
 tools/onnx_run
 tools/asr_native
 tools/tts_native
@@ -65,6 +66,7 @@ tests/test_slots
 tests/test_slot_pool
 tests/test_manifest
 tests/test_vision
+tests/test_families
 
 # Distribution
 dist/

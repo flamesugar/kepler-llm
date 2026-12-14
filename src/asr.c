@@ -6,6 +6,7 @@
 // No onnxruntime, no Python in the working path.
 #include "asr.h"
 #include "manifest.h"
+#include "families.h"
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "onnx_gpu.h"
@@ -351,6 +352,10 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         snprintf(err, cap, "asr: %s: manifest kind '%s', expected 'asr'", mfp, v_);
         goto bad;
     }
+    v_ = manifest_get(&mf, "family");
+    if (v_ && *v_ && !kllm_family_find("asr", v_))
+        fprintf(stderr, "[asr] unknown family '%s'; tools/model_info --list "
+                        "shows the supported ones\n", v_);
     v_ = manifest_get(&mf, "audio_input");
     snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
     v_ = manifest_get(&mf, "length_input");

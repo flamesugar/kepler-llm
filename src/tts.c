@@ -8,6 +8,7 @@
 // that quirk and it is what the reference tokenizer does).
 #include "tts.h"
 #include "manifest.h"
+#include "families.h"
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "onnx_gpu.h"
@@ -773,6 +774,10 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
         snprintf(err, cap, "tts: %s: manifest kind '%s', expected 'tts'", mfp, kind);
         goto bad;
     }
+    const char *fam = manifest_get(&mf, "family");
+    if (fam && *fam && !kllm_family_find("tts", fam))
+        fprintf(stderr, "[tts] unknown family '%s'; tools/model_info --list "
+                        "shows the supported ones\n", fam);
     if (isdir) {
         const char *graph = manifest_get(&mf, "graph");
         if (graph && *graph) {

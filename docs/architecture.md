@@ -143,3 +143,4 @@ CPU-ядрах и на CUDA-ядрах `src/onnx_gpu.c`. Операторы вы
 | `src/onnx_gpu.c` | CUDA-ядра операторов ONNX |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/manifest.c` | чтение `kepler.json`: рёбра графа и параметры пайплайна |
+| `src/families.c` | явный список семейств и их статусов (`supported`/`experimental`) |

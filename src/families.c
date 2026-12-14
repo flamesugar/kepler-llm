@@ -1,0 +1,38 @@
+// families.c — the supported model families, in one place.
+//
+// Keep this list short and honest. A line is added when a real checkpoint of
+// that family has been loaded and checked; "experimental" is for a family
+// that runs but has no golden test or no measured path yet. Adding a new
+// checkpoint of an already-listed family must not need a code change (see
+// kepler.json and the ONNX manifest).
+#include "families.h"
+
+#include <string.h>
+
+static const KllmFamily families[] = {
+    { "llm", "qwen35", "supported",
+      "Qwen3.5 hybrid: gated delta net + attention, 0.8B/2B/4B" },
+    { "tts", "vits", "supported",
+      "VITS: MMS-TTS-RUS and ru_vits grapheme exports" },
+    { "asr", "gigaam", "supported",
+      "GigaAM-v4 CTC with its 64-mel frontend" },
+    { "vision", "qwen3vl", "supported",
+      "CLIP tower + qwen3vl_merger projector (CPU path)" },
+};
+
+int kllm_family_count(void) {
+    return (int)(sizeof families / sizeof families[0]);
+}
+
+const KllmFamily *kllm_family_at(int i) {
+    if (i < 0 || i >= kllm_family_count()) return NULL;
+    return &families[i];
+}
+
+const KllmFamily *kllm_family_find(const char *kind, const char *name) {
+    if (!kind || !name) return NULL;
+    for (int i = 0; i < kllm_family_count(); i++)
+        if (!strcmp(families[i].kind, kind) && !strcmp(families[i].name, name))
+            return &families[i];
+    return NULL;
+}
