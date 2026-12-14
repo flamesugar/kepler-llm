@@ -63,6 +63,7 @@ tests/test_tts
 tests/test_speak
 tests/test_slots
 tests/test_slot_pool
+tests/test_manifest
 
 # Distribution
 dist/

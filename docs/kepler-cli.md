@@ -776,6 +776,15 @@ VITS на том же ONNX-исполнителе, что ASR и LLM. Голос
 через `KEPLER_TTS_ONNX`, `KEPLER_TTS_VOCAB`, `KEPLER_TTS_CONFIG`. Каталог
 `mms_rus` с прежней моделью MMS-TTS-RUS (`davron112/mms-tts-rus-onnx`,
 114 МБ, 37M параметров, один голос) тоже находится, если `ru_vits` нет.
+Каталог голоса может содержать `kepler.json` — плоский JSON, который
+называет рёбра графа и параметры пайплайна: `text_input`, `mask_input`,
+`sid_input`, `audio_output`, `rate`, `text_profile` (`mms` или
+`grapheme`), `speaker`. Без файла действуют исторические имена
+(`input_ids`/`attention_mask`/`sid`, выход `waveform` или `output`),
+поэтому старые установки не меняются, а новому чекпоинту того же
+семейства достаточно манифеста вместо правки кода. Другой файл задаётся
+через `KEPLER_TTS_MANIFEST`; битый JSON или имя, которого нет в графе, —
+явная ошибка загрузки, а не тихий откат на имена по умолчанию.
 `KEPLER_TTS_GPU=1` уводит граф на карту (общий дефолт — `KEPLER_ONNX_GPU`),
 После каждой озвучки чат печатает `[speak] first audio X s, total Y s, N
 sentence(s)`; `TTS_TIMING=1` дополнительно печатает время привязки,
