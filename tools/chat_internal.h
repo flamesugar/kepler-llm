@@ -27,6 +27,12 @@ char *chat_speak_prepare(const char *markdown, const char *lang);
 char **chat_speak_sentences(const char *markdown, const char *lang, int *n);
 void chat_speak_free(char **v, int n);
 
+// Merge chunks shorter than `min` characters into a neighbour, in place.
+// The voice model clips or silences very short fragments even when the
+// reference runtime is fed the same ids, so the splitter output is joined
+// before synthesis rather than made longer by the tokenizer.
+void chat_speak_merge_short(char **v, int *n, int min);
+
 // Queue a reply for background synthesis + playback: 0 queued, 1 busy or
 // empty, -1 thread failure. Errors inside the worker go to stderr as "speak:".
 int chat_speak_play(const ChatConfig *cfg, const char *text);

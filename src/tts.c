@@ -39,41 +39,51 @@ struct TtsEngine {
     OnnxExec *exec;
     TtsVocab vocab;
     int rate;
+    int mms;                        // MMS normaliser (see vocab_is_mms)
+    int has_sid;                    // graph wants a speaker id
+    long sid;                       // speaker id to feed
+    const char *out;                // waveform output name
 };
 
 // ---- path discovery -------------------------------------------------------
 
-const char *tts_default_model(void) {
+// The default voice lives in tts/ru_vits (utrobinmv's Russian VITS). An
+// older MMS install in tts/mms_rus keeps working, so upgrading the engine
+// does not break a setup that only has the previous model on disk.
+static const char *default_path(const char *leaf) {
     static char buf[512];
-    const char *e = getenv("KEPLER_TTS_ONNX");
-    if (e && *e) return e;
     const char *home = getenv("HOME");
     if (!home) return NULL;
-    snprintf(buf, sizeof buf,
-             "%s/.local/share/kepler/tts/mms_rus/model.onnx", home);
-    return buf;
+    static const char *const dirs[] = { "ru_vits", "mms_rus" };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        char probe[512];
+        snprintf(probe, sizeof probe,
+                 "%s/.local/share/kepler/tts/%s/model.onnx", home, dirs[i]);
+        struct stat st;
+        if (stat(probe, &st)) continue;
+        snprintf(buf, sizeof buf,
+                 "%s/.local/share/kepler/tts/%s/%s", home, dirs[i], leaf);
+        return buf;
+    }
+    return NULL;
+}
+
+const char *tts_default_model(void) {
+    const char *e = getenv("KEPLER_TTS_ONNX");
+    if (e && *e) return e;
+    return default_path("model.onnx");
 }
 
 const char *tts_default_vocab(void) {
-    static char buf[512];
     const char *e = getenv("KEPLER_TTS_VOCAB");
     if (e && *e) return e;
-    const char *home = getenv("HOME");
-    if (!home) return NULL;
-    snprintf(buf, sizeof buf,
-             "%s/.local/share/kepler/tts/mms_rus/vocab.json", home);
-    return buf;
+    return default_path("vocab.json");
 }
 
 const char *tts_default_config(void) {
-    static char buf[512];
     const char *e = getenv("KEPLER_TTS_CONFIG");
     if (e && *e) return e;
-    const char *home = getenv("HOME");
-    if (!home) return NULL;
-    snprintf(buf, sizeof buf,
-             "%s/.local/share/kepler/tts/mms_rus/config.json", home);
-    return buf;
+    return default_path("config.json");
 }
 
 // ---- small JSON reader for vocab.json ------------------------------------
@@ -436,7 +446,17 @@ static char *expand_numbers(const char *text) {
     return out;
 }
 
-static int text_to_ids(const TtsVocab *v, const char *text,
+// MMS vocabularies use "ч" (U+0447) as the filler id 0 and have no stress
+// mark. Grapheme VITS exports (utrobinmv's ru voices, piper-style) instead
+// keep "ё" and carry "+" before the stressed vowel, which the MMS normaliser
+// would drop. One flag separates the two behaviours.
+static int vocab_is_mms(const TtsVocab *v) {
+    // "ч" as id 0 is the MMS filler; a "+" stress mark means a grapheme
+    // export. Vocabularies with neither (the unit-test fixture) follow MMS.
+    return vocab_find(v, "ч") == 0 || vocab_find(v, "+") < 0;
+}
+
+static int text_to_ids(const TtsVocab *v, const char *text, int mms,
                        int64_t **out, size_t *n, char *err, size_t cap) {
     char *expanded = expand_numbers(text);
     const char *src = expanded ? expanded : text;
@@ -465,8 +485,9 @@ static int text_to_ids(const TtsVocab *v, const char *text,
         }
         off += (size_t)used;
         cp = lower_cp(cp);
-        if (cp == 0x0451) cp = 0x0435;          // ё -> е: the vocab has no ё
-                                                // and would drop the letter
+        if (mms && cp == 0x0451) cp = 0x0435;   // ё -> е: the MMS vocab has
+                                                // no ё and would drop it;
+                                                // grapheme voices keep it
         char key[8];
         int kl = utf8_encode(cp, key);
         key[kl] = 0;
@@ -501,11 +522,22 @@ static int text_to_ids(const TtsVocab *v, const char *text,
         outv[k++] = 0;                          // filler before every character
         outv[k++] = ids[i];
     }
-    // The reference normaliser's final rule inserts a filler after the last
+    outv[k++] = 0;                              // and one after the last one
+    if (!mms) {
+        // Grapheme exports (utrobinmv) are trained exactly on this: the
+        // interleaved space id 0 already closes the utterance on a word
+        // boundary, and an extra space token would only add silence.
+        free(ids);
+        free(space);
+        free(expanded);
+        *out = outv;
+        *n = k;
+        return 0;
+    }
+    // The MMS normaliser's final rule inserts a filler after the last
     // character too: (?=.) before every char and (?<!^)$ at the end. Without
     // that trailing 0 the duration predictor gives the last phone of every
     // utterance almost no time, and its ending is swallowed ("мир" -> "ми").
-    outv[k++] = 0;
     // A trailing word boundary keeps the last vowel alive. Ending the
     // utterance on a letter makes the model fade it out from -15 dB to -60 dB
     // in 0.3 s ("дела" -> "дел"); with the space token the same vowel stays
@@ -535,7 +567,7 @@ int tts_tokenize(const char *vocab, const char *text,
     const char *vp = vocab ? vocab : tts_default_vocab();
     if (!vp) { snprintf(err, cap, "tts: no vocabulary (set KEPLER_TTS_VOCAB)"); return -1; }
     if (vocab_load(vp, &v, err, cap)) return -1;
-    int rc = text_to_ids(&v, text, ids, n, err, cap);
+    int rc = text_to_ids(&v, text, vocab_is_mms(&v), ids, n, err, cap);
     vocab_free(&v);
     return rc;
 }
@@ -620,6 +652,7 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
         ox_set_gpu(t->exec, 0, err, cap);
     }
     if (vocab_load(v, &t->vocab, err, cap)) goto bad;
+    t->mms = vocab_is_mms(&t->vocab);
     if (stat(c, &st) == 0) t->rate = config_rate(c);
 
     if (!has_value(t->model->inputs, t->model->n_inputs, "input_ids") ||
@@ -627,7 +660,18 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
         snprintf(err, cap, "tts: graph has no input_ids/attention_mask inputs");
         goto bad;
     }
-    if (!has_value(t->model->outputs, t->model->n_outputs, "waveform")) {
+    // Multi-speaker grapheme exports (utrobinmv ru voices) take a speaker id.
+    t->has_sid = has_value(t->model->inputs, t->model->n_inputs, "sid");
+    t->sid = 0;
+    const char *sp = getenv("KEPLER_TTS_SPEAKER");
+    if (sp && *sp) t->sid = strtol(sp, NULL, 10);
+    // MMS exports call the waveform "waveform", the transformers.js-style
+    // grapheme exports call it "output".
+    if (has_value(t->model->outputs, t->model->n_outputs, "waveform"))
+        t->out = "waveform";
+    else if (has_value(t->model->outputs, t->model->n_outputs, "output"))
+        t->out = "output";
+    else {
         snprintf(err, cap, "tts: graph has no waveform output");
         goto bad;
     }
@@ -662,7 +706,14 @@ int tts_synthesize(TtsEngine *t, const char *text,
 
     int64_t *ids = NULL;
     size_t count = 0;
-    if (text_to_ids(&t->vocab, text, &ids, &count, err, cap)) return -1;
+    if (text_to_ids(&t->vocab, text, t->mms, &ids, &count, err, cap)) return -1;
+    // The grapheme ru voice was trained on sentences: below roughly six
+    // characters it returns near-silence or clips the onset ("Да." is
+    // silent, "Понял." loses its first consonant). The reference runtime
+    // behaves the same way, so the caller has to supply context.
+    if (!t->mms && count < 12)
+        fprintf(stderr, "tts: very short text (%zu tokens): the voice may "
+                        "silence or clip it\n", count);
     int64_t *mask = malloc(count * sizeof *mask);
     if (!mask) {
         free(ids);
@@ -672,10 +723,14 @@ int tts_synthesize(TtsEngine *t, const char *text,
     for (size_t i = 0; i < count; i++) mask[i] = 1;
 
     int64_t dims[2] = { 1, (int64_t)count };
+    int64_t sidv[1] = { (int64_t)t->sid };
+    int64_t sid_dims[1] = { 1 };
     struct timespec t0, t1, t2;
     if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t0);
     if (ox_set_input(t->exec, "input_ids", ONNX_INT64, dims, 2, ids) ||
-        ox_set_input(t->exec, "attention_mask", ONNX_INT64, dims, 2, mask)) {
+        ox_set_input(t->exec, "attention_mask", ONNX_INT64, dims, 2, mask) ||
+        (t->has_sid &&
+         ox_set_input(t->exec, "sid", ONNX_INT64, sid_dims, 1, sidv))) {
         free(ids);
         free(mask);
         snprintf(err, cap, "tts: cannot bind graph inputs");
@@ -687,7 +742,7 @@ int tts_synthesize(TtsEngine *t, const char *text,
     if (ox_run(t->exec, err, cap)) return -1;
     if (getenv("TTS_TIMING")) clock_gettime(CLOCK_MONOTONIC, &t2);
 
-    const OtTensor *w = ox_get(t->exec, "waveform");
+    const OtTensor *w = ox_get(t->exec, t->out);
     if (!w || w->dtype != ONNX_FLOAT || !w->nelem) {
         snprintf(err, cap, "tts: no waveform output");
         return -1;

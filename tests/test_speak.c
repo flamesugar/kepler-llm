@@ -125,6 +125,26 @@ static void test_sentences(void) {
         if (strlen(v[i]) > 120) bounded = 0;
     check(bounded, "split: soft breaks stay under the hard cap");
     chat_speak_free(v, n);
+
+    // The voice needs context: short fragments are joined before synthesis.
+    v = chat_speak_sentences("Сейчас проверю. Да.", "ru", &n);
+    check(v && n == 2, "merge: short reply starts as its own sentence");
+    chat_speak_merge_short(v, &n, 16);
+    check(n == 1 && !strcmp(v[0], "Сейчас проверю. Да."),
+          "merge: a trailing short sentence joins the previous one");
+    chat_speak_free(v, n);
+
+    v = chat_speak_sentences("Да. Это займёт пару минут.", "ru", &n);
+    chat_speak_merge_short(v, &n, 16);
+    check(n == 1 && !strcmp(v[0], "Да. Это займёт пару минут."),
+          "merge: a leading short sentence joins the next one");
+    chat_speak_free(v, n);
+
+    v = chat_speak_sentences("Хорошо. Понятно. Сделаю это сейчас.", "ru", &n);
+    chat_speak_merge_short(v, &n, 20);
+    check(n == 1 && !strcmp(v[0], "Хорошо. Понятно. Сделаю это сейчас."),
+          "merge: a run of short sentences collapses into one chunk");
+    chat_speak_free(v, n);
 }
 
 static void test_playback_api(void) {

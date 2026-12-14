@@ -296,7 +296,53 @@ static Entry *map_find(const OnnxExec *x, const char *name) {
     return NULL;
 }
 
+// OX_DUMP=<substring> prints tensors as the graph produces them, which is how
+// a wrong dynamic reshape or a bad reduce axis is traced back to the operator
+// at fault. Read once: the executor is single-threaded by contract.
+static const char *dump_filter(void) {
+    static const char *f;
+    static int once;
+    if (!once) { f = getenv("OX_DUMP"); once = 1; }
+    return f;
+}
+
+// First 16 values plus float statistics. Device-resident intermediates have
+// no host copy, and a debug dump must not force one.
+static void map_dump(const char *name, const OtTensor *t) {
+    const char *dump = dump_filter();
+    if (!dump || !*dump || !t || !strstr(name, dump)) return;
+    fprintf(stderr, "[dump] %s dtype=%d dims", name, (int)t->dtype);
+    for (int i = 0; i < t->ndim; i++)
+        fprintf(stderr, " %lld", (long long)t->dim[i]);
+    if (!t->data) { fprintf(stderr, " (device only)\n"); return; }
+    fprintf(stderr, " :");
+    size_t lim = t->nelem < 16 ? t->nelem : 16;
+    for (size_t i = 0; i < lim; i++) {
+        if (t->dtype == ONNX_INT64)
+            fprintf(stderr, " %lld", (long long)((const int64_t *)t->data)[i]);
+        else if (t->dtype == ONNX_INT32)
+            fprintf(stderr, " %d", ((const int32_t *)t->data)[i]);
+        else fprintf(stderr, " %g", ((const float *)t->data)[i]);
+    }
+    if (t->dtype == ONNX_FLOAT) {
+        const float *f = t->data;
+        float lo = f[0], hi = f[0];
+        double sum = 0;
+        size_t zeros = 0;
+        for (size_t i = 0; i < t->nelem; i++) {
+            if (f[i] < lo) lo = f[i];
+            if (f[i] > hi) hi = f[i];
+            if (f[i] == 0.0f) zeros++;
+            sum += f[i];
+        }
+        fprintf(stderr, " | min %g max %g sum %g zeros %zu/%zu",
+                lo, hi, sum, zeros, t->nelem);
+    }
+    fprintf(stderr, "\n");
+}
+
 static int map_put(OnnxExec *x, const char *name, OtTensor *t) {
+    map_dump(name, t);
     size_t b = hash_str(name) % x->nbuckets;
     // A second run regenerates the same names; reuse the entry so the previous
     // tensor is released instead of leaking a shadow copy.
@@ -492,6 +538,36 @@ static int64_t i64_at(const OtTensor *t, size_t i) {
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
 static float *fw(OtTensor *t) { return (float *)t->data; }
 
+// Store an integer result into a tensor of any integer dtype. Elementwise
+// arithmetic on shapes (Pow/Add/Sub/Mul on int64 tensors) lands here.
+static void i_store(OtTensor *t, size_t i, int64_t v) {
+    switch (t->dtype) {
+    case ONNX_INT64:  ((int64_t *)t->data)[i] = v; break;
+    case ONNX_INT32:  ((int32_t *)t->data)[i] = (int32_t)v; break;
+    case ONNX_UINT32: ((uint32_t *)t->data)[i] = (uint32_t)v; break;
+    case ONNX_UINT64: ((uint64_t *)t->data)[i] = (uint64_t)v; break;
+    case ONNX_INT16:  ((int16_t *)t->data)[i] = (int16_t)v; break;
+    case ONNX_UINT16: ((uint16_t *)t->data)[i] = (uint16_t)v; break;
+    case ONNX_INT8:   ((int8_t *)t->data)[i] = (int8_t)v; break;
+    case ONNX_UINT8:
+    case ONNX_BOOL:   ((uint8_t *)t->data)[i] = (uint8_t)v; break;
+    default: break;
+    }
+}
+
+// Integer pow (ONNX Pow on shape tensors); a negative exponent has no
+// meaningful integer result and is left at zero.
+static int64_t i_pow(int64_t b, int64_t e) {
+    if (e < 0) return 0;
+    int64_t r = 1;
+    while (e) {
+        if (e & 1) r *= b;
+        b *= b;
+        e >>= 1;
+    }
+    return r;
+}
+
 // Row-major strides for a shape.
 static void strides_of(const int64_t *dims, int nd, size_t *st) {
     size_t s = 1;
@@ -597,7 +673,7 @@ static void ew_arith_worker(void *arg, int id) {
             case EW_SUB: vo[base + q] = av - bv; break;
             case EW_MUL: vo[base + q] = av * bv; break;
             case EW_DIV: vo[base + q] = bv ? av / bv : 0; break;
-            default: break;
+            case EW_POW: vo[base + q] = i_pow(av, bv); break;
             }
         }
     } else {
@@ -836,6 +912,7 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
             }
         }
     } else {
+        int ints = a->dtype != ONNX_FLOAT && a->dtype != ONNX_DOUBLE;
         int is64 = a->dtype == ONNX_INT64;
         size_t cols = (size_t)od[nd - 1];
         size_t rows = cols ? outn / cols : 0;
@@ -848,19 +925,21 @@ static int exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
             par_run((int)rows, ew_arith_worker, &j);
         } else {
             const float *va = fp(a), *vb = fp(b);
-            const int64_t *va64 = a->data, *vb64 = b->data;
             float *vo = fw(o);
             size_t ia = 0, ib = 0;
             int idx[OX_MAX_DIM] = {0};
             for (size_t k = 0; k < outn; k++) {
-                if (is64) {
-                    int64_t av = va64[ia], bv = vb64[ib];
+                if (ints) {
+                    int64_t av = i64_at(a, ia), bv = i64_at(b, ib);
+                    int64_t r = 0;
                     switch (kind) {
-                    case EW_ADD: ((int64_t *)o->data)[k] = av + bv; break;
-                    case EW_SUB: ((int64_t *)o->data)[k] = av - bv; break;
-                    case EW_MUL: ((int64_t *)o->data)[k] = av * bv; break;
-                    case EW_DIV: ((int64_t *)o->data)[k] = bv ? av / bv : 0; break;
+                    case EW_ADD: r = av + bv; break;
+                    case EW_SUB: r = av - bv; break;
+                    case EW_MUL: r = av * bv; break;
+                    case EW_DIV: r = bv ? av / bv : 0; break;
+                    case EW_POW: r = i_pow(av, bv); break;
                     }
+                    i_store(o, k, r);
                 } else {
                     float av = va[ia], bv = vb[ib];
                     switch (kind) {
@@ -1013,7 +1092,15 @@ static int exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     }
     size_t total = 1;
     for (size_t i = 0; i < s->nelem; i++) total *= (size_t)d[i];
-    if (total != a->nelem) return fail(err, cap, "reshape %zu -> %zu", a->nelem, total);
+    if (total != a->nelem) {
+        char shape[160];
+        size_t o = 0;
+        for (size_t i = 0; i < s->nelem && o + 24 < sizeof shape; i++)
+            o += (size_t)snprintf(shape + o, sizeof shape - o, "%s%lld",
+                                  i ? "," : "", (long long)d[i]);
+        return fail(err, cap, "reshape %zu -> %zu [%s] (input ndim %d)",
+                    a->nelem, total, shape, a->ndim);
+    }
     OtTensor *o = ot_new(a->dtype, (int)s->nelem, d);
     if (!o) return fail(err, cap, "out of memory");
     memcpy(o->data, a->data, a->nelem * dtype_size(a->dtype));
@@ -1462,16 +1549,30 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
     int64_t noop = 0;
     attr_i(n, "noop_with_empty_axes", &noop);
     int red[OX_MAX_DIM] = {0};
+    // Older opsets carry the axes as an attribute; newer ones as a second
+    // input. Ignoring the attribute reduced the whole tensor to a scalar and
+    // broke every layer norm in graphs exported with the attribute form.
+    int have_axes = 0;
     if (axes && axes->nelem) {
         for (size_t i = 0; i < axes->nelem; i++) {
             int64_t ax = i64_at(axes, i);
             if (ax < 0) ax += a->ndim;
             if (ax < 0 || ax >= a->ndim) return fail(err, cap, "reduce axis out of range");
             red[ax] = 1;
+            have_axes = 1;
         }
-    } else if (!(noop && !axes)) {
-        for (int i = 0; i < a->ndim; i++) red[i] = 1;
+    } else if (axes || onnx_attr(n, "axes")) {
+        const OnnxAttr *aa = onnx_attr(n, "axes");
+        for (int i = 0; aa && i < (int)aa->n_ints; i++) {
+            int64_t ax = aa->ints[i];
+            if (ax < 0) ax += a->ndim;
+            if (ax < 0 || ax >= a->ndim) return fail(err, cap, "reduce axis out of range");
+            red[ax] = 1;
+            have_axes = 1;
+        }
     }
+    if (!have_axes && !(noop && (axes || onnx_attr(n, "axes"))))
+        for (int i = 0; i < a->ndim; i++) red[i] = 1;
 
     int64_t full[OX_MAX_DIM];
     for (int i = 0; i < a->ndim; i++) full[i] = red[i] ? 1 : a->dim[i];

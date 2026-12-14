@@ -412,6 +412,51 @@ void chat_speak_free(char **v, int n) {
     free(v);
 }
 
+static size_t utf8_chars(const char *s) {
+    size_t n = 0;
+    for (; *s; s++)
+        if (((unsigned char)*s & 0xc0) != 0x80) n++;
+    return n;
+}
+
+// Join neighbours until every chunk is at least `min` characters. The voice
+// (utrobinmv ru VITS) needs a few words of context: a lone "Да." comes out
+// silent and "Понял." loses its first consonant. onnxruntime fed with the
+// same ids behaves the same way, so this is the model, not our executor.
+void chat_speak_merge_short(char **v, int *pn, int min) {
+    if (!v || !pn || min <= 0) return;
+    int n = *pn;
+    for (int i = 0; i + 1 < n; ) {
+        if (utf8_chars(v[i]) >= (size_t)min) { i++; continue; }
+        size_t al = strlen(v[i]), bl = strlen(v[i + 1]);
+        char *j = malloc(al + bl + 2);
+        if (!j) { i++; continue; }
+        memcpy(j, v[i], al);
+        j[al] = ' ';
+        memcpy(j + al + 1, v[i + 1], bl + 1);
+        free(v[i]);
+        free(v[i + 1]);
+        v[i] = j;
+        memmove(&v[i + 1], &v[i + 2], (size_t)(n - i - 1) * sizeof *v);
+        n--;
+    }
+    if (n > 1 && utf8_chars(v[n - 1]) < (size_t)min) {
+        size_t al = strlen(v[n - 2]), bl = strlen(v[n - 1]);
+        char *j = malloc(al + bl + 2);
+        if (j) {
+            memcpy(j, v[n - 2], al);
+            j[al] = ' ';
+            memcpy(j + al + 1, v[n - 1], bl + 1);
+            free(v[n - 2]);
+            free(v[n - 1]);
+            v[n - 2] = j;
+            v[n - 1] = NULL;
+            n--;
+        }
+    }
+    *pn = n;
+}
+
 // ---- background playback ---------------------------------------------------
 
 typedef struct {
@@ -489,6 +534,12 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
             n = keep;
         }
     }
+
+    // The voice needs a few words of context: a lone "Да." is silent and
+    // "Понял." loses its first consonant. Feeding the same ids to
+    // onnxruntime gives the same result, so this is the model, not the
+    // executor; the cure is to never hand it a fragment that short.
+    chat_speak_merge_short(sent, &n, 16);
 
     TtsEngine *tts = engine_for(slot, cur, cap, model);
     if (!tts) {

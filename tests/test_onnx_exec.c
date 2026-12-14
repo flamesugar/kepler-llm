@@ -130,6 +130,22 @@ static Buf node_ins(const char *op, const char *const *in, int nin, const char *
     return n;
 }
 
+// A node with one ints attribute (axes as in older opsets).
+static Buf node_ints_attr(const char *op, const char *in, const char *out,
+                          const char *an, const int64_t *vals, int nv) {
+    Buf n = {0}, a = {0};
+    fld_str(&n, 1, in);
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, op);
+    fld_str(&a, 1, an);
+    for (int i = 0; i < nv; i++) fld_varint(&a, 8, (uint64_t)vals[i]);
+    fld_varint(&a, 20, 7);                 // AttributeType.INTS
+    fld_msg(&n, 5, &a);
+    free(a.p);
+    return n;
+}
+
 static char *write_tmp(const void *p, size_t n) {
     char *path = strdup("/tmp/kepler-ox-XXXXXX");
     if (!path) return NULL;
@@ -164,6 +180,14 @@ static const float cv_w[18] = { 0.1f, 0.2f, 0.3f, -0.4f, 0.5f, -0.6f,
                                 -0.45f, 0.55f, -0.65f, 0.75f, -0.85f, 0.95f };
 static const float cv_b[3] = { 0.11f, -0.22f, 0.33f };
 
+// ReduceMean with axes as an ATTRIBUTE (the older-opsets form that the
+// utrobinmv VITS export uses inside its layer norms) and integer Pow on a
+// shape tensor. Reducing every axis by mistake turns rm_out[1,2,1] into a
+// scalar, which is how that export first came out silent.
+static float rm_a[6] = { 1, 2, 3, 4, 5, 6 };
+static int64_t pw_b[2] = { 3, 4 };
+static int64_t pw_e[1] = { 2 };
+
 static void mi_fill(void) {
     for (int i = 0; i < MI_M; i++)
         for (int k = 0; k < MI_K; k++) mi_a[i][k] = (uint8_t)((i * 37 + k * 53 + 11) % 256);
@@ -183,6 +207,8 @@ static Buf build_model(void) {
     Shape scum = {{2, 3}, 2};
     Shape scv = {{1, 2, 16}, 3}, swv = {{3, 2, 3}, 3}, sbv = {{3}, 1};
     Shape soutv = {{1, 3, 16}, 3};
+    Shape srm = {{1, 2, 3}, 3}, srmo = {{1, 2, 1}, 3};
+    Shape spb = {{1}, 1}, spc = {{2}, 1}, spo = {{2}, 1};
     float w[4] = { 1.0f, 10.0f, 100.0f, 1000.0f };
     int64_t shape_r[2] = { 2, 4 };
     int32_t cum_axis = -1;
@@ -195,6 +221,7 @@ static Buf build_model(void) {
     Buf cum_ax_t = tensor_proto("cum_axis", ONNX_INT32, &saxs, &cum_axis, sizeof cum_axis);
     Buf cvw_t = tensor_proto("cvw", ONNX_FLOAT, &swv, cv_w, sizeof cv_w);
     Buf cvb_t = tensor_proto("cvb", ONNX_FLOAT, &sbv, cv_b, sizeof cv_b);
+    Buf pwe_t = tensor_proto("pwe", ONNX_INT64, &spb, pw_e, sizeof pw_e);
     Buf in_a = value_info("a", ONNX_FLOAT, &sa);
     Buf in_b = value_info("b", ONNX_FLOAT, &sa);
     Buf in_mia = value_info("mia", ONNX_UINT8, &sa2);
@@ -206,6 +233,10 @@ static Buf build_model(void) {
     Buf out_cum = value_info("cum_out", ONNX_FLOAT, &scum);
     Buf in_cv = value_info("cv", ONNX_FLOAT, &scv);
     Buf out_cv = value_info("cvout", ONNX_FLOAT, &soutv);
+    Buf in_rm = value_info("rm", ONNX_FLOAT, &srm);
+    Buf out_rm = value_info("rmout", ONNX_FLOAT, &srmo);
+    Buf in_pb = value_info("pwb", ONNX_INT64, &spc);
+    Buf out_pb = value_info("pwout", ONNX_INT64, &spo);
 
     Buf n_concat = node_int_attr("Concat", "a", "b", "c", "axis", -1);
     Buf n_reshape = node_int_attr("Reshape", "c", "shape_r", "r", NULL, 0);
@@ -218,6 +249,10 @@ static Buf build_model(void) {
     Buf n_cum = node_ins("CumSum", cum_in, 2, "cum_out");
     const char *cv_in[3] = { "cv", "cvw", "cvb" };
     Buf n_cv = node_conv(cv_in, 3, "cvout");
+    const int64_t rm_axes[1] = { -1 };
+    Buf n_rm = node_ints_attr("ReduceMean", "rm", "rmout", "axes", rm_axes, 1);
+    const char *pb_in[2] = { "pwb", "pwe" };
+    Buf n_pb = node_ins("Pow", pb_in, 2, "pwout");
 
     Buf graph = {0}, model = {0}, opset = {0};
     fld_msg(&graph, 1, &n_concat);
@@ -227,6 +262,8 @@ static Buf build_model(void) {
     fld_msg(&graph, 1, &n_tr);
     fld_msg(&graph, 1, &n_cum);
     fld_msg(&graph, 1, &n_cv);
+    fld_msg(&graph, 1, &n_rm);
+    fld_msg(&graph, 1, &n_pb);
     fld_msg(&graph, 5, &shape_t);
     fld_msg(&graph, 5, &w_t);
     fld_msg(&graph, 5, &miw_t);
@@ -235,17 +272,22 @@ static Buf build_model(void) {
     fld_msg(&graph, 5, &cum_ax_t);
     fld_msg(&graph, 5, &cvw_t);
     fld_msg(&graph, 5, &cvb_t);
+    fld_msg(&graph, 5, &pwe_t);
     fld_msg(&graph, 11, &in_a);
     fld_msg(&graph, 11, &in_b);
     fld_msg(&graph, 11, &in_mia);
     fld_msg(&graph, 11, &in_empty);
     fld_msg(&graph, 11, &in_cum);
     fld_msg(&graph, 11, &in_cv);
+    fld_msg(&graph, 11, &in_rm);
+    fld_msg(&graph, 11, &in_pb);
     fld_msg(&graph, 12, &out_m);
     fld_msg(&graph, 12, &out_mi);
     fld_msg(&graph, 12, &out_empty);
     fld_msg(&graph, 12, &out_cum);
     fld_msg(&graph, 12, &out_cv);
+    fld_msg(&graph, 12, &out_rm);
+    fld_msg(&graph, 12, &out_pb);
 
     fld_varint(&model, 1, 8);
     fld_msg(&model, 7, &graph);
@@ -257,6 +299,8 @@ static Buf build_model(void) {
     free(cum_ax_t.p); free(in_empty.p); free(out_empty.p); free(in_cum.p); free(out_cum.p);
     free(n_concat.p); free(n_reshape.p); free(n_matmul.p); free(n_mi.p);
     free(cvw_t.p); free(cvb_t.p); free(in_cv.p); free(out_cv.p); free(n_cv.p);
+    free(pwe_t.p); free(n_rm.p); free(n_pb.p);
+    free(in_rm.p); free(out_rm.p); free(in_pb.p); free(out_pb.p);
     free(n_tr.p); free(n_cum.p);
     free(graph.p); free(opset.p);
     return model;
@@ -297,6 +341,10 @@ int main(void) {
     check(ox_set_input(x, "cum", ONNX_FLOAT, dc, 2, cum) == 0, "exec: cumsum input");
     int64_t dcv[3] = { 1, 2, 16 };
     check(ox_set_input(x, "cv", ONNX_FLOAT, dcv, 3, cv_a) == 0, "exec: conv input");
+    int64_t drm[3] = { 1, 2, 3 };
+    check(ox_set_input(x, "rm", ONNX_FLOAT, drm, 3, rm_a) == 0, "exec: reduce input");
+    int64_t dpb[1] = { 2 };
+    check(ox_set_input(x, "pwb", ONNX_INT64, dpb, 1, pw_b) == 0, "exec: pow input");
     float cv_ref[48];
     for (int m = 0; m < 3; m++)
         for (int l = 0; l < 16; l++) {
@@ -356,6 +404,24 @@ int main(void) {
     check(cvo != NULL, "exec: conv present");
     if (cvo) check(cvo->nelem == 48 && close_enough(cvo->data, cv_ref, 48),
                    "exec: conv values");
+
+    const OtTensor *rmo = ox_get(x, "rmout");
+    check(rmo != NULL, "exec: reduce present");
+    if (rmo) {
+        float want[2] = { 2, 5 };
+        check(rmo->ndim == 3 && rmo->dim[0] == 1 && rmo->dim[1] == 2 &&
+              rmo->dim[2] == 1, "exec: reducemean keeps the other axes");
+        check(rmo->nelem == 2 && close_enough(rmo->data, want, 2),
+              "exec: reducemean axes attribute is honoured");
+    }
+
+    const OtTensor *pwo = ox_get(x, "pwout");
+    check(pwo != NULL && pwo->dtype == ONNX_INT64, "exec: integer pow present");
+    if (pwo) {
+        const int64_t *got = pwo->data;
+        check(pwo->nelem == 2 && got[0] == 9 && got[1] == 16,
+              "exec: integer pow values");
+    }
 
     const OtTensor *mi = ox_get(x, "mi");
     check(mi != NULL, "exec: matmulint present");

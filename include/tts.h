@@ -1,7 +1,10 @@
 // tts.h — native VITS text-to-speech on the engine's own ONNX executor.
 //
-// The model is a VITS graph (MMS-TTS Russian is the first target): token ids
-// go in, a mono waveform comes out. The graph runs on src/onnx_exec.c, so the
+// The model is a VITS graph: token ids go in, a mono waveform comes out. Two
+// tokenizer profiles are supported and picked from the vocabulary: MMS-TTS
+// Russian ("ч" = filler id 0, no stress mark, ё folded to е) and grapheme
+// exports such as utrobinmv's ru voices (keep ё, "+" before the stressed
+// vowel, optional speaker id input). The graph runs on src/onnx_exec.c, so the
 // working path has no onnxruntime and no Python; onnxruntime stays a test
 // reference only.
 #ifndef KLLM_TTS_H
@@ -14,7 +17,9 @@ typedef struct TtsEngine TtsEngine;
 
 // `model` may be a directory containing model.onnx and vocab.json, or a file.
 // NULL uses discovery: KEPLER_TTS_ONNX / KEPLER_TTS_VOCAB / KEPLER_TTS_CONFIG,
-// then ~/.local/share/kepler/tts/mms_rus. A missing config means 16 kHz.
+// then ~/.local/share/kepler/tts/ru_vits (or the older mms_rus). A missing
+// config means 16 kHz.
+// KEPLER_TTS_SPEAKER picks the speaker of a multi-speaker graph (default 0).
 TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
                     char *err, size_t cap);
 
@@ -32,12 +37,12 @@ int tts_rate(const TtsEngine *t);
 int tts_synthesize(TtsEngine *t, const char *text,
                    float **pcm, size_t *n, char *err, size_t cap);
 
-// Pure text -> token ids helper, no model needed. Replicates the model's
+// Pure text -> token ids helper, no model needed. Replicates the vocabulary's
 // tokenizer normaliser (lowercase, drop unsupported characters, trim spaces,
-// fold ё to е) and the interleaved filler id 0 that the VITS graph expects,
-// ending on a word boundary so the last phone is not swallowed. Integer runs
-// are spelled out in Russian first: the graph reads words, not digits. Used
-// by tts_synthesize and by tools/tests.
+// ё folded to е in the MMS profile) and the interleaved filler id 0 that the
+// VITS graph expects; the MMS profile also ends on a word boundary so the
+// last phone is not swallowed. Integer runs are spelled out in Russian first:
+// these graphs read words, not digits. Used by tts_synthesize and by tests.
 int tts_tokenize(const char *vocab, const char *text,
                  int64_t **ids, size_t *n, char *err, size_t cap);
 

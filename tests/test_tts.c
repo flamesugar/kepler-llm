@@ -140,6 +140,30 @@ int main(void) {
         unlink(npath);
     }
 
+    // Grapheme exports (utrobinmv ru voices) carry "+" before the stressed
+    // vowel and a real "ё". The profile is picked from the vocabulary: a "+"
+    // means the MMS normaliser must NOT fold ё and must not append a space
+    // token, because those graphs are trained on the bare interleaving.
+    {
+        char gpath[] = "/tmp/kepler-tts-gr-XXXXXX";
+        int gfd = mkstemp(gpath);
+        const char *gjson = "{\n  \" \": 1,\n  \"п\": 2,\n  \"ё\": 3,\n"
+                            "  \"+\": 4,\n  \"с\": 5\n}\n";
+        int wrote = gfd >= 0 &&
+                    write(gfd, gjson, strlen(gjson)) == (ssize_t)strlen(gjson);
+        if (gfd >= 0) close(gfd);
+        if (wrote) {
+            rc = tts_tokenize(gpath, "пё+с", &ids, &n, err, sizeof err);
+            const int64_t wantg[9] = { 0, 2, 0, 3, 0, 4, 0, 5, 0 };
+            check(rc == 0 && same_ids(ids, n, wantg, 9),
+                  "tokenize: grapheme profile keeps ё and stress, no space tail");
+            free(ids); ids = NULL;
+        } else {
+            check(0, "tokenize: grapheme profile (temp vocab)");
+        }
+        unlink(gpath);
+    }
+
     unlink(path);
     printf(fails ? "test_tts: %d failure(s)\n" : "test_tts: all checks passed\n", fails);
     return fails ? 1 : 0;
