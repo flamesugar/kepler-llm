@@ -1,11 +1,14 @@
 // bench.c — one command for a reproducible prefill/decode table.
 //
 //   ./tools/bench model.gguf [--ctx N] [--gen N] [--prompts 128,512,2048,4096]
+//                           [--json]
 //
 // For each prompt length it resets the session, measures a cold prefill of
 // exactly L tokens, then decodes --gen greedy tokens. The numbers are what
 // README's table reports, so a new GPU can be compared without hand-running
-// tests/bench_prefill and a chat session.
+// tests/bench_prefill and a chat session. --json emits the same numbers as
+// one object for tools/perf_gate.py, which compares a run against a saved
+// baseline and fails on a real regression.
 #include "gpu.h"
 #include "runtime.h"
 #include <stdio.h>
@@ -42,7 +45,7 @@ static int make_prompt(Runtime *rt, int need, int *ids, int cap) {
 
 int main(int argc, char **argv) {
     const char *path = NULL;
-    int ctx = 0, gen = 32;
+    int ctx = 0, gen = 32, json = 0;
     int prompts[16], np = 0;
     static const int def_prompts[] = { 128, 512, 2048, 4096 };
 
@@ -61,6 +64,7 @@ int main(int argc, char **argv) {
             }
             continue;
         }
+        if (!strcmp(argv[i], "--json")) { json = 1; continue; }
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
             printf("usage: bench model.gguf [--ctx N] [--gen N] "
                    "[--prompts 128,512,2048,4096]\n");
@@ -88,15 +92,16 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    printf("bench: loading %s (ctx %d)\n", path, ctx);
+    fprintf(json ? stderr : stdout, "bench: loading %s (ctx %d)\n", path, ctx);
     RtModel *m = rt_model_load(path, ctx);
     if (!m) { fprintf(stderr, "bench: cannot load model\n"); return 1; }
     Runtime *rt = rt_session_new(m);
     if (!rt) { fprintf(stderr, "bench: cannot open a session\n"); rt_model_free(m); return 1; }
 
     int nctx = rt_n_ctx(rt);
-    printf("bench: %d layers, ctx %d, %s\n",
-           rt_model_n_layer(m), nctx, rt_model_gpu_active(m) ? "GPU" : "CPU");
+    fprintf(json ? stderr : stdout, "bench: %d layers, ctx %d, %s\n",
+            rt_model_n_layer(m), nctx,
+            rt_model_gpu_active(m) ? "GPU" : "CPU");
 
     // The text repeats a whole paragraph, so it tokenises to more than
     // max_prompt tokens (roughly 1.5x plus a fixed paragraph); encode into a
@@ -116,8 +121,12 @@ int main(int argc, char **argv) {
     sp_defaults(&sp);
     sp.temp = 0;                 // greedy: same tokens on every run
 
-    printf("\n  prompt   prefill tok/s   decode tok/s   ms/token\n");
-    printf("  ------   -------------   ------------   --------\n");
+    struct { int L; double pre, dec, ms; } res[sizeof prompts / sizeof prompts[0]];
+    int nres = 0;
+    if (!json) {
+        printf("\n  prompt   prefill tok/s   decode tok/s   ms/token\n");
+        printf("  ------   -------------   ------------   --------\n");
+    }
     int fails = 0;
     for (int i = 0; i < np; i++) {
         int L = prompts[i];
@@ -141,11 +150,28 @@ int main(int argc, char **argv) {
         double t3 = now_ms();
         if (!ok) { fails++; fprintf(stderr, "bench: decode %d failed\n", L); continue; }
         double pre_ms = t1 - t0, dec_ms = t3 - t2;
-        printf("  %6d   %13.1f   %12.2f   %8.2f\n",
-               L, L * 1000.0 / pre_ms, gen * 1000.0 / dec_ms, dec_ms / gen);
-        fflush(stdout);
+        res[nres].L = L;
+        res[nres].pre = L * 1000.0 / pre_ms;
+        res[nres].dec = gen * 1000.0 / dec_ms;
+        res[nres].ms = dec_ms / gen;
+        nres++;
+        if (!json) {
+            printf("  %6d   %13.1f   %12.2f   %8.2f\n",
+                   L, res[nres - 1].pre, res[nres - 1].dec, res[nres - 1].ms);
+            fflush(stdout);
+        }
     }
 
+    if (json) {
+        printf("{\"model\": \"%s\", \"ctx\": %d, \"gen\": %d, \"gpu\": %s, "
+               "\"results\": [", path, nctx, gen,
+               rt_model_gpu_active(m) ? "true" : "false");
+        for (int i = 0; i < nres; i++)
+            printf("%s{\"prompt\": %d, \"prefill_tps\": %.3f, "
+                   "\"decode_tps\": %.3f, \"ms_per_token\": %.3f}",
+                   i ? ", " : "", res[i].L, res[i].pre, res[i].dec, res[i].ms);
+        printf("]}\n");
+    }
     free(ids);
     rt_session_free(rt);
     rt_model_free(m);
