@@ -28,6 +28,11 @@ void tts_close(TtsEngine *t);
 // 1 if the graph and vocabulary are loaded.
 int tts_ready(const TtsEngine *t);
 
+// Resident cost of this engine: weights on the host and device buffers the
+// graph keeps between runs (0 until the first run uploads them).
+long long tts_ram_mb(const TtsEngine *t);
+long long tts_vram_mb(const TtsEngine *t);
+
 // Output sample rate in Hz (from the model config, default 16000).
 int tts_rate(const TtsEngine *t);
 

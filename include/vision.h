@@ -17,6 +17,7 @@ void          vision_free(VisionEngine *v);
 const char   *vision_error(void);
 
 int vision_text_dim(const VisionEngine *v);      // projector output width
+long long vision_ram_mb(const VisionEngine *v);  // host weights in MB
 int vision_image_size(const VisionEngine *v);    // native square side (768)
 int vision_patch_size(const VisionEngine *v);    // 16
 int vision_merge(const VisionEngine *v);         // 2

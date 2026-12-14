@@ -34,6 +34,13 @@ int      rt_model_n_layer(RtModel *m);
 int      rt_model_n_ctx(RtModel *m);
 int      rt_model_n_vocab(RtModel *m);
 int      rt_model_gpu_active(RtModel *m);
+// Host and device megabytes the model claims, as reported to the slot
+// registry; 0 when the model is not loaded. Used by admission control.
+long long rt_model_ram_mb(const RtModel *m);
+long long rt_model_vram_mb(const RtModel *m);
+// The same costs for the model behind a session.
+long long rt_ram_mb(const Runtime *rt);
+long long rt_vram_mb(const Runtime *rt);
 // Device bytes one more session's state costs at `n_ctx` (<= model ctx, 0 =
 // model ctx). 0 on the CPU path.
 size_t   rt_model_state_bytes(RtModel *m, int n_ctx);

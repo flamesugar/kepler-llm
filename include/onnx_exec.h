@@ -43,6 +43,10 @@ const OtTensor *ox_get(const OnnxExec *x, const char *name);
 // Number of live tensors (initializers + activations).
 size_t ox_tensor_count(const OnnxExec *x);
 
+// Device bytes this graph currently keeps resident (weights + persistent
+// outputs); aliased tensors are counted once. 0 on the CPU path.
+size_t ox_dev_bytes(const OnnxExec *x);
+
 // Keep every intermediate alive after its last consumer (per-tensor dumps and
 // the comparison tool need it; production inference should not use it).
 void ox_set_keep_all(OnnxExec *x, int on);

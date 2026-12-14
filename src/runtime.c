@@ -45,6 +45,8 @@ struct RtModel {
     int        n_ctx;
     int        n_sessions;
     char       slot_id[SLOT_ID_MAX];   // registry entry while loaded
+    long long  slot_ram_mb;            // cost reported to the slot pool
+    long long  slot_vram_mb;
     int        il0;                    // first layer on the GPU (suffix plan)
     int        gpu_partial;            // core plan left some FFN on the CPU
     unsigned char *ffn_gpu;            // core plan mask, for the reported VRAM
@@ -207,6 +209,8 @@ static void rt_slot_register(RtModel *r, double t0) {
     s.ram_mb = s.weights_mb;
     s.vram_mb = (long long)((rt_gpu_weight_bytes(r) + ((1ull << 20) - 1)) >> 20);
     s.load_ms = (long long)(kllm_dt_ms(t0) + 0.5);
+    r->slot_ram_mb = s.ram_mb;
+    r->slot_vram_mb = s.vram_mb;
     char err[128];
     if (slot_register(&s, err, sizeof err) == 0)
         snprintf(r->slot_id, sizeof r->slot_id, "%s", s.id);
@@ -483,6 +487,10 @@ int rt_model_n_layer(RtModel *m) { return m ? m->m.hp.n_layer : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
 int rt_model_n_vocab(RtModel *m) { return m ? m->m.hp.n_vocab : 0; }
 int rt_model_gpu_active(RtModel *m) { return m && m->g; }
+long long rt_model_ram_mb(const RtModel *m) { return m ? m->slot_ram_mb : 0; }
+long long rt_model_vram_mb(const RtModel *m) { return m ? m->slot_vram_mb : 0; }
+long long rt_ram_mb(const Runtime *rt) { return rt && rt->mdl ? rt->mdl->slot_ram_mb : 0; }
+long long rt_vram_mb(const Runtime *rt) { return rt && rt->mdl ? rt->mdl->slot_vram_mb : 0; }
 size_t rt_model_state_bytes(RtModel *m, int n_ctx) {
     if (!m || !m->g) return 0;
     if (n_ctx <= 0 || n_ctx > m->n_ctx) n_ctx = m->n_ctx;

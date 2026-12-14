@@ -42,6 +42,7 @@ struct AsrEngine {
     double *ct[ASR_NFFT];    // cos/sin twiddles for a 320-point DFT
     double *st[ASR_NFFT];
     char slot_id[SLOT_ID_MAX];
+    long long ram_mb;        // weights, as reported to the slot registry
 };
 
 // ---- path discovery -------------------------------------------------------
@@ -339,6 +340,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         s.weights_mb = slot_file_mb(m);
         s.ram_mb = s.weights_mb;
         s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        a->ram_mb = s.ram_mb;
         char serr[128];
         if (slot_register(&s, serr, sizeof serr) == 0)
             snprintf(a->slot_id, sizeof a->slot_id, "%s", s.id);
@@ -365,6 +367,13 @@ void asr_close(AsrEngine *a) {
 
 int asr_ready(const AsrEngine *a) {
     return a && a->exec && a->mel && a->tok && a->ntok > 0;
+}
+
+long long asr_ram_mb(const AsrEngine *a) { return a ? a->ram_mb : 0; }
+
+long long asr_vram_mb(const AsrEngine *a) {
+    if (!a || !a->exec) return 0;
+    return (long long)((ox_dev_bytes(a->exec) + ((1ull << 20) - 1)) >> 20);
 }
 
 // ---- CTC decode -----------------------------------------------------------

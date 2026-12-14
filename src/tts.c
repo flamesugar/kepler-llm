@@ -46,6 +46,7 @@ struct TtsEngine {
     long sid;                       // speaker id to feed
     char slot_id[SLOT_ID_MAX];
     const char *out;                // waveform output name
+    long long ram_mb;               // weights, as reported to the slot registry
 };
 
 // ---- path discovery -------------------------------------------------------
@@ -690,6 +691,7 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
         s.weights_mb = slot_file_mb(m);
         s.ram_mb = s.weights_mb;
         s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        t->ram_mb = s.ram_mb;
         char serr[128];
         if (slot_register(&s, serr, sizeof serr) == 0)
             snprintf(t->slot_id, sizeof t->slot_id, "%s", s.id);
@@ -711,6 +713,13 @@ void tts_close(TtsEngine *t) {
 
 int tts_ready(const TtsEngine *t) {
     return t && t->exec && t->vocab.n > 0;
+}
+
+long long tts_ram_mb(const TtsEngine *t) { return t ? t->ram_mb : 0; }
+
+long long tts_vram_mb(const TtsEngine *t) {
+    if (!t || !t->exec) return 0;
+    return (long long)((ox_dev_bytes(t->exec) + ((1ull << 20) - 1)) >> 20);
 }
 
 int tts_rate(const TtsEngine *t) {

@@ -52,6 +52,7 @@ struct VisionEngine {
     float *mm2_w, *mm2_b;      // [proj, proj_in], [proj]
     int    proj_in;
     char   slot_id[SLOT_ID_MAX];
+    long long ram_mb;          // weights, as reported to the slot registry
 };
 
 static char g_err[192];
@@ -235,6 +236,7 @@ VisionEngine *vision_load(const char *mmproj_path) {
         s.weights_mb = slot_file_mb(mmproj_path);
         s.ram_mb = s.weights_mb;
         s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        v->ram_mb = s.ram_mb;
         char serr[128];
         if (slot_register(&s, serr, sizeof serr) == 0)
             snprintf(v->slot_id, sizeof v->slot_id, "%s", s.id);
@@ -248,6 +250,9 @@ fail:
 }
 
 int vision_text_dim(const VisionEngine *v) { return v ? v->proj : 0; }
+
+// Host megabytes the projector keeps resident (weights read from the mmproj).
+long long vision_ram_mb(const VisionEngine *v) { return v ? v->ram_mb : 0; }
 int vision_image_size(const VisionEngine *v) { return v ? v->img_size : 0; }
 int vision_patch_size(const VisionEngine *v) { return v ? v->patch : 0; }
 int vision_merge(const VisionEngine *v) { return v ? v->merge : 0; }

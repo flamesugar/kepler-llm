@@ -499,6 +499,36 @@ int ox_sync_all(OnnxExec *x, char *err, size_t errcap) {
 
 size_t ox_tensor_count(const OnnxExec *x) { return x ? x->count : 0; }
 
+size_t ox_dev_bytes(const OnnxExec *x) {
+    if (!x || !x->buckets) return 0;
+    // Tensors alias one allocation through view ops, so collect the distinct
+    // OtDev pointers first and sum each buffer once.
+    size_t n = 0, cap = 64;
+    unsigned long long **seen = malloc(cap * sizeof *seen);
+    if (!seen) return 0;
+    for (size_t b = 0; b < x->nbuckets; b++)
+        for (Entry *e = x->buckets[b]; e; e = e->next) {
+            if (!e->t || !e->t->dv) continue;
+            unsigned long long *p = (unsigned long long *)e->t->dv;
+            int dup = 0;
+            for (size_t i = 0; i < n; i++)
+                if (seen[i] == p) { dup = 1; break; }
+            if (dup) continue;
+            if (n == cap) {
+                size_t cap2 = cap * 2;
+                unsigned long long **g = realloc(seen, cap2 * sizeof *g);
+                if (!g) break;
+                seen = g;
+                cap = cap2;
+            }
+            seen[n++] = p;
+        }
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += ((OtDev *)seen[i])->bytes;
+    free(seen);
+    return total;
+}
+
 int ox_set_input(OnnxExec *x, const char *name, int dtype,
                  const int64_t *dims, int ndim, const void *data) {
     OtTensor *t = ot_new(dtype, ndim, dims);

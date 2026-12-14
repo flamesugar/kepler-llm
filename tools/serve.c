@@ -13,6 +13,9 @@
 #include "chat.h"
 #include "asr.h"
 #include "tts.h"
+#include "slot_pool.h"
+#include "slots.h"
+#include "gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +50,56 @@ int g_status = 0;             // HTTP status of the last reply, for logs
 // rt_feed_vision decodes them with the same loader as `chat --image`.
 static VisionEngine *g_vis;
 static char g_mmproj[PATH_MAX];
+
+// In-process admission control for the optional residents (ASR, TTS, vision).
+// The LLM is pinned; the others are loaded on first use and may be evicted
+// (oldest idle first) when a new one would not fit the host or device budget.
+// The server handles one request at a time, so make_room() never evicts an
+// engine that is in use.
+static SlotPool *g_pool;
+
+static long long mem_available_mb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long long kb = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "MemAvailable:", 13)) {
+            kb = strtoll(line + 13, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return kb >= 0 ? kb / 1024 : -1;
+}
+
+static long long env_budget_mb(const char *name, long long fallback) {
+    const char *v = getenv(name);
+    if (v && *v) return strtoll(v, NULL, 10);
+    return fallback;
+}
+
+static void pool_init(void) {
+    long long ram = mem_available_mb();
+    if (ram > 512) ram -= 256;          // leave the host a little headroom
+    unsigned long long vfree = 0, vtotal = 0;
+    long long vram = gpu_mem_info(&vfree, &vtotal) == 0 ? (long long)(vfree >> 20) : 0;
+    ram = env_budget_mb("KEPLER_RAM_BUDGET_MB", ram);
+    vram = env_budget_mb("KEPLER_VRAM_BUDGET_MB", vram);
+    if (ram < 0) ram = -1;
+    if (vram < 0) vram = -1;
+    g_pool = slot_pool_new(ram, vram);
+    if (g_pool)
+        fprintf(stderr, "serve: slot budgets RAM %lld MB, VRAM %lld MB\n", ram, vram);
+}
+
+static void pool_add_llm(void) {
+    if (!g_pool || !g_rt) return;
+    char err[256];
+    if (slot_pool_add(g_pool, "llm", g_rt, NULL, rt_ram_mb(g_rt),
+                      rt_vram_mb(g_rt), 1, err, sizeof err))
+        fprintf(stderr, "serve: slot pool: llm not counted: %s\n", err);
+}
 
 // Prefix snapshot: the KV and recurrent state after the start of the last
 // chat request. A follow-up request (a tool result, a new user turn) starts
@@ -715,6 +768,7 @@ static char *img_from_url(const char *url, ImgTemps *t) {
 }
 
 static AsrEngine *serve_asr(void);   // lazily opened, defined next to main
+static void asr_cost_refresh(void);  // updates the slot pool after a run
 
 // input_audio arrives as base64 PCM in a container the client names. Write it
 // to a temp WAV (the ASR engine reads a path) and hand back the transcript.
@@ -762,6 +816,7 @@ static void audio_part(SB *b, J *el) {
     AsrEngine *asr = serve_asr();
     char err[256] = {0};
     char *text = asr ? asr_transcribe_wav(asr, path, err, sizeof err) : NULL;
+    asr_cost_refresh();
     unlink(path);
     free(path);
     if (text) {
@@ -847,9 +902,20 @@ static char *msg_content(J *m, ImgTemps *t) {
 }
 
 // Load the projector on first use and verify it matches the model.
+static void vision_evicted(void *user, const char *name) {
+    (void)name;
+    if (g_vis == user) { vision_free(g_vis); g_vis = NULL; }
+}
+
 static int vision_ensure(void) {
     if (g_vis) return 0;
     if (!g_mmproj[0]) return -1;
+    long long need = slot_file_mb(g_mmproj);
+    char perr[256];
+    if (g_pool && slot_pool_make_room(g_pool, need, 0, "llm", perr, sizeof perr)) {
+        fprintf(stderr, "serve: vision unavailable: %s\n", perr);
+        return -1;
+    }
     g_vis = vision_load(g_mmproj);
     if (!g_vis) {
         fprintf(stderr, "serve: vision %s: %s\n", g_mmproj, vision_error());
@@ -862,6 +928,9 @@ static int vision_ensure(void) {
         g_vis = NULL;
         return -1;
     }
+    if (g_pool && slot_pool_add(g_pool, "vision", g_vis, vision_evicted,
+                                vision_ram_mb(g_vis), 0, 0, perr, sizeof perr))
+        fprintf(stderr, "serve: slot pool: vision not counted: %s\n", perr);
     fprintf(stderr, "serve: vision model ready (%s)\n", g_mmproj);
     return 0;
 }
@@ -1990,16 +2059,42 @@ static AsrEngine *g_asr;
 static int g_asr_tried;
 static char g_asr_err[512];
 
+static void asr_evicted(void *user, const char *name) {
+    (void)name;
+    if (g_asr == user) { asr_close(g_asr); g_asr = NULL; g_asr_tried = 0; }
+}
+
 static AsrEngine *serve_asr(void) {
     if (!g_asr_tried) {
+        const char *mp = getenv("KEPLER_ASR_ONNX");
+        if (!mp || !*mp) mp = asr_default_model();
+        long long need = mp && *mp ? slot_file_mb(mp) : 0;
+        char perr[512];
+        if (need <= 0 && mp && *mp) need = 1;   // never admit a known path for free
+        if (g_pool && slot_pool_make_room(g_pool, need, 0, "llm", perr, sizeof perr)) {
+            snprintf(g_asr_err, sizeof g_asr_err, "%s", perr);
+            fprintf(stderr, "serve: native ASR unavailable: %s\n", g_asr_err);
+            g_asr_tried = 1;
+            return NULL;
+        }
         g_asr_tried = 1;
         g_asr = asr_open(NULL, NULL, NULL, g_asr_err, sizeof g_asr_err);
         if (!g_asr)
             fprintf(stderr, "serve: native ASR unavailable: %s\n", g_asr_err);
-        else
+        else {
+            if (g_pool && slot_pool_add(g_pool, "asr", g_asr, asr_evicted,
+                                        asr_ram_mb(g_asr), asr_vram_mb(g_asr), 0,
+                                        perr, sizeof perr))
+                fprintf(stderr, "serve: slot pool: asr not counted: %s\n", perr);
             fprintf(stderr, "serve: native ASR ready (own kernels)\n");
+        }
     }
     return g_asr;
+}
+
+static void asr_cost_refresh(void) {
+    if (g_pool && g_asr)
+        slot_pool_update(g_pool, "asr", asr_ram_mb(g_asr), asr_vram_mb(g_asr));
 }
 
 // Headers are ASCII and the keys we look for are short; a tiny
@@ -2156,6 +2251,7 @@ static int handle_transcriptions(int fd, const char *head, const char *body,
     }
     char err[512] = {0};
     char *text = asr_transcribe_wav(a, tmpl, err, sizeof err);
+    asr_cost_refresh();
     unlink(tmpl);
     if (!text)
         return reply_error(fd, 422, "Unprocessable Entity",
@@ -2195,17 +2291,43 @@ static TtsEngine *g_tts;
 static int g_tts_tried;
 static char g_tts_err[512];
 
+static void tts_evicted(void *user, const char *name) {
+    (void)name;
+    if (g_tts == user) { tts_close(g_tts); g_tts = NULL; g_tts_tried = 0; }
+}
+
 static TtsEngine *serve_tts(void) {
     if (!g_tts_tried) {
+        const char *mp = getenv("KEPLER_TTS_ONNX");
+        if (!mp || !*mp) mp = tts_default_model();
+        long long need = mp && *mp ? slot_file_mb(mp) : 0;
+        if (need <= 0 && mp && *mp) need = 1;
+        char perr[512];
+        if (g_pool && slot_pool_make_room(g_pool, need, 0, "llm", perr, sizeof perr)) {
+            snprintf(g_tts_err, sizeof g_tts_err, "%s", perr);
+            fprintf(stderr, "serve: native TTS unavailable: %s\n", g_tts_err);
+            g_tts_tried = 1;
+            return NULL;
+        }
         g_tts_tried = 1;
         g_tts = tts_open(NULL, NULL, NULL, g_tts_err, sizeof g_tts_err);
         if (!g_tts)
             fprintf(stderr, "serve: native TTS unavailable: %s\n", g_tts_err);
-        else
+        else {
+            if (g_pool && slot_pool_add(g_pool, "tts", g_tts, tts_evicted,
+                                        tts_ram_mb(g_tts), tts_vram_mb(g_tts), 0,
+                                        perr, sizeof perr))
+                fprintf(stderr, "serve: slot pool: tts not counted: %s\n", perr);
             fprintf(stderr, "serve: native TTS ready (own kernels, %d Hz)\n",
                     tts_rate(g_tts));
+        }
     }
     return g_tts;
+}
+
+static void tts_cost_refresh(void) {
+    if (g_pool && g_tts)
+        slot_pool_update(g_pool, "tts", tts_ram_mb(g_tts), tts_vram_mb(g_tts));
 }
 
 static void put_le16(uint8_t *p, unsigned v) {
@@ -2331,13 +2453,16 @@ static int handle_speech(int fd, const char *body, size_t blen) {
     }
     if (j_get_bool(&obj, "stream", 0)) {
         int rc = speech_stream(fd, t, text, pcm_out);
+        tts_cost_refresh();
         free(text);
         return rc;
     }
     float *pcm = NULL;
     size_t n = 0;
     char err[512] = {0};
-    if (tts_synthesize(t, text, &pcm, &n, err, sizeof err)) {
+    int synth_rc = tts_synthesize(t, text, &pcm, &n, err, sizeof err);
+    tts_cost_refresh();
+    if (synth_rc) {
         free(text);
         return reply_error(fd, 422, "Unprocessable Entity",
                            err[0] ? err : "synthesis failed");
@@ -2481,8 +2606,10 @@ int main(int argc, char **argv) {
         if (!vision_on) g_mmproj[0] = 0;
         if (g_mmproj[0]) setenv("KLLM_CPU", "1", 1);
     }
+    pool_init();
     g_rt = rt_new(model, ctx);
     if (!g_rt) { fprintf(stderr, "serve: failed to load model\n"); return 1; }
+    pool_add_llm();
     g_ctx = ctx;
     g_model_file = model;
     prefix_cache_init();
@@ -2620,6 +2747,9 @@ int main(int argc, char **argv) {
 
     rt_snapshot_free(g_snap);
     if (g_asr) asr_close(g_asr);
+    if (g_tts) tts_close(g_tts);
+    if (g_vis) vision_free(g_vis);
     rt_free(g_rt);
+    slot_pool_destroy(g_pool);
     return 0;
 }

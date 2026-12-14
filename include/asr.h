@@ -23,6 +23,11 @@ void asr_close(AsrEngine *a);
 // 1 if the engine is usable (graph + vocab + mel loaded).
 int asr_ready(const AsrEngine *a);
 
+// Resident cost of this engine: weights on the host and device buffers the
+// graph keeps between runs (0 until the first run uploads them).
+long long asr_ram_mb(const AsrEngine *a);
+long long asr_vram_mb(const AsrEngine *a);
+
 // Transcribe a WAV file (PCM16, any rate/channels; mixed to 16k mono). Returns
 // a malloc'd UTF-8 string (possibly empty) or NULL with err set.
 char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap);
