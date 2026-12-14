@@ -4,7 +4,7 @@
 //   kepler info [model]         VRAM plan: weights / kv / state / scratch
 //   kepler run [model]          start the server (INTERACTIVE picker if tty)
 //   kepler run [model] --chat   open the terminal chat instead
-//   kepler ps                   running instances
+//   kepler ps                   running instances + loaded model slots
 //   kepler stop <name|all>      stop one or every instance
 //   kepler config [init|set k v|path]
 //
@@ -14,6 +14,7 @@
 #include "config.h"
 #include "gpu.h"
 #include "qfmt.h"
+#include "slots.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -52,7 +53,7 @@ static void help(FILE *f) {
 "  run    [model]           start one model server (picker on a tty)\n"
 "  chat   [model]           interactive terminal chat (chat/agent/plan modes)\n"
 "  start  [options]         start the resident engine (loads models on demand)\n"
-"  ps                       what is running: engine + model servers\n"
+"  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
 "  config [show|init|set k v|path]\n"
 "  help                     this text\n"
@@ -902,7 +903,25 @@ static int cmd_ps(void) {
             }
             closedir(jd);
         }
-        printf("]}\n");
+        Slot sv[64];
+        char se[256];
+        int ns = slot_list(sv, 64, 1, se, sizeof se);
+        long long tw = 0, tv = 0;
+        printf("],\"slots\":[");
+        for (int i = 0; i < ns; i++) {
+            printf("%s{\"id\":\"%s\",\"modality\":\"%s\",\"pid\":%d,"
+                   "\"backend\":\"%s\",\"caps\":\"%s\",\"file\":\"%s\","
+                   "\"weights_mb\":%lld,\"ram_mb\":%lld,\"vram_mb\":%lld,"
+                   "\"rss_mb\":%lld,\"load_ms\":%lld}",
+                   i ? "," : "", sv[i].id, sv[i].modality, sv[i].pid,
+                   sv[i].backend, sv[i].caps, sv[i].file,
+                   sv[i].weights_mb, sv[i].ram_mb, sv[i].vram_mb,
+                   slot_rss_mb(sv[i].pid), sv[i].load_ms);
+            tw += sv[i].weights_mb;
+            tv += sv[i].vram_mb;
+        }
+        printf("],\"slots_total\":{\"weights_mb\":%lld,\"vram_mb\":%lld},"
+               "\"slots_ok\":%s}\n", tw, tv, ns >= 0 ? "true" : "false");
         return 0;
     }
     printf("%-28s %-8s %-6s %s\n", "NAME", "PID", "PORT", "STATUS");
@@ -913,7 +932,27 @@ static int cmd_ps(void) {
     DIR *d = opendir(g_dir);
     int n = 0;
     if (d) { closedir(d); n = list_runs(); }
-    if (!n && !engine_running(&er)) printf("(nothing is running)\n");
+    Slot sv[64];
+    char se[256];
+    int ns = slot_list(sv, 64, 1, se, sizeof se);
+    if (!n && ns <= 0 && !engine_running(&er)) printf("(nothing is running)\n");
+    if (ns < 0) {
+        printf("slots: %s\n", se);
+    } else if (ns > 0) {
+        printf("\n%-26s %-8s %-7s %8s %8s %8s %-7s %s\n",
+               "SLOT", "MODALITY", "PID", "WEIGHTS", "VRAM", "RSS", "BACKEND", "MODEL");
+        long long tw = 0, tv = 0;
+        for (int i = 0; i < ns; i++) {
+            const char *b = strrchr(sv[i].file, '/');
+            printf("%-26s %-8s %-7d %5lld MB %5lld MB %5lld MB %-7s %s\n",
+                   sv[i].id, sv[i].modality, sv[i].pid, sv[i].weights_mb,
+                   sv[i].vram_mb, slot_rss_mb(sv[i].pid), sv[i].backend,
+                   b ? b + 1 : sv[i].file);
+            tw += sv[i].weights_mb;
+            tv += sv[i].vram_mb;
+        }
+        printf("slots: %d  weights %lld MB  vram %lld MB\n", ns, tw, tv);
+    }
     return 0;
 }
 
@@ -1274,7 +1313,13 @@ int main(int argc, char **argv) {
 
     // Global options are removed before the subcommand parses its own argv.
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--json")) { g_json = 1; continue; }
+        if (!strcmp(argv[i], "--json")) {
+            g_json = 1;
+            for (int j = i; j + 1 < argc; j++) argv[j] = argv[j + 1];
+            argc--;
+            i--;                 // re-examine the argument that moved here
+            continue;
+        }
         if (!strcmp(argv[i], "--device") && i + 1 < argc) {
             setenv("KLLM_DEVICE", argv[i + 1], 1);
             for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];

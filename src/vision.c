@@ -8,6 +8,8 @@
 #include "gguf.h"
 #include "qfmt.h"
 #include "par.h"
+#include "clocksub.h"
+#include "slots.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +51,7 @@ struct VisionEngine {
     float *mm0_w, *mm0_b;      // [proj_in, 4*C], [proj_in]
     float *mm2_w, *mm2_b;      // [proj, proj_in], [proj]
     int    proj_in;
+    char   slot_id[SLOT_ID_MAX];
 };
 
 static char g_err[192];
@@ -97,6 +100,7 @@ static float *t_mat(GgufFile *g, const char *name, int rows, int cols) {
 
 void vision_free(VisionEngine *v) {
     if (!v) return;
+    slot_unregister(v->slot_id);
     free(v->patch_w[0]); free(v->patch_w[1]); free(v->patch_b);
     free(v->pos); free(v->post_w); free(v->post_b);
     for (int i = 0; i < v->L; i++) {
@@ -115,6 +119,7 @@ void vision_free(VisionEngine *v) {
 }
 
 VisionEngine *vision_load(const char *mmproj_path) {
+    double t_load0 = kllm_now_ms();
     GgufFile g;
     g_err[0] = 0;
     if (gguf_open(&g, mmproj_path)) {
@@ -220,6 +225,20 @@ VisionEngine *vision_load(const char *mmproj_path) {
         goto fail;
 
     gguf_close(&g);
+    {
+        Slot s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.modality, sizeof s.modality, "vision");
+        snprintf(s.file, sizeof s.file, "%s", mmproj_path);
+        snprintf(s.backend, sizeof s.backend, "cpu");
+        snprintf(s.caps, sizeof s.caps, "image,embed");
+        s.weights_mb = slot_file_mb(mmproj_path);
+        s.ram_mb = s.weights_mb;
+        s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        char serr[128];
+        if (slot_register(&s, serr, sizeof serr) == 0)
+            snprintf(v->slot_id, sizeof v->slot_id, "%s", s.id);
+    }
     return v;
 
 fail:

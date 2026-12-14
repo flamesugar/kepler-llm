@@ -9,6 +9,8 @@
 #include "tts.h"
 #include "onnx.h"
 #include "onnx_exec.h"
+#include "clocksub.h"
+#include "slots.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -42,6 +44,7 @@ struct TtsEngine {
     int mms;                        // MMS normaliser (see vocab_is_mms)
     int has_sid;                    // graph wants a speaker id
     long sid;                       // speaker id to feed
+    char slot_id[SLOT_ID_MAX];
     const char *out;                // waveform output name
 };
 
@@ -614,6 +617,7 @@ static void sibling(const char *model, const char *file, char *out, size_t cap) 
 
 TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
                     char *err, size_t cap) {
+    double t_load0 = kllm_now_ms();
     TtsEngine *t = calloc(1, sizeof *t);
     if (!t) { snprintf(err, cap, "tts: out of memory"); return NULL; }
     t->rate = TTS_RATE_DEFAULT;
@@ -675,6 +679,21 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
         snprintf(err, cap, "tts: graph has no waveform output");
         goto bad;
     }
+    {
+        Slot s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.modality, sizeof s.modality, "tts");
+        snprintf(s.file, sizeof s.file, "%s", m);
+        snprintf(s.backend, sizeof s.backend, "%s",
+                 ox_backend_name(t->exec) ? "gpu" : "cpu");
+        snprintf(s.caps, sizeof s.caps, "speech");
+        s.weights_mb = slot_file_mb(m);
+        s.ram_mb = s.weights_mb;
+        s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        char serr[128];
+        if (slot_register(&s, serr, sizeof serr) == 0)
+            snprintf(t->slot_id, sizeof t->slot_id, "%s", s.id);
+    }
     return t;
 bad:
     tts_close(t);
@@ -683,6 +702,7 @@ bad:
 
 void tts_close(TtsEngine *t) {
     if (!t) return;
+    slot_unregister(t->slot_id);
     vocab_free(&t->vocab);
     ox_free(t->exec);
     onnx_free(t->model);

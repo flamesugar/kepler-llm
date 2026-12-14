@@ -61,6 +61,7 @@ tests/test_onnx
 tests/test_onnx_exec
 tests/test_tts
 tests/test_speak
+tests/test_slots
 
 # Distribution
 dist/

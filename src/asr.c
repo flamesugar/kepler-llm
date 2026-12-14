@@ -7,6 +7,8 @@
 #include "asr.h"
 #include "onnx.h"
 #include "onnx_exec.h"
+#include "clocksub.h"
+#include "slots.h"
 
 #include <glob.h>
 #include <math.h>
@@ -39,6 +41,7 @@ struct AsrEngine {
     int blank;               // CTC blank index
     double *ct[ASR_NFFT];    // cos/sin twiddles for a 320-point DFT
     double *st[ASR_NFFT];
+    char slot_id[SLOT_ID_MAX];
 };
 
 // ---- path discovery -------------------------------------------------------
@@ -292,6 +295,7 @@ static float *features(const AsrEngine *a, const float *pcm, long n, int *T_out)
 
 AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
                     char *err, size_t cap) {
+    double t_load0 = kllm_now_ms();
     AsrEngine *a = calloc(1, sizeof *a);
     if (!a) { snprintf(err, cap, "asr: oom"); return NULL; }
 
@@ -324,6 +328,21 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     if (load_vocab(a, v, err, cap)) goto bad;
     if (load_mel(a, melp, err, cap)) goto bad;
     if (build_dft(a, err, cap)) goto bad;
+    {
+        Slot s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.modality, sizeof s.modality, "asr");
+        snprintf(s.file, sizeof s.file, "%s", m);
+        snprintf(s.backend, sizeof s.backend, "%s",
+                 ox_backend_name(a->exec) ? "gpu" : "cpu");
+        snprintf(s.caps, sizeof s.caps, "transcribe");
+        s.weights_mb = slot_file_mb(m);
+        s.ram_mb = s.weights_mb;
+        s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        char serr[128];
+        if (slot_register(&s, serr, sizeof serr) == 0)
+            snprintf(a->slot_id, sizeof a->slot_id, "%s", s.id);
+    }
     return a;
 bad:
     asr_close(a);
@@ -332,6 +351,7 @@ bad:
 
 void asr_close(AsrEngine *a) {
     if (!a) return;
+    slot_unregister(a->slot_id);
     if (a->tok) {
         for (int i = 0; i < a->ntok; i++) free(a->tok[i]);
         free(a->tok);

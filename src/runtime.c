@@ -10,6 +10,8 @@
 #include "qfmt.h"
 #include "tokenizer.h"
 #include "config.h"
+#include "clocksub.h"
+#include "slots.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +44,10 @@ struct RtModel {
     char      *path;    // model file, for the snapshot fingerprint
     int        n_ctx;
     int        n_sessions;
+    char       slot_id[SLOT_ID_MAX];   // registry entry while loaded
+    int        il0;                    // first layer on the GPU (suffix plan)
+    int        gpu_partial;            // core plan left some FFN on the CPU
+    unsigned char *ffn_gpu;            // core plan mask, for the reported VRAM
 };
 
 struct Runtime {
@@ -170,8 +176,45 @@ static int pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *
 // template: its temporary session state is dropped before returning, and each
 // rt_session_new() clones fresh state. Keeps the planning logic that used to
 // live in rt_new().
+// Device bytes the weights actually occupy, by the same accounting the
+// planner uses for the upload (shared tensors + the layers that went to GPU).
+static unsigned long long rt_gpu_weight_bytes(const RtModel *r) {
+    if (!r->g) return 0;
+    unsigned long long b = qw_gpu_shared_bytes(&r->m, r->n_ctx);
+    int n = r->m.hp.n_layer;
+    if (r->ffn_gpu) {
+        for (int il = 0; il < n; il++) {
+            b += qw_gpu_layer_core_bytes(&r->m, il, r->n_ctx);
+            if (r->ffn_gpu[il]) b += qw_gpu_layer_ffn_bytes(&r->m, il, r->n_ctx);
+        }
+    } else {
+        for (int il = r->il0; il < n; il++)
+            b += qw_gpu_layer_bytes(&r->m, il, r->n_ctx);
+    }
+    return b;
+}
+
+static void rt_slot_register(RtModel *r, double t0) {
+    Slot s;
+    memset(&s, 0, sizeof s);
+    snprintf(s.modality, sizeof s.modality, "llm");
+    snprintf(s.file, sizeof s.file, "%s", r->path ? r->path : "");
+    snprintf(s.caps, sizeof s.caps, "chat,embed");
+    if (!r->g) snprintf(s.backend, sizeof s.backend, "cpu");
+    else if (r->il0 > 0 || r->gpu_partial) snprintf(s.backend, sizeof s.backend, "hybrid");
+    else snprintf(s.backend, sizeof s.backend, "gpu");
+    s.weights_mb = slot_file_mb(r->path);
+    s.ram_mb = s.weights_mb;
+    s.vram_mb = (long long)((rt_gpu_weight_bytes(r) + ((1ull << 20) - 1)) >> 20);
+    s.load_ms = (long long)(kllm_dt_ms(t0) + 0.5);
+    char err[128];
+    if (slot_register(&s, err, sizeof err) == 0)
+        snprintf(r->slot_id, sizeof r->slot_id, "%s", s.id);
+}
+
 RtModel *rt_model_load(const char *path, int n_ctx) {
     if (!path) return NULL;
+    double t_load0 = kllm_now_ms();
     if (n_ctx <= 1) {
         // --ctx auto / ctx = auto: size the context from live free VRAM.
         KeplerConfig kc;
@@ -257,6 +300,9 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                     int k = 0;
                     for (int il = 0; il < n_layer; il++) k += ffn_gpu[il] != 0;
                     il0 = 0;
+                    r->gpu_partial = k < n_layer;
+                    r->ffn_gpu = malloc((size_t)n_layer);
+                    if (r->ffn_gpu) memcpy(r->ffn_gpu, ffn_gpu, (size_t)n_layer);
                     fprintf(stderr, "runtime: priority offload: all %d layers' attention on GPU, "
                                     "%d/%d FFN on GPU, %d FFN on CPU (ctx %d)\n",
                             n_layer, k, n_layer, n_layer - k, r->n_ctx);
@@ -320,11 +366,15 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     // then pays for exactly one set of KV/recurrent/scratch buffers.
     if (r->g) qw_gpu_drop_state(r->g);
     r->path = strdup(path);
+    r->il0 = il0;
+    rt_slot_register(r, t_load0);
     return r;
 }
 
 void rt_model_free(RtModel *r) {
     if (!r) return;
+    slot_unregister(r->slot_id);
+    free(r->ffn_gpu);
     qw_gpu_free(r->g);
     qw_free(&r->m);
     tok_free(r->tok);
