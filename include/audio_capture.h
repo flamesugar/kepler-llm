@@ -62,4 +62,10 @@ void audio_clip_free(AudioClip *c);
 // Write 16-bit mono PCM as RIFF/WAVE. Returns 0 on success.
 int audio_write_wav(const char *path, const short *pcm, int n, int rate);
 
+// Read a 16-bit PCM RIFF/WAVE file. Fills *pcm (caller frees), *n (samples
+// per channel), *rate and *channels. Extra chunks are skipped; 8-bit, float
+// and compressed WAVs are rejected. Returns 0 on success.
+int audio_read_wav(const char *path, short **pcm, int *n, int *rate,
+                   int *channels);
+
 #endif

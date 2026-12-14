@@ -93,7 +93,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/onnx_probe tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_chat_ui tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_onnx_exec tools/asr_native
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_chat_ui tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_onnx_exec tools/asr_native
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
@@ -313,6 +313,9 @@ tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/audio_probe: tools/audio_probe.c src/audio_capture.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tools/audio_play: tools/audio_play.c src/audio_output.o src/audio_capture.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tools/onnx_probe: tools/onnx_probe.c src/onnx.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -328,7 +331,7 @@ tests/test_onnx: tests/test_onnx.c src/onnx.o
 tests/test_onnx_exec: tests/test_onnx_exec.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
-tests/test_audio: tests/test_audio.c src/audio_capture.o
+tests/test_audio: tests/test_audio.c src/audio_capture.o src/audio_output.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_front: tests/test_front.c src/audio_front.o

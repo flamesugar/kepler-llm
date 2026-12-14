@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -264,6 +265,96 @@ void audio_clip_free(AudioClip *c) {
     free(c->pcm);
     c->pcm = NULL;
     c->n = 0;
+}
+
+int audio_read_wav(const char *path, short **pcm, int *n, int *rate,
+                   int *channels) {
+    if (!path || !pcm || !n || !rate || !channels) return -1;
+    *pcm = NULL;
+    *n = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) { set_err("cannot read %s: %s", path, strerror(errno)); return -1; }
+    unsigned char h[12];
+    if (fread(h, 1, sizeof h, f) != sizeof h ||
+        memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) {
+        set_err("%s: not a RIFF/WAVE file", path);
+        fclose(f);
+        return -1;
+    }
+    unsigned fmt_tag = 0, ch = 0, rate_u = 0, bits = 0;
+    int have_fmt = 0;
+    short *samples = NULL;
+    unsigned data_bytes = 0;
+    int have_data = 0;
+    for (;;) {
+        unsigned char chdr[8];
+        if (fread(chdr, 1, sizeof chdr, f) != sizeof chdr) break;   // no data chunk
+        unsigned len = 0;
+        memcpy(&len, chdr + 4, 4);
+        if (!memcmp(chdr, "fmt ", 4)) {
+            if (len < 16) {
+                set_err("%s: short fmt chunk", path);
+                goto bad;
+            }
+            unsigned char fb[16];
+            if (fread(fb, 1, sizeof fb, f) != sizeof fb) goto bad;
+            memcpy(&fmt_tag, fb + 0, 2);
+            memcpy(&ch, fb + 2, 2);
+            memcpy(&rate_u, fb + 4, 4);
+            memcpy(&bits, fb + 14, 2);
+            if (len > 16) fseek(f, (long)(len - 16), SEEK_CUR);
+            have_fmt = 1;
+        } else if (!memcmp(chdr, "data", 4)) {
+            data_bytes = len;
+            have_data = 1;
+            break;
+        } else {
+            fseek(f, (long)len + (long)(len & 1), SEEK_CUR);
+        }
+    }
+    if (!have_fmt || !have_data) {
+        set_err("%s: missing fmt or data chunk", path);
+        goto bad;
+    }
+    if (fmt_tag != 1 && fmt_tag != 0xFFFE) {
+        set_err("%s: unsupported WAV format %u (need PCM)", path, fmt_tag);
+        goto bad;
+    }
+    if (bits != 16) {
+        set_err("%s: unsupported sample width %u (need 16-bit)", path, bits);
+        goto bad;
+    }
+    if (ch == 0 || ch > 8 || rate_u == 0) {
+        set_err("%s: unsupported channels/rate (%u/%u)", path, ch, rate_u);
+        goto bad;
+    }
+    unsigned frames = data_bytes / (2u * ch);
+    if (frames > (unsigned)INT_MAX / 2u) {
+        set_err("%s: data chunk too large", path);
+        goto bad;
+    }
+    size_t want = (size_t)frames * ch * 2u;
+    samples = malloc(want ? want : 2);
+    if (!samples) {
+        set_err("out of memory");
+        goto bad;
+    }
+    if (fread(samples, 1, want, f) != want) {
+        set_err("%s: truncated data chunk", path);
+        free(samples);
+        samples = NULL;
+        goto bad;
+    }
+    fclose(f);
+    *pcm = samples;
+    *n = (int)frames;
+    *rate = (int)rate_u;
+    *channels = (int)ch;
+    return 0;
+bad:
+    free(samples);
+    fclose(f);
+    return -1;
 }
 
 int audio_write_wav(const char *path, const short *pcm, int n, int rate) {

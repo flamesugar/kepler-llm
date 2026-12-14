@@ -1,5 +1,6 @@
 // test_audio — VAD bounds and WAV round-trip without a microphone.
 #include "audio_capture.h"
+#include "audio_output.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -66,6 +67,52 @@ int main(void) {
         check(ftell(f) == 44 + tone_n * 2, "wav: file length");
         fclose(f);
     }
+    // WAV read-back: the same bytes, rate and channel count.
+    short *rd = NULL;
+    int rn = 0, rr = 0, rc_ch = 0;
+    check(audio_read_wav(path, &rd, &rn, &rr, &rc_ch) == 0, "wav: read");
+    check(rn == tone_n && rr == rate && rc_ch == 1, "wav: read shape");
+    check(rd && !memcmp(rd, pcm + tone_start, (size_t)tone_n * 2),
+          "wav: read samples");
+    free(rd);
+
+    // Playback backend: AUDIO_OUT_CMD is a child whose stdin is the PCM, so
+    // a plain `cat > file` checks the exact bytes the engine would send to
+    // pw-play/pacat/aplay without needing a sound device.
+    char outpath[] = "/tmp/test_audio_out_XXXXXX";
+    int ofd = mkstemp(outpath);
+    check(ofd >= 0, "out: temp file");
+    if (ofd >= 0) close(ofd);
+    char cmd[256];
+    snprintf(cmd, sizeof cmd, "cat > %s", outpath);
+    setenv("AUDIO_OUT_CMD", cmd, 1);
+    AudioOutput *ao = audio_output_open(rate, 1);
+    check(ao != NULL, "out: open");
+    if (ao) {
+        check(audio_output_write(ao, pcm + tone_start, tone_n) == 0,
+              "out: write");
+        check(audio_output_written(ao) == tone_n, "out: frame count");
+        audio_output_close(ao);
+        // The backend receives raw S16 PCM (not a WAV container).
+        FILE *of = fopen(outpath, "rb");
+        check(of != NULL, "out: backend wrote a file");
+        if (of) {
+            fseek(of, 0, SEEK_END);
+            long sz = ftell(of);
+            fseek(of, 0, SEEK_SET);
+            short *op = malloc((size_t)tone_n * 2);
+            size_t got = op ? fread(op, 2, (size_t)tone_n, of) : 0;
+            check(sz == (long)tone_n * 2, "out: raw byte count");
+            check(op && got == (size_t)tone_n &&
+                  !memcmp(op, pcm + tone_start, (size_t)tone_n * 2),
+                  "out: exact PCM bytes");
+            free(op);
+            fclose(of);
+        }
+    }
+    unsetenv("AUDIO_OUT_CMD");
+    unlink(outpath);
+
     unlink(path);
     free(pcm);
 
