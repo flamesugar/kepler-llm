@@ -107,6 +107,13 @@ int chat_log(const char *fmt, ...) {
     return n;
 }
 
+// While the model is generating, the terminal stays in raw mode but the line
+// editor is not reading. A lone Esc arms the stop, a second Esc within 1.5 s
+// sets g_intr (the same path as Ctrl-C); other keys are left for the line
+// editor and arrow/mouse sequences are dropped. Defined after read_key.
+static double g_esc_armed_ms;
+static int gen_esc_poll(void);
+
 typedef struct {
     Runtime *rt;
     Remote *rem;                 // non-NULL: tokens come from a llama.cpp server
@@ -1011,8 +1018,9 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     int gen = 0;
     double t0 = now_ms(), first = -1, last_foot = 0;
     int tok;
+    g_esc_armed_ms = 0;
     while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
-        if (g_intr) break;
+        if (g_intr || gen_esc_poll()) break;
         // --greedy only lowers the temperature to 0, so the repetition penalty
         // (the model's 1.05) still applies. A raw argmax on the logits and a
         // --repeat-penalty 1.0 remain available for pure-greedy experiments.
@@ -1040,6 +1048,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     *gms = kllm_dt_ms(t0);
     *gtok = gen;
     *ttfb = first;
+    g_esc_armed_ms = 0;
     *asst = out_finish(&o, shown);
     if (ui_on()) ui_footer_update(gen, *gms > 0 ? 1000.0 * gen / *gms : 0.0);
 
@@ -1051,6 +1060,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
 }
 
 static int remote_sink(void *ud, const char *piece, size_t n) {
+    if (gen_esc_poll()) return 1;          // stop the stream on double Esc
     out_piece(ud, piece, (int)n);
     return 0;
 }
@@ -1071,13 +1081,24 @@ static int generate_remote(Chat *c, const char *pre, int stream, int hold_markup
     int pt = 0, gt = 0;
     double ppm = 0, ggm = 0, tf = -1;
     float temp = (c->greedy || c->raw_greedy) ? 0.0f : c->sp.temp;
+    g_esc_armed_ms = 0;
     int rc = remote_generate(c->rem, pre, c->npred, temp, c->sp.top_k,
                              c->sp.top_p, c->sp.min_p, c->sp.repeat_penalty,
                              c->sp.repeat_last, c->sp.seed, remote_sink, &o,
                              &raw, &pt, &gt, &ppm, &ggm, &tf, err, sizeof err);
+    g_esc_armed_ms = 0;
     free(raw);
     double wall = kllm_dt_ms(t0);
     if (rc) {
+        if (g_intr) {
+            // Double Esc stopped the stream: keep the partial answer, like
+            // the local path does on Ctrl-C, and let the caller report it.
+            if (ppm <= 0) ppm = wall;
+            if (ggm <= 0) ggm = wall;
+            *ptok = pt; *pms = ppm; *gtok = gt; *gms = ggm; *ttfb = tf;
+            *asst = out_finish(&o, shown);
+            return 0;
+        }
         out_finish(&o, &out_n);           // keep whatever already streamed
         free(o.as);
         ui_thinking_stop();
@@ -3549,6 +3570,30 @@ static int key_timeout(unsigned char *c, int ms) {
     return read_key(c);
 }
 
+static int gen_esc_poll(void) {
+    if (!g_raw_on) return 0;
+    for (;;) {
+        unsigned char ch = 0;
+        int r = key_timeout(&ch, 0);
+        if (r <= 0) break;
+        if (r != 1) continue;              // decoded arrow/mouse key: drop it
+        if (ch != 0x1b) {
+            // Typed-ahead text belongs to the next prompt; put it back.
+            if (g_in_i > 0) g_in_i--;
+            break;
+        }
+        long long now = (long long)now_ms();
+        if (g_esc_armed_ms > 0 && now - g_esc_armed_ms <= 1500.0) {
+            g_esc_armed_ms = 0;
+            g_intr = 1;
+            return 1;
+        }
+        g_esc_armed_ms = now;
+        chat_log("[%s]\n", trc("Esc again to stop", "ещё раз Esc — остановить"));
+    }
+    return 0;
+}
+
 // ---- model picker ---------------------------------------------------------
 // The chat window has its own model list: `kepler chat` with no model opens
 // it before loading anything, and `/model` opens it over the transcript.
@@ -4010,6 +4055,7 @@ static void run_turn(Chat *c, const char *line) {
         free(clean);
 
         if (!tc.n) {
+            if (g_intr) chat_log("[%s]\n", trc("interrupted", "прервано"));
             if (had_marker) {
                 // The hold-back path hides everything from the first marker on,
                 // so an unfinished call would otherwise look like an empty
