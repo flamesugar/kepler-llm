@@ -98,7 +98,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -556,6 +556,21 @@ perf-audio-gate: tools/tts_native tools/asr_native
 	@mkdir -p build
 	KEPLER_TTS_GPU=$(PERF_TTS_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_CUR)
 	$(PY) tools/perf_audio.py --baseline $(PERF_AUDIO_BASE) --current $(PERF_AUDIO_CUR)
+
+# Vision is optional: without an mmproj the baseline records that and the
+# gate skips. KEPLER_VISION_MMPROJ selects the file (or model directory).
+PERF_VISION_BASE ?= build/perf_vision_baseline.json
+PERF_VISION_CUR  ?= build/perf_vision_current.json
+perf-vision-baseline: tools/vision_probe
+	@mkdir -p build
+	$(PY) tools/perf_vision.py --out $(PERF_VISION_BASE)
+	@echo "perf: vision baseline -> $(PERF_VISION_BASE)"
+
+perf-vision-gate: tools/vision_probe
+	@mkdir -p build
+	$(PY) tools/perf_vision.py --out $(PERF_VISION_CUR)
+	$(PY) tools/perf_vision.py --baseline $(PERF_VISION_BASE) \
+		--current $(PERF_VISION_CUR)
 
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
