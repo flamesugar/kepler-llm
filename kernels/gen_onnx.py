@@ -419,6 +419,183 @@ ew_binary("ew_mul", "mul.f32")
 ew_binary("ew_div", "div.rn.f32")
 
 
+def where_f32():
+    """Where(cond, x, y) with numpy broadcasting; cond is one byte."""
+    e(".visible .entry where_f32(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 c_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 rows,")
+    e("    .param .u32 cols,")
+    e("    .param .u32 colblocks,")
+    for nm in ("oc", "oa", "ob"):
+        e(f"    .param .u32 {nm},")
+    for i in range(6):
+        e(f"    .param .u32 od{i},")
+    for i in range(6):
+        e(f"    .param .u32 cs{i},")
+    for i in range(6):
+        e(f"    .param .u32 as{i},")
+    for i in range(6):
+        e(f"    .param .u32 bs{i},")
+    e("    .param .u32 nd")
+    e(")")
+    e("{")
+    hdr_regs(ints=48, i64=20, f32=8, preds=8)
+    e("    ld.param.u32 %r0, [colblocks];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    div.u32 %r2, %r1, %r0;")
+    e("    mul.lo.u32 %r3, %r2, %r0;")
+    e("    sub.u32 %r3, %r1, %r3;")
+    e("    shl.b32 %r3, %r3, 8;")
+    e("    mov.u32 %r4, %tid.x;")
+    e("    add.u32 %r3, %r3, %r4;")
+    e("    ld.param.u32 %r5, [cols];")
+    e("    setp.ge.u32 %p0, %r3, %r5;")
+    e("    @%p0 ret;")
+    e("    mov.u32 %r6, %r2;")
+    e("    mov.u32 %r7, 0;")           # cond index
+    e("    mov.u32 %r8, 0;")           # x index
+    e("    mov.u32 %r9, 0;")           # y index
+    for i in range(5, -1, -1):
+        e(f"    ld.param.u32 %r10, [od{i}];")
+        e("    div.u32 %r11, %r6, %r10;")
+        e("    mul.lo.u32 %r12, %r11, %r10;")
+        e("    sub.u32 %r12, %r6, %r12;")
+        e("    mov.u32 %r6, %r11;")
+        e(f"    ld.param.u32 %r13, [cs{i}];")
+        e("    mad.lo.u32 %r7, %r12, %r13, %r7;")
+        e(f"    ld.param.u32 %r13, [as{i}];")
+        e("    mad.lo.u32 %r8, %r12, %r13, %r8;")
+        e(f"    ld.param.u32 %r13, [bs{i}];")
+        e("    mad.lo.u32 %r9, %r12, %r13, %r9;")
+    e("    ld.param.u32 %r13, [oc];")
+    e("    mad.lo.u32 %r7, %r3, %r13, %r7;")
+    e("    ld.param.u32 %r13, [oa];")
+    e("    mad.lo.u32 %r8, %r3, %r13, %r8;")
+    e("    ld.param.u32 %r13, [ob];")
+    e("    mad.lo.u32 %r9, %r3, %r13, %r9;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [c_ptr];")
+    e("    ld.param.u64 %rd2, [a_ptr];")
+    e("    ld.param.u64 %rd3, [b_ptr];")
+    e("    cvt.u64.u32 %rd4, %r7;")
+    e("    add.u64 %rd4, %rd4, %rd1;")
+    e("    ld.global.u8 %r14, [%rd4];")
+    e("    cvt.u64.u32 %rd5, %r8;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    add.u64 %rd5, %rd5, %rd2;")
+    e("    ld.global.f32 %f0, [%rd5];")
+    e("    cvt.u64.u32 %rd6, %r9;")
+    e("    shl.b64 %rd6, %rd6, 2;")
+    e("    add.u64 %rd6, %rd6, %rd3;")
+    e("    ld.global.f32 %f1, [%rd6];")
+    e("    setp.ne.u32 %p1, %r14, 0;")
+    e("    selp.f32 %f2, %f0, %f1, %p1;")
+    e("    mul.lo.u32 %r15, %r2, %r5;")
+    e("    add.u32 %r15, %r15, %r3;")
+    e("    cvt.u64.u32 %rd7, %r15;")
+    e("    shl.b64 %rd7, %rd7, 2;")
+    e("    add.u64 %rd7, %rd7, %rd0;")
+    e("    st.global.f32 [%rd7], %f2;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+where_f32()
+
+
+def reduce_last():
+    """ReduceSum/Mean/Min/Max over the last axis. One thread per row."""
+    e(".visible .entry reduce_last(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 rows,")
+    e("    .param .u32 cols,")
+    e("    .param .u32 mode")             # 0 mean, 1 sum, 2 min, 3 max
+    e(")")
+    e("{")
+    hdr_regs(ints=24, i64=12, f32=20, preds=8)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    add.u32 %r1, %r0, %r1;")
+    e("    ld.param.u32 %r2, [rows];")
+    e("    setp.ge.u32 %p0, %r1, %r2;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [cols];")
+    e("    mul.lo.u32 %r4, %r1, %r3;")       # first element of the row
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    cvt.u64.u32 %rd1, %r4;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    ld.param.u32 %r5, [mode];")
+    e("    setp.eq.u32 %p1, %r5, 2;")       # min
+    e("    setp.eq.u32 %p2, %r5, 3;")       # max
+    for q in range(4):
+        e(f"    mov.f32 %f{q}, 0f00000000;")
+    e("    mov.f32 %f4, 0f7F800000;")       # +inf for min
+    e("    mov.f32 %f5, 0fFF800000;")       # -inf for max
+    e("    mov.u32 %r6, 0;")
+    e("RL4:")
+    e("    setp.ge.u32 %p4, %r6, %r3;")
+    e("    @%p4 bra RLTAIL;")
+    # The row length is not necessarily a multiple of four: stop the vector
+    # loop when fewer than four elements remain.
+    e("    sub.u32 %r7, %r3, %r6;")
+    e("    setp.lt.u32 %p6, %r7, 4;")
+    e("    @%p6 bra RLTAIL;")
+    for q in range(4):
+        e(f"    ld.global.f32 %f{6 + q}, [%rd1+{4 * q}];")
+    for q in range(4):
+        lane = 6 + q
+        e(f"    add.f32 %f{q}, %f{q}, %f{lane};")
+        e(f"    min.f32 %f16, %f4, %f{lane};")
+        e("    mov.f32 %f4, %f16;")
+        e(f"    max.f32 %f17, %f5, %f{lane};")
+        e("    mov.f32 %f5, %f17;")
+    e("    add.u64 %rd1, %rd1, 16;")
+    e("    add.u32 %r6, %r6, 4;")
+    e("    bra RL4;")
+    e("RLTAIL:")
+    e("    setp.ge.u32 %p4, %r6, %r3;")
+    e("    @%p4 bra RLDONE;")
+    e("    ld.global.f32 %f6, [%rd1];")
+    e("    add.f32 %f0, %f0, %f6;")
+    e("    min.f32 %f16, %f4, %f6;")
+    e("    mov.f32 %f4, %f16;")
+    e("    max.f32 %f17, %f5, %f6;")
+    e("    mov.f32 %f5, %f17;")
+    e("    add.u64 %rd1, %rd1, 4;")
+    e("    add.u32 %r6, %r6, 1;")
+    e("    bra RLTAIL;")
+    e("RLDONE:")
+    e("    add.f32 %f0, %f0, %f1;")
+    e("    add.f32 %f0, %f0, %f2;")
+    e("    add.f32 %f0, %f0, %f3;")
+    e("    selp.f32 %f10, %f4, %f0, %p1;")   # min value or sum
+    e("    selp.f32 %f11, %f5, %f10, %p2;")  # max value or previous
+    e("    setp.eq.u32 %p5, %r5, 0;")        # mean
+    e("    cvt.rn.f32.u32 %f12, %r3;")
+    e("    div.rn.f32 %f13, %f0, %f12;")
+    e("    selp.f32 %f14, %f13, %f11, %p5;")
+    e("    ld.param.u64 %rd2, [o_ptr];")
+    e("    cvt.u64.u32 %rd3, %r1;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    st.global.f32 [%rd3], %f14;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+reduce_last()
+
+
+
+
 def unary_f32(kernel, body, out_dtype="f32"):
     e(f".visible .entry {kernel}(")
     e("    .param .u64 o_ptr,")
@@ -1120,5 +1297,5 @@ softmax(False)
 softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
-print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), unary(4), cast(12), gather, "
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), where, reduce, unary(4), cast(12), gather, "
       f"dynquant(3), transpose(4), conv1d, softmax(2)")

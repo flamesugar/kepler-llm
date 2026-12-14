@@ -43,6 +43,15 @@ int og_ew(int kind, unsigned long long o, unsigned long long a,
           int nd);
 // kind: 0 sqrt, 1 reciprocal, 2 sigmoid, 3 isnan.
 int og_unary(int kind, unsigned long long o, unsigned long long a, int n);
+// Where(cond, x, y) with numpy broadcasting; cond is one byte per element.
+int og_where(unsigned long long o, unsigned long long c, unsigned long long a,
+             unsigned long long b, int rows, int cols, int colblocks,
+             int oc, int oa, int ob,
+             const int *od, const int *cs, const int *as, const int *bs,
+             int nd);
+// Last-axis reduce. kind: 0 mean, 1 sum, 2 min, 3 max.
+int og_reduce(int kind, unsigned long long o, unsigned long long a,
+              int rows, int cols);
 // from/to are ONNX_* dtype codes; -1 when the pair is not in the kernel set.
 int og_cast(int from, int to, unsigned long long o, unsigned long long a,
             int n);

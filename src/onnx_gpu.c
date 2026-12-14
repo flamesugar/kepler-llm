@@ -24,6 +24,7 @@ static void *fn_dq_scan, *fn_dq_finish, *fn_dq_quant;
 static void *fn_tr[4];             // 1,2,4,8-byte elements
 static void *fn_conv1d;
 static void *fn_softmax, *fn_logsoftmax;
+static void *fn_where, *fn_reduce;
 static void *fn_gather;
 static unsigned long long dq_scratch;   // two f32: [mn, mx]
 static int inited;
@@ -42,7 +43,7 @@ int og_init(void) {
         "cast_i32_bool", "cast_u8_bool",
         "dq_scan", "dq_finish", "dq_quant",
         "tr_1", "tr_2", "tr_4", "tr_8", "conv1d",
-        "softmax_last", "logsoftmax_last", "gather",
+        "softmax_last", "logsoftmax_last", "gather", "where_f32", "reduce_last",
     };
     static void *ptrs[] = {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3], &fn_mm_f32,
@@ -54,7 +55,7 @@ int og_init(void) {
         &fn_cast_i32_bool, &fn_cast_u8_bool,
         &fn_dq_scan, &fn_dq_finish, &fn_dq_quant,
         &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d,
-        &fn_softmax, &fn_logsoftmax, &fn_gather,
+        &fn_softmax, &fn_logsoftmax, &fn_gather, &fn_where, &fn_reduce,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/onnx.ptx", kllm_kernels_dir());
@@ -210,6 +211,32 @@ int og_unary(int kind, unsigned long long o, unsigned long long a, int n) {
     unsigned gx = (unsigned)((n + 255) / 256);
     void *args[] = { &o, &a, &n };
     return gpu_kernel_launch(fn_un[kind], gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_where(unsigned long long o, unsigned long long c, unsigned long long a,
+             unsigned long long b, int rows, int cols, int colblocks,
+             int oc, int oa, int ob,
+             const int *od, const int *cs, const int *as, const int *bs,
+             int nd) {
+    void *args[] = { &o, &c, &a, &b, &rows, &cols, &colblocks, &oc, &oa, &ob,
+                     (int *)&od[0], (int *)&od[1], (int *)&od[2],
+                     (int *)&od[3], (int *)&od[4], (int *)&od[5],
+                     (int *)&cs[0], (int *)&cs[1], (int *)&cs[2],
+                     (int *)&cs[3], (int *)&cs[4], (int *)&cs[5],
+                     (int *)&as[0], (int *)&as[1], (int *)&as[2],
+                     (int *)&as[3], (int *)&as[4], (int *)&as[5],
+                     (int *)&bs[0], (int *)&bs[1], (int *)&bs[2],
+                     (int *)&bs[3], (int *)&bs[4], (int *)&bs[5], &nd };
+    unsigned gx = (unsigned)rows * (unsigned)colblocks;
+    return gpu_kernel_launch(fn_where, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_reduce(int kind, unsigned long long o, unsigned long long a,
+              int rows, int cols) {
+    if (kind < 0 || kind > 3) return -1;
+    unsigned gx = (unsigned)((rows + 255) / 256);
+    void *args[] = { &o, &a, &rows, &cols, &kind };
+    return gpu_kernel_launch(fn_reduce, gx, 1, 1, 256, 1, 1, 0, args);
 }
 
 int og_cast(int from, int to, unsigned long long o, unsigned long long a,

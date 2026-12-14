@@ -41,6 +41,7 @@ struct OnnxExec {
     int last_node;
     char *last_op;
     int gpu;                // 1: offload numeric ops to the card
+    int last_gpu;           // last node ran on the card (profiling aid)
     int keep_all;           // never drop intermediates (profiling / dumps)
     UseCount **ub;          // planned use counts, built at the start of a run
     size_t nub;
@@ -2064,6 +2065,84 @@ static int gp_ew(OnnxExec *x, const OnnxNode *n, int kind,
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
 
+static int gp_where(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *c = map_find(x, n->inputs[0])->t;
+    OtTensor *a = map_find(x, n->inputs[1])->t;
+    OtTensor *b = map_find(x, n->inputs[2])->t;
+    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT) return 0;
+    if (c->dtype != ONNX_BOOL && c->dtype != ONNX_UINT8) return 0;
+    int64_t od[OX_MAX_DIM];
+    int nd;
+    if (bcast_dims(a, b, od, &nd) || bcast_dims3(c, od, nd) || nd > 6) return 0;
+    if (nd < 1) return 0;
+    size_t sc[OX_MAX_DIM], sa[OX_MAX_DIM], sb[OX_MAX_DIM];
+    bcast_strides(c, od, nd, sc);
+    bcast_strides(a, od, nd, sa);
+    bcast_strides(b, od, nd, sb);
+    int rows = 1, cols = (int)od[nd - 1], nlead = nd - 1;
+    for (int i = 0; i < nlead; i++) rows *= (int)od[i];
+    if (rows <= 0 || cols <= 0) return 0;
+    int colblocks = (cols + 255) / 256;
+    int pd[6] = {1, 1, 1, 1, 1, 1};
+    int cs6[6] = {0}, as6[6] = {0}, bs6[6] = {0};
+    for (int i = 0; i < nlead; i++) {
+        int k = 6 - nlead + i;
+        pd[k] = (int)od[i];
+        cs6[k] = (int)sc[i];
+        as6[k] = (int)sa[i];
+        bs6[k] = (int)sb[i];
+    }
+    int oc = (int)sc[nd - 1], oa = (int)sa[nd - 1], ob = (int)sb[nd - 1];
+    if (ot_dev(x, c) || ot_dev(x, a) || ot_dev(x, b))
+        return fail(err, cap, "gpu: cannot upload Where inputs");
+    OtTensor *o = ot_new_dev(ONNX_FLOAT, nd, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    if (og_where(o->dv->ptr, c->dv->ptr, a->dv->ptr, b->dv->ptr, rows, cols,
+                 colblocks, oc, oa, ob, pd, cs6, as6, bs6, nd)) {
+        ot_release(o);
+        return fail(err, cap, "gpu where: launch");
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
+static int gp_reduce(OnnxExec *x, const OnnxNode *n, int kind,
+                     char *err, size_t cap) {
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    if (a->dtype != ONNX_FLOAT || a->ndim < 1) return 0;
+    const OtTensor *axes = n->n_inputs > 1 && n->inputs[1][0]
+                           ? map_find(x, n->inputs[1])->t : NULL;
+    int64_t keepdims = 1;
+    attr_i(n, "keepdims", &keepdims);
+    int last;
+    if (axes && axes->nelem) {
+        if (axes->nelem != 1) return 0;
+        int64_t ax = i64_at(axes, 0);
+        last = (int)(ax < 0 ? ax + a->ndim : ax);
+    } else {
+        int64_t noop = 0;
+        attr_i(n, "noop_with_empty_axes", &noop);
+        if ((noop && !axes) || a->ndim != 1) return 0;
+        last = 0;
+    }
+    if (last != a->ndim - 1) return 0;
+    int rows = 1;
+    for (int i = 0; i + 1 < a->ndim; i++) rows *= (int)a->dim[i];
+    int cols = (int)a->dim[a->ndim - 1];
+    if (rows <= 0 || cols <= 0) return 0;
+    int64_t od[OX_MAX_DIM];
+    int nd = keepdims ? a->ndim : a->ndim - 1;
+    for (int i = 0; i < nd; i++) od[i] = keepdims ? (i + 1 == nd ? 1 : a->dim[i])
+                                                 : a->dim[i];
+    if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload reduce input");
+    OtTensor *o = ot_new_dev(ONNX_FLOAT, nd, od);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    if (og_reduce(kind, o->dv->ptr, a->dv->ptr, rows, cols)) {
+        ot_release(o);
+        return fail(err, cap, "gpu reduce: launch");
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
 static int gp_unary(OnnxExec *x, const OnnxNode *n, int kind,
                     char *err, size_t cap) {
     OtTensor *a = map_find(x, n->inputs[0])->t;
@@ -2479,6 +2558,11 @@ static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (!strcmp(op, "Reciprocal")) return gp_unary(x, n, 1, err, cap);
     if (!strcmp(op, "Sigmoid")) return gp_unary(x, n, 2, err, cap);
     if (!strcmp(op, "IsNaN")) return gp_unary(x, n, 3, err, cap);
+    if (!strcmp(op, "Where")) return gp_where(x, n, err, cap);
+    if (!strcmp(op, "ReduceMean")) return gp_reduce(x, n, 0, err, cap);
+    if (!strcmp(op, "ReduceSum")) return gp_reduce(x, n, 1, err, cap);
+    if (!strcmp(op, "ReduceMin")) return gp_reduce(x, n, 2, err, cap);
+    if (!strcmp(op, "ReduceMax")) return gp_reduce(x, n, 3, err, cap);
     if (!strcmp(op, "Cast")) return gp_cast(x, n, err, cap);
     if (!strcmp(op, "MatMul")) return gp_matmul(x, n, err, cap);
     if (!strcmp(op, "MatMulInteger")) return gp_matmulinteger(x, n, err, cap);
@@ -2499,11 +2583,15 @@ static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         if (!map_find(x, n->inputs[i]))
             return fail(err, cap, "missing input '%s'", n->inputs[i]);
     }
+    x->last_gpu = 0;
     if (x->gpu) {
         int r = run_node_gpu(x, n, err, cap);
-        if (r > 0) return 0;
+        if (r > 0) { x->last_gpu = 1; return 0; }
         if (r < 0) return -1;
     }
+    if (getenv("OX_FB"))
+        fprintf(stderr, "[ox_fb] %s %s\n", n->op_type ? n->op_type : "?",
+                n->name ? n->name : "?");
     // CPU fallback: make every input visible on the host.
     for (int i = 0; i < n->n_inputs; i++) {
         if (!n->inputs[i] || !n->inputs[i][0]) continue;
@@ -2701,6 +2789,13 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             if (getenv("OX_TRACE"))
                 fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms\n", i, op,
                         n->name ? n->name : "?", dt * 1e3);
+            // Fold every node that had to fall back to the CPU into one
+            // pseudo-op, otherwise its cost hides inside the node's op type.
+            char fbk[24];
+            if (x->gpu && !x->last_gpu) {
+                snprintf(fbk, sizeof fbk, "cpu:%s", op);
+                op = fbk;
+            }
             int k = 0;
             for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
             if (k == ntab && ntab < 64) {
