@@ -389,6 +389,29 @@ int main(void) {
     check(ox_get(x, "m") != NULL && ox_get(x, "mi") != NULL,
           "exec: outputs kept");
 
+    // A graph can be cut into stages: run only the prefix, keep an internal
+    // edge across the liveness sweep, then read it without running the tail.
+    check(ox_node_count(x) == 9, "exec: node count");
+    check(ox_pin(x, "r") == 0, "exec: pin internal value");
+    ox_set_range(x, 0, 2);
+    check(ox_run(x, err, sizeof err) == 0, "exec: range run");
+    const OtTensor *pr = ox_get(x, "r");
+    check(pr && pr->ndim == 2 && pr->dim[0] == 2 && pr->dim[1] == 4,
+          "exec: pinned boundary survives the range");
+    check(ox_unbind(x, "r") == 0 && ox_get(x, "r") == NULL,
+          "exec: unbind drops a pinned value");
+    ox_unpin_all(x);
+    ox_set_range(x, 0, ox_node_count(x));
+    check(ox_run(x, err, sizeof err) == 0, "exec: full run after a range");
+    const OtTensor *fm = ox_get(x, "m");
+    if (fm) {
+        float want[2] = { 6521, 8743 };
+        check(fm->nelem == 2 && close_enough(fm->data, want, 2),
+              "exec: full run after a range is unchanged");
+    } else {
+        check(0, "exec: full run after a range is unchanged");
+    }
+
     const OtTensor *et = ox_get(x, "empty_t");
     check(et && et->nelem == 0 && et->ndim == 2 && et->dim[0] == 3 && et->dim[1] == 0,
           "exec: zero-extent tensor stays empty");

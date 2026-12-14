@@ -45,6 +45,11 @@ struct OnnxExec {
     int keep_all;           // never drop intermediates (profiling / dumps)
     UseCount **ub;          // planned use counts, built at the start of a run
     size_t nub;
+    int range_first, range_last;  // subgraph range (default: whole graph)
+    char **pins;            // extra values kept after their consumers run
+    int n_pins;
+    int track_peak;         // update peak_dev after every GPU node
+    size_t peak_dev;        // high-water device bytes of this graph
     char gpu_name[128];
 };
 
@@ -406,6 +411,7 @@ OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
     OnnxExec *x = calloc(1, sizeof *x);
     if (!x) { fail(err, errcap, "out of memory"); return NULL; }
     x->m = m;
+    x->range_last = m->n_nodes;
     x->nbuckets = 4096;
     x->buckets = calloc(x->nbuckets, sizeof *x->buckets);
     if (!x->buckets) { free(x); fail(err, errcap, "out of memory"); return NULL; }
@@ -464,6 +470,8 @@ void ox_free(OnnxExec *x) {
     }
     free(x->buckets);
     free(x->last_op);
+    for (int i = 0; i < x->n_pins; i++) free(x->pins[i]);
+    free(x->pins);
     free(x);
 }
 
@@ -498,6 +506,17 @@ int ox_sync_all(OnnxExec *x, char *err, size_t errcap) {
 }
 
 size_t ox_tensor_count(const OnnxExec *x) { return x ? x->count : 0; }
+
+void ox_track_peak(OnnxExec *x, int on) {
+    if (x) x->track_peak = on;
+}
+
+void ox_reset_peak(OnnxExec *x) {
+    if (!x) return;
+    x->peak_dev = x->track_peak ? ox_dev_bytes(x) : 0;
+}
+
+size_t ox_dev_peak(const OnnxExec *x) { return x ? x->peak_dev : 0; }
 
 size_t ox_dev_bytes(const OnnxExec *x) {
     if (!x || !x->buckets) return 0;
@@ -534,9 +553,64 @@ int ox_set_input(OnnxExec *x, const char *name, int dtype,
     OtTensor *t = ot_new(dtype, ndim, dims);
     if (!t) return -1;
     if (data) memcpy(t->data, data, t->nelem * dtype_size(dtype));
-    map_remove(x, name);
+    Entry *old = map_find(x, name);
+    if (old) {
+        OtTensor *ot = old->t;
+        map_remove(x, name);
+        ot_release(ot);
+    }
     if (map_put(x, name, t)) { ot_release(t); return -1; }
     map_find(x, name)->pinned = 1;
+    return 0;
+}
+
+void ox_set_range(OnnxExec *x, int first, int last) {
+    if (!x) return;
+    if (first < 0) first = 0;
+    if (last > x->m->n_nodes) last = x->m->n_nodes;
+    if (last < first) last = first;
+    x->range_first = first;
+    x->range_last = last;
+}
+
+int ox_node_count(const OnnxExec *x) { return x ? x->m->n_nodes : 0; }
+
+int ox_pin(OnnxExec *x, const char *name) {
+    if (!x || !name || !*name) return -1;
+    for (int i = 0; i < x->n_pins; i++)
+        if (!strcmp(x->pins[i], name)) return 0;
+    char **np = realloc(x->pins, (size_t)(x->n_pins + 1) * sizeof *np);
+    if (!np) return -1;
+    x->pins = np;
+    x->pins[x->n_pins] = strdup(name);
+    if (!x->pins[x->n_pins]) return -1;
+    x->n_pins++;
+    return 0;
+}
+
+void ox_unpin_all(OnnxExec *x) {
+    if (!x) return;
+    for (int i = 0; i < x->n_pins; i++) free(x->pins[i]);
+    free(x->pins);
+    x->pins = NULL;
+    x->n_pins = 0;
+}
+
+int ox_unbind(OnnxExec *x, const char *name) {
+    if (!x || !name) return -1;
+    for (int i = 0; i < x->n_pins; i++)
+        if (!strcmp(x->pins[i], name)) {
+            free(x->pins[i]);
+            memmove(&x->pins[i], &x->pins[i + 1],
+                    (size_t)(x->n_pins - i - 1) * sizeof *x->pins);
+            x->n_pins--;
+            break;
+        }
+    Entry *e = map_find(x, name);
+    if (!e) return 0;
+    OtTensor *t = e->t;
+    map_remove(x, name);
+    ot_release(t);
     return 0;
 }
 
@@ -3720,7 +3794,7 @@ static void count_uses(OnnxExec *x) {
     x->nub = 8192;
     x->ub = calloc(x->nub, sizeof *x->ub);
     if (!x->ub) { x->nub = 0; return; }
-    for (int i = 0; i < x->m->n_nodes; i++) {
+    for (int i = x->range_first; i < x->range_last; i++) {
         const OnnxNode *n = &x->m->nodes[i];
         for (int j = 0; j < n->n_inputs; j++) {
             if (!n->inputs[j] || !n->inputs[j][0]) continue;
@@ -3739,8 +3813,10 @@ static void count_uses(OnnxExec *x) {
     }
     // Outputs that do not exist yet must stay observable after the last
     // consumer has run; a negative count marks them pinned on creation.
-    for (int i = 0; i < x->m->n_outputs; i++) {
-        const char *name = x->m->outputs[i].name;
+    for (int pass = 0; pass < 2; pass++) {
+      int cnt = pass == 0 ? x->m->n_outputs : x->n_pins;
+      for (int i = 0; i < cnt; i++) {
+        const char *name = pass == 0 ? x->m->outputs[i].name : x->pins[i];
         if (!name || !name[0]) continue;
         size_t b = hash_str(name) % x->nub;
         UseCount *u = x->ub[b];
@@ -3753,6 +3829,7 @@ static void count_uses(OnnxExec *x) {
             x->ub[b] = u;
         }
         u->n = -1;
+      }
     }
 }
 
@@ -3829,7 +3906,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     size_t xup0 = og_up_bytes(), xdn0 = og_dn_bytes();
     struct { char op[24]; double sec; long n; } tab[64];
     int ntab = 0;
-    for (int i = 0; i < x->m->n_nodes; i++) {
+    for (int i = x->range_first; i < x->range_last; i++) {
         const OnnxNode *n = &x->m->nodes[i];
         x->last_node = i;
         free(x->last_op);
@@ -3848,6 +3925,10 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             return fail(err, errcap, "node %d (%s, %s): %s", i,
                         n->op_type ? n->op_type : "?",
                         n->name ? n->name : "?", msg);
+        }
+        if (x->track_peak && x->gpu) {
+            size_t cur = ox_dev_bytes(x);
+            if (cur > x->peak_dev) x->peak_dev = cur;
         }
         if (gslot >= 0) { og_ev_record(eve[gslot]); gidx[gslot] = 1; }
         if (gt) {
@@ -3980,6 +4061,12 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             if (e && ot_host(x, e->t))
                 return fail(err, errcap, "gpu: cannot read output '%s'",
                             x->m->outputs[i].name);
+        }
+        for (int i = 0; i < x->n_pins; i++) {
+            Entry *e = map_find(x, x->pins[i]);
+            if (e && ot_host(x, e->t))
+                return fail(err, errcap, "gpu: cannot read pinned value '%s'",
+                            x->pins[i]);
         }
     }
     return 0;

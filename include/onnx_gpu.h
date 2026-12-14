@@ -19,6 +19,8 @@ int  og_dev_alloc(size_t bytes, unsigned long long *out);
 void og_dev_free(unsigned long long p, size_t bytes);
 // Bytes currently held by the device allocator (live + pooled).
 size_t og_dev_bytes(void);
+void   og_dev_peak_reset(void);
+size_t og_dev_peak_bytes(void);
 int  og_upload(unsigned long long dst, const void *src, size_t n);
 int  og_download(void *dst, unsigned long long src, size_t n);
 int  og_dev_copy(unsigned long long dst, unsigned long long src, size_t n);

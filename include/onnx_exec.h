@@ -37,6 +37,20 @@ int ox_set_input(OnnxExec *x, const char *name, int dtype,
 // Run every node in graph order.
 int ox_run(OnnxExec *x, char *err, size_t errcap);
 
+// Run only nodes [first, last) on the following runs (default: whole graph).
+// A subgraph boundary is fed with ox_set_input and kept with ox_pin, so a
+// graph can be split into stages and executed with bounded memory.
+void ox_set_range(OnnxExec *x, int first, int last);
+int ox_node_count(const OnnxExec *x);
+
+// Pin a value by name so it survives after its last consumer has run; read it
+// with ox_get. Unlike a graph output it may be an internal tensor.
+int ox_pin(OnnxExec *x, const char *name);
+void ox_unpin_all(OnnxExec *x);
+
+// Drop a bound or pinned value and release its host/device buffers.
+int ox_unbind(OnnxExec *x, const char *name);
+
 // Borrowed result, or NULL.
 const OtTensor *ox_get(const OnnxExec *x, const char *name);
 
@@ -46,6 +60,15 @@ size_t ox_tensor_count(const OnnxExec *x);
 // Device bytes this graph currently keeps resident (weights + persistent
 // outputs); aliased tensors are counted once. 0 on the CPU path.
 size_t ox_dev_bytes(const OnnxExec *x);
+
+// High-water mark of device bytes held by this graph during a run. Enable
+// tracking with ox_track_peak, reset before the operation being measured and
+// read ox_dev_peak afterwards. Backend-neutral: it reports whatever OtDev
+// buffers the active backend allocated, so a future accelerator gets honest
+// slot-pool accounting without its own bookkeeping.
+void ox_track_peak(OnnxExec *x, int on);
+void ox_reset_peak(OnnxExec *x);
+size_t ox_dev_peak(const OnnxExec *x);
 
 // Keep every intermediate alive after its last consumer (per-tensor dumps and
 // the comparison tool need it; production inference should not use it).

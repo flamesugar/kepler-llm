@@ -117,7 +117,7 @@ typedef struct DBlk {
 } DBlk;
 
 static DBlk *pool;
-static size_t pool_bytes, live_bytes;
+static size_t pool_bytes, live_bytes, peak_bytes;
 
 // Every block handed to an interpreter carries its driver size. Free calls
 // name a tensor size, which can be smaller than the block a pool hit returned
@@ -175,6 +175,12 @@ void og_print_stats(void) {
 #define POOL_CAP   (192u << 20)
 
 size_t og_dev_bytes(void) { return live_bytes + pool_bytes; }
+void og_dev_peak_reset(void) { peak_bytes = live_bytes + pool_bytes; }
+size_t og_dev_peak_bytes(void) { return peak_bytes; }
+static void note_peak(void) {
+    size_t cur = live_bytes + pool_bytes;
+    if (cur > peak_bytes) peak_bytes = cur;
+}
 
 // Size classes: round every driver allocation to a power of two up to 1 MB and
 // to 1 MB multiples above. Activations of a transformer have only a handful of
@@ -232,6 +238,7 @@ int og_dev_alloc(size_t bytes, unsigned long long *out) {
     }
     st_alloc++;
     live_bytes += want;
+    note_peak();
     if (live_add(*out, want)) {
         gpu_mem_free(*out);
         live_bytes -= want;
