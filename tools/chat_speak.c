@@ -372,11 +372,12 @@ char **chat_speak_sentences(const char *md, const char *lang, int *out_n) {
                 continue;
             }
         }
-        // About 45 characters is three seconds of speech, which is what a
-        // 2 GB card can take next to the desktop and the weights. Prefer the
-        // last comma if it is not too far back; otherwise cut at the space.
-        if (c == ' ' && i - seg >= 90) {
-            size_t cut = (soft > seg + 40 && soft <= i) ? soft : i;
+        // About 36 characters (72 bytes, ~3 s of speech) is what a 2 GB card
+        // can take next to the desktop and the weights; a word may overshoot
+        // the cap by its own length. Prefer the last comma if it is not too
+        // far back; otherwise cut at the space.
+        if (c == ' ' && i - seg >= 72) {
+            size_t cut = (soft > seg + 36 && soft <= i) ? soft : i;
             if (sent_push(&s, clean + seg, cut - seg)) goto oom;
             seg = cut;
             soft = 0;
@@ -546,6 +547,20 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
             if (first < 0 && getenv("TTS_TIMING")) first = since(&t0);
         }
         free(pcm);
+        // A short breath between chunks: the graph cannot synthesize a whole
+        // long sentence at once on this card, and without the gap the last
+        // word of one chunk and the first of the next run together.
+        if (i + 1 < n && !stop_requested()) {
+            short silence[1600] = {0};
+            int gap = rate / 8;             // 125 ms
+            while (gap > 0 && !stop_requested()) {
+                int k = gap < (int)(sizeof silence / sizeof silence[0])
+                        ? gap : (int)(sizeof silence / sizeof silence[0]);
+                silence[0] = 0;
+                if (audio_output_write(ao, silence, k)) break;
+                gap -= k;
+            }
+        }
     }
     audio_output_close(ao);
     if (getenv("TTS_TIMING")) {
