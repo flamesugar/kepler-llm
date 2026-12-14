@@ -73,7 +73,12 @@ static void exec_backend(int rate, int channels) {
         char rr[40], cc[40];
         snprintf(rr, sizeof rr, "--rate=%d", rate);
         snprintf(cc, sizeof cc, "--channels=%d", channels);
-        execlp("pw-play", "pw-play", rr, cc, "--format=s16", "-", (char *)NULL);
+        // --raw is not optional: pw-play delegates stdin to libsndfile and
+        // refuses a bare PCM pipe with "Format not recognised". Without it
+        // the child dies at once and the engine writes into a closed pipe,
+        // so the answer is synthesized but never heard.
+        execlp("pw-play", "pw-play", "--raw", rr, cc, "--format=s16", "-",
+               (char *)NULL);
     }
     if (have_exe("pacat")) {
         char rr[40], cc[40];

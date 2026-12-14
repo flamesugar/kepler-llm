@@ -143,6 +143,36 @@ int main(void) {
     unsetenv("AUDIO_OUT_CMD");
     unlink(outpath);
 
+    // pw-play must be told the pipe is raw PCM. Without --raw it hands stdin
+    // to libsndfile, refuses a bare sample stream and exits, so replies are
+    // synthesized but never heard. Check the argv the engine passes.
+    char pdir[] = "/tmp/test_audio_pw_XXXXXX";
+    char *pd = mkdtemp(pdir);
+    check(pd != NULL, "play: fake pw-play dir");
+    if (pd) {
+        char pargs[512];
+        snprintf(pargs, sizeof pargs, "%s/pw-play.args", pd);
+        check(write_fake(pd, "pw-play", pargs) == 0, "play: fake pw-play");
+        char oldpath[4096];
+        snprintf(oldpath, sizeof oldpath, "%s",
+                 getenv("PATH") ? getenv("PATH") : "");
+        setenv("PATH", pd, 1);
+        AudioOutput *pw = audio_output_open(rate, 1);
+        check(pw != NULL, "play: pw-play backend opens");
+        if (pw) {
+            check(audio_output_write(pw, pcm + tone_start, tone_n) == 0,
+                  "play: pw-play write");
+            char got[1024];
+            wait_args(pargs, got, sizeof got);
+            check(strstr(got, "--raw") != NULL, "play: pw-play gets --raw");
+            check(strstr(got, "--rate=16000") != NULL,
+                  "play: pw-play gets --rate");
+            audio_output_close(pw);
+        }
+        setenv("PATH", oldpath, 1);
+        unlink(pargs);
+    }
+
     unlink(path);
     free(pcm);
 
