@@ -828,7 +828,14 @@ static int launch_cfg(qfmt_t f, int R, int W, GpuTensor *g,
                       unsigned long long xdev, unsigned long long ydev) {
     if (f < 0 || f >= QF_NFMT) return -1;
     CUfunction fnc = load_gemv(f, R, W);
-    if (!fnc) { snprintf(errbuf, sizeof errbuf, "load R%d W%d: %s", R, W, errbuf); return -1; }
+    if (!fnc) {
+        // load_gemv leaves the reason in errbuf; snprintf cannot read and write
+        // the same buffer, so keep a copy.
+        char why[sizeof errbuf];
+        snprintf(why, sizeof why, "%s", errbuf);
+        snprintf(errbuf, sizeof errbuf, "load R%d W%d: %s", R, W, why);
+        return -1;
+    }
     unsigned span = (unsigned)(W * R);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
