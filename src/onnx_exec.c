@@ -40,7 +40,7 @@ struct OnnxExec {
     size_t count;
     int last_node;
     char *last_op;
-    int gpu;                // 1: offload numeric ops to the card
+    const OxAccel *accel;   // NULL: CPU path; else the device backend
     int last_gpu;           // last node ran on the card (profiling aid)
     int keep_all;           // never drop intermediates (profiling / dumps)
     UseCount **ub;          // planned use counts, built at the start of a run
@@ -50,7 +50,7 @@ struct OnnxExec {
     int n_pins;
     int track_peak;         // update peak_dev after every GPU node
     size_t peak_dev;        // high-water device bytes of this graph
-    char gpu_name[128];
+    char accel_name[128];
     int n_fallback;         // nodes the GPU table handed to the CPU path
     int fb_warned;          // the summary was already printed
     char fb_first[48];      // first operator that fell back
@@ -407,6 +407,52 @@ static int map_remove(OnnxExec *x, const char *name) {
     return -1;
 }
 
+// ---- accelerator table ----------------------------------------------------
+
+static int run_node_gpu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+static int gpu_has_op(const char *op);
+
+static int cuda_init(char *dev, size_t devcap, char *err, size_t errcap) {
+    if (og_init())
+        return fail(err, errcap, "gpu: %s", "cannot load kernels/onnx.ptx");
+    if (og_device_name(dev, devcap))
+        snprintf(dev, devcap, "CUDA device");
+    return 0;
+}
+
+static const OxAccel cuda_accel = {
+    "cuda", cuda_init, gpu_has_op, run_node_gpu,
+};
+
+static const OxAccel *const accels[] = { &cuda_accel };
+
+const OxAccel *ox_accel_find(const char *name) {
+    if (!name) return NULL;
+    for (size_t i = 0; i < sizeof accels / sizeof accels[0]; i++)
+        if (!strcmp(accels[i]->name, name)) return accels[i];
+    return NULL;
+}
+
+const OxAccel *ox_accel_active(const OnnxExec *x) {
+    return x ? x->accel : NULL;
+}
+
+int ox_set_accel(OnnxExec *x, const char *name, char *err, size_t errcap) {
+    if (!x) return -1;
+    if (!name || !*name || !strcmp(name, "cpu")) {
+        x->accel = NULL;
+        x->accel_name[0] = 0;
+        return 0;
+    }
+    const OxAccel *be = ox_accel_find(name);
+    if (!be) return fail(err, errcap, "unknown backend '%s'", name);
+    char dev[128] = {0};
+    if (be->init(dev, sizeof dev, err, errcap)) return -1;
+    snprintf(x->accel_name, sizeof x->accel_name, "%s", dev);
+    x->accel = be;
+    return 0;
+}
+
 // ---- creation / teardown --------------------------------------------------
 
 OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
@@ -448,7 +494,7 @@ OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
             }
             fprintf(stderr, "[onnx] gpu disabled: %s\n", gerr);
         } else {
-            fprintf(stderr, "[onnx] gpu backend: %s\n", x->gpu_name);
+            fprintf(stderr, "[onnx] gpu backend: %s\n", x->accel_name);
         }
     }
     return x;
@@ -484,23 +530,15 @@ const OtTensor *ox_get(const OnnxExec *x, const char *name) {
 }
 
 int ox_set_gpu(OnnxExec *x, int on, char *err, size_t errcap) {
-    if (!x) return -1;
-    if (!on) { x->gpu = 0; x->gpu_name[0] = 0; return 0; }
-    if (og_init()) {
-        return fail(err, errcap, "gpu: %s", "cannot load kernels/onnx.ptx");
-    }
-    if (og_device_name(x->gpu_name, sizeof x->gpu_name))
-        snprintf(x->gpu_name, sizeof x->gpu_name, "CUDA device");
-    x->gpu = 1;
-    return 0;
+    return ox_set_accel(x, on ? "cuda" : "cpu", err, errcap);
 }
 
 const char *ox_backend_name(const OnnxExec *x) {
-    return x && x->gpu ? x->gpu_name : NULL;
+    return x && x->accel ? x->accel_name : NULL;
 }
 
 int ox_sync_all(OnnxExec *x, char *err, size_t errcap) {
-    if (!x || !x->gpu) return 0;
+    if (!x || !x->accel) return 0;
     for (size_t b = 0; b < x->nbuckets; b++)
         for (Entry *e = x->buckets[b]; e; e = e->next)
             if (e->t->dev_ok && !e->t->host_ok && ot_host(x, e->t))
@@ -3744,9 +3782,9 @@ static int run_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             return fail(err, cap, "missing input '%s'", n->inputs[i]);
     }
     x->last_gpu = 0;
-    if (x->gpu) {
-        int known = gpu_has_op(n->op_type ? n->op_type : "");
-        int r = run_node_gpu(x, n, err, cap);
+    if (x->accel) {
+        int known = x->accel->has_op(n->op_type ? n->op_type : "");
+        int r = x->accel->run(x, n, err, cap);
         if (r > 0) { x->last_gpu = 1; return 0; }
         if (r < 0) return -1;
         if (known) {
@@ -3974,7 +4012,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     // Opt-in: bracket every GPU node with events and synchronise, so the
     // printed time is what the card spent on that node rather than host
     // submission time. Serialises the pipeline, use it for attribution only.
-    int gt = x->gpu && getenv("OX_GPU_TIME") != NULL;
+    int gt = x->accel && getenv("OX_GPU_TIME") != NULL;
     void *gt0 = NULL, *gt1 = NULL;
     if (gt) {
         if (og_ev_create(&gt0) || og_ev_create(&gt1)) gt = 0;
@@ -3986,7 +4024,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     // sync it measures the card's real critical path, gaps included.
     // OX_GPU_LOG: one event pair per node, no per-node sync. At the end the
     // log is folded into per-kernel times and the idle gap between kernels.
-    int glog = x->gpu && getenv("OX_GPU_LOG") != NULL;
+    int glog = x->accel && getenv("OX_GPU_LOG") != NULL;
     int nlog = glog ? x->m->n_nodes : 0;
     void **evs = NULL, **eve = NULL;
     int *gidx = NULL;
@@ -3997,7 +4035,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         for (int i = 0; i < nlog; i++)
             if (og_ev_create(&evs[i]) || og_ev_create(&eve[i])) { glog = 0; break; }
     }
-    int span = x->gpu && getenv("OX_GPU_SPAN") != NULL;
+    int span = x->accel && getenv("OX_GPU_SPAN") != NULL;
     void *sp0 = NULL, *sp1 = NULL;
     if (span && (og_ev_create(&sp0) || og_ev_create(&sp1))) span = 0;
     if (span) og_ev_record(sp0);
@@ -4025,7 +4063,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                         n->op_type ? n->op_type : "?",
                         n->name ? n->name : "?", msg);
         }
-        if (x->track_peak && x->gpu) {
+        if (x->track_peak && x->accel) {
             size_t cur = ox_dev_bytes(x);
             if (cur > x->peak_dev) x->peak_dev = cur;
         }
@@ -4054,7 +4092,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             // Fold every node that had to fall back to the CPU into one
             // pseudo-op, otherwise its cost hides inside the node's op type.
             char fbk[24];
-            if (x->gpu && !x->last_gpu) {
+            if (x->accel && !x->last_gpu) {
                 snprintf(fbk, sizeof fbk, "cpu:%s", op);
                 op = fbk;
             }
@@ -4154,7 +4192,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     free_uses(x);
     // Pull the declared graph outputs back to the host so normal callers can
     // read them without knowing about device residency.
-    if (x->gpu) {
+    if (x->accel) {
         for (int i = 0; i < x->m->n_outputs; i++) {
             Entry *e = map_find(x, x->m->outputs[i].name);
             if (e && ot_host(x, e->t))

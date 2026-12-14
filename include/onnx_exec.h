@@ -27,6 +27,25 @@ typedef struct {
 
 typedef struct OnnxExec OnnxExec;
 
+// An accelerator behind the executor. The CPU path is the fallback and is not
+// described here: an accelerator implements only device operators, has_op
+// says whether a CPU fallback for an operator is expected or a surprise, and
+// run returns >0 when it handled the node, 0 when it declined this shape, and
+// <0 on error. Adding a backend means filling this table, not editing the
+// dispatcher.
+typedef struct OxAccel {
+    const char *name;
+    // Make the device usable; `dev` receives a human-readable device name.
+    int (*init)(char *dev, size_t devcap, char *err, size_t errcap);
+    int (*has_op)(const char *op);
+    int (*run)(OnnxExec *x, const OnnxNode *n, char *err, size_t errcap);
+} OxAccel;
+
+// Find an accelerator by name ("cuda"), or NULL.
+const OxAccel *ox_accel_find(const char *name);
+// The accelerator in use, or NULL on the CPU path.
+const OxAccel *ox_accel_active(const OnnxExec *x);
+
 OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap);
 void ox_free(OnnxExec *x);
 
@@ -74,8 +93,12 @@ size_t ox_dev_peak(const OnnxExec *x);
 // the comparison tool need it; production inference should not use it).
 void ox_set_keep_all(OnnxExec *x, int on);
 
-// Enable the GPU backend (loads kernels/onnx.ptx). Returns 0 on success.
-// ox_create honours KEPLER_ONNX_GPU=0/1 on its own; this is the explicit knob.
+// Select an accelerator by name, or "cpu" to drop back to the host. Returns 0
+// on success. ox_create honours KEPLER_ONNX_GPU=0/1 on its own.
+int ox_set_accel(OnnxExec *x, const char *name, char *err, size_t errcap);
+
+// Enable/disable the CUDA backend (loads kernels/onnx.ptx). Kept as the
+// boolean shorthand for old callers; ox_set_accel is the general form.
 int ox_set_gpu(OnnxExec *x, int on, char *err, size_t errcap);
 
 // Device name of the backend in use, or NULL for CPU.

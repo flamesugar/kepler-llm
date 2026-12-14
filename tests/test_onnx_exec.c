@@ -490,6 +490,28 @@ int main(void) {
         printf("skip gpu checks: %s\n", gerr);
     }
 
+    // The accelerator seam: a backend is a descriptor in a table, and an
+    // unknown name must fail instead of being treated as "cpu".
+    {
+        check(ox_accel_find("cuda") != NULL, "accel: cuda is registered");
+        check(ox_accel_find("nope") == NULL, "accel: unknown is not registered");
+        check(ox_accel_active(x) == NULL, "accel: cpu path has no accelerator");
+        char aerr[128] = "";
+        check(ox_set_accel(x, "nope", aerr, sizeof aerr) != 0 &&
+              strstr(aerr, "unknown"), "accel: unknown name is an error");
+        check(ox_accel_active(x) == NULL, "accel: failed switch keeps cpu");
+        aerr[0] = 0;
+        if (ox_set_accel(x, "cuda", aerr, sizeof aerr) == 0) {
+            check(ox_accel_active(x) == ox_accel_find("cuda"),
+                  "accel: cuda becomes active");
+            check(ox_backend_name(x) != NULL, "accel: backend name is set");
+            ox_set_accel(x, "cpu", aerr, sizeof aerr);
+            check(ox_accel_active(x) == NULL, "accel: cpu drops the accelerator");
+        } else {
+            printf("skip accel switch: %s\n", aerr);
+        }
+    }
+
     // Operator-table coverage. Both backends used to dispatch with separate
     // if-chains, so the GPU list could silently lag the CPU one; the tables
     // are the contract now and this is the check that keeps them honest.
