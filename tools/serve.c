@@ -1,7 +1,8 @@
 // serve.c — Ollama- and OpenAI-compatible HTTP server for kepler-llm.
 // Endpoints: /api/version, /api/tags, /api/ps, /api/generate, /api/chat
 // (NDJSON streaming), /v1/models, /v1/chat/completions (SSE), /api/embed,
-// /api/embeddings, /v1/embeddings, /v1/audio/transcriptions.
+// /api/embeddings, /v1/embeddings, /v1/audio/transcriptions,
+// /v1/audio/speech.
 // Optional JSON grammar for structured output. Single global runtime, one
 // connection at a time.
 #include "runtime.h"
@@ -11,6 +12,7 @@
 #include "sampler.h"
 #include "chat.h"
 #include "asr.h"
+#include "tts.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2186,6 +2188,121 @@ static int handle_transcriptions(int fd, const char *head, const char *body,
     return rc;
 }
 
+// ---- /v1/audio/speech -----------------------------------------------------
+
+static TtsEngine *g_tts;
+static int g_tts_tried;
+static char g_tts_err[512];
+
+static TtsEngine *serve_tts(void) {
+    if (!g_tts_tried) {
+        g_tts_tried = 1;
+        g_tts = tts_open(NULL, NULL, NULL, g_tts_err, sizeof g_tts_err);
+        if (!g_tts)
+            fprintf(stderr, "serve: native TTS unavailable: %s\n", g_tts_err);
+        else
+            fprintf(stderr, "serve: native TTS ready (own kernels, %d Hz)\n",
+                    tts_rate(g_tts));
+    }
+    return g_tts;
+}
+
+static void put_le16(uint8_t *p, unsigned v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+}
+static void put_le32(uint8_t *p, unsigned long v) {
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff);
+    p[3] = (uint8_t)((v >> 24) & 0xff);
+}
+
+static int handle_speech(int fd, const char *body, size_t blen) {
+    J obj = { body, body + blen };
+    char *text = NULL;
+    if (j_get_str(&obj, "input", &text) || !text || !*text) {
+        free(text);
+        return reply_error(fd, 400, "Bad Request", "missing 'input' text");
+    }
+    char *fmt = NULL;
+    j_get_str(&obj, "response_format", &fmt);
+    const char *rf = fmt && *fmt ? fmt : "wav";
+    int pcm_out = !strcmp(rf, "pcm");
+    if (!pcm_out && strcmp(rf, "wav")) {
+        char msg[160];
+        snprintf(msg, sizeof msg,
+                 "response_format '%s' is not supported; use wav or pcm", rf);
+        free(fmt);
+        free(text);
+        return reply_error(fd, 400, "Bad Request", msg);
+    }
+    double speed = j_get_num(&obj, "speed", 1.0);
+    if (speed != 1.0) {
+        free(fmt);
+        free(text);
+        return reply_error(fd, 400, "Bad Request",
+                           "speed is not supported by the native VITS model");
+    }
+    free(fmt);
+
+    TtsEngine *t = serve_tts();
+    if (!t) {
+        free(text);
+        return reply_error(fd, 503, "Service Unavailable",
+                           g_tts_err[0] ? g_tts_err : "native TTS unavailable");
+    }
+    float *pcm = NULL;
+    size_t n = 0;
+    char err[512] = {0};
+    if (tts_synthesize(t, text, &pcm, &n, err, sizeof err)) {
+        free(text);
+        return reply_error(fd, 422, "Unprocessable Entity",
+                           err[0] ? err : "synthesis failed");
+    }
+    free(text);
+    int rate = tts_rate(t);
+
+    short *s16 = malloc((n ? n : 1) * sizeof *s16);
+    if (!s16) { free(pcm); return reply_error(fd, 500, "Internal Server Error", "out of memory"); }
+    for (size_t i = 0; i < n; i++) {
+        double v = pcm[i];
+        if (v > 1) v = 1;
+        if (v < -1) v = -1;
+        s16[i] = (short)lrint(v * 32767.0);
+    }
+    free(pcm);
+    size_t data = n * sizeof *s16;
+
+    int rc;
+    if (pcm_out) {
+        char ct[64];
+        snprintf(ct, sizeof ct, "audio/pcm; rate=%d", rate);
+        rc = http_reply_bytes(fd, 200, "OK", ct, s16, data);
+    } else {
+        size_t total = 44 + data;
+        uint8_t *wav = malloc(total ? total : 1);
+        if (!wav) { free(s16); return reply_error(fd, 500, "Internal Server Error", "out of memory"); }
+        memcpy(wav, "RIFF", 4);
+        put_le32(wav + 4, (unsigned long)(36 + data));
+        memcpy(wav + 8, "WAVEfmt ", 8);
+        put_le32(wav + 16, 16);
+        put_le16(wav + 20, 1);              // PCM
+        put_le16(wav + 22, 1);              // mono
+        put_le32(wav + 24, (unsigned long)rate);
+        put_le32(wav + 28, (unsigned long)rate * 2);
+        put_le16(wav + 32, 2);              // block align
+        put_le16(wav + 34, 16);             // bits
+        memcpy(wav + 36, "data", 4);
+        put_le32(wav + 40, (unsigned long)data);
+        memcpy(wav + 44, s16, data);
+        rc = http_reply_bytes(fd, 200, "OK", "audio/wav", wav, total);
+        free(wav);
+    }
+    free(s16);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -2209,7 +2326,8 @@ int main(int argc, char **argv) {
                    "  -h, --help         this text\n"
                    "\n"
                    "Endpoints: /api/generate /api/chat /api/embed /v1/chat/completions\n"
-                   "           /v1/embeddings /v1/audio/transcriptions /v1/models\n"
+                   "           /v1/embeddings /v1/audio/transcriptions\n"
+                   "           /v1/audio/speech /v1/models\n"
                    "           /api/tags /api/ps /api/version\n");
             return 0;
         }
@@ -2391,6 +2509,8 @@ int main(int argc, char **argv) {
             rc = handle_openai_chat(c, body, blen);
         else if (!strcmp(path, "/v1/audio/transcriptions") && method == 1)
             rc = handle_transcriptions(c, head, body, blen);
+        else if (!strcmp(path, "/v1/audio/speech") && method == 1)
+            rc = handle_speech(c, body, blen);
         else if (!strcmp(path, "/v1/models") && method == 0) {
             char b[512];
             snprintf(b, sizeof b,

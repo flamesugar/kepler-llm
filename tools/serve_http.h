@@ -36,6 +36,10 @@ int json_escape_cat(char **b, size_t *n, size_t *cap, const char *s);
 int swrite(int fd, const char *s, size_t n);
 int swrite_s(int fd, const char *s);
 int http_reply(int fd, int code, const char *status, const char *body);
+// Same, with an explicit content type and a binary body of `len` bytes
+// (audio/wav, image/png, ...). Content-Length is exact, not strlen.
+int http_reply_bytes(int fd, int code, const char *status, const char *ctype,
+                     const void *body, size_t len);
 int reply_error(int fd, int code, const char *reason, const char *msg);
 
 // ---- minimal JSON input ----

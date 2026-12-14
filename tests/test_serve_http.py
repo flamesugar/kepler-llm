@@ -207,6 +207,19 @@ def main():
                             headers="Content-Type: multipart/form-data; boundary=x\r\n")
         check(status == 400, "multipart without a file part is 400")
 
+        status, body = post(port, "/v1/audio/speech", '{"response_format":"wav"}')
+        check(status == 400 and b"input" in body, "speech without input is 400")
+
+        status, body = post(port, "/v1/audio/speech",
+                            '{"input":"hi","response_format":"mp3"}')
+        check(status == 400 and b"not supported" in body,
+              "speech rejects mp3 explicitly instead of guessing")
+
+        status, body = post(port, "/v1/audio/speech",
+                            '{"input":"hi","speed":1.5}')
+        check(status == 400 and b"speed" in body,
+              "speech rejects speed instead of silently ignoring it")
+
         raw = (b"POST /api/generate HTTP/1.1\r\nHost: localhost\r\n"
                b"Content-Length: 999999999\r\n\r\n")
         status, body = exchange(port, raw)

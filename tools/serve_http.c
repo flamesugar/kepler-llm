@@ -68,15 +68,21 @@ int swrite(int fd, const char *s, size_t n) {
 }
 int swrite_s(int fd, const char *s) { return swrite(fd, s, strlen(s)); }
 
-int http_reply(int fd, int code, const char *status, const char *body) {
+int http_reply_bytes(int fd, int code, const char *status, const char *ctype,
+                     const void *body, size_t len) {
     g_status = code;
     char head[512];
     int h = snprintf(head, sizeof head,
-        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-        code, status, strlen(body));
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        code, status, ctype, len);
     if (h < 0) return -1;
     if (swrite_s(fd, head)) return -1;
-    return swrite(fd, body, strlen(body));
+    return len ? swrite(fd, body, len) : 0;
+}
+
+int http_reply(int fd, int code, const char *status, const char *body) {
+    return http_reply_bytes(fd, code, status, "application/json",
+                            body, strlen(body));
 }
 
 // JSON error body with the message escaped. Used where the reason is known
