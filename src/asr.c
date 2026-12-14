@@ -384,6 +384,19 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     if (!feat || T <= 0) { free(feat); snprintf(err, cap, "asr: audio too short"); return NULL; }
 
+    const char *dumpf = getenv("ASR_DUMP_FEAT");
+    if (dumpf && *dumpf) {
+        char fn[600];
+        snprintf(fn, sizeof fn, "%s.f32", dumpf);
+        FILE *df = fopen(fn, "wb");
+        if (df) {
+            fwrite(feat, sizeof(float), (size_t)ASR_NMEL * T, df);
+            fclose(df);
+            snprintf(fn, sizeof fn, "%s.T", dumpf);
+            df = fopen(fn, "w");
+            if (df) { fprintf(df, "%d\n", T); fclose(df); }
+        }
+    }
     int64_t dims_f[3] = { 1, ASR_NMEL, T };
     int64_t dims_l[1] = { 1 };
     int64_t len = T;

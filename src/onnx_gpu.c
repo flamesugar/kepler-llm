@@ -16,7 +16,7 @@ static void *fn_mm_i8v[2];         // uu, us with 4-byte vector loads of A
 static void *fn_mm_i8_bz;          // u8 A, per-column u8 bzp folded into B
 static void *fn_mm_i8_fs[2];       // sums kernel tiles: 4x4 and 8x2
 static void *fn_rowsum, *fn_colsum;
-static void *fn_mm_f32;
+static void *fn_mm_f32, *fn_mm_f32_t;
 static void *fn_ew[4];
 static void *fn_un[4];
 static void *fn_cast_i32_f32, *fn_cast_u8_f32, *fn_cast_i8_f32;
@@ -43,7 +43,7 @@ int og_init(void) {
         "mm_i8_uu", "mm_i8_us", "mm_i8_su", "mm_i8_ss",
         "mm_i8v_uu", "mm_i8v_us", "mm_i8_bz",
         "mm_i8_fs", "mm_i8_fs82",
-        "rowsum_u8", "colsum_u8", "mm_f32",
+        "rowsum_u8", "colsum_u8", "mm_f32", "mm_f32_t",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
         "cast_i32_f32", "cast_u8_f32", "cast_i8_f32", "cast_bool_f32",
@@ -60,7 +60,7 @@ int og_init(void) {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3],
         &fn_mm_i8v[0], &fn_mm_i8v[1], &fn_mm_i8_bz,
         &fn_mm_i8_fs[0], &fn_mm_i8_fs[1],
-        &fn_rowsum, &fn_colsum, &fn_mm_f32,
+        &fn_rowsum, &fn_colsum, &fn_mm_f32, &fn_mm_f32_t,
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
         &fn_cast_i32_f32, &fn_cast_u8_f32, &fn_cast_i8_f32, &fn_cast_bool_f32,
@@ -431,11 +431,33 @@ int og_colsum_get(unsigned long long b, int K, int N, int bstride,
 int og_mm_f32(unsigned long long o, unsigned long long a, unsigned long long b,
               int M, int K, int N, int batch,
               int astride, int bstride, int ostride) {
-    unsigned gx = (unsigned)((N + 1023) / 1024);
+    // 4x4 register tile: 16 outputs per thread, A read as four 4-wide vectors
+    // per row and B as one 4-wide vector per K step, so a block of 256 threads
+    // covers 16 rows x 64 columns and re-reads B once for all of them. The
+    // vector loads need 16-byte alignment, which the pool guarantees for the
+    // base pointers; the row/batch strides must then stay multiples of four.
+    if (fn_mm_f32_t && (K & 3) == 0 && (astride & 3) == 0 && (bstride & 3) == 0) {
+        int cg = (N + 3) / 4;
+        int rg = (M + 3) / 4;
+        long total = (long)cg * rg;
+        int gxb = (int)((total + 255) / 256);   // blocks per batch slice
+        unsigned gx = (unsigned)(gxb * batch);
+        void *args[] = { &o, &a, &b, &M, &K, &N, &batch, &astride, &bstride,
+                         &ostride, &cg, &gxb };
+        return gpu_kernel_launch(fn_mm_f32_t, gx, 1, 1,
+                                 256, 1, 1, 0, args);
+    }
+    // Fallback: one row per block-row, four columns per thread, block sized to
+    // the shape so narrow N does not idle seven eighths of the threads.
+    int cg = (N + 3) / 4;
+    int bx = cg < 256 ? ((cg + 31) / 32) * 32 : 256;
+    int by = 256 / bx;
+    unsigned gx = (unsigned)((cg + bx - 1) / bx);
+    unsigned gy = (unsigned)((M + by - 1) / by);
     void *args[] = { &o, &a, &b, &M, &K, &N, &batch, &astride, &bstride,
                      &ostride };
-    return gpu_kernel_launch(fn_mm_f32, gx, (unsigned)M, (unsigned)batch,
-                             256, 1, 1, 0, args);
+    return gpu_kernel_launch(fn_mm_f32, gx, gy, (unsigned)batch,
+                             (unsigned)bx, (unsigned)by, 1, 0, args);
 }
 
 int og_ew(int kind, unsigned long long o, unsigned long long a,
