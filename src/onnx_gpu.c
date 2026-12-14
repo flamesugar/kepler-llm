@@ -28,7 +28,7 @@ static void *fn_dq_scan, *fn_dq_finish, *fn_dq_quant;
 static void *fn_tr[4];             // 1,2,4,8-byte elements
 static void *fn_conv1d;
 static void *fn_softmax, *fn_logsoftmax;
-static void *fn_where, *fn_reduce;
+static void *fn_where, *fn_reduce, *fn_reduce_axis;
 static void *fn_scopy[4];              // 1,2,4,8-byte elements
 static unsigned long long zero_scratch;
 static void *fn_gather;
@@ -53,6 +53,7 @@ int og_init(void) {
         "dq_scan", "dq_finish", "dq_quant",
         "tr_1", "tr_2", "tr_4", "tr_8", "conv1d",
         "softmax_last", "logsoftmax_last", "gather", "where_f32", "reduce_last",
+        "reduce_axis",
         "scopy_1", "scopy_2", "scopy_4", "scopy_8",
     };
     static void *ptrs[] = {
@@ -69,6 +70,7 @@ int og_init(void) {
         &fn_dq_scan, &fn_dq_finish, &fn_dq_quant,
         &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d,
         &fn_softmax, &fn_logsoftmax, &fn_gather, &fn_where, &fn_reduce,
+        &fn_reduce_axis,
         &fn_scopy[0], &fn_scopy[1], &fn_scopy[2], &fn_scopy[3],
     };
     char path[512];
@@ -165,17 +167,6 @@ void og_print_stats(void) {
 #define POOL_CAP   (192u << 20)
 
 size_t og_dev_bytes(void) { return live_bytes + pool_bytes; }
-
-static void pool_trim(size_t need) {
-    while (pool && pool_bytes + need > POOL_CAP) {
-        DBlk *b = pool;
-        pool = b->next;
-        pool_bytes -= b->cap;
-        st_free++;
-        gpu_mem_free(b->ptr);
-        free(b);
-    }
-}
 
 // Size classes: round every driver allocation to a power of two up to 1 MB and
 // to 1 MB multiples above. Activations of a transformer have only a handful of
@@ -336,6 +327,12 @@ int og_dev_copy(unsigned long long dst, unsigned long long src, size_t n) {
 void og_sync(void) { gpu_ctx_sync(); }
 int og_device_name(char *out, int cap) { return gpu_device_name(out, cap); }
 const char *og_last_error(void) { return gpu_last_error(); }
+
+int og_ev_create(void **ev) { return gpu_event_create(ev); }
+void og_ev_destroy(void *ev) { gpu_event_destroy(ev); }
+int og_ev_record(void *ev) { return gpu_event_record(ev); }
+int og_ev_sync(void *ev) { return gpu_event_sync(ev); }
+double og_ev_ms(void *a, void *b) { return gpu_event_ms(a, b); }
 
 int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
              unsigned long long bz, int M, int K, int N, int batch,
@@ -510,6 +507,16 @@ int og_reduce(int kind, unsigned long long o, unsigned long long a,
     unsigned gx = (unsigned)((rows + 255) / 256);
     void *args[] = { &o, &a, &rows, &cols, &kind };
     return gpu_kernel_launch(fn_reduce, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_reduce_axis(int kind, unsigned long long o, unsigned long long a,
+                   int outer, int red, int inner) {
+    if (kind < 0 || kind > 3 || outer < 0 || red < 0 || inner < 0) return -1;
+    unsigned long long total = (unsigned long long)outer * (unsigned long long)inner;
+    if (total > 0xffffffffULL) return -1;
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &a, &outer, &red, &inner, &kind };
+    return gpu_kernel_launch(fn_reduce_axis, gx, 1, 1, 256, 1, 1, 0, args);
 }
 
 int og_cast(int from, int to, unsigned long long o, unsigned long long a,

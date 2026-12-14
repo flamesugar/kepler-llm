@@ -930,6 +930,101 @@ def reduce_last():
 reduce_last()
 
 
+def reduce_axis():
+    """ReduceSum/Mean/Min/Max over an axis that is not the last one.
+
+    The tensor is folded to [outer, red, inner] and out[o*inner+i] sums
+    in[(o*red+k)*inner+i] over k, so one kernel covers every single-axis
+    reduce. The last-axis case keeps using the vectorised reduce_last.
+    """
+    e(".visible .entry reduce_axis(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u32 outer,")
+    e("    .param .u32 red,")
+    e("    .param .u32 inner,")
+    e("    .param .u32 mode")             # 0 mean, 1 sum, 2 min, 3 max
+    e(")")
+    e("{")
+    hdr_regs(ints=24, i64=12, f32=20, preds=8)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    add.u32 %r0, %r0, %r1;")
+    e("    ld.param.u32 %r2, [outer];")
+    e("    ld.param.u32 %r3, [red];")
+    e("    ld.param.u32 %r4, [inner];")
+    e("    mul.lo.u32 %r1, %r2, %r4;")       # number of outputs
+    e("    setp.ge.u32 %p0, %r0, %r1;")
+    e("    @%p0 ret;")
+    e("    div.u32 %r5, %r0, %r4;")          # outer index
+    e("    rem.u32 %r6, %r0, %r4;")          # inner index
+    e("    mul.lo.u32 %r7, %r5, %r3;")
+    e("    mul.lo.u32 %r7, %r7, %r4;")
+    e("    add.u32 %r7, %r7, %r6;")          # first element of the lane
+    e("    ld.param.u64 %rd0, [a_ptr];")
+    e("    cvt.u64.u32 %rd1, %r7;")
+    e("    shl.b64 %rd1, %rd1, 2;")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    cvt.u64.u32 %rd2, %r4;")
+    e("    shl.b64 %rd2, %rd2, 2;")          # byte step between reductions
+    e("    ld.param.u32 %r9, [mode];")
+    e("    setp.eq.u32 %p1, %r9, 2;")        # min
+    e("    setp.eq.u32 %p2, %r9, 3;")        # max
+    for q in range(4):
+        e(f"    mov.f32 %f{q}, 0f00000000;")
+    e("    mov.f32 %f4, 0f7F800000;")        # +inf for min
+    e("    mov.f32 %f5, 0fFF800000;")        # -inf for max
+    e("    mov.u32 %r8, 0;")
+    e("RA4:")
+    e("    sub.u32 %r10, %r3, %r8;")
+    e("    setp.lt.u32 %p6, %r10, 4;")       # fewer than four left
+    e("    @%p6 bra RATAIL;")
+    for q in range(4):
+        e(f"    ld.global.f32 %f{6 + q}, [%rd1];")
+        e(f"    add.f32 %f{q}, %f{q}, %f{6 + q};")
+        e(f"    min.f32 %f16, %f4, %f{6 + q};")
+        e("    mov.f32 %f4, %f16;")
+        e(f"    max.f32 %f17, %f5, %f{6 + q};")
+        e("    mov.f32 %f5, %f17;")
+        e("    add.u64 %rd1, %rd1, %rd2;")
+    e("    add.u32 %r8, %r8, 4;")
+    e("    bra RA4;")
+    e("RATAIL:")
+    e("    setp.ge.u32 %p4, %r8, %r3;")
+    e("    @%p4 bra RADONE;")
+    e("    ld.global.f32 %f6, [%rd1];")
+    e("    add.f32 %f0, %f0, %f6;")
+    e("    min.f32 %f16, %f4, %f6;")
+    e("    mov.f32 %f4, %f16;")
+    e("    max.f32 %f17, %f5, %f6;")
+    e("    mov.f32 %f5, %f17;")
+    e("    add.u64 %rd1, %rd1, %rd2;")
+    e("    add.u32 %r8, %r8, 1;")
+    e("    bra RATAIL;")
+    e("RADONE:")
+    e("    add.f32 %f0, %f0, %f1;")
+    e("    add.f32 %f0, %f0, %f2;")
+    e("    add.f32 %f0, %f0, %f3;")
+    e("    selp.f32 %f10, %f4, %f0, %p1;")
+    e("    selp.f32 %f11, %f5, %f10, %p2;")
+    e("    setp.eq.u32 %p5, %r9, 0;")
+    e("    cvt.rn.f32.u32 %f12, %r3;")
+    e("    div.rn.f32 %f13, %f0, %f12;")
+    e("    selp.f32 %f14, %f13, %f11, %p5;")
+    e("    ld.param.u64 %rd2, [o_ptr];")
+    e("    cvt.u64.u32 %rd3, %r0;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    st.global.f32 [%rd3], %f14;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+reduce_axis()
+
+
 
 
 def scopy_kernel(esize, name):

@@ -134,12 +134,19 @@ static size_t ot_bytes(const OtTensor *t) {
 
 // Make sure t->data holds the current values.
 static int ot_host(OnnxExec *x, OtTensor *t) {
-    (void)x;
     if (t->host_ok) return 0;
     if (!t->dev_ok || !t->dv) return -1;
     double t0 = prof_on() ? now_s() : 0;
+    if (!t->data) {                    // device-only tensor: host copy on demand
+        t->data = calloc(t->nelem ? t->nelem : 1, dtype_size(t->dtype));
+        if (!t->data) return -1;
+        t->own = 1;
+    }
     if (og_download(t->data, t->dv->ptr, ot_bytes(t))) return -1;
     if (prof_on()) g_t_host += now_s() - t0;
+    if (getenv("OX_XFER"))
+        fprintf(stderr, "[xfer] dn %8zu B for %-18s\n", ot_bytes(t),
+                x && x->last_op ? x->last_op : "-");
     t->host_ok = 1;
     return 0;
 }
@@ -164,6 +171,9 @@ static int ot_dev(OnnxExec *x, OtTensor *t) {
         }
         t->dv->refs = 1;
     }
+    if (getenv("OX_XFER"))
+        fprintf(stderr, "[xfer] up %8zu B for %-18s\n", ot_bytes(t),
+                x && x->last_op ? x->last_op : "-");
     if (og_upload(t->dv->ptr, t->data, ot_bytes(t))) {
         if (getenv("OX_GPU_DEBUG"))
             fprintf(stderr, "[ot_dev] upload %zu failed: %s\n", ot_bytes(t),
@@ -176,8 +186,14 @@ static int ot_dev(OnnxExec *x, OtTensor *t) {
 }
 
 static OtTensor *ot_new_dev(int dtype, int ndim, const int64_t *dims) {
+    // Device-resident results start without a host buffer: most of them are
+    // consumed on the card and never need one, and zeroing tensors that are
+    // about to be overwritten on the device was the largest CPU cost left.
     OtTensor *o = ot_new(dtype, ndim, dims);
     if (!o) return NULL;
+    free(o->data);
+    o->data = NULL;
+    o->own = 0;
     o->dv = calloc(1, sizeof *o->dv);
     if (!o->dv) { ot_release(o); return NULL; }
     o->dv->bytes = ot_bytes(o);
@@ -2132,30 +2148,42 @@ static int gp_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                            ? map_find(x, n->inputs[1])->t : NULL;
     int64_t keepdims = 1;
     attr_i(n, "keepdims", &keepdims);
-    int last;
+    int axis;
     if (axes && axes->nelem) {
         if (axes->nelem != 1) return 0;
         int64_t ax = i64_at(axes, 0);
-        last = (int)(ax < 0 ? ax + a->ndim : ax);
+        axis = (int)(ax < 0 ? ax + a->ndim : ax);
     } else {
         int64_t noop = 0;
         attr_i(n, "noop_with_empty_axes", &noop);
         if ((noop && !axes) || a->ndim != 1) return 0;
-        last = 0;
+        axis = 0;
     }
-    if (last != a->ndim - 1) return 0;
-    int rows = 1;
-    for (int i = 0; i + 1 < a->ndim; i++) rows *= (int)a->dim[i];
-    int cols = (int)a->dim[a->ndim - 1];
-    if (rows <= 0 || cols <= 0) return 0;
+    if (getenv("OX_GPU_DEBUG"))
+        fprintf(stderr, "[gp_reduce] %s ndim=%d axis=%d axes=%s keepdims=%lld\n",
+                n->name, a->ndim, axis,
+                axes ? (axes->nelem ? "given" : "empty") : "none",
+                (long long)keepdims);
+    if (axis < 0 || axis >= a->ndim) return 0;
+    // Fold [outer, axis, inner]: an inner extent of one is the common last-axis
+    // case and keeps the vectorised reduce_last kernel.
+    int outer = 1, red = (int)a->dim[axis], inner = 1;
+    for (int i = 0; i < axis; i++) outer *= (int)a->dim[i];
+    for (int i = axis + 1; i < a->ndim; i++) inner *= (int)a->dim[i];
+    if (outer <= 0 || red <= 0 || inner <= 0) return 0;
     int64_t od[OX_MAX_DIM];
     int nd = keepdims ? a->ndim : a->ndim - 1;
-    for (int i = 0; i < nd; i++) od[i] = keepdims ? (i + 1 == nd ? 1 : a->dim[i])
-                                                 : a->dim[i];
+    for (int i = 0, j = 0; i < nd; i++, j++) {
+        if (j == axis) { if (keepdims) od[i] = 1; else i--; continue; }
+        od[i] = a->dim[j];
+    }
     if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload reduce input");
     OtTensor *o = ot_new_dev(ONNX_FLOAT, nd, od);
     if (!o) return fail(err, cap, "gpu: out of memory");
-    if (og_reduce(kind, o->dv->ptr, a->dv->ptr, rows, cols)) {
+    int rc = inner == 1 ? og_reduce(kind, o->dv->ptr, a->dv->ptr, outer, red)
+                        : og_reduce_axis(kind, o->dv->ptr, a->dv->ptr,
+                                         outer, red, inner);
+    if (rc) {
         ot_release(o);
         return fail(err, cap, "gpu reduce: launch");
     }
@@ -2456,6 +2484,8 @@ static int gp_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT) return 0;
     int batch, M, K, N, as, bs, os;
     if (!mm_shape(a, b, &batch, &M, &K, &N, &as, &bs, &os)) return 0;
+    if (getenv("OX_GPU_DEBUG"))
+        fprintf(stderr, "[mmf32] %s M=%d K=%d N=%d b=%d\n", n->name, M, K, N, batch);
     if (ot_dev(x, a) || ot_dev(x, b)) return fail(err, cap, "gpu: cannot upload inputs");
     int nd = a->ndim;
     int64_t od[OX_MAX_DIM];
@@ -3045,7 +3075,38 @@ static void release_inputs(OnnxExec *x, const OnnxNode *n) {
 
 int ox_run(OnnxExec *x, char *err, size_t errcap) {
     int prof = getenv("OX_PROF") != NULL;
+    // Opt-in: bracket every GPU node with events and synchronise, so the
+    // printed time is what the card spent on that node rather than host
+    // submission time. Serialises the pipeline, use it for attribution only.
+    int gt = x->gpu && getenv("OX_GPU_TIME") != NULL;
+    void *gt0 = NULL, *gt1 = NULL;
+    if (gt) {
+        if (og_ev_create(&gt0) || og_ev_create(&gt1)) gt = 0;
+        else fprintf(stderr, "[gt] run\n");
+    }
+    struct timespec wall0, wall1;
+    clock_gettime(CLOCK_MONOTONIC, &wall0);
+    // OX_GPU_SPAN: one event pair around the whole node loop. With no per-node
+    // sync it measures the card's real critical path, gaps included.
+    // OX_GPU_LOG: one event pair per node, no per-node sync. At the end the
+    // log is folded into per-kernel times and the idle gap between kernels.
+    int glog = x->gpu && getenv("OX_GPU_LOG") != NULL;
+    int nlog = glog ? x->m->n_nodes : 0;
+    void **evs = NULL, **eve = NULL;
+    int *gidx = NULL;
+    if (glog) {
+        evs = calloc((size_t)nlog, sizeof *evs);
+        eve = calloc((size_t)nlog, sizeof *eve);
+        gidx = calloc((size_t)nlog, sizeof *gidx);
+        for (int i = 0; i < nlog; i++)
+            if (og_ev_create(&evs[i]) || og_ev_create(&eve[i])) { glog = 0; break; }
+    }
+    int span = x->gpu && getenv("OX_GPU_SPAN") != NULL;
+    void *sp0 = NULL, *sp1 = NULL;
+    if (span && (og_ev_create(&sp0) || og_ev_create(&sp1))) span = 0;
+    if (span) og_ev_record(sp0);
     count_uses(x);
+    size_t xup0 = og_up_bytes(), xdn0 = og_dn_bytes();
     struct { char op[24]; double sec; long n; } tab[64];
     int ntab = 0;
     for (int i = 0; i < x->m->n_nodes; i++) {
@@ -3058,10 +3119,27 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         struct timespec a, b;
         if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
         size_t up0 = og_up_bytes(), dn0 = og_dn_bytes();
+        struct timespec ga, gb;
+        int gslot = -1;
+        if (glog && evs[i] && eve[i]) { gslot = i; og_ev_record(evs[i]); }
+        if (gt) { clock_gettime(CLOCK_MONOTONIC, &ga); og_ev_record(gt0); }
         if (run_node(x, n, msg, sizeof msg)) {
+            if (gt) { og_ev_destroy(gt0); og_ev_destroy(gt1); }
             return fail(err, errcap, "node %d (%s, %s): %s", i,
                         n->op_type ? n->op_type : "?",
                         n->name ? n->name : "?", msg);
+        }
+        if (gslot >= 0) { og_ev_record(eve[gslot]); gidx[gslot] = 1; }
+        if (gt) {
+            og_ev_record(gt1);
+            og_ev_sync(gt1);
+            clock_gettime(CLOCK_MONOTONIC, &gb);
+            if (x->last_gpu)
+                fprintf(stderr, "[gt] %4d %-18s %-36s %8.3f %8.3f\n", i,
+                        n->op_type ? n->op_type : "?",
+                        n->name ? n->name : "?", og_ev_ms(gt0, gt1),
+                        (double)(gb.tv_sec - ga.tv_sec) * 1e3 +
+                        (double)(gb.tv_nsec - ga.tv_nsec) / 1e6);
         }
         release_inputs(x, n);
         drain_outputs(x, n);
@@ -3105,6 +3183,74 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             fprintf(stderr, "[ox_prof] %-20s %5ld  %8.3f s  %5.1f%%\n",
                     tab[k].op, tab[k].n, tab[k].sec, 100.0 * tab[k].sec / (total > 0 ? total : 1));
     }
+    if (gt) { og_ev_destroy(gt0); og_ev_destroy(gt1); }
+    if (glog) {
+        og_sync();          // events must have completed before they are read
+        double busy = 0, gap = 0;
+        int nk = 0, prev = -1;
+        for (int i = 0; i < nlog; i++) {
+            if (!gidx[i]) continue;
+            double d = og_ev_ms(evs[i], eve[i]);
+            if (d < 0) d = 0;
+            busy += d;
+            nk++;
+            if (prev >= 0) {
+                double g = og_ev_ms(eve[prev], evs[i]);
+                if (g > 0) { gap += g;
+                    if (g > 0.3) fprintf(stderr, "[gap] %5.3f ms before %d %s\n",
+                                         g, i, x->m->nodes[i].name ? x->m->nodes[i].name : "?"); }
+            }
+            prev = i;
+        }
+        fprintf(stderr, "[glog] %d gpu nodes, busy %.3f s, gap %.3f s\n",
+                nk, busy / 1000.0, gap / 1000.0);
+        // Same aggregation as OX_PROF, but with card-side kernel times.
+        static char ot_op[64][24];
+        static double ot_ms[64];
+        static long ot_n[64];
+        int not_ = 0;
+        for (int i = 0; i < 64; i++) { ot_ms[i] = 0; ot_n[i] = 0; ot_op[i][0] = 0; }
+        for (int i = 0; i < nlog; i++) {
+            if (!gidx[i]) continue;
+            double d = og_ev_ms(evs[i], eve[i]);
+            if (d < 0) d = 0;
+            const char *op = x->m->nodes[i].op_type ? x->m->nodes[i].op_type : "?";
+            int k = 0;
+            for (; k < not_; k++) if (!strcmp(ot_op[k], op)) break;
+            if (k == not_ && not_ < 64) {
+                not_++;
+                snprintf(ot_op[k], sizeof ot_op[k], "%s", op);
+            }
+            if (k < not_) { ot_ms[k] += d; ot_n[k]++; }
+        }
+        for (int i = 1; i < not_; i++)
+            for (int j = i; j > 0 && ot_ms[j] > ot_ms[j - 1]; j--) {
+                double dm = ot_ms[j]; ot_ms[j] = ot_ms[j - 1]; ot_ms[j - 1] = dm;
+                long dn = ot_n[j]; ot_n[j] = ot_n[j - 1]; ot_n[j - 1] = dn;
+                char sb[24];
+                memcpy(sb, ot_op[j], 24);
+                memcpy(ot_op[j], ot_op[j - 1], 24);
+                memcpy(ot_op[j - 1], sb, 24);
+            }
+        for (int k = 0; k < not_ && k < 18; k++)
+            fprintf(stderr, "[gops] %-22s %5ld %8.3f s %5.1f%%\n", ot_op[k],
+                    ot_n[k], ot_ms[k] / 1000.0, 100.0 * ot_ms[k] / (busy > 0 ? busy : 1));
+        for (int i = 0; i < nlog; i++) { og_ev_destroy(evs[i]); og_ev_destroy(eve[i]); }
+        free(evs); free(eve); free(gidx);
+    }
+    if (span) {
+        og_ev_record(sp1);
+        og_ev_sync(sp1);
+        fprintf(stderr, "[span] gpu %.3f s\n", og_ev_ms(sp0, sp1) / 1000.0);
+        og_ev_destroy(sp0);
+        og_ev_destroy(sp1);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &wall1);
+    if (getenv("OX_XFER"))
+        fprintf(stderr, "[xfer] run: up %zu B, dn %zu B, wall %.3f s\n",
+                og_up_bytes() - xup0, og_dn_bytes() - xdn0,
+                (double)(wall1.tv_sec - wall0.tv_sec) +
+                (double)(wall1.tv_nsec - wall0.tv_nsec) / 1e9);
     free_uses(x);
     // Pull the declared graph outputs back to the host so normal callers can
     // read them without knowing about device residency.

@@ -49,6 +49,12 @@ int og_mm_i8_sums(unsigned long long o, unsigned long long a,
                   int M, int K, int N, int batch, int astride, int bstride,
                   int ostride, int azp, int bscalar, int per_col, int rows,
                   int cols);
+// CUDA events used by the opt-in OX_GPU_TIME node profiler.
+int og_ev_create(void **ev);
+void og_ev_destroy(void *ev);
+int og_ev_record(void *ev);
+int og_ev_sync(void *ev);
+double og_ev_ms(void *a, void *b);
 // Row sums of A[batch,M,K] u8 -> int32[batch*M].
 int og_rowsum_u8(unsigned long long o, unsigned long long a,
                  int M, int K, int batch, int astride);
@@ -88,6 +94,9 @@ int og_fill(int esize, unsigned long long dst, int total, const int *ds,
 // Last-axis reduce. kind: 0 mean, 1 sum, 2 min, 3 max.
 int og_reduce(int kind, unsigned long long o, unsigned long long a,
               int rows, int cols);
+// Reduce over any single axis, layout [outer, red, inner].
+int og_reduce_axis(int kind, unsigned long long o, unsigned long long a,
+                   int outer, int red, int inner);
 // from/to are ONNX_* dtype codes; -1 when the pair is not in the kernel set.
 int og_cast(int from, int to, unsigned long long o, unsigned long long a,
             int n);

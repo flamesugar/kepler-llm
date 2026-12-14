@@ -94,4 +94,11 @@ int  gpu_stream_sync(void);
 
 int  gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, char *err, int errlen);
 
+// CUDA events for opt-in per-node GPU timing (OX_GPU_TIME).
+int    gpu_event_create(void **ev);
+void   gpu_event_destroy(void *ev);
+int    gpu_event_record(void *ev);
+int    gpu_event_sync(void *ev);
+double gpu_event_ms(void *a, void *b);
+
 #endif

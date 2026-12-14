@@ -67,6 +67,11 @@ static CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec*, CUgraph, unsigned l
 static CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
 static CUresult (*cuGraphExecDestroy)(CUgraphExec);
 static CUresult (*cuGraphDestroy)(CUgraph);
+static CUresult (*cuEventCreate)(void**, unsigned);
+static CUresult (*cuEventRecord)(void*, CUstream);
+static CUresult (*cuEventSynchronize)(void*);
+static CUresult (*cuEventElapsedTime)(float*, void*, void*);
+static CUresult (*cuEventDestroy)(void*);
 
 static CUstream g_stream;                  // NULL until graph mode is enabled
 
@@ -377,6 +382,11 @@ int gpu_init(void) {
     cuGraphLaunch = dlsym(culib, "cuGraphLaunch");
     cuGraphExecDestroy = dlsym(culib, "cuGraphExecDestroy");
     cuGraphDestroy = dlsym(culib, "cuGraphDestroy");
+    cuEventCreate = dlsym(culib, "cuEventCreate");
+    cuEventRecord = dlsym(culib, "cuEventRecord");
+    cuEventSynchronize = dlsym(culib, "cuEventSynchronize");
+    cuEventElapsedTime = dlsym(culib, "cuEventElapsedTime");
+    cuEventDestroy = dlsym(culib, "cuEventDestroy");
     CUdevice dev; CUcontext ctx;
     CUresult rc = cuInit(0);
     if (rc) {
@@ -954,9 +964,20 @@ int gpu_load_module_multi(const char *path, const char *const *names, void **fns
     CUresult r = cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s)=%d", path, r); return -1; }
+    int info = getenv("KLLM_GPU_INFO") != NULL;
     for (int i = 0; i < n; i++) {
         r = cuModuleGetFunction((CUfunction*)fns[i], mod, names[i]);
         if (r) { snprintf(errbuf, sizeof errbuf, "no %s in %s (%d)", names[i], path, r); return -1; }
+        if (info && cuFuncGetAttribute) {
+            // regs/thread decides occupancy; 0 means "spills to local memory".
+            int regs = 0, smem = 0, lmem = 0, thr = 0;
+            cuFuncGetAttribute(&regs, 4, (CUfunction)*(void**)fns[i]);
+            cuFuncGetAttribute(&smem, 1, (CUfunction)*(void**)fns[i]);
+            cuFuncGetAttribute(&lmem, 3, (CUfunction)*(void**)fns[i]);
+            cuFuncGetAttribute(&thr, 0, (CUfunction)*(void**)fns[i]);
+            fprintf(stderr, "[kinfo] %-16s regs=%-3d smem=%-6d lmem=%-4d maxthr=%d\n",
+                    names[i], regs, smem, lmem, thr);
+        }
     }
     return 0;
 }
@@ -1016,6 +1037,33 @@ int gpu_kernel_launch(void *fn, unsigned gx, unsigned gy, unsigned gz,
 void gpu_ctx_sync(void) {
     CUresult r = cuCtxSynchronize();
     if (r) snprintf(errbuf, sizeof errbuf, "sync(%d)", (int)r);
+}
+
+int gpu_event_create(void **ev) {
+    if (!cuEventCreate) { snprintf(errbuf, sizeof errbuf, "no cuEventCreate"); return -1; }
+    CUresult r = cuEventCreate(ev, 0);
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventCreate(%d)", (int)r); return -1; }
+    return 0;
+}
+void gpu_event_destroy(void *ev) {
+    if (ev && cuEventDestroy) cuEventDestroy(ev);
+}
+int gpu_event_record(void *ev) {
+    if (!cuEventRecord) return -1;
+    CUresult r = cuEventRecord(ev, g_stream);
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventRecord(%d)", (int)r); return -1; }
+    return 0;
+}
+int gpu_event_sync(void *ev) {
+    if (!cuEventSynchronize) return -1;
+    CUresult r = cuEventSynchronize(ev);
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventSync(%d)", (int)r); return -1; }
+    return 0;
+}
+double gpu_event_ms(void *a, void *b) {
+    float ms = -1.0f;
+    if (!cuEventElapsedTime || cuEventElapsedTime(&ms, a, b)) return -1.0;
+    return (double)ms;
 }
 
 int gpu_mem_copy(unsigned long long dst, unsigned long long src, size_t n) {

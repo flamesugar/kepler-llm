@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -372,11 +373,15 @@ static char *ctc_decode(const AsrEngine *a, const float *lp, int T, int V) {
 
 char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
     if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
+    int timing = getenv("ASR_TIMING") != NULL;
+    struct timespec t0, t1, t2, t3, t4;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     Wave w = {0};
     if (wave_read(wav, &w, err, cap)) return NULL;
     int T = 0;
     float *feat = features(a, w.pcm, w.n, &T);
     wave_free(&w);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     if (!feat || T <= 0) { free(feat); snprintf(err, cap, "asr: audio too short"); return NULL; }
 
     int64_t dims_f[3] = { 1, ASR_NMEL, T };
@@ -389,7 +394,9 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
         return NULL;
     }
     free(feat);
+    clock_gettime(CLOCK_MONOTONIC, &t2);
     if (ox_run(a->exec, err, cap)) return NULL;
+    clock_gettime(CLOCK_MONOTONIC, &t3);
 
     const OtTensor *lp = ox_get(a->exec, "e2e_log_probs");
     if (!lp || lp->dtype != ONNX_FLOAT || lp->ndim != 3) {
@@ -397,5 +404,16 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
         return NULL;
     }
     int Tt = (int)lp->dim[1], V = (int)lp->dim[2];
-    return ctc_decode(a, lp->data, Tt, V);
+    char *txt = ctc_decode(a, lp->data, Tt, V);
+    if (timing) {
+        clock_gettime(CLOCK_MONOTONIC, &t4);
+        double sec[4];
+        struct timespec *ts[5] = { &t0, &t1, &t2, &t3, &t4 };
+        for (int i = 0; i < 4; i++)
+            sec[i] = (double)(ts[i + 1]->tv_sec - ts[i]->tv_sec) +
+                     (double)(ts[i + 1]->tv_nsec - ts[i]->tv_nsec) / 1e9;
+        fprintf(stderr, "[asr_t] read+feat %.3f bind %.3f run %.3f decode %.3f s\n",
+                sec[0], sec[1], sec[2], sec[3]);
+    }
+    return txt;
 }
