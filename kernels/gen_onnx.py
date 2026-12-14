@@ -49,17 +49,24 @@ def hdr_regs(ints=32, i64=16, f32=16, preds=8):
     e(f"    .reg .pred %p<{preds}>;")
 
 
-def TILE4_COMMON(kernel, sign_a, sign_b):
+def TILE4_COMMON(kernel, sign_a, sign_b, vec_a=False, fold_bz=False):
     """Batched MatMulInteger: A[batch,M,K] x B[K,N] or B[batch,K,N].
 
-    Each thread owns four output columns of two consecutive rows. B is loaded
-    once as a 32-bit word per k and reused for both rows, which halves the
-    weight traffic that dominates on a small card; the two rows also give the
-    scheduler twice the independent work per load. Eight accumulators keep the
-    inner loop free of dependencies, and the int32 sums stay exact.
+    Each thread owns four output columns of two consecutive rows: the B word
+    is loaded once and reused for both rows, and eight accumulators keep the
+    inner loop free of dependencies. Instead of subtracting the zero points
+    per element, the loop accumulates sum(a), sum(b) and sum(a*b) and applies
+
+        sum((a-azp)*(b-bzp)) = sum(a*b) - bzp*sum(a) - azp*sum(b) + K*azp*bzp
+
+    outside the loop, which removes two instructions per loaded byte. When A
+    is unsigned and K/astride are multiples of four, both A rows and B are
+    read with 4-byte vector loads of bytes, so a 4-k step is three loads, 32
+    multiply-adds and twelve additions instead of nine loads and sixteen
+    shift/subtract pairs.
     """
     af = "s8" if sign_a else "u8"
-    bsh = "shr.s32" if sign_b else "shr.u32"
+    bf = "s8" if sign_b else "u8"
     e(f".visible .entry {kernel}(")
     e("    .param .u64 o_ptr,")
     e("    .param .u64 a_ptr,")
@@ -77,13 +84,12 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
     e("    .param .u32 flags")
     e(")")
     e("{")
-    hdr_regs(ints=80, i64=16, f32=4, preds=12)
+    hdr_regs(ints=96, i64=16, f32=4, preds=12)
     e("    ld.param.u32 %r6, [K];")
     e("    ld.param.u32 %r7, [N];")
     e("    ld.param.s32 %r8, [azp];")
     e("    ld.param.s32 %r9, [bscalar];")
     e("    ld.param.u32 %r10, [flags];")
-    # j0 = (ctaid.x*256 + tid)*4, i0 = 2*ctaid.y, batch = ctaid.z
     e("    mov.u32 %r0, %ctaid.x;")
     e("    mov.u32 %r1, %tid.x;")
     e("    mad.lo.u32 %r0, %r0, 256, %r1;")
@@ -91,19 +97,15 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
     e("    mov.u32 %r4, %ctaid.y;")
     e("    shl.b32 %r4, %r4, 1;")
     e("    mov.u32 %r11, %ctaid.z;")
-    # N is a multiple of 4 and j0 is a multiple of 4, so a thread either owns
-    # exactly four valid columns or none at all.
     e("    setp.ge.u32 %p0, %r3, %r7;")
     e("    @%p0 ret;")
-    # i1 = i0 + 1; the second row is optional for odd M.
     e("    add.u32 %r5, %r4, 1;")
     e("    ld.param.u32 %r12, [M];")
     e("    setp.lt.u32 %p6, %r5, %r12;")
-    e("    selp.u32 %r12, %r5, %r4, %p6;")             # clamped i1
+    e("    selp.u32 %r12, %r5, %r4, %p6;")
     e("    ld.param.u64 %rd1, [a_ptr];")
     e("    ld.param.u64 %rd2, [b_ptr];")
     e("    ld.param.u64 %rd0, [o_ptr];")
-    # a row bases: a + bz*astride + i*K
     e("    ld.param.u32 %r13, [astride];")
     e("    mad.lo.u32 %r14, %r11, %r13, 0;")
     e("    cvt.u64.u32 %rd4, %r6;")
@@ -116,15 +118,13 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
     e("    mul.lo.u64 %rd12, %rd12, %rd4;")
     e("    add.u64 %rd12, %rd12, %rd9;")
     e("    add.u64 %rd12, %rd12, %rd1;")
-    # b base: b + bz*bstride + j0
     e("    ld.param.u32 %r15, [bstride];")
     e("    mad.lo.u32 %r16, %r11, %r15, 0;")
     e("    cvt.u64.u32 %rd5, %r3;")
     e("    cvt.u64.u32 %rd9, %r16;")
     e("    add.u64 %rd5, %rd5, %rd9;")
     e("    add.u64 %rd5, %rd5, %rd2;")
-    e("    cvt.u64.u32 %rd6, %r7;")              # row byte stride
-    # output bases: o + ((bz*ostride + i*N + j0) << 2)
+    e("    cvt.u64.u32 %rd6, %r7;")
     e("    ld.param.u32 %r17, [ostride];")
     e("    mad.lo.u32 %r18, %r11, %r17, 0;")
     e("    cvt.u64.u32 %rd8, %r7;")
@@ -147,37 +147,59 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
     for q in range(4):
         e(f"    add.u32 %r{19+q}, %r3, {q};")
         e(f"    setp.lt.u32 %p{q+1}, %r{19+q}, %r7;")
-    # acc0[q] = r40+q, acc1[q] = r44+q; sums per row r24/r25
+    # acc0[q] = r40+q, acc1[q] = r44+q, sum(a) = r24/r25, sum(b)[q] = r70+q
     for q in range(8):
         e(f"    mov.s32 %r{40+q}, 0;")
     e("    mov.s32 %r24, 0;")
     e("    mov.s32 %r25, 0;")
+    for q in range(4):
+        e(f"    mov.s32 %r{70+q}, 0;")
+    if fold_bz:
+        # Zero activation zero-point: subtract the per-column weight zero
+        # point from B once per loaded byte and drop all sum bookkeeping.
+        e("    ld.param.u64 %rd10, [bz_ptr];")
+        for q in range(4):
+            e(f"    cvt.u64.u32 %rd11, %r{19+q};")
+            e("    add.u64 %rd11, %rd11, %rd10;")
+            e(f"    @%p{q+1} ld.global.u8 %r{66+q}, [%rd11];")
     e("    mov.u32 %r26, 0;")
     e("    and.b32 %r27, %r6, 3;")
-    e("    sub.u32 %r27, %r6, %r27;")                 # K & ~3
+    e("    sub.u32 %r27, %r6, %r27;")
     e("MM4:")
     e("    setp.ge.u32 %p0, %r26, %r27;")
     e("    @%p0 bra MMTAIL;")
+    if vec_a:
+        e("    ld.global.v4.u8 {%r58,%r59,%r60,%r61}, [%rd3];")
+        e("    add.u64 %rd3, %rd3, 4;")
+        e("    ld.global.v4.u8 {%r62,%r63,%r64,%r65}, [%rd12];")
+        e("    add.u64 %rd12, %rd12, 4;")
+    else:
+        for d in range(4):
+            e(f"    ld.global.{af} %r{58+d}, [%rd3];")
+            e("    add.u64 %rd3, %rd3, 1;")
+            e(f"    ld.global.{af} %r{62+d}, [%rd12];")
+            e("    add.u64 %rd12, %rd12, 1;")
     for d in range(4):
-        e(f"    ld.global.{af} %r{58+d}, [%rd3];")
-        e("    add.u64 %rd3, %rd3, 1;")
-        e(f"    ld.global.{af} %r{62+d}, [%rd12];")
-        e("    add.u64 %rd12, %rd12, 1;")
-    for d in range(4):
-        e(f"    ld.global.u32 %r{32+d}, [%rd5];")
+        # B is a different row for every k, so it is loaded per k and reused
+        # across the four columns and the two A rows.
+        e("    ld.global.v4.u8 {%r32,%r33,%r34,%r35}, [%rd5];")
         e("    add.u64 %rd5, %rd5, %rd6;")
-    for d in range(4):
-        e(f"    mov.s32 %r56, %r{58+d};")
-        e("    sub.s32 %r56, %r56, %r8;")
-        e("    add.s32 %r24, %r24, %r56;")
-        e(f"    mov.s32 %r66, %r{62+d};")
-        e("    sub.s32 %r66, %r66, %r8;")
-        e("    add.s32 %r25, %r25, %r66;")
+        if sign_b:
+            # A vector load cannot sign-extend; int8 weights need the shift pair.
+            for q in range(4):
+                e(f"    shl.b32 %r{32+q}, %r{32+q}, 24;")
+                e(f"    shr.s32 %r{32+q}, %r{32+q}, 24;")
+        if fold_bz:
+            for q in range(4):
+                e(f"    sub.s32 %r{32+q}, %r{32+q}, %r{66+q};")
+        else:
+            e(f"    add.s32 %r24, %r24, %r{58+d};")
+            e(f"    add.s32 %r25, %r25, %r{62+d};")
         for q in range(4):
-            e(f"    shl.b32 %r57, %r{32+d}, {24 - q*8};")
-            e(f"    {bsh} %r57, %r57, 24;")
-            e(f"    mad.lo.s32 %r{40+q}, %r56, %r57, %r{40+q};")
-            e(f"    mad.lo.s32 %r{44+q}, %r66, %r57, %r{44+q};")
+            e(f"    mad.lo.s32 %r{40+q}, %r{58+d}, %r{32+q}, %r{40+q};")
+            e(f"    mad.lo.s32 %r{44+q}, %r{62+d}, %r{32+q}, %r{44+q};")
+            if not fold_bz:
+                e(f"    add.s32 %r{70+q}, %r{70+q}, %r{32+q};")
     e("    add.u32 %r26, %r26, 4;")
     e("    bra MM4;")
     e("MMTAIL:")
@@ -187,35 +209,55 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
     e("    add.u64 %rd3, %rd3, 1;")
     e(f"    ld.global.{af} %r62, [%rd12];")
     e("    add.u64 %rd12, %rd12, 1;")
-    e("    sub.s32 %r56, %r58, %r8;")
-    e("    add.s32 %r24, %r24, %r56;")
-    e("    sub.s32 %r66, %r62, %r8;")
-    e("    add.s32 %r25, %r25, %r66;")
+    if not fold_bz:
+        e("    add.s32 %r24, %r24, %r58;")
+        e("    add.s32 %r25, %r25, %r62;")
     for q in range(4):
         e(f"    mov.s32 %r{32+q}, 0;")
         if q:
             e(f"    add.u64 %rd9, %rd5, {q};")
-            e(f"    @%p{q+1} ld.global.{af} %r{32+q}, [%rd9];")
+            e(f"    @%p{q+1} ld.global.{bf} %r{32+q}, [%rd9];")
         else:
-            e(f"    @%p1 ld.global.{af} %r32, [%rd5];")
-        e(f"    mad.lo.s32 %r{40+q}, %r56, %r{32+q}, %r{40+q};")
-        e(f"    mad.lo.s32 %r{44+q}, %r66, %r{32+q}, %r{44+q};")
+            e(f"    @%p1 ld.global.{bf} %r32, [%rd5];")
+        if fold_bz:
+            e(f"    sub.s32 %r{32+q}, %r{32+q}, %r{66+q};")
+        else:
+            e(f"    add.s32 %r{70+q}, %r{70+q}, %r{32+q};")
+        e(f"    mad.lo.s32 %r{40+q}, %r58, %r{32+q}, %r{40+q};")
+        e(f"    mad.lo.s32 %r{44+q}, %r62, %r{32+q}, %r{44+q};")
     e("    add.u64 %rd5, %rd5, %rd6;")
     e("    add.u32 %r26, %r26, 1;")
     e("    bra MMTAIL;")
     e("MMDONE:")
+    if fold_bz:
+        for q in range(4):
+            e(f"    @%p{q+1} st.global.s32 [%rd7+{4*q}], %r{40+q};")
+            e(f"    and.pred %p7, %p{q+1}, %p6;")
+            e(f"    @%p7 st.global.s32 [%rd13+{4*q}], %r{44+q};")
+        e("    ret;")
+        e("}")
+        e("")
+        return
+    # corr = bzp*sumA + azp*sumB - K*azp*bzp
+    e("    mul.lo.s32 %r36, %r6, %r8;")        # K*azp
     e("    and.b32 %r30, %r10, 1;")
     e("    setp.ne.u32 %p5, %r30, 0;")
     e("    ld.param.u64 %rd10, [bz_ptr];")
     for q in range(4):
-        e(f"    mov.s32 %r33, %r9;")
+        e("    mov.s32 %r33, %r9;")
         e(f"    @%p5 cvt.u64.u32 %rd11, %r{19+q};")
-        e(f"    @%p5 add.u64 %rd11, %rd11, %rd10;")
-        e(f"    @%p5 ld.global.u8 %r33, [%rd11];")
+        e("    @%p5 add.u64 %rd11, %rd11, %rd10;")
+        e("    @%p5 ld.global.u8 %r33, [%rd11];")
+        e(f"    mul.lo.s32 %r38, %r8, %r{70+q};")   # azp*sumB[column]
+        e("    mul.lo.s32 %r39, %r33, %r36;")   # K*azp*bzp
         e(f"    mul.lo.s32 %r37, %r33, %r24;")
         e(f"    sub.s32 %r{40+q}, %r{40+q}, %r37;")
+        e(f"    sub.s32 %r{40+q}, %r{40+q}, %r38;")
+        e(f"    add.s32 %r{40+q}, %r{40+q}, %r39;")
         e(f"    mul.lo.s32 %r37, %r33, %r25;")
         e(f"    sub.s32 %r{44+q}, %r{44+q}, %r37;")
+        e(f"    sub.s32 %r{44+q}, %r{44+q}, %r38;")
+        e(f"    add.s32 %r{44+q}, %r{44+q}, %r39;")
         e(f"    @%p{q+1} st.global.s32 [%rd7+{4*q}], %r{40+q};")
         e(f"    and.pred %p7, %p{q+1}, %p6;")
         e(f"    @%p7 st.global.s32 [%rd13+{4*q}], %r{44+q};")
@@ -227,6 +269,9 @@ def TILE4_COMMON(kernel, sign_a, sign_b):
 for sa, sb, nm in ((0, 0, "mm_i8_uu"), (0, 1, "mm_i8_us"),
                    (1, 0, "mm_i8_su"), (1, 1, "mm_i8_ss")):
     TILE4_COMMON(nm, sa, sb)
+for sa, sb, nm in ((0, 0, "mm_i8v_uu"), (0, 1, "mm_i8v_us")):
+    TILE4_COMMON(nm, sa, sb, vec_a=True)
+TILE4_COMMON("mm_i8_bz", 0, 0, vec_a=True, fold_bz=True)
 
 
 def matmul_f32(kernel):
@@ -1370,5 +1415,5 @@ softmax(False)
 softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
-print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_f32, ew(4), where, reduce, scopy(4), unary(4), cast(12), gather, "
+print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_f32, ew(4), where, reduce, scopy(4), unary(4), cast(12), gather, "
       f"dynquant(3), transpose(4), conv1d, softmax(2)")

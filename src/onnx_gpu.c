@@ -12,6 +12,8 @@
 #include <string.h>
 
 static void *fn_mm_i8[4];          // uu, us, su, ss (a_sign bit1, b_sign bit0)
+static void *fn_mm_i8v[2];         // uu, us with 4-byte vector loads of A
+static void *fn_mm_i8_bz;          // u8 A, per-column u8 bzp folded into B
 static void *fn_mm_f32;
 static void *fn_ew[4];
 static void *fn_un[4];
@@ -36,7 +38,8 @@ int og_init(void) {
     if (inited < 0) return -1;
     if (gpu_init()) { inited = -1; return -1; }
     static const char *names[] = {
-        "mm_i8_uu", "mm_i8_us", "mm_i8_su", "mm_i8_ss", "mm_f32",
+        "mm_i8_uu", "mm_i8_us", "mm_i8_su", "mm_i8_ss",
+        "mm_i8v_uu", "mm_i8v_us", "mm_i8_bz", "mm_f32",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
         "cast_i32_f32", "cast_u8_f32", "cast_i8_f32", "cast_bool_f32",
@@ -49,7 +52,8 @@ int og_init(void) {
         "scopy_1", "scopy_2", "scopy_4", "scopy_8",
     };
     static void *ptrs[] = {
-        &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3], &fn_mm_f32,
+        &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3],
+        &fn_mm_i8v[0], &fn_mm_i8v[1], &fn_mm_i8_bz, &fn_mm_f32,
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
         &fn_cast_i32_f32, &fn_cast_u8_f32, &fn_cast_i8_f32, &fn_cast_bool_f32,
@@ -257,12 +261,21 @@ int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
              int astride, int bstride, int ostride,
              int azp, int bscalar, int per_col, int a_u, int b_u) {
     int idx = (a_u ? 0 : 2) | (b_u ? 0 : 1);
+    // The vector variants only cover unsigned A whose rows are 4-byte aligned.
+    void *fn = fn_mm_i8[idx];
+    if (a_u && !(K & 3) && !(astride & 3) && fn_mm_i8v[b_u ? 0 : 1])
+        fn = fn_mm_i8v[b_u ? 0 : 1];
+    // Byte activations with no zero point and a per-column weight zero point
+    // are the common case in int8 transformer graphs; fold bzp into B.
+    if (fn_mm_i8_bz && a_u && b_u && per_col && !azp &&
+        !(K & 3) && !(astride & 3))
+        fn = fn_mm_i8_bz;
     unsigned gx = (unsigned)((N + 1023) / 1024);   // 256 threads * 4 columns
     unsigned gy = (unsigned)((M + 1) / 2);         // kernel owns two rows
     int flags = per_col ? 1 : 0;
     void *args[] = { &o, &a, &b, &bz, &M, &K, &N, &batch, &astride, &bstride,
                      &ostride, &azp, &bscalar, &flags };
-    return gpu_kernel_launch(fn_mm_i8[idx], gx, gy, (unsigned)batch,
+    return gpu_kernel_launch(fn, gx, gy, (unsigned)batch,
                              256, 1, 1, 0, args);
 }
 
