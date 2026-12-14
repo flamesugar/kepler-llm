@@ -98,7 +98,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -531,6 +531,22 @@ perf-gate: tools/bench
 	./tools/bench $(MODEL) --ctx $(PERF_CTX) --json > build/perf_current.json
 	$(PY) tools/perf_gate.py --baseline $(PERF_BASE) \
 		--current build/perf_current.json
+
+# The audio side has its own contract: TTS RTF and ASR seconds. The gate
+# synthesises a fixed phrase and transcribes it, so it needs the voice and the
+# recogniser installed; PERF_TTS_GPU=1 measures the card path (default).
+PERF_AUDIO_BASE ?= build/perf_audio_baseline.json
+PERF_AUDIO_CUR  ?= build/perf_audio_current.json
+PERF_TTS_GPU    ?= 1
+perf-audio-baseline: tools/tts_native tools/asr_native
+	@mkdir -p build
+	KEPLER_TTS_GPU=$(PERF_TTS_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_BASE)
+	@echo "perf: audio baseline -> $(PERF_AUDIO_BASE)"
+
+perf-audio-gate: tools/tts_native tools/asr_native
+	@mkdir -p build
+	KEPLER_TTS_GPU=$(PERF_TTS_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_CUR)
+	$(PY) tools/perf_audio.py --baseline $(PERF_AUDIO_BASE) --current $(PERF_AUDIO_CUR)
 
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
