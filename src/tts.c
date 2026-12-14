@@ -313,14 +313,143 @@ static int is_vowel_cp(uint32_t cp) {
     return 0;
 }
 
+// ---- numbers --------------------------------------------------------------
+// The vocabulary holds a few digits (0, 1, 2, 4), but the model was trained
+// on spelled-out Russian: "2026" comes out as noise, while "две тысячи
+// двадцать шесть" is understood. Spell every integer run out before the
+// normaliser drops what it cannot read.
+
+static const char *const ru_ones[20] = {
+    "ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь",
+    "восемь", "девять", "десять", "одиннадцать", "двенадцать",
+    "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
+    "семнадцать", "восемнадцать", "девятнадцать"
+};
+static const char *const ru_tens[10] = {
+    "", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят",
+    "семьдесят", "восемьдесят", "девяносто"
+};
+static const char *const ru_hundreds[10] = {
+    "", "сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот",
+    "семьсот", "восемьсот", "девятьсот"
+};
+
+static void txt_add(char *out, size_t cap, const char *word) {
+    size_t n = strlen(out);
+    if (n + 1 >= cap) return;
+    if (n) out[n++] = ' ';
+    snprintf(out + n, cap - n, "%s", word);
+}
+
+// 1..999. Thousands take the feminine "одна"/"две" ("одна тысяча").
+static void ru_group(char *out, size_t cap, unsigned v, int feminine) {
+    unsigned h = v / 100, r = v % 100;
+    if (h) txt_add(out, cap, ru_hundreds[h]);
+    if (r < 20) {
+        if (!r) return;
+        const char *w = ru_ones[r];
+        if (feminine && r == 1) w = "одна";
+        else if (feminine && r == 2) w = "две";
+        txt_add(out, cap, w);
+    } else {
+        txt_add(out, cap, ru_tens[r / 10]);
+        if (r % 10) txt_add(out, cap, ru_ones[r % 10]);
+    }
+}
+
+static void ru_scale(char *out, size_t cap, unsigned v,
+                     const char *one, const char *few, const char *many,
+                     int feminine) {
+    if (!v) return;
+    ru_group(out, cap, v, feminine);
+    unsigned r = v % 100;
+    if (r >= 11 && r <= 14) txt_add(out, cap, many);
+    else if (v % 10 == 1) txt_add(out, cap, one);
+    else if (v % 10 >= 2 && v % 10 <= 4) txt_add(out, cap, few);
+    else txt_add(out, cap, many);
+}
+
+static void ru_number(char *out, size_t cap, unsigned long long n) {
+    out[0] = 0;
+    if (!n) { snprintf(out, cap, "ноль"); return; }
+    unsigned milliard = (unsigned)(n / 1000000000ULL);
+    unsigned million = (unsigned)((n / 1000000ULL) % 1000);
+    unsigned thousand = (unsigned)((n / 1000ULL) % 1000);
+    unsigned rest = (unsigned)(n % 1000);
+    if (milliard)
+        ru_scale(out, cap, milliard, "миллиард", "миллиарда", "миллиардов", 0);
+    if (million)
+        ru_scale(out, cap, million, "миллион", "миллиона", "миллионов", 0);
+    if (thousand)
+        ru_scale(out, cap, thousand, "тысяча", "тысячи", "тысяч", 1);
+    if (rest) ru_group(out, cap, rest, 0);
+}
+
+// The longest spelling is a 12-digit number, well under 256 bytes; keep a
+// larger margin so a whole group fits without re-checking every word.
+#define NUMPHRASE_MAX 512
+
+static char *expand_numbers(const char *text) {
+    size_t len = strlen(text);
+    size_t cap = len * 8 + 128, o = 0, i = 0;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    while (i < len) {
+        if (text[i] < '0' || text[i] > '9') {
+            if (o + 2 > cap) {
+                cap *= 2;
+                char *np = realloc(out, cap);
+                if (!np) { free(out); return NULL; }
+                out = np;
+            }
+            out[o++] = text[i++];
+            continue;
+        }
+        size_t j = i;
+        unsigned long long v = 0;
+        int overflow = 0;
+        while (j < len && text[j] >= '0' && text[j] <= '9') {
+            if (v > 99999999999ULL) overflow = 1;
+            else v = v * 10 + (unsigned)(text[j] - '0');
+            j++;
+        }
+        size_t need = (overflow || j - i > 12) ? j - i : NUMPHRASE_MAX;
+        if (o + need + 1 > cap) {
+            while (o + need + 1 > cap) cap *= 2;
+            char *np = realloc(out, cap);
+            if (!np) { free(out); return NULL; }
+            out = np;
+        }
+        if (overflow || j - i > 12) {
+            memcpy(out + o, text + i, j - i);
+            o += j - i;
+        } else {
+            char num[NUMPHRASE_MAX];
+            ru_number(num, sizeof num, v);
+            size_t nl = strlen(num);
+            memcpy(out + o, num, nl);
+            o += nl;
+        }
+        i = j;
+    }
+    out[o] = 0;
+    return out;
+}
+
 static int text_to_ids(const TtsVocab *v, const char *text,
                        int64_t **out, size_t *n, char *err, size_t cap) {
-    size_t len = strlen(text);
-    if (!len) { snprintf(err, cap, "tts: empty text"); return -1; }
+    char *expanded = expand_numbers(text);
+    const char *src = expanded ? expanded : text;
+    size_t len = strlen(src);
+    if (!len) {
+        free(expanded);
+        snprintf(err, cap, "tts: empty text");
+        return -1;
+    }
     int *ids = malloc(len * sizeof *ids);       // one codepoint is >= 1 byte
     int *space = malloc(len * sizeof *space);
     if (!ids || !space) {
-        free(ids); free(space);
+        free(ids); free(space); free(expanded);
         snprintf(err, cap, "tts: out of memory");
         return -1;
     }
@@ -329,8 +458,8 @@ static int text_to_ids(const TtsVocab *v, const char *text,
     while (off < len) {
         uint32_t cp;
         int used = 0;
-        if (utf8_decode(text + off, len - off, &cp, &used)) {
-            free(ids); free(space);
+        if (utf8_decode(src + off, len - off, &cp, &used)) {
+            free(ids); free(space); free(expanded);
             snprintf(err, cap, "tts: invalid UTF-8 in text");
             return -1;
         }
@@ -344,7 +473,7 @@ static int text_to_ids(const TtsVocab *v, const char *text,
         int id = vocab_find(v, key);
         if (id < 0) continue;                   // normaliser drops it
         if (cnt >= TTS_MAX_CHARS) {
-            free(ids); free(space);
+            free(ids); free(space); free(expanded);
             snprintf(err, cap, "tts: text is longer than %d characters", TTS_MAX_CHARS);
             return -1;
         }
@@ -356,14 +485,14 @@ static int text_to_ids(const TtsVocab *v, const char *text,
     while (lo < hi && space[lo]) lo++;
     while (hi > lo && space[hi - 1]) hi--;
     if (lo >= hi) {
-        free(ids); free(space);
+        free(ids); free(space); free(expanded);
         snprintf(err, cap, "tts: no speakable characters in text");
         return -1;
     }
     size_t chars = (size_t)(hi - lo);
     int64_t *outv = malloc((2 * chars + 3) * sizeof *outv);
     if (!outv) {
-        free(ids); free(space);
+        free(ids); free(space); free(expanded);
         snprintf(err, cap, "tts: out of memory");
         return -1;
     }
@@ -394,6 +523,7 @@ static int text_to_ids(const TtsVocab *v, const char *text,
     }
     free(ids);
     free(space);
+    free(expanded);
     *out = outv;
     *n = k;
     return 0;

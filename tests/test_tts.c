@@ -94,6 +94,52 @@ int main(void) {
     rc = tts_tokenize(path, "!!!", &ids, &n, err, sizeof err);
     check(rc != 0 && ids == NULL, "tokenize: no speakable characters is an error");
 
+    // Numbers are spelled out before the normaliser: the graph was trained
+    // on Russian words, and the four digit tokens it happens to know are read
+    // as noise ("в 2026 году" was unintelligible, the spelled form was not).
+    {
+        char npath[] = "/tmp/kepler-tts-num-XXXXXX";
+        int nfd = mkstemp(npath);
+        const char *letters = "абвгдежзийклмнопрстуфхцчшщъыьэюя";
+        char json[2048];
+        int jn = snprintf(json, sizeof json, "{\n  \" \": 1");
+        unsigned id = 2;
+        for (const char *c = letters; *c && jn > 0 && (size_t)jn + 32 < sizeof json;
+             c += 2)
+            jn += snprintf(json + jn, sizeof json - (size_t)jn,
+                           ",\n  \"%.2s\": %u", c, id++);
+        snprintf(json + jn, sizeof json - (size_t)jn, "\n}\n");
+        int wrote = nfd >= 0 &&
+                    write(nfd, json, strlen(json)) == (ssize_t)strlen(json);
+        if (nfd >= 0) close(nfd);
+
+        struct { const char *digits, *words; } cases[] = {
+            { "0", "ноль" },
+            { "42", "сорок два" },
+            { "1000", "одна тысяча" },
+            { "2026", "две тысячи двадцать шесть" },
+            { "3 книги", "три книги" },
+            { "1234567", "один миллион двести тридцать четыре тысячи "
+                         "пятьсот шестьдесят семь" }
+        };
+        if (wrote) {
+            for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+                int64_t *a = NULL, *b = NULL;
+                size_t na = 0, nb = 0;
+                char e1[128] = "", e2[128] = "";
+                int r1 = tts_tokenize(npath, cases[c].digits, &a, &na, e1, sizeof e1);
+                int r2 = tts_tokenize(npath, cases[c].words, &b, &nb, e2, sizeof e2);
+                check(r1 == 0 && r2 == 0 && same_ids(a, na, b, nb),
+                      "tokenize: digits are spelled out");
+                free(a);
+                free(b);
+            }
+        } else {
+            check(0, "tokenize: digits are spelled out (temp vocab)");
+        }
+        unlink(npath);
+    }
+
     unlink(path);
     printf(fails ? "test_tts: %d failure(s)\n" : "test_tts: all checks passed\n", fails);
     return fails ? 1 : 0;
