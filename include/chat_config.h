@@ -38,6 +38,12 @@ typedef struct {
     char asr_model[64];   // model name; empty = gigaam-v4-e2e-ctc
     char asr_cmd[1024];   // command receiving the WAV path; empty = kepler-asr
     int  asr_auto_pull;   // download the model on first use instead of asking
+
+    // Spoken replies (native VITS on the ONNX executor).
+    int  speak;           // master switch; off by default
+    int  speak_auto;      // speak every reply without asking
+    char speak_model[512];// TTS directory; empty = KEPLER_TTS_ONNX / default
+    int  speak_max;       // speak at most this many characters (0 = no limit)
 } ChatConfig;
 
 void chatc_defaults(ChatConfig *c);

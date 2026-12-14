@@ -451,6 +451,9 @@ static void usage(const char *a0) {
         "      --asr-list       list voice models and whether they are downloaded\n"
         "      --asr-pull M     download voice model M now, then exit\n"
         "      --asr-auto-pull  allow --mic to download a missing model\n"
+        "      --speak          speak replies on demand (Ctrl+T, /speak last)\n"
+        "      --speak-auto     speak every reply without asking\n"
+        "      --speak-model DIR  TTS model directory (speak_model)\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
 
@@ -537,6 +540,7 @@ static void help(void) {
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
       "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
       "  Ctrl+G records a voice phrase and inserts the transcript.\n"
+      "  Ctrl+T speaks the last answer; /speak [on|off|auto|stop] controls it.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
 }
@@ -576,6 +580,28 @@ static void hist_push(Chat *c, const char *role, const char *text) {
             c->paged = 0;
         }
     }
+}
+
+// Newest real answer: the last assistant turn that is not a tool call. Tool
+// markup is invisible on screen, so speaking it would say "<function=...>".
+static const char *last_answer(const Chat *c) {
+    for (int i = c->n_hist - 1; i >= 0; i--) {
+        const char *role = c->h_role[i], *text = c->h_text[i];
+        if (!role || !text || strcmp(role, "assistant") || !*text) continue;
+        if (strstr(text, "<tool_call>") || strstr(text, "<function=")) continue;
+        return text;
+    }
+    return NULL;
+}
+
+// Ctrl+T and /speak: an explicit ask works even when speaking is off, which
+// is what a button on a silent setup has to do.
+static void speak_last(Chat *c) {
+    const char *text = last_answer(c);
+    if (!text) { chat_log("[nothing to speak yet]\n"); return; }
+    int rc = chat_speak_play(&c->cfg, text);
+    if (rc == 1) chat_log("[voice is busy]\n");
+    else if (rc) chat_log("[speech is unavailable]\n");
 }
 
 // Forget the first `n` turns. Compaction folds them into the digest; keeping
@@ -1083,6 +1109,15 @@ static const char *mode_rules(int m) {
     return NULL;
 }
 
+// A one-line nudge that keeps an auto-spoken answer listenable. It lives in
+// the system prompt, so it never shows up in the history or the journal.
+static const char *speak_style(const Chat *c) {
+    if (!(c->cfg.speak && c->cfg.speak_auto)) return NULL;
+    return "Your answer is read aloud. Use short sentences, put the conclusion "
+           "first, and avoid tables, code blocks and long lists unless the "
+           "user asks for them.";
+}
+
 static char *make_turn_prompt(Chat *c, const char *user, int first) {
     const char *rules = mode_rules(c->mode);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
@@ -1102,10 +1137,20 @@ static char *make_turn_prompt(Chat *c, const char *user, int first) {
     if (first) {
         ChatMsg msgs[2]; int nm = 0;
         char *sysbuf = NULL;
-        if (c->sys && rules) {
-            size_t n = strlen(c->sys) + strlen(rules) + 3;
+        const char *style = speak_style(c);
+        size_t n = (c->sys ? strlen(c->sys) : 0) +
+                   (rules ? strlen(rules) : 0) +
+                   (style ? strlen(style) : 0) + 6;
+        if (c->sys || rules || style) {
             sysbuf = malloc(n);
-            if (sysbuf) snprintf(sysbuf, n, "%s\n\n%s", c->sys, rules);
+            if (sysbuf) {
+                size_t k = 0;
+                if (c->sys) k += (size_t)snprintf(sysbuf + k, n - k, "%s", c->sys);
+                if (rules)
+                    k += (size_t)snprintf(sysbuf + k, n - k, "%s%s", k ? "\n\n" : "", rules);
+                if (style)
+                    k += (size_t)snprintf(sysbuf + k, n - k, "%s%s", k ? "\n\n" : "", style);
+            }
         }
         if (sysbuf) msgs[nm++] = (ChatMsg){ "system", sysbuf };
         else if (c->sys) msgs[nm++] = (ChatMsg){ "system", c->sys };
@@ -1790,6 +1835,27 @@ static int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "stats")) {
         c->stats_on = !strcmp(arg, "on") || !strcmp(arg, "1");
         chat_log("[stats=%s]\n", c->stats_on ? "on" : "off");
+    } else if (!strcmp(cmd, "speak")) {
+        if (!*arg || !strcmp(arg, "last")) {
+            speak_last(c);
+        } else if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
+            c->cfg.speak = !strcmp(arg, "on");
+            if (!c->cfg.speak) c->cfg.speak_auto = 0;
+            cfg_from_chat(c);
+            chatc_save(&c->cfg);
+            chat_log("[speak=%s%s]\n", c->cfg.speak ? "on" : "off",
+                     c->cfg.speak && !c->cfg.speak_auto ? " (Ctrl+T / /speak last)" : "");
+        } else if (!strcmp(arg, "auto")) {
+            c->cfg.speak_auto = !c->cfg.speak_auto;
+            if (c->cfg.speak_auto) c->cfg.speak = 1;
+            cfg_from_chat(c);
+            chatc_save(&c->cfg);
+            chat_log("[speak_auto=%s]\n", c->cfg.speak_auto ? "on" : "off");
+        } else if (!strcmp(arg, "stop")) {
+            chat_log(chat_speak_stop() ? "[speech stopped]\n" : "[nothing is playing]\n");
+        } else {
+            chat_log("usage: /speak [last|on|off|auto|stop]\n");
+        }
     } else {
         chat_log("unknown command /%s (try /help)\n", cmd);
     }
@@ -3161,6 +3227,11 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             continue;
         }
 
+        if (ch == 0x14) {                    // Ctrl+T: speak the last answer
+            speak_last(c);
+            continue;
+        }
+
         // Arrows move the palette selection; Esc closes it.
         if (pal && ch == 0x1b) {
             unsigned char k2 = 0, k3 = 0;
@@ -3275,6 +3346,8 @@ static const SRow g_srows[] = {
     { "lang",        "language",             "язык",              5, 0, 0, 0, 0, 0, 0 },
     { "asr_model",   "voice model",          "модель распознавания", 6, 0, 0, 0, 0, 0, 0 },
     { "asr_auto_pull", "download voice model on use", "скачивать модель речи", 3, 0, 0, 0, 0, 0, 0 },
+    { "speak",       "speak replies",        "озвучка ответов",   3, 0, 0, 0, 0, 0, 0 },
+    { "speak_auto",  "auto-speak replies",   "озвучивать автоматически", 3, 0, 0, 0, 0, 0, 0 },
     { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
     { "top_k",       "top_k",                "top_k",             2, 0, 0, 0, 0, 1000, 1 },
     { "top_p",       "top_p",                "top_p",             1, 0.0f, 1.0f, 0.05f, 0, 0, 0 },
@@ -3323,6 +3396,8 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "mcp")) return &c->mcp;
     if (!strcmp(k, "log")) return &c->log;
     if (!strcmp(k, "mouse")) return &c->mouse;
+    if (!strcmp(k, "speak")) return &c->speak;
+    if (!strcmp(k, "speak_auto")) return &c->speak_auto;
     return NULL;
 }
 
@@ -3847,6 +3922,10 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 // One user turn. In chat mode output streams as before; agent and plan buffer
 // the reply so a tool call can be rendered as a card instead of raw markup.
 static void run_turn(Chat *c, const char *line) {
+    // A new question interrupts the previous answer's voice: the card is
+    // needed for generation, and hearing the old reply over the new one is
+    // worse than losing its tail.
+    chat_speak_stop();
     history_live(c);
     c->turn_no++;
     tool_guard_reset(c->guard);
@@ -4060,6 +4139,10 @@ static void run_turn(Chat *c, const char *line) {
 
     if (ui_on()) cui_break(g_cui);
     print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+    if (c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw) {
+        const char *answer = last_answer(c);
+        if (answer) chat_speak_play(&c->cfg, answer);
+    }
     // Let a later /resume restore this exact prefix instead of re-prefilling
     // the whole tail. Failure is not fatal: prefill remains the fallback.
     snapshot_maybe_save(c);
@@ -4389,6 +4472,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--asr-list"))                      { asr_list = 1; }
         else if (!strcmp(a, "--asr-pull"))                      { asr_pull = v; i++; }
         else if (!strcmp(a, "--asr-auto-pull"))                 { c.cfg.asr_auto_pull = 1; }
+        else if (!strcmp(a, "--speak"))                         { c.cfg.speak = 1; }
+        else if (!strcmp(a, "--speak-auto"))                    { c.cfg.speak = 1; c.cfg.speak_auto = 1; }
+        else if (!strcmp(a, "--speak-model"))                   {
+            if (strlen(v) >= sizeof c.cfg.speak_model) { fprintf(stderr, "chat: --speak-model too long\n"); return 1; }
+            snprintf(c.cfg.speak_model, sizeof c.cfg.speak_model, "%s", v); i++;
+        }
         else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
         else if (!strcmp(a, "--lang")) {
             if (!strcmp(v, "en") || !strcmp(v, "ru"))
@@ -4545,6 +4634,21 @@ int main(int argc, char **argv) {
     mcp_sync(&c);
     if (interactive) mcp_offer(&c);
 
+    // Placement is not scheduled yet (PLAN §8.14.5): with the model on this
+    // card, voice synthesis has either no VRAM (KEPLER_TTS_GPU=1) or the CPU
+    // (slow). One line up front is better than a failed Ctrl+T later.
+    if (interactive && (c.cfg.speak || c.cfg.speak_auto) && c.rt &&
+        rt_gpu_active(c.rt)) {
+        const char *tg = getenv("KEPLER_TTS_GPU");
+        int tts_gpu = tg && *tg && *tg != '0';
+        if (tts_gpu)
+            chat_log("[speak: LLM and voice share the card; TTS needs about 1 GB "
+                     "and may run out of VRAM]\n");
+        else
+            chat_log("[speak: the model holds the card, so voice runs on the CPU "
+                     "and is slow; a remote/CPU model frees it for TTS]\n");
+    }
+
     if (!interactive) {
         char *text;
         if (mic_on) {
@@ -4580,12 +4684,17 @@ int main(int argc, char **argv) {
         } else {
             chat_log("\n");
             print_stats(&c, pt, pms, gt, gms, ttfb);
+            if (c.cfg.speak && c.cfg.speak_auto && asst && *asst) {
+                chat_speak_play(&c.cfg, asst);
+                chat_speak_wait();   // one shot: the audio must outlive main
+            }
         }
         free(asst); free(pre); free(text);
     } else {
         repl(&c);
     }
 
+    chat_speak_shutdown();
     ngram_report(&c);
     history_close(&c);
     hist_clear(&c);

@@ -60,6 +60,7 @@ tests/test_front
 tests/test_onnx
 tests/test_onnx_exec
 tests/test_tts
+tests/test_speak
 
 # Distribution
 dist/

@@ -29,6 +29,7 @@ static void *csym(const char *n) {
 static CUresult (*cuInit)(unsigned);
 static CUresult (*cuDeviceGet)(CUdevice*, int);
 static CUresult (*cuCtxCreate)(CUcontext*, unsigned, CUdevice);
+static CUresult (*cuCtxSetCurrent)(CUcontext);
 static CUresult (*cuModuleLoadData)(CUmodule*, const void*);
 static CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
 static CUresult (*cuMemAlloc)(CUdeviceptr*, size_t);
@@ -45,6 +46,7 @@ static CUresult (*cuDeviceGetName)(char*, int, CUdevice);
 static CUresult (*cuDeviceGetCount)(int*);
 static CUresult (*cuDeviceTotalMem)(size_t*, CUdevice);
 static CUdevice g_dev;
+static CUcontext g_ctx;                 // the process context, created once
 static int g_dev_index;                 // index chosen by KLLM_DEVICE
 static int g_inited;
 static int g_driver_loaded;
@@ -345,6 +347,7 @@ static int load_driver(void) {
     #define G(v) v = csym(#v)
     G(cuInit); G(cuDeviceGet); G(cuCtxCreate);
     cuCtxCreate = csym("cuCtxCreate_v2");
+    cuCtxSetCurrent = dlsym(culib, "cuCtxSetCurrent");
     G(cuModuleLoadData); G(cuModuleGetFunction);
     cuMemAlloc = csym("cuMemAlloc_v2"); cuMemFree = csym("cuMemFree_v2");
     cuMemcpyHtoD = csym("cuMemcpyHtoD_v2"); cuMemcpyDtoH = csym("cuMemcpyDtoH_v2");
@@ -412,9 +415,20 @@ int gpu_init(void) {
     if (cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
     g_dev_index = devi;
     g_dev = dev;
+    g_ctx = ctx;
     parse_cfg();
     g_inited = 1;
     return 0;
+}
+
+// Make the process context current on the calling thread. CUDA keeps the
+// current context per thread, so a worker thread (the chat speech queue)
+// must bind once before it launches kernels that belong to the same device
+// context. Returns 0 when bound, -1 when no context exists yet -- in that
+// case the caller may become the owner by calling gpu_init() itself.
+int gpu_bind_thread(void) {
+    if (!g_inited || !g_ctx || !cuCtxSetCurrent) return -1;
+    return cuCtxSetCurrent(g_ctx) ? -1 : 0;
 }
 
 int gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b) {

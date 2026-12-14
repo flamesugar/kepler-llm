@@ -15,6 +15,9 @@ int  gpu_init(void);
 // Directory that holds the generated *.ptx files (resolved from the exe path).
 const char *kllm_kernels_dir(void);
 int  gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b);
+// Bind the process context to the calling thread (for worker threads that
+// launch kernels on the same device). -1 before gpu_init() created one.
+int  gpu_bind_thread(void);
 int  gpu_device_name(char *out, int cap);
 // Compute capability as major*10+minor (e.g. 30, 86) and SM count. Falls back
 // to the build-time KLLM_SM when the driver does not expose attributes.

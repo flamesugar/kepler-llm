@@ -19,4 +19,20 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg);
 int chat_voice_asr_list(const ChatConfig *cfg);
 int chat_voice_asr_pull(const ChatConfig *cfg, const char *model);
 
+// Spoken replies (tools/chat_speak.c). `chat_speak_prepare` flattens markdown
+// into plain text for the voice; `chat_speak_sentences` goes one step further
+// and returns NULL-terminated sentence strings (caller frees with
+// chat_speak_free). Both take "en"/"ru" for the spoken table/code phrases.
+char *chat_speak_prepare(const char *markdown, const char *lang);
+char **chat_speak_sentences(const char *markdown, const char *lang, int *n);
+void chat_speak_free(char **v, int n);
+
+// Queue a reply for background synthesis + playback: 0 queued, 1 busy or
+// empty, -1 thread failure. Errors inside the worker go to stderr as "speak:".
+int chat_speak_play(const ChatConfig *cfg, const char *text);
+int chat_speak_stop(void);          // 1 if something was playing or queued
+int chat_speak_busy(void);
+void chat_speak_wait(void);         // block until idle (one-shot mode)
+void chat_speak_shutdown(void);     // stop and join the worker (safe twice)
+
 #endif

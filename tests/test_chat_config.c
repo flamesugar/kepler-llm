@@ -69,6 +69,8 @@ int main(void) {
     check(c.compact == 1 && c.compact_pct == 90, "defaults: auto-compact at 90% ctx");
     check(c.mcp == 1, "defaults: MCP master switch on (no servers by default)");
     check(!strcmp(c.lang, "en"), "defaults: interface language");
+    check(c.speak == 0 && c.speak_auto == 0 && c.speak_max == 0,
+          "defaults: spoken replies are opt-in");
 
     // Missing files are fine.
     check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");
@@ -132,6 +134,15 @@ int main(void) {
           "set: keep_auto");
     check(chatc_set(&c, "lang", "de") == 1 && !strcmp(c.lang, "ru"),
           "set: unknown language rejected");
+    check(chatc_set(&c, "speak", "on") == 0 && c.speak == 1, "set: speak on");
+    check(chatc_set(&c, "speak_auto", "on") == 0 && c.speak_auto == 1,
+          "set: auto-speak on");
+    check(chatc_set(&c, "speak_model", "/tmp/tts") == 0 &&
+          !strcmp(c.speak_model, "/tmp/tts"), "set: speak_model path");
+    check(chatc_set(&c, "speak_max", "800") == 0 && c.speak_max == 800,
+          "set: speak_max");
+    check(chatc_set(&c, "speak_max", "abc") == 1 && c.speak_max == 800,
+          "set: junk speak_max rejected");
     check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
 
     snprintf(c.model, sizeof c.model, "%s/my model.gguf", dir);
@@ -148,7 +159,9 @@ int main(void) {
           d.seed_set && d.seed == 123456789u && !strcmp(d.model, c.model) &&
           !strcmp(d.lang, "ru") && d.compact == 1 && d.compact_pct == 99 &&
           d.mcp == 1 && d.snap == 0 && d.snap_every == 9 &&
-          d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1,
+          d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1 &&
+          d.speak == 1 && d.speak_auto == 1 && d.speak_max == 800 &&
+          !strcmp(d.speak_model, "/tmp/tts"),
           "reload: values round-trip (path with a space, seed, mode, compaction)");
 
     // Fresh defaults: snapshot on, pruning configured but effectively off.
