@@ -2489,10 +2489,20 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
     if (bzp && (size_t)bzp->nelem != (size_t)N && bzp->nelem > 1) return 0;
     if (per_col && bzp->dtype != ONNX_UINT8) return 0;   // kernel reads u8
     int azero = 0, bzero = 0;
-    unsigned long long bzdev = 0;
+    unsigned long long bzdev = 0, azdev = 0;
+    int azp_remote = 0;
     if (azp && azp->nelem) {
-        if (ot_host(x, azp)) return fail(err, cap, "gpu: cannot read A zero point");
-        azero = zp_at(azp, 0);
+        // DynamicQuantizeLinear leaves the A zero point on the device only:
+        // hand the kernel the pointer instead of downloading one byte, which
+        // would drain the whole queued pipeline.
+        if (azp->dtype == ONNX_UINT8 && azp->nelem == 1 && azp->dev_ok &&
+            !azp->host_ok)
+            azp_remote = 1;
+        else {
+            if (ot_host(x, azp))
+                return fail(err, cap, "gpu: cannot read A zero point");
+            azero = zp_at(azp, 0);
+        }
     }
     if (bzp && bzp->nelem) {
         if (ot_host(x, bzp) || ot_dev(x, bzp)) return fail(err, cap, "gpu: cannot upload B zero points");
@@ -2507,6 +2517,24 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
     // inner loop. Weights are constant, so their column sums are cached.
     int fast = a->dtype == ONNX_UINT8 && b->dtype == ONNX_UINT8 &&
                !(K & 3) && !(as & 3) && !bs;
+    if (azp_remote && !fast) {
+        // Only the sums kernel reads the zero point from the card; the generic
+        // kernels take it as a scalar parameter.
+        if (ot_host(x, azp)) return fail(err, cap, "gpu: cannot read A zero point");
+        azero = zp_at(azp, 0);
+        azp_remote = 0;
+    }
+    if (azp_remote) azdev = azp->dv->ptr;
+    // Narrow outputs leave too few column blocks to fill two SMs, so the
+    // tile trades columns for rows there; wide ones prefer four columns per
+    // thread because the vector weight loads keep the loop issue-bound free.
+    // The four-column tile loads B four bytes at a time, which needs a weight
+    // row stride that is a multiple of four, hence the N&3 fallback.
+    int sp_cols = (N & 3) ? 2 : 4;
+    int sp_rows = sp_cols == 2 ? 8 : 4;
+    if (getenv("OX_ROWSPT")) sp_rows = atoi(getenv("OX_ROWSPT"));
+    if (getenv("OX_COLSPT")) sp_cols = atoi(getenv("OX_COLSPT"));
+    if (sp_cols == 4 && (N & 3)) { sp_cols = 2; sp_rows = 8; }
     unsigned long long sa = 0, sb = 0;
     if (fast) {
         if (og_dev_alloc((size_t)batch * M * 4, &sa) ||
@@ -2532,9 +2560,10 @@ static int gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
                 "azp=%d bsc=%d per_col=%d\n", n->name, M, K, N, batch, as, bs,
                 os, azero, bzero, per_col);
     int rc = fast
-        ? og_mm_i8_sums(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev, sa, sb,
+        ? og_mm_i8_sums(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev, azdev,
+                        sa, sb,
                         M, K, N, batch, as, bs, os, azero, bzero, per_col,
-                        (getenv("OX_ROWSPT") ? atoi(getenv("OX_ROWSPT")) : 4))
+                        sp_rows, sp_cols)
         : og_mm_i8(o->dv->ptr, a->dv->ptr, b->dv->ptr, bzdev,
                    M, K, N, batch, as, bs, os, azero, bzero, per_col,
                    a->dtype == ONNX_UINT8, b->dtype == ONNX_UINT8);

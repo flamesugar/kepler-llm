@@ -14,7 +14,7 @@
 static void *fn_mm_i8[4];          // uu, us, su, ss (a_sign bit1, b_sign bit0)
 static void *fn_mm_i8v[2];         // uu, us with 4-byte vector loads of A
 static void *fn_mm_i8_bz;          // u8 A, per-column u8 bzp folded into B
-static void *fn_mm_i8_fs[3];       // u8 A/B with row/column sums, 2/4/8 rows per thread
+static void *fn_mm_i8_fs[2];       // sums kernel tiles: 4x4 and 8x2
 static void *fn_rowsum, *fn_colsum;
 static void *fn_mm_f32;
 static void *fn_ew[4];
@@ -42,7 +42,7 @@ int og_init(void) {
     static const char *names[] = {
         "mm_i8_uu", "mm_i8_us", "mm_i8_su", "mm_i8_ss",
         "mm_i8v_uu", "mm_i8v_us", "mm_i8_bz",
-        "mm_i8_fs", "mm_i8_fs2", "mm_i8_fs4",
+        "mm_i8_fs", "mm_i8_fs82",
         "rowsum_u8", "colsum_u8", "mm_f32",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
@@ -58,7 +58,7 @@ int og_init(void) {
     static void *ptrs[] = {
         &fn_mm_i8[0], &fn_mm_i8[1], &fn_mm_i8[2], &fn_mm_i8[3],
         &fn_mm_i8v[0], &fn_mm_i8v[1], &fn_mm_i8_bz,
-        &fn_mm_i8_fs[0], &fn_mm_i8_fs[1], &fn_mm_i8_fs[2],
+        &fn_mm_i8_fs[0], &fn_mm_i8_fs[1],
         &fn_rowsum, &fn_colsum, &fn_mm_f32,
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
@@ -108,6 +108,45 @@ typedef struct DBlk {
 
 static DBlk *pool;
 static size_t pool_bytes, live_bytes;
+
+// Every block handed to an interpreter carries its driver size. Free calls
+// name a tensor size, which can be smaller than the block a pool hit returned
+// (a 3 MB request may reuse a 4 MB block), so trusting the call-site size would
+// leak the difference from the live counter on every reuse.
+#define LIVE_BUCKETS 4096
+typedef struct LiveBlk {
+    unsigned long long ptr;
+    size_t cap;
+    struct LiveBlk *next;
+} LiveBlk;
+static LiveBlk *live_tab[LIVE_BUCKETS];
+
+static LiveBlk **live_slot(unsigned long long p) {
+    return &live_tab[(unsigned)((p >> 8) & (LIVE_BUCKETS - 1))];
+}
+
+static int live_add(unsigned long long p, size_t cap) {
+    LiveBlk **pp = live_slot(p);
+    LiveBlk *b = malloc(sizeof *b);
+    if (!b) return -1;
+    b->ptr = p;
+    b->cap = cap;
+    b->next = *pp;
+    *pp = b;
+    return 0;
+}
+
+static int live_take(unsigned long long p, size_t *cap) {
+    for (LiveBlk **pp = live_slot(p); *pp; pp = &(*pp)->next) {
+        LiveBlk *b = *pp;
+        if (b->ptr != p) continue;
+        *pp = b->next;
+        *cap = b->cap;
+        free(b);
+        return 0;
+    }
+    return -1;
+}
 static long st_alloc, st_free, st_poolhit, st_up, st_up_async, st_dn, st_copy, st_launch;
 static size_t st_upb, st_dnb;
 
@@ -171,8 +210,14 @@ int og_dev_alloc(size_t bytes, unsigned long long *out) {
         pool_bytes -= b->cap;
         live_bytes += b->cap;
         *out = b->ptr;
-        free(b);
         st_poolhit++;
+        if (live_add(b->ptr, b->cap)) {
+            gpu_mem_free(b->ptr);
+            live_bytes -= b->cap;
+            free(b);
+            return -1;
+        }
+        free(b);
         return 0;
     }
     if (gpu_mem_alloc(want, out)) {
@@ -188,13 +233,20 @@ int og_dev_alloc(size_t bytes, unsigned long long *out) {
     }
     st_alloc++;
     live_bytes += want;
+    if (live_add(*out, want)) {
+        gpu_mem_free(*out);
+        live_bytes -= want;
+        return -1;
+    }
     return 0;
 }
 
 void og_dev_free(unsigned long long p, size_t bytes) {
     if (!p) return;
-    size_t cap = drv_size(bytes);
+    size_t cap;
+    if (live_take(p, &cap)) cap = drv_size(bytes);
     if (live_bytes >= cap) live_bytes -= cap;
+    else live_bytes = 0;
     if (cap > POOL_MAX_BLK || pool_bytes + cap > POOL_CAP) {
         st_free++;
         gpu_mem_free(p);
@@ -213,18 +265,28 @@ void og_dev_free(unsigned long long p, size_t bytes) {
 // pending kernel before it starts, so one upload per node used to drain the
 // pipeline (~0.8 s of the 1.2 s GigaAM pass); the bounce also means the host
 // tensor can be freed as soon as the copy is queued.
+// Bulk uploads go through a small ring of 8 MB page-locked slots; the many
+// tiny ones (zero points, scales, shape vectors) get their own ring of 32 KB
+// slots. Sharing one ring made eight scalars fill it and drain the whole
+// pipeline, which showed up as isolated 20-30 ms nodes in the trace.
 #define UP_RING_SLOTS  8
 #define UP_SLOT_BYTES  (8u << 20)
-static char *up_ring;
+#define UP_SMALL_BYTES (32u << 10)
+#define UP_SMALL_SLOTS 512
+static char *up_ring, *up_small;
 static int up_ring_ok, up_slot, up_inflight;
+static int up_small_slot, up_small_inflight;
 
 static int up_ring_init(void) {
     if (up_ring_ok) return 0;
     if (up_ring_ok < 0) return -1;
-    if (!gpu_host_alloc((size_t)UP_RING_SLOTS * UP_SLOT_BYTES, (void **)&up_ring)) {
+    if (!gpu_host_alloc((size_t)UP_RING_SLOTS * UP_SLOT_BYTES, (void **)&up_ring) &&
+        !gpu_host_alloc((size_t)UP_SMALL_SLOTS * UP_SMALL_BYTES, (void **)&up_small)) {
         up_ring_ok = 1;
         return 0;
     }
+    gpu_host_free(up_ring);
+    up_ring = NULL;
     up_ring_ok = -1;
     return -1;
 }
@@ -233,6 +295,19 @@ int og_upload(unsigned long long dst, const void *src, size_t n) {
     st_up++; st_upb += n;
     if (up_ring_init()) return gpu_mem_h2d(dst, src, n);
     const char *p = src;
+    if (n <= UP_SMALL_BYTES) {
+        if (up_small_inflight == UP_SMALL_SLOTS) {
+            if (gpu_stream_sync()) return -1;
+            up_small_inflight = 0;
+        }
+        char *slot = up_small + (size_t)up_small_slot * UP_SMALL_BYTES;
+        memcpy(slot, p, n);
+        if (gpu_mem_h2d_async(dst, slot, n)) return -1;
+        up_small_slot = (up_small_slot + 1) % UP_SMALL_SLOTS;
+        up_small_inflight++;
+        st_up_async++;
+        return 0;
+    }
     while (n) {
         size_t chunk = n < UP_SLOT_BYTES ? n : UP_SLOT_BYTES;
         if (up_inflight == UP_RING_SLOTS) {
@@ -287,17 +362,20 @@ int og_mm_i8(unsigned long long o, unsigned long long a, unsigned long long b,
 
 int og_mm_i8_sums(unsigned long long o, unsigned long long a,
                   unsigned long long b, unsigned long long bz,
+                  unsigned long long azp_dev,
                   unsigned long long sa, unsigned long long sb,
                   int M, int K, int N, int batch, int astride, int bstride,
-                  int ostride, int azp, int bscalar, int per_col, int rows) {
-    int idx = rows == 2 ? 0 : rows == 4 ? 1 : rows == 8 ? 2 : -1;
+                  int ostride, int azp, int bscalar, int per_col, int rows,
+                  int cols) {
+    int idx = rows == 4 && cols == 4 ? 0 : rows == 8 && cols == 2 ? 1 : -1;
     if (idx < 0 || !fn_mm_i8_fs[idx]) return -1;
-    unsigned gx = (unsigned)((N + 1023) / 1024);
+    unsigned gx = (unsigned)((N + 256 * cols - 1) / (256 * cols));
     unsigned gy = (unsigned)((M + rows - 1) / rows);
-    int flags = per_col ? 1 : 0;
+    int flags = (per_col ? 1 : 0) | (azp_dev ? 2 : 0);
     unsigned dummy = 0;
-    void *args[] = { &o, &a, &b, &bz, &sa, &sb, &M, &K, &N, &batch, &astride,
-                     &bstride, &ostride, &azp, &bscalar, &flags, &dummy };
+    void *args[] = { &o, &a, &b, &bz, &azp_dev, &sa, &sb, &M, &K, &N, &batch,
+                     &astride, &bstride, &ostride, &azp, &bscalar, &flags,
+                     &dummy };
     return gpu_kernel_launch(fn_mm_i8_fs[idx], gx, gy, (unsigned)batch,
                              256, 1, 1, 0, args);
 }
