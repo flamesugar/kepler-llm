@@ -369,6 +369,13 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `hd=256`; смешанный режим с q6 K идёт через batched-prefill, без
   tiled-ядра.
 - Токенизатор, сэмплер, JSON-грамматика, эмбеддинги.
+- Речь: нативный TTS (VITS, `ru_vits`/MMS-TTS-RUS) на том же ONNX-исполнителе,
+  без onnxruntime и Python; RTF ~1.0 на GT 740M. Озвучка ответов в чате,
+  `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native`. Новый голос
+  добавляется манифестом `kepler.json` — [docs/model-manifest.md](docs/model-manifest.md).
+- Распознавание: нативный GigaAM-v4 CTC со своим 64-mel фронтендом; на этой
+  карте фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с), без
+  onnxruntime. `Ctrl+G` в чате, `tools/asr_native`.
 - Зрение: Qwen3.5-VL через отдельный `mmproj*.gguf` (свой CLIP-энкодер,
   без llama.cpp). `chat --image фото.png --mmproj mmproj.gguf -p "что
   здесь?"`. Энкодер идёт на CPU, эмбеддинги патчей подставляются вместо

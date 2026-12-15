@@ -368,6 +368,13 @@ same machine).
   values: ~14% fewer KV bytes than Q8_0, at a small prefill/decode cost and
   only on the GPU path (hd=256).
 - Tokenizer, sampler, JSON grammar, embeddings.
+- Speech: native TTS (VITS, `ru_vits`/MMS-TTS-RUS) on the same ONNX executor,
+  no onnxruntime and no Python; RTF ~1.0 on a GT 740M. Spoken chat replies,
+  `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native`. A new voice is
+  added with a `kepler.json` manifest — [docs/model-manifest.md](docs/model-manifest.md).
+- Recognition: native GigaAM-v4 CTC with its own 64-mel frontend; on this
+  card a 4.5 s phrase transcribes in about 1 s (CPU ~5 s), no onnxruntime.
+  `Ctrl+G` in chat, `tools/asr_native`.
 - Vision: Qwen3.5-VL via a separate `mmproj*.gguf` (our own CLIP encoder,
   no llama.cpp). `chat --image photo.png --mmproj mmproj.gguf -p "what is
   this?"`. The encoder runs on the CPU; patch embeddings replace
