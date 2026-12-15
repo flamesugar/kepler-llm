@@ -519,6 +519,163 @@ static double close_enough(const float *got, const float *want, size_t n) {
     return 1;
 }
 
+// ---- operator regressions found by the external ORT suite ----------------
+//
+// These three semantics were wrong in the first version of the executor:
+//   * ReduceMin/Max/Sum/Mean without axes advanced every axis on every step,
+//     so a [2,2,2] tensor visited only its two opposite corners;
+//   * ScatterND ignored reduction="add" and overwrote duplicate indices;
+//   * Conv/ConvTranspose used pads[0] for both ends, losing asymmetric pads.
+// They live in their own tiny graph so the big fixture above keeps its exact
+// node count and every expected value here can be written down by hand.
+static void add_ints_attr(Buf *n, const char *name, const int64_t *vals, int nv) {
+    Buf a = {0};
+    fld_str(&a, 1, name);
+    for (int i = 0; i < nv; i++) fld_varint(&a, 8, (uint64_t)vals[i]);
+    fld_varint(&a, 20, 7);
+    fld_msg(n, 5, &a);
+    free(a.p);
+}
+
+static Buf node_scatter_add(const char *data, const char *idx,
+                            const char *upd, const char *out) {
+    Buf n = {0}, a = {0};
+    fld_str(&n, 1, data);
+    fld_str(&n, 1, idx);
+    fld_str(&n, 1, upd);
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, "ScatterND");
+    fld_str(&a, 1, "reduction");
+    fld_bytes(&a, 4, "add", 3);
+    fld_varint(&a, 20, 3);                 // AttributeType.STRING
+    fld_msg(&n, 5, &a);
+    free(a.p);
+    return n;
+}
+
+static void check_regressions(void) {
+    const int64_t pconv[2] = { 1, 2 };
+    const int64_t pct[2] = { 1, 2 }, sct[1] = { 2 }, opct[1] = { 1 };
+    Shape sr = {{2, 2, 2}, 3}, ssd = {{3, 2}, 2}, ssdi = {{2, 1}, 2};
+    Shape ssdu = {{2, 2}, 2}, sca = {{1, 1, 4}, 3}, sctt = {{1, 1, 5}, 3};
+    Shape scw = {{1, 1, 2}, 3}, sctw = {{1, 1, 4}, 3};
+    Shape sscalar = {{1, 1, 1, 1}, 4}, scao = {{1, 1, 6}, 3};
+    Shape scto = {{1, 1, 10}, 3};
+
+    static const float r_vals[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    static const float sd_data[6] = { 1, 1, 1, 1, 1, 1 };
+    static const int64_t sd_idx[2] = { 1, 1 };
+    static const float sd_upd[4] = { 1, 2, 3, 4 };
+    static const float ca_vals[4] = { 1, 2, 3, 4 };
+    static const float cw_vals[2] = { 1, 10 };
+    static const float ct_vals[5] = { 1, 2, 3, 4, 5 };
+    static const float ctw_vals[4] = { 1, 2, 3, 4 };
+
+    Buf t_sd = tensor_proto("sd", ONNX_FLOAT, &ssd, sd_data, sizeof sd_data);
+    Buf t_sdi = tensor_proto("sdi", ONNX_INT64, &ssdi, sd_idx, sizeof sd_idx);
+    Buf t_sdu = tensor_proto("sdu", ONNX_FLOAT, &ssdu, sd_upd, sizeof sd_upd);
+    Buf t_cw = tensor_proto("cw", ONNX_FLOAT, &scw, cw_vals, sizeof cw_vals);
+    Buf t_ctw = tensor_proto("ctw", ONNX_FLOAT, &sctw, ctw_vals, sizeof ctw_vals);
+
+    Buf in_r = value_info("r", ONNX_FLOAT, &sr);
+    Buf in_ca = value_info("ca", ONNX_FLOAT, &sca);
+    Buf in_ct = value_info("ct", ONNX_FLOAT, &sctt);
+    Buf o_rmin = value_info("rmin", ONNX_FLOAT, &sscalar);
+    Buf o_rmax = value_info("rmax", ONNX_FLOAT, &sscalar);
+    Buf o_rsum = value_info("rsum", ONNX_FLOAT, &sscalar);
+    Buf o_rmean = value_info("rmean", ONNX_FLOAT, &sscalar);
+    Buf o_sd = value_info("sd_add", ONNX_FLOAT, &ssd);
+    Buf o_ca = value_info("ca_out", ONNX_FLOAT, &scao);
+    Buf o_ct = value_info("ct_out", ONNX_FLOAT, &scto);
+
+    const char *in_rv[1] = { "r" }, *in_ca2[2] = { "ca", "cw" };
+    const char *in_ct2[2] = { "ct", "ctw" };
+    Buf n_rmin = node_ins("ReduceMin", in_rv, 1, "rmin");
+    Buf n_rmax = node_ins("ReduceMax", in_rv, 1, "rmax");
+    Buf n_rsum = node_ins("ReduceSum", in_rv, 1, "rsum");
+    Buf n_rmean = node_ins("ReduceMean", in_rv, 1, "rmean");
+    Buf n_sd = node_scatter_add("sd", "sdi", "sdu", "sd_add");
+    Buf n_ca = node_ins("Conv", in_ca2, 2, "ca_out");
+    add_ints_attr(&n_ca, "pads", pconv, 2);
+    Buf n_ct = node_ins("ConvTranspose", in_ct2, 2, "ct_out");
+    add_ints_attr(&n_ct, "pads", pct, 2);
+    add_ints_attr(&n_ct, "strides", sct, 1);
+    add_ints_attr(&n_ct, "output_padding", opct, 1);
+
+    Buf graph = {0}, model = {0}, opset = {0};
+    Buf nodes[7] = { n_rmin, n_rmax, n_rsum, n_rmean, n_sd, n_ca, n_ct };
+    for (int i = 0; i < 7; i++) fld_msg(&graph, 1, &nodes[i]);
+    Buf inits[5] = { t_sd, t_sdi, t_sdu, t_cw, t_ctw };
+    for (int i = 0; i < 5; i++) fld_msg(&graph, 5, &inits[i]);
+    Buf ins[3] = { in_r, in_ca, in_ct };
+    for (int i = 0; i < 3; i++) fld_msg(&graph, 11, &ins[i]);
+    Buf outs[7] = { o_rmin, o_rmax, o_rsum, o_rmean, o_sd, o_ca, o_ct };
+    for (int i = 0; i < 7; i++) fld_msg(&graph, 12, &outs[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 17);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "regress: temp file");
+    if (!path) { free(model.p); free(graph.p); free(opset.p); return; }
+    free(n_ca.p); free(n_ct.p); free(n_rmin.p); free(n_rmax.p);
+    free(n_rsum.p); free(n_rmean.p); free(n_sd.p);
+    free(t_sd.p); free(t_sdi.p); free(t_sdu.p); free(t_cw.p); free(t_ctw.p);
+    free(in_r.p); free(in_ca.p); free(in_ct.p);
+    free(o_rmin.p); free(o_rmax.p); free(o_rsum.p); free(o_rmean.p);
+    free(o_sd.p); free(o_ca.p); free(o_ct.p);
+    free(graph.p); free(model.p); free(opset.p);
+
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    check(g != NULL, "regress: model loads");
+    OnnxExec *x = g ? ox_create(g, err, sizeof err) : NULL;
+    check(x != NULL, "regress: exec create");
+    if (!x) { if (g) onnx_free(g); unlink(path); free(path); return; }
+
+    int64_t dr[3] = { 2, 2, 2 }, dca[3] = { 1, 1, 4 }, dct[3] = { 1, 1, 5 };
+    check(ox_set_input(x, "r", ONNX_FLOAT, dr, 3, r_vals) == 0, "regress: input r");
+    check(ox_set_input(x, "ca", ONNX_FLOAT, dca, 3, ca_vals) == 0, "regress: input ca");
+    check(ox_set_input(x, "ct", ONNX_FLOAT, dct, 3, ct_vals) == 0, "regress: input ct");
+    check(ox_run(x, err, sizeof err) == 0, "regress: run");
+
+    const OtTensor *t;
+    t = ox_get(x, "rmin");
+    check(t && t->nelem == 1 && ((const float *)t->data)[0] == 1.0f,
+          "regress: default-axes ReduceMin reads the whole tensor");
+    t = ox_get(x, "rmax");
+    check(t && t->nelem == 1 && ((const float *)t->data)[0] == 8.0f,
+          "regress: default-axes ReduceMax reads the whole tensor");
+    t = ox_get(x, "rsum");
+    check(t && t->nelem == 1 && close_enough(t->data, (const float[]){ 36 }, 1),
+          "regress: default-axes ReduceSum reads the whole tensor");
+    t = ox_get(x, "rmean");
+    check(t && t->nelem == 1 && close_enough(t->data, (const float[]){ 4.5f }, 1),
+          "regress: default-axes ReduceMean reads the whole tensor");
+
+    t = ox_get(x, "sd_add");
+    float w_sd[6] = { 1, 1, 5, 7, 1, 1 };
+    check(t && t->nelem == 6 && close_enough(t->data, w_sd, 6),
+          "regress: ScatterND reduction=add accumulates duplicates");
+
+    t = ox_get(x, "ca_out");
+    float w_ca[6] = { 10, 21, 32, 43, 4, 0 };
+    check(t && t->nelem == 6 && close_enough(t->data, w_ca, 6),
+          "regress: Conv honours asymmetric pads");
+
+    t = ox_get(x, "ct_out");
+    float w_ct[10] = { 2, 5, 8, 9, 14, 13, 20, 17, 26, 15 };
+    check(t && t->nelem == 10 && close_enough(t->data, w_ct, 10),
+          "regress: ConvTranspose honours asymmetric pads and output_padding");
+
+    ox_free(x);
+    onnx_free(g);
+    unlink(path);
+    free(path);
+}
+
 int main(void) {
     mi_fill();
     Buf m = build_model();
@@ -919,6 +1076,7 @@ int main(void) {
     unlink(path);
     free(m.p);
     free(path);
+    check_regressions();
     printf(fails ? "test_onnx_exec: %d failure(s)\n" : "test_onnx_exec: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

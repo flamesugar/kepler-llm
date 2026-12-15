@@ -1698,6 +1698,17 @@ static int exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 
 enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
 
+// Mixed-radix odometer over the reduced axes only. Advancing every reduced
+// axis at every step skipped combinations when dimensions shared a factor, so
+// a default all-axes reduction read only a fraction of the tensor.
+static void reduce_next(int *ridx, const int *red, const int64_t *dim, int ndim) {
+    for (int i = ndim - 1; i >= 0; i--) {
+        if (!red[i]) continue;
+        if (++ridx[i] < (int)dim[i]) return;
+        ridx[i] = 0;
+    }
+}
+
 static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                        char *err, size_t cap) {
     const OtTensor *a = map_find(x, n->inputs[0])->t;
@@ -1756,10 +1767,9 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
             int ridx[OX_MAX_DIM] = {0};
             for (size_t c = 0; c < cnt; c++) {
                 size_t p = base;
-                for (int i = a->ndim - 1; i >= 0; i--) {
+                for (int i = 0; i < a->ndim; i++)
                     if (red[i]) p += (size_t)ridx[i] * os[i];
-                    if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
-                }
+                reduce_next(ridx, red, a->dim, a->ndim);
                 acc += fp(a)[p];
             }
             fw(tmp)[k] = (float)(acc / (double)(cnt ? cnt : 1));
@@ -1769,10 +1779,9 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                 int ridx[OX_MAX_DIM] = {0};
                 for (size_t c = 0; c < cnt; c++) {
                     size_t p = base;
-                    for (int i = a->ndim - 1; i >= 0; i--) {
+                    for (int i = 0; i < a->ndim; i++)
                         if (red[i]) p += (size_t)ridx[i] * os[i];
-                        if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
-                    }
+                    reduce_next(ridx, red, a->dim, a->ndim);
                     acc += i64_at(a, p);
                 }
                 ((int64_t *)tmp->data)[k] = acc;
@@ -1781,10 +1790,9 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                 int ridx[OX_MAX_DIM] = {0};
                 for (size_t c = 0; c < cnt; c++) {
                     size_t p = base;
-                    for (int i = a->ndim - 1; i >= 0; i--) {
+                    for (int i = 0; i < a->ndim; i++)
                         if (red[i]) p += (size_t)ridx[i] * os[i];
-                        if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
-                    }
+                    reduce_next(ridx, red, a->dim, a->ndim);
                     acc += fp(a)[p];
                 }
                 fw(tmp)[k] = (float)acc;
@@ -1794,10 +1802,9 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
             int ridx[OX_MAX_DIM] = {0};
             for (size_t c = 0; c < cnt; c++) {
                 size_t p = base;
-                for (int i = a->ndim - 1; i >= 0; i--) {
+                for (int i = 0; i < a->ndim; i++)
                     if (red[i]) p += (size_t)ridx[i] * os[i];
-                    if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
-                }
+                reduce_next(ridx, red, a->dim, a->ndim);
                 double v = fp(a)[p];
                 acc += v * v;
             }
@@ -1809,10 +1816,9 @@ static int exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
             int ridx[OX_MAX_DIM] = {0};
             for (size_t c = 0; c < cnt; c++) {
                 size_t p = base;
-                for (int i = a->ndim - 1; i >= 0; i--) {
+                for (int i = 0; i < a->ndim; i++)
                     if (red[i]) p += (size_t)ridx[i] * os[i];
-                    if (red[i] && ++ridx[i] >= (int)a->dim[i]) ridx[i] = 0;
-                }
+                reduce_next(ridx, red, a->dim, a->ndim);
                 double v = a->dtype == ONNX_INT64 ? (double)i64_at(a, p) : (double)fp(a)[p];
                 if (is_max ? (v > best) : (v < best)) { best = v; besti = (int64_t)v; }
             }
@@ -2274,17 +2280,20 @@ static int exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (a->ndim != 3) return fail(err, cap, "conv: only Conv1d (rank 3) is implemented");
     int64_t N = a->dim[0], C = a->dim[1], L = a->dim[2];
     int64_t M = w->dim[0], Cg = w->dim[1], K = w->dim[2];
-    int64_t group = 1, stride = 1, dil = 1, pad = 0;
+    int64_t group = 1, stride = 1, dil = 1, p0 = 0, p1 = 0;
     attr_i(n, "group", &group);
     const OnnxAttr *st = onnx_attr(n, "strides");
     if (st && st->n_ints) stride = st->ints[0];
     const OnnxAttr *dl = onnx_attr(n, "dilations");
     if (dl && dl->n_ints) dil = dl->ints[0];
     const OnnxAttr *pd = onnx_attr(n, "pads");
-    if (pd && pd->n_ints) pad = pd->ints[0];
+    if (pd && pd->n_ints) {
+        p0 = pd->ints[0];
+        p1 = pd->n_ints > 1 ? pd->ints[1] : p0;
+    }
     if (C != Cg * group) return fail(err, cap, "conv: C=%lld != %lld*%lld",
                                      (long long)C, (long long)Cg, (long long)group);
-    int64_t Lout = (L + 2 * pad - dil * (K - 1) - 1) / stride + 1;
+    int64_t Lout = (L + p0 + p1 - dil * (K - 1) - 1) / stride + 1;
     if (Lout <= 0) return fail(err, cap, "conv: empty output");
     int64_t od[3] = { N, M, Lout };
     OtTensor *o = ot_new(ONNX_FLOAT, 3, od);
@@ -2303,7 +2312,7 @@ static int exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                                            (size_t)(g * Cg + c)) * (size_t)L;
                     const float *Wc = Wm + (size_t)c * (size_t)K;
                     for (int64_t k = 0; k < K; k++) {
-                        int64_t pos = l * stride - pad + k * dil;
+                        int64_t pos = l * stride - p0 + k * dil;
                         if (pos >= 0 && pos < L) acc += Ac[pos] * Wc[k];
                     }
                 }
@@ -2432,6 +2441,44 @@ static int exec_layer_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap
     return 0;
 }
 
+// Apply one updates slice to the destination slice. With no reduction the
+// update overwrites; add/mul/min/max combine elementwise. Updates are applied
+// in order, so duplicate indices accumulate as the operator requires.
+static int scatter_apply(void *dst, const void *upd, int dtype, int rkind,
+                         size_t n) {
+    if (dtype == ONNX_FLOAT) {
+        float *d = dst; const float *u = upd;
+        for (size_t i = 0; i < n; i++) {
+            if (rkind == 1) d[i] += u[i];
+            else if (rkind == 2) d[i] *= u[i];
+            else if (rkind == 3) { if (u[i] < d[i]) d[i] = u[i]; }
+            else if (rkind == 4) { if (u[i] > d[i]) d[i] = u[i]; }
+        }
+        return 0;
+    }
+    if (dtype == ONNX_INT32) {
+        int32_t *d = dst; const int32_t *u = upd;
+        for (size_t i = 0; i < n; i++) {
+            if (rkind == 1) d[i] += u[i];
+            else if (rkind == 2) d[i] *= u[i];
+            else if (rkind == 3) { if (u[i] < d[i]) d[i] = u[i]; }
+            else if (rkind == 4) { if (u[i] > d[i]) d[i] = u[i]; }
+        }
+        return 0;
+    }
+    if (dtype == ONNX_INT64) {
+        int64_t *d = dst; const int64_t *u = upd;
+        for (size_t i = 0; i < n; i++) {
+            if (rkind == 1) d[i] += u[i];
+            else if (rkind == 2) d[i] *= u[i];
+            else if (rkind == 3) { if (u[i] < d[i]) d[i] = u[i]; }
+            else if (rkind == 4) { if (u[i] > d[i]) d[i] = u[i]; }
+        }
+        return 0;
+    }
+    return -1;
+}
+
 static int exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *data = map_find(x, n->inputs[0])->t;
     const OtTensor *idx = map_find(x, n->inputs[1])->t;
@@ -2446,6 +2493,16 @@ static int exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap
     if (upd->nelem != rows * tail)
         return fail(err, cap, "ScatterND: updates shape mismatch (idx nd=%d k=%d rows=%zu, data nd=%d tail=%zu, upd nelem=%zu)",
                     idx->ndim, k, rows, data->ndim, tail, upd->nelem);
+    int rkind = 0;
+    const OnnxAttr *ra = onnx_attr(n, "reduction");
+    if (ra && ra->s && ra->s[0]) {
+        if (!strcmp(ra->s, "none")) rkind = 0;
+        else if (!strcmp(ra->s, "add")) rkind = 1;
+        else if (!strcmp(ra->s, "mul")) rkind = 2;
+        else if (!strcmp(ra->s, "min")) rkind = 3;
+        else if (!strcmp(ra->s, "max")) rkind = 4;
+        else return fail(err, cap, "ScatterND: unsupported reduction '%s'", ra->s);
+    }
     OtTensor *o = ot_new(data->dtype, data->ndim, data->dim);
     if (!o) return fail(err, cap, "out of memory");
     size_t es = dtype_size(data->dtype);
@@ -2462,8 +2519,15 @@ static int exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap
                             (long long)v);
             off += (size_t)v * strides[i];
         }
-        memcpy((char *)o->data + off * es,
-               (const char *)upd->data + r * tail * es, tail * es);
+        if (rkind == 0) {
+            memcpy((char *)o->data + off * es,
+                   (const char *)upd->data + r * tail * es, tail * es);
+        } else if (scatter_apply((char *)o->data + off * es,
+                                 (const char *)upd->data + r * tail * es,
+                                 data->dtype, rkind, tail)) {
+            ot_release(o);
+            return fail(err, cap, "ScatterND: reduction not supported for this dtype");
+        }
     }
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
@@ -2635,19 +2699,22 @@ static int exec_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         return fail(err, cap, "ConvTranspose: only ConvTranspose1d is implemented");
     int64_t N = a->dim[0], Cin = a->dim[1], L = a->dim[2];
     int64_t Cg = w->dim[0], mg = w->dim[1], K = w->dim[2];
-    int64_t group = 1, stride = 1, dil = 1, pad = 0, opad = 0;
+    int64_t group = 1, stride = 1, dil = 1, p0 = 0, p1 = 0, opad = 0;
     attr_i(n, "group", &group);
     const OnnxAttr *st = onnx_attr(n, "strides");
     if (st && st->n_ints) stride = st->ints[0];
     const OnnxAttr *dl = onnx_attr(n, "dilations");
     if (dl && dl->n_ints) dil = dl->ints[0];
     const OnnxAttr *pd = onnx_attr(n, "pads");
-    if (pd && pd->n_ints) pad = pd->ints[0];
+    if (pd && pd->n_ints) {
+        p0 = pd->ints[0];
+        p1 = pd->n_ints > 1 ? pd->ints[1] : p0;
+    }
     const OnnxAttr *op = onnx_attr(n, "output_padding");
     if (op && op->n_ints) opad = op->ints[0];
     if (Cin != Cg * group) return fail(err, cap, "ConvTranspose: C mismatch");
     int64_t M = mg * group;
-    int64_t Lout = (L - 1) * stride - 2 * pad + dil * (K - 1) + opad + 1;
+    int64_t Lout = (L - 1) * stride - p0 - p1 + dil * (K - 1) + opad + 1;
     if (Lout <= 0) return fail(err, cap, "ConvTranspose: empty output");
     int64_t od[3] = { N, M, Lout };
     OtTensor *o = ot_new(ONNX_FLOAT, 3, od);
@@ -2672,7 +2739,7 @@ static int exec_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                     float *Oc = O + ((size_t)nn * (size_t)M +
                                      (size_t)(g * mg + co)) * (size_t)Lout;
                     for (int64_t k = 0; k < K; k++) {
-                        int64_t pos = l * stride - pad + k * dil;
+                        int64_t pos = l * stride - p0 + k * dil;
                         if (pos >= 0 && pos < Lout) Oc[pos] += av * Wc[k];
                     }
                 }
@@ -3413,7 +3480,10 @@ static int gp_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OnnxAttr *dl = onnx_attr(n, "dilations");
     if (dl && dl->n_ints) dil = dl->ints[0];
     const OnnxAttr *pd = onnx_attr(n, "pads");
-    if (pd && pd->n_ints) pad = pd->ints[0];
+    if (pd && pd->n_ints) {
+        if (pd->n_ints > 1 && pd->ints[0] != pd->ints[1]) return 0;
+        pad = pd->ints[0];
+    }
     if (C != Cg * group || group <= 0) return 0;
     int64_t Lout = (L + 2 * pad - dil * (K - 1) - 1) / stride + 1;
     if (Lout <= 0) return 0;
@@ -3502,7 +3572,10 @@ static int gp_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OnnxAttr *dl = onnx_attr(n, "dilations");
     if (dl && dl->n_ints) dil = dl->ints[0];
     const OnnxAttr *pd = onnx_attr(n, "pads");
-    if (pd && pd->n_ints) pad = pd->ints[0];
+    if (pd && pd->n_ints) {
+        if (pd->n_ints > 1 && pd->ints[0] != pd->ints[1]) return 0;
+        pad = pd->ints[0];
+    }
     const OnnxAttr *op = onnx_attr(n, "output_padding");
     if (op && op->n_ints) opad = op->ints[0];
     if (Cin != Cg * group || group <= 0 || stride <= 0 || dil <= 0) return 0;
