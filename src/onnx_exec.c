@@ -7,7 +7,6 @@
 // compare each tensor against onnxruntime (tools/onnx_run).
 #include "onnx_exec.h"
 #include "backend_ops.h"
-#include "gemm_f32.h"
 #include "onnx_gpu.h"
 #include "par.h"
 
@@ -1986,10 +1985,18 @@ static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         const float *Ap = fp(A) + ai * (size_t)M * (size_t)K;
         const float *Bp = fp(B) + bi * (size_t)K * (size_t)N;
         float *Op = fw(o) + bt * (size_t)M * (size_t)N;
-        // Shared fp32 GEMM: rows are split across the worker pool and the
-        // summation order over k per element is fixed, so results stay
-        // bit-identical to the old local loop.
-        gemm_f32_nn(Ap, (int)M, (int)K, Bp, (int)N, Op, NULL);
+        // Shared fp32 GEMM through the CPU backend record: rows are split
+        // across the worker pool and the summation order over k per element
+        // is fixed, so results stay bit-identical to the old local loop.
+        const BackendOps *bo = backend_ops_find("cpu");
+        if (!bo) {
+            ot_release(o);
+            return fail(err, cap, "backend ops 'cpu' unavailable");
+        }
+        if (bo->matmul_nn(Ap, (int)M, (int)K, Bp, (int)N, Op, NULL)) {
+            ot_release(o);
+            return fail(err, cap, "matmul: shared GEMM failed");
+        }
     }
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
@@ -3239,6 +3246,8 @@ static int mm_shape(const OtTensor *a, const OtTensor *b,
 }
 
 static int gp_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const BackendOps *bo = backend_ops_find("cuda");
+    if (!bo || !bo->is_device) return 0;
     OtTensor *a = map_find(x, n->inputs[0])->t;
     OtTensor *b = map_find(x, n->inputs[1])->t;
     if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT) return 0;
@@ -3254,8 +3263,8 @@ static int gp_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     od[nd - 1] = N;
     OtTensor *o = ot_new_dev(ONNX_FLOAT, nd, od);
     if (!o) return fail(err, cap, "gpu: out of memory");
-    if (og_mm_f32(o->dv->ptr, a->dv->ptr, b->dv->ptr,
-                  M, K, N, batch, as, bs, os)) {
+    if (bo->matmul_batched_dev(o->dv->ptr, a->dv->ptr, b->dv->ptr,
+                               M, K, N, batch, as, bs, os)) {
         ot_release(o);
         return fail(err, cap, "gpu matmul launch: %s", og_last_error());
     }
@@ -3478,6 +3487,8 @@ static int gp_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 }
 
 static int gp_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const BackendOps *bo = backend_ops_find("cuda");
+    if (!bo || !bo->is_device) return 0;
     OtTensor *a = map_find(x, n->inputs[0])->t;
     OtTensor *w = map_find(x, n->inputs[1])->t;
     if (a->dtype != ONNX_FLOAT || w->dtype != ONNX_FLOAT) return 0;
@@ -3527,9 +3538,11 @@ static int gp_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                 if (og_conv_col(col->dv->ptr, a->dv->ptr, (int)L, (int)tw,
                                 (int)K, (int)C, (int)stride, (int)dil,
                                 (int)pad, (int)c0) ||
-                    og_mm_f32(tmp->dv->ptr, w->dv->ptr, col->dv->ptr,
-                              (int)M, (int)(Cg * K), (int)tw, 1,
-                              (int)(M * Cg * K), 0, (int)(M * tw))) {
+                    bo->matmul_batched_dev(tmp->dv->ptr, w->dv->ptr,
+                                           col->dv->ptr,
+                                           (int)M, (int)(Cg * K), (int)tw, 1,
+                                           (int)(M * Cg * K), 0,
+                                           (int)(M * tw))) {
                     ok = 0;
                     break;
                 }

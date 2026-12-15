@@ -9,7 +9,6 @@
 #include "gguf.h"
 #include "qfmt.h"
 #include "par.h"
-#include "gemm_f32.h"
 #include "backend_ops.h"
 #include "manifest.h"
 #include "families.h"
@@ -630,7 +629,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
                                    (size_t)P * sizeof *dst);
                     tok++;
                 }
-    gemm_f32_nt(v->patch_ws, C, Kp, pat, n, x, v->patch_b);
+    bo->matmul_nt(v->patch_ws, C, Kp, pat, n, x, v->patch_b);
     free(pat);
 
     // learned absolute position, bilinear resize with align_corners
@@ -718,7 +717,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         memcpy(h, x, (size_t)n * C * sizeof *h);
         bo->layernorm_f32(h, h, l->ln1_w, l->ln1_b, n, C, v->eps);
         if (il == 0) dump_stage("ln1-0", h, n, C);
-        gemm_f32_nt(l->qkv_w, 3 * C, C, h, n, qkv, l->qkv_b);
+        bo->matmul_nt(l->qkv_w, 3 * C, C, h, n, qkv, l->qkv_b);
         free(h);
         if (il == 0) dump_stage("node_35", qkv, n, 3 * C);
         apply_vision_rope(qkv, n, H, D, rows, cols);
@@ -734,7 +733,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         AttnJob aj = { n, H, D, qkv, att, bo };
         par_run(H, attn_worker, &aj);
         // attention output projection
-        gemm_f32_nt(l->out_w, C, C, att, n, qkv, l->out_b);
+        bo->matmul_nt(l->out_w, C, C, att, n, qkv, l->out_b);
         if (il == 0) dump_stage("attn_out-0", qkv, n, C);
         bo->add(x, x, qkv, (size_t)n * C);
         // ln2 + FFN
@@ -742,10 +741,10 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         if (!h2) break;
         memcpy(h2, x, (size_t)n * C * sizeof *h2);
         bo->layernorm_f32(h2, h2, l->ln2_w, l->ln2_b, n, C, v->eps);
-        gemm_f32_nt(l->up_w, F, C, h2, n, ff, l->up_b);
+        bo->matmul_nt(l->up_w, F, C, h2, n, ff, l->up_b);
         free(h2);
         bo->gelu(ff, ff, (size_t)n * F);
-        gemm_f32_nt(l->down_w, C, F, ff, n, qkv, l->down_b);
+        bo->matmul_nt(l->down_w, C, F, ff, n, qkv, l->down_b);
         if (il == 0) dump_stage("ffn_out-0", qkv, n, C);
         bo->add(x, x, qkv, (size_t)n * C);
         if (il == 0 || il == 1 || il == v->L - 1) {
@@ -770,9 +769,9 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         return -1;
     }
     memcpy(merged, x, (size_t)n * C * sizeof *merged);   // block-grouped already
-    gemm_f32_nt(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
+    bo->matmul_nt(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
     bo->gelu(proj, proj, (size_t)nt * pin);
-    gemm_f32_nt(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
+    bo->matmul_nt(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
     dump_stage("node_387", res, nt, v->proj);
 
     free(merged); free(proj);

@@ -12,6 +12,12 @@
 // executor), while layer_norm_f32 / softmax_f32 keep single-precision moments
 // (the vision CPU reference). The device kernels are the shared ONNX kernels;
 // moving an operation onto this table does not change the fast path.
+//
+// Matrix multiplies keep the two layouts of gemm_f32.c: `nn` is C[m,n] =
+// A[m,k] * B[k,n] (ONNX MatMul), `nt` is C[n,m] = A[m,k] * B[n,k] (vision
+// projections, bias indexed by m). Host calls are valid for any non-negative
+// dimensions and return 0; zero output extents are a no-op. Device calls
+// mirror the existing onnx.ptx launchers one-to-one.
 #ifndef KLLM_BACKEND_OPS_H
 #define KLLM_BACKEND_OPS_H
 
@@ -35,6 +41,10 @@ typedef struct BackendOps {
                        size_t outer, size_t dim, size_t inner, int islog);
     int (*softmax_f32)(float *y, const float *x, int rows, int cols);
     int (*add)(float *y, const float *a, const float *b, size_t n);
+    int (*matmul_nn)(const float *a, int m, int k, const float *b, int n,
+                     float *c, const float *bias);
+    int (*matmul_nt)(const float *a, int m, int k, const float *b, int n,
+                     float *c, const float *bias);
 
     // CUDA device launches (CUdeviceptr as unsigned long long). NULL on a CPU
     // record. Return 0 when the launch succeeded.
@@ -47,6 +57,18 @@ typedef struct BackendOps {
     int (*gelu_dev)(unsigned long long o, unsigned long long a, int n);
     int (*add_dev)(unsigned long long o, unsigned long long a,
                    unsigned long long b, int n);
+    // Batched nn MatMul with explicit batch/row strides (og_mm_f32).
+    int (*matmul_batched_dev)(unsigned long long o, unsigned long long a,
+                              unsigned long long b,
+                              int m, int k, int n, int batch,
+                              int astride, int bstride, int ostride);
+    // Single-batch transposed and plain layouts with explicit row strides.
+    int (*matmul_nt_dev)(unsigned long long o, unsigned long long a,
+                         unsigned long long b, int m, int k, int n,
+                         int astride, int bstride, int ostride);
+    int (*matmul_nn_dev)(unsigned long long o, unsigned long long a,
+                         unsigned long long b, int m, int k, int n,
+                         int astride, int bstride, int ostride);
 } BackendOps;
 
 int backend_ops_count(void);

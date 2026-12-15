@@ -6,6 +6,7 @@
 // including a non-trailing axis for the f64 variant, and the CUDA record must
 // expose every device launcher while keeping the generic CPU fallbacks.
 #include "backend_ops.h"
+#include "gemm_f32.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -52,7 +53,8 @@ int main(void) {
         const BackendOps *b = backend_ops_at(i);
         if (!b || !b->name || !*b->name) complete = 0;
         if (!b || !b->layernorm_f64 || !b->layernorm_f32 || !b->gelu ||
-            !b->softmax_f64 || !b->softmax_f32 || !b->add) complete = 0;
+            !b->softmax_f64 || !b->softmax_f32 || !b->add ||
+            !b->matmul_nn || !b->matmul_nt) complete = 0;
         if (b && backend_ops_find(b->name) != b) complete = 0;
         for (int j = 0; j < i; j++)
             if (!strcmp(backend_ops_at(i)->name, backend_ops_at(j)->name))
@@ -62,14 +64,19 @@ int main(void) {
     check(unique, "backend names are unique");
     check(!cpu->is_device && cpu->layernorm_dev == NULL &&
           cpu->softmax_dev == NULL && cpu->gelu_dev == NULL &&
-          cpu->add_dev == NULL, "cpu record has no device launchers");
+          cpu->add_dev == NULL && cpu->matmul_batched_dev == NULL &&
+          cpu->matmul_nt_dev == NULL && cpu->matmul_nn_dev == NULL,
+          "cpu record has no device launchers");
     check(cuda->is_device && cuda->layernorm_dev && cuda->softmax_dev &&
-          cuda->gelu_dev && cuda->add_dev,
+          cuda->gelu_dev && cuda->add_dev && cuda->matmul_batched_dev &&
+          cuda->matmul_nt_dev && cuda->matmul_nn_dev,
           "cuda record exposes every device launcher");
     check(cuda->layernorm_f64 == cpu->layernorm_f64 &&
           cuda->layernorm_f32 == cpu->layernorm_f32 &&
           cuda->gelu == cpu->gelu && cuda->softmax_f64 == cpu->softmax_f64 &&
-          cuda->softmax_f32 == cpu->softmax_f32 && cuda->add == cpu->add,
+          cuda->softmax_f32 == cpu->softmax_f32 && cuda->add == cpu->add &&
+          cuda->matmul_nn == cpu->matmul_nn &&
+          cuda->matmul_nt == cpu->matmul_nt,
           "cuda host fallbacks are the generic CPU bodies");
 
     // ---- layer_norm_f32: rows, gamma/beta, in-place alias ------------------
@@ -300,10 +307,78 @@ int main(void) {
           "add supports in-place accumulation");
     check(cpu->add(NULL, b2, b2, 5) < 0, "add rejects missing output");
 
+    // ---- matmul: both layouts and bias, wrapper == shared GEMM ------------
+    enum { MM = 5, MK = 7, MN = 3 };
+    float *ma = malloc((size_t)MM * MK * sizeof *ma);
+    float *mb_nn = malloc((size_t)MK * MN * sizeof *mb_nn);
+    float *mb_nt = malloc((size_t)MN * MK * sizeof *mb_nt);
+    float *mo_nn = malloc((size_t)MM * MN * sizeof *mo_nn);
+    float *mo_nt = malloc((size_t)MN * MM * sizeof *mo_nt);
+    float *mw_nn = malloc((size_t)MM * MN * sizeof *mw_nn);
+    float *mw_nt = malloc((size_t)MN * MM * sizeof *mw_nt);
+    float *mbias = malloc(MM * sizeof *mbias);
+    float *mbias_nt = malloc(MM * sizeof *mbias_nt);
+    check(ma && mb_nn && mb_nt && mo_nn && mo_nt && mw_nn && mw_nt &&
+          mbias && mbias_nt, "matmul fixtures allocated");
+    if (ma && mb_nn && mb_nt && mo_nn && mo_nt && mw_nn && mw_nt &&
+        mbias && mbias_nt) {
+        for (int i = 0; i < MM * MK; i++) ma[i] = val(i, 6);
+        for (int i = 0; i < MK * MN; i++) mb_nn[i] = val(i, 7);
+        // nt stores B as [N, K] rows; reuse the same numeric matrix by
+        // transposing the nn fixture.
+        for (int k = 0; k < MK; k++)
+            for (int n = 0; n < MN; n++)
+                mb_nt[n * MK + k] = mb_nn[k * MN + n];
+        for (int m = 0; m < MM; m++) {
+            mbias[m] = (float)m * 0.125f;
+            mbias_nt[m] = -(float)m * 0.25f;
+        }
+        for (int i = 0; i < MM * MN; i++) mo_nn[i] = -99.0f;
+        check(cpu->matmul_nn(ma, MM, MK, mb_nn, MN, mo_nn, mbias) == 0,
+              "matmul_nn accepts a rectangular product with bias");
+        gemm_f32_nn(ma, MM, MK, mb_nn, MN, mw_nn, mbias);
+        check(same_bits(mo_nn, mw_nn, MM * MN),
+              "matmul_nn delegates to the shared GEMM bit for bit");
+        int nn_bias_ok = 1;
+        for (int m = 0; m < MM; m++) {
+            double sum = 0;
+            for (int k = 0; k < MK; k++)
+                sum += (double)ma[m * MK + k] * mb_nn[k * MN + 0];
+            if (fabs((double)mo_nn[m * MN] -
+                     (sum + (double)mbias[m])) > 1e-4) nn_bias_ok = 0;
+        }
+        check(nn_bias_ok, "matmul_nn adds bias by output row");
+        for (int i = 0; i < MN * MM; i++) mo_nt[i] = -99.0f;
+        check(cpu->matmul_nt(ma, MM, MK, mb_nt, MN, mo_nt, mbias_nt) == 0,
+              "matmul_nt computes the transposed layout");
+        gemm_f32_nt(ma, MM, MK, mb_nt, MN, mw_nt, mbias_nt);
+        check(same_bits(mo_nt, mw_nt, MN * MM),
+              "matmul_nt delegates to the shared GEMM bit for bit");
+        int nt_bias_ok = 1;
+        for (int m = 0; m < MM; m++) {
+            double sum = 0;
+            for (int k = 0; k < MK; k++)
+                sum += (double)ma[m * MK + k] * mb_nt[0 * MK + k];
+            if (fabs((double)mo_nt[0 * MM + m] -
+                     (sum + (double)mbias_nt[m])) > 1e-4) nt_bias_ok = 0;
+        }
+        check(nt_bias_ok, "matmul_nt indexes bias by weight row, not batch");
+        check(cpu->matmul_nn(ma, 0, MK, mb_nn, MN, mo_nn, NULL) == 0 &&
+              cpu->matmul_nt(ma, MM, MK, mb_nt, 0, mo_nt, NULL) == 0,
+              "matmul treats zero output extents as a no-op");
+        check(cpu->matmul_nn(NULL, MM, MK, mb_nn, MN, mo_nn, NULL) < 0 &&
+              cpu->matmul_nn(ma, MM, -1, mb_nn, MN, mo_nn, NULL) < 0 &&
+              cpu->matmul_nt(ma, MM, MK, mb_nt, MN, NULL, NULL) < 0 &&
+              cpu->matmul_nt(ma, MM, MK, mb_nt, MN, mo_nt, NULL) == 0,
+              "matmul rejects bad pointers/negative extents, bias optional");
+    }
+
     free(x); free(y); free(ref); free(g); free(b);
     free(gx); free(gy); free(gr);
     free(sx); free(sy); free(sr);
     free(lx); free(ly); free(lr);
+    free(ma); free(mb_nn); free(mb_nt); free(mo_nn); free(mo_nt);
+    free(mw_nn); free(mw_nt); free(mbias); free(mbias_nt);
     printf(fails ? "test_backend_ops: %d failure(s)\n"
                  : "test_backend_ops: all checks passed\n", fails);
     return fails ? 1 : 0;

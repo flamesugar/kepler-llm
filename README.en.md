@@ -377,8 +377,10 @@ same machine).
   `Ctrl+G` in chat, `tools/asr_native`.
 - Vision: Qwen3.5-VL via a separate `mmproj*.gguf` (our own CLIP encoder,
   no llama.cpp). `chat --image photo.png --mmproj mmproj.gguf -p "what is
-  this?"`. The encoder runs on the CPU; patch embeddings replace
-  `<|image_pad|>` with per-patch mrope positions (row/column).
+  this?"`. The encoder chooses CPU or GPU from the patch grid (the card
+  from 96 patch tokens; `KEPLER_VISION_GPU=1/0` forces the choice); patch
+  embeddings replace `<|image_pad|>` with per-patch mrope positions
+  (row/column).
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, a separate settings file, mouse
   support and desktop launchers.

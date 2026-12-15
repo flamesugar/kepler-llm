@@ -164,7 +164,7 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
 
         // h = ln1(x); qkv = Wqkv h^T (attention stays interleaved)
         TRY(bo->layernorm_dev(dh, dx, wp[0], wp[1], n, C, v->eps, 1, 1) ||
-            og_mm_f32(dqkv, dh, wp[2], n, C, Wq, 1, 0, 0, 0));
+            bo->matmul_batched_dev(dqkv, dh, wp[2], n, C, Wq, 1, 0, 0, 0));
         TRY(og_vision_qkv_rope(dqkv, wp[3], dcos, dsin, H, D, n * Wq,
                              1.0f / sqrtf((float)D)));
 
@@ -175,25 +175,25 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
             unsigned long long q = dqkv + (unsigned long long)h * D * 4;
             unsigned long long k = dqkv + (unsigned long long)(C + h * D) * 4;
             unsigned long long o = dscore + (unsigned long long)h * n * n * 4;
-            TRY(og_mm_f32_nt(o, q, k, n, D, n, Wq, Wq, n));
+            TRY(bo->matmul_nt_dev(o, q, k, n, D, n, Wq, Wq, n));
         }
         TRY(bo->softmax_dev(0, dscore, dscore, H * n, n));
         for (int h = 0; h < H; h++) {
             unsigned long long p = dscore + (unsigned long long)h * n * n * 4;
             unsigned long long vv = dqkv + (unsigned long long)(2 * C + h * D) * 4;
-            TRY(og_mm_f32_nn(datt + (unsigned long long)h * D * 4, p, vv,
+            TRY(bo->matmul_nn_dev(datt + (unsigned long long)h * D * 4, p, vv,
                              n, n, D, n, Wq, C));
         }
 
         // residual + FFN
-        TRY(og_mm_f32(dh, datt, wp[4], n, C, C, 1, 0, 0, 0) ||
+        TRY(bo->matmul_batched_dev(dh, datt, wp[4], n, C, C, 1, 0, 0, 0) ||
             og_vision_bias(dh, dh, wp[5], C, n * C));
         TRY(bo->add_dev(dx, dx, dh, n * C) ||
             bo->layernorm_dev(dh, dx, wp[6], wp[7], n, C, v->eps, 1, 1) ||
-            og_mm_f32(dff, dh, wp[8], n, C, F, 1, 0, 0, 0) ||
+            bo->matmul_batched_dev(dff, dh, wp[8], n, C, F, 1, 0, 0, 0) ||
             og_vision_bias(dff, dff, wp[9], F, n * F) ||
             bo->gelu_dev(dff, dff, n * F) ||
-            og_mm_f32(dqkv, dff, wp[10], n, F, C, 1, 0, 0, 0) ||
+            bo->matmul_batched_dev(dqkv, dff, wp[10], n, F, C, 1, 0, 0, 0) ||
             og_vision_bias(dqkv, dqkv, wp[11], C, n * C));
         TRY(bo->add_dev(dx, dx, dqkv, n * C));
 
@@ -210,10 +210,10 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
             upf(&b2, v->mm2_b, proj));
         tup += vnow() - tu;
         TRY(bo->layernorm_dev(dh, dx, wpost, bpost, n, C, v->eps, 1, 1) ||
-            og_mm_f32(dproj, dh, w0, nt, pin, pin, 1, 0, 0, 0) ||
+            bo->matmul_batched_dev(dproj, dh, w0, nt, pin, pin, 1, 0, 0, 0) ||
             og_vision_bias(dproj, dproj, b0, pin, nt * pin) ||
             bo->gelu_dev(dproj, dproj, nt * pin) ||
-            og_mm_f32(dres, dproj, w2, nt, pin, proj, 1, 0, 0, 0) ||
+            bo->matmul_batched_dev(dres, dproj, w2, nt, pin, proj, 1, 0, 0, 0) ||
             og_vision_bias(dres, dres, b2, proj, nt * proj));
         og_dev_free(wpost, (size_t)C * 4); wpost = 0;
         og_dev_free(bpost, (size_t)C * 4); bpost = 0;

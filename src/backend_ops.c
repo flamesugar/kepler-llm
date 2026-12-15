@@ -8,6 +8,7 @@
 // measured change with its own conformance run.
 #include "backend_ops.h"
 
+#include "gemm_f32.h"
 #include "onnx_gpu.h"
 
 #include <math.h>
@@ -146,6 +147,23 @@ static int cpu_add(float *y, const float *a, const float *b, size_t n) {
     return 0;
 }
 
+// Matrix products delegate to the shared fp32 GEMM, which keeps the original
+// summation order of both layouts. A zero M or N is a no-op; K = 0 still
+// writes zeroes (and the bias, when present) over the output.
+static int cpu_matmul_nn(const float *a, int m, int k, const float *b,
+                         int n, float *c, const float *bias) {
+    if (!a || !b || !c || m < 0 || k < 0 || n < 0) return -1;
+    gemm_f32_nn(a, m, k, b, n, c, bias);
+    return 0;
+}
+
+static int cpu_matmul_nt(const float *a, int m, int k, const float *b,
+                         int n, float *c, const float *bias) {
+    if (!a || !b || !c || m < 0 || k < 0 || n < 0) return -1;
+    gemm_f32_nt(a, m, k, b, n, c, bias);
+    return 0;
+}
+
 // ---- Device launchers (onnx_gpu.c kernels) ---------------------------------
 
 static int dev_layernorm(unsigned long long o, unsigned long long a,
@@ -169,6 +187,28 @@ static int dev_add(unsigned long long o, unsigned long long a,
     return og_vision_add(o, a, b, n);
 }
 
+static int dev_matmul_batched(unsigned long long o, unsigned long long a,
+                              unsigned long long b,
+                              int m, int k, int n, int batch,
+                              int astride, int bstride, int ostride) {
+    if (m <= 0 || k <= 0 || n <= 0 || batch <= 0) return -1;
+    return og_mm_f32(o, a, b, m, k, n, batch, astride, bstride, ostride);
+}
+
+static int dev_matmul_nt(unsigned long long o, unsigned long long a,
+                         unsigned long long b, int m, int k, int n,
+                         int astride, int bstride, int ostride) {
+    if (m <= 0 || k <= 0 || n <= 0) return -1;
+    return og_mm_f32_nt(o, a, b, m, k, n, astride, bstride, ostride);
+}
+
+static int dev_matmul_nn(unsigned long long o, unsigned long long a,
+                         unsigned long long b, int m, int k, int n,
+                         int astride, int bstride, int ostride) {
+    if (m <= 0 || k <= 0 || n <= 0) return -1;
+    return og_mm_f32_nn(o, a, b, m, k, n, astride, bstride, ostride);
+}
+
 // ---- Registry --------------------------------------------------------------
 
 static const BackendOps backends[] = {
@@ -181,6 +221,8 @@ static const BackendOps backends[] = {
         .softmax_f64 = cpu_softmax_f64,
         .softmax_f32 = cpu_softmax_f32,
         .add = cpu_add,
+        .matmul_nn = cpu_matmul_nn,
+        .matmul_nt = cpu_matmul_nt,
     },
     {
         .name = "cuda",
@@ -193,10 +235,15 @@ static const BackendOps backends[] = {
         .softmax_f64 = cpu_softmax_f64,
         .softmax_f32 = cpu_softmax_f32,
         .add = cpu_add,
+        .matmul_nn = cpu_matmul_nn,
+        .matmul_nt = cpu_matmul_nt,
         .layernorm_dev = dev_layernorm,
         .softmax_dev = dev_softmax,
         .gelu_dev = dev_gelu,
         .add_dev = dev_add,
+        .matmul_batched_dev = dev_matmul_batched,
+        .matmul_nt_dev = dev_matmul_nt,
+        .matmul_nn_dev = dev_matmul_nn,
     },
 };
 

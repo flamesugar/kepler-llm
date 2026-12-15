@@ -349,7 +349,7 @@ tests/test_families: tests/test_families.c src/families.o
 tests/test_gemm_f32: tests/test_gemm_f32.c src/gemm_f32.o src/par.o src/cpu_isa.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_backend_ops: tests/test_backend_ops.c src/backend_ops.o src/onnx_gpu.o src/onnx.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
+tests/test_backend_ops: tests/test_backend_ops.c src/backend_ops.o src/onnx_gpu.o src/onnx.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gemm_f32.o src/par.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_model_dir: tests/test_model_dir.c src/model_dir.o src/manifest.o src/families.o
