@@ -503,7 +503,10 @@ static void render_locked(ChatUI *u) {
     u->prev_w = w;
     u->prev_h = h;
     int view_top = 2;
-    int view_h = h - 5;              // rows 2..h-4 (input starts at h-3)
+    // Leave one blank row (h-4) between the transcript and the input row
+    // (h-3): streaming answers then stop short of the prompt instead of
+    // appearing to run into or hide behind it.
+    int view_h = h - 6;              // rows 2..h-5, gap h-4, input h-3
     if (view_h < 1) view_h = 1;
     u->view_top = view_top;
     u->view_h = view_h;

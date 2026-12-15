@@ -234,7 +234,7 @@ int chatc_set(ChatConfig *c, const char *key, const char *val) {
 
 // ---- files ----------------------------------------------------------------
 
-static int load_file(ChatConfig *c, const char *path) {
+static int load_file(ChatConfig *c, const char *path, int skip_mouse) {
     FILE *f = fopen(path, "rb");
     if (!f) return 1;
     char *line = NULL;
@@ -257,6 +257,11 @@ static int load_file(ChatConfig *c, const char *path) {
         while (*val == ' ' || *val == '\t') val++;
         if (*val == '=') val++;
         val = trim(val);
+        // Configs written before mouse capture defaulted to off carry the
+        // old "mouse on" value; forcing capture there would break native
+        // drag-selection for anyone who keeps an old chat.conf. Migrate the
+        // user file once (new saves carry the v2 header and keep mouse on).
+        if (skip_mouse && !strcmp(key, "mouse")) continue;
         set_kv(c, key, val);       // unknown keys are ignored on load
     }
     free(line);
@@ -268,13 +273,27 @@ int chatc_load(ChatConfig *c) {
     return chatc_load_from(c, NULL);
 }
 
+// Pre-v2 user files start with the old header and defaulted mouse capture on.
+static int legacy_user_config(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char line[160] = {0};
+    char *ok = fgets(line, sizeof line, f);
+    fclose(f);
+    return ok && !strncmp(line, "# kepler chat settings", 22) &&
+           !strstr(line, "v2");
+}
+
 int chatc_load_from(ChatConfig *c, const ChatConfig *base) {
     if (!c) return -1;
     if (base) *c = *base;
     else chatc_defaults(c);
     char path[1024];
-    if (chatc_sys_path(path, sizeof path) == 0) load_file(c, path);
-    if (chatc_user_path(path, sizeof path) == 0) load_file(c, path);
+    if (chatc_sys_path(path, sizeof path) == 0) load_file(c, path, 0);
+    if (chatc_user_path(path, sizeof path) == 0) {
+        int legacy = legacy_user_config(path);
+        load_file(c, path, legacy);
+    }
     return 0;
 }
 
@@ -300,7 +319,7 @@ int chatc_save(const ChatConfig *c) {
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
     int bad = 0;
-    bad |= fprintf(f, "# kepler chat settings — written by /settings and /set\n") < 0;
+    bad |= fprintf(f, "# kepler chat settings v2 — written by /settings and /set\n") < 0;
     if (c->model[0]) bad |= fprintf(f, "model %s\n", c->model) < 0;
     bad |= fprintf(f, "mode %s\n", c->mode) < 0;
     bad |= fprintf(f, "ctx %d\n", c->ctx) < 0;

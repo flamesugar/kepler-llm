@@ -192,8 +192,27 @@ int main(void) {
           d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1 &&
           d.speak == 1 && d.speak_auto == 1 && d.speak_max == 800 &&
           !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1 &&
-          d.dict_silence == 900 && !strcmp(d.place, "sequential"),
+          d.dict_silence == 900 && !strcmp(d.place, "sequential") &&
+          d.mouse == 1,
           "reload: values round-trip (path with a space, seed, mode, compaction)");
+    check(strstr(slurp(user), "settings v2") != NULL,
+          "save: file carries the v2 header");
+
+    // An old user config (pre-v2 header) with the former default mouse on
+    // is migrated to mouse off once so drag-selection keeps working.
+    put(user, "# kepler chat settings — written by /settings and /set\n"
+              "mode chat\nmouse on\nlang ru\n");
+    chatc_load(&d);
+    check(d.mouse == 0 && !strcmp(d.lang, "ru"),
+          "load: legacy mouse on is migrated to off");
+    // A hand-written file without the old header keeps its explicit choice.
+    put(user, "mouse on\n");
+    chatc_load(&d);
+    check(d.mouse == 1, "load: explicit mouse on without legacy header is kept");
+    put(user, "# kepler chat settings v2 — written by /settings and /set\n"
+              "mouse on\n");
+    chatc_load(&d);
+    check(d.mouse == 1, "load: v2 file keeps mouse on");
 
     // Fresh defaults: snapshot on, pruning configured but effectively off.
     ChatConfig f;
