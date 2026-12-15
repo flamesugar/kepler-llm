@@ -21,6 +21,9 @@ static void *fn_mm_f32_w5;              // warp-shared B tile
 static void *fn_ew[4];
 static void *fn_un[11];
 static void *fn_layernorm;
+static void *fn_mm_f32_nt, *fn_mm_f32_nn;
+static void *fn_vision_gelu, *fn_vision_bias, *fn_vision_add;
+static void *fn_vision_qkv_rope;
 static void *fn_cast_i32_f32, *fn_cast_u8_f32, *fn_cast_i8_f32;
 static void *fn_cast_bool_f32, *fn_cast_i64_f32;
 static void *fn_cast_f32_i32, *fn_cast_f32_u8, *fn_cast_f32_i8;
@@ -58,6 +61,9 @@ int og_init(void) {
         "tr_1", "tr_2", "tr_4", "tr_8", "conv1d", "convt1d", "conv_col", "bias_col",
         "softmax_last", "logsoftmax_last", "gather", "where_f32", "reduce_last",
         "reduce_axis", "layernorm",
+        "mm_f32_nt", "mm_f32_nn", "vision_gelu", "vision_bias",
+        "vision_add",
+        "vision_qkv_rope",
         "scopy_1", "scopy_2", "scopy_4", "scopy_8",
     };
     static void *ptrs[] = {
@@ -80,6 +86,9 @@ int og_init(void) {
         &fn_conv_col, &fn_bias_col,
         &fn_softmax, &fn_logsoftmax, &fn_gather, &fn_where, &fn_reduce,
         &fn_reduce_axis, &fn_layernorm,
+        &fn_mm_f32_nt, &fn_mm_f32_nn, &fn_vision_gelu, &fn_vision_bias,
+        &fn_vision_add,
+        &fn_vision_qkv_rope,
         &fn_scopy[0], &fn_scopy[1], &fn_scopy[2], &fn_scopy[3],
     };
     char path[512];
@@ -694,6 +703,67 @@ int og_layernorm(unsigned long long o, unsigned long long a,
     unsigned flags = (unsigned)((has_gamma ? 1u : 0u) | (has_beta ? 2u : 0u));
     void *args[] = { &o, &a, &gamma, &beta, &rows, &cols, &eps, &flags };
     return gpu_kernel_launch(fn_layernorm, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+// out[M,N] = A[M,K] * B[N,K]^T (MatMul with transB). Row strides are in
+// elements and must be multiples of four; there is no batch dimension because
+// every caller so far addresses a slice with an explicit pointer.
+int og_mm_f32_nt(unsigned long long o, unsigned long long a,
+                 unsigned long long b, int M, int K, int N,
+                 int astride, int bstride, int ostride) {
+    if (M <= 0 || K <= 0 || N <= 0) return 0;
+    if ((astride & 3) || (bstride & 3) || (ostride & 3)) return -1;
+    int cg = (N + 3) / 4;
+    long total = (long)cg * ((M + 3) / 4);
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &a, &b, &M, &K, &N, &astride, &bstride, &ostride,
+                     &cg };
+    return gpu_kernel_launch(fn_mm_f32_nt, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_mm_f32_nn(unsigned long long o, unsigned long long a,
+                 unsigned long long b, int M, int K, int N,
+                 int astride, int bstride, int ostride) {
+    if (M <= 0 || K <= 0 || N <= 0) return 0;
+    if ((astride & 3) || (bstride & 3) || (ostride & 3)) return -1;
+    int cg = (N + 3) / 4;
+    long total = (long)cg * ((M + 3) / 4);
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &a, &b, &M, &K, &N, &astride, &bstride, &ostride,
+                     &cg };
+    return gpu_kernel_launch(fn_mm_f32_nn, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_vision_gelu(unsigned long long o, unsigned long long a, int n) {
+    float alpha = 0.0f;
+    unsigned gx = (unsigned)((n + 255) / 256);
+    void *args[] = { &o, &a, &n, &alpha };
+    return gpu_kernel_launch(fn_vision_gelu, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_vision_bias(unsigned long long o, unsigned long long a,
+                   unsigned long long bias, int cols, int total) {
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &o, &a, &bias, &cols, &total };
+    return gpu_kernel_launch(fn_vision_bias, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_vision_add(unsigned long long o, unsigned long long a,
+                  unsigned long long b, int n) {
+    if (n <= 0) return 0;
+    unsigned gx = (unsigned)((n + 255) / 256);
+    void *args[] = { &o, &a, &b, &n };
+    return gpu_kernel_launch(fn_vision_add, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_vision_qkv_rope(unsigned long long qkv, unsigned long long bias,
+                       unsigned long long cs, unsigned long long sn,
+                       int H, int D, int total, float scale) {
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)((total + 255) / 256);
+    void *args[] = { &qkv, &bias, &cs, &sn, &H, &D, &total, &scale };
+    return gpu_kernel_launch(fn_vision_qkv_rope, gx, 1, 1, 256, 1, 1, 0, args);
 }
 
 int og_gather(unsigned long long o, unsigned long long a,

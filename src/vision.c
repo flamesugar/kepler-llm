@@ -5,6 +5,7 @@
 // blocks (LayerNorm, qkv, 2D vision RoPE, full attention, GELU FFN) ->
 // post LayerNorm -> 2x2 spatial merge -> projector (mm.0 GELU mm.2).
 #include "vision.h"
+#include "vision_internal.h"
 #include "gguf.h"
 #include "qfmt.h"
 #include "par.h"
@@ -31,33 +32,6 @@
 #pragma GCC diagnostic ignored "-Wcast-qual"
 #include "../third_party/stb_image.h"
 #pragma GCC diagnostic pop
-
-typedef struct {
-    float *ln1_w, *ln1_b;
-    float *qkv_w, *qkv_b;      // [3*C, C], [3*C]
-    float *out_w, *out_b;      // [C, C], [C]
-    float *ln2_w, *ln2_b;
-    float *up_w, *up_b;        // [F, C], [F]
-    float *down_w, *down_b;    // [C, F], [C]
-} VL;
-
-struct VisionEngine {
-    int C, F, L, H, D, patch, merge, proj;
-    int img_size, n_per_side;
-    float eps, mean[3], std[3];
-    int min_pixels, max_pixels;
-
-    float *patch_w[2];         // [C, 3*16*16] rows = out channels
-    float *patch_b;            // [C]
-    float *pos;                // [n_per_side*n_per_side, C]
-    float *post_w, *post_b;    // [C], [C]
-    VL    *layers;
-    float *mm0_w, *mm0_b;      // [proj_in, 4*C], [proj_in]
-    float *mm2_w, *mm2_b;      // [proj, proj_in], [proj]
-    int    proj_in;
-    char   slot_id[SLOT_ID_MAX];
-    long long ram_mb;          // weights, as reported to the slot registry
-};
 
 static char g_err[192];
 
@@ -106,7 +80,7 @@ static float *t_mat(GgufFile *g, const char *name, int rows, int cols) {
 void vision_free(VisionEngine *v) {
     if (!v) return;
     slot_unregister(v->slot_id);
-    free(v->patch_w[0]); free(v->patch_w[1]); free(v->patch_b);
+    free(v->patch_w[0]); free(v->patch_w[1]); free(v->patch_ws); free(v->patch_b);
     free(v->pos); free(v->post_w); free(v->post_b);
     for (int i = 0; i < v->L; i++) {
         VL *l = &v->layers[i];
@@ -149,6 +123,17 @@ static const char *vision_mmproj_path(const char *path, char *out, size_t cap) {
     else snprintf(out, cap, "%s", path);
     manifest_free(&mf);
     return out;
+}
+
+// The two patch kernels are always used as their sum; folding them once keeps
+// the embedding GEMM to a single matrix.
+int vision_patch_fuse(VisionEngine *v) {
+    size_t n = (size_t)v->C * 3 * v->patch * v->patch;
+    float *w = malloc(n * sizeof *w);
+    if (!w) { set_err("out of memory", "patch kernel"); return -1; }
+    for (size_t i = 0; i < n; i++) w[i] = v->patch_w[0][i] + v->patch_w[1][i];
+    v->patch_ws = w;
+    return 0;
 }
 
 VisionEngine *vision_load(const char *mmproj_path) {
@@ -226,6 +211,7 @@ VisionEngine *vision_load(const char *mmproj_path) {
     v->post_b     = t_f32(&g, "v.post_ln.bias", v->C);
     if (!v->patch_w[0] || !v->patch_w[1] || !v->patch_b || !v->pos || !v->post_w || !v->post_b)
         goto fail;
+    if (vision_patch_fuse(v)) goto fail;
 
     v->layers = calloc((size_t)v->L, sizeof *v->layers);
     if (!v->layers) { set_err("out of memory", NULL); goto fail; }
@@ -621,27 +607,37 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
     }
 
     // Patch embedding and learned position, in 2x2-block order.
+    // The embedding is one GEMM: gather each token's 3*patch*patch pixels into
+    // a row and multiply by the fused (summed) patch kernel. The old scalar
+    // loop spent most of the encode time here; the GEMM is ~50x faster.
+    const int Kp = 3 * P * P;
+    float *pat = malloc((size_t)n * Kp * sizeof *pat);
+    if (!pat) { free(x); free(qkv); free(att); free(ff); set_err("out of memory", NULL); return -1; }
     int tok = 0;
+    for (int ty = 0; ty < Hp / 2; ty++)
+        for (int tx = 0; tx < Wp / 2; tx++)
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 2; dx++) {
+                    int py = ty * 2 + dy, px = tx * 2 + dx;
+                    float *dst = pat + (size_t)tok * Kp;
+                    for (int c = 0; c < 3; c++)
+                        for (int ky = 0; ky < P; ky++)
+                            memcpy(dst + c * P * P + ky * P,
+                                   pix + c * plane + (size_t)(py * P + ky) * tw + px * P,
+                                   (size_t)P * sizeof *dst);
+                    tok++;
+                }
+    gemm_f32_nt(v->patch_ws, C, Kp, pat, n, x, v->patch_b);
+    free(pat);
+
+    // learned absolute position, bilinear resize with align_corners
+    tok = 0;
     for (int ty = 0; ty < Hp / 2; ty++) {
         for (int tx = 0; tx < Wp / 2; tx++) {
             for (int dy = 0; dy < 2; dy++) {
                 for (int dx = 0; dx < 2; dx++) {
                     int py = ty * 2 + dy, px = tx * 2 + dx;
                     float *dst = x + (size_t)tok * C;
-                    for (int o = 0; o < C; o++) dst[o] = v->patch_b[o];
-                    for (int c = 0; c < 3; c++) {
-                        for (int ky = 0; ky < P; ky++) {
-                            const float *row = pix + c * plane + (size_t)(py * P + ky) * tw + px * P;
-                            for (int kx = 0; kx < P; kx++) {
-                                float p = row[kx];
-                                int kidx = c * P * P + ky * P + kx;
-                                for (int o = 0; o < C; o++)
-                                    dst[o] += (v->patch_w[0][(size_t)o * 3 * P * P + kidx] +
-                                               v->patch_w[1][(size_t)o * 3 * P * P + kidx]) * p;
-                            }
-                        }
-                    }
-                    // learned absolute position, bilinear resize with align_corners
                     const int ns = v->n_per_side;
                     float sy = (Hp > 1) ? (float)py * (ns - 1) / (Hp - 1) : 0.0f;
                     float sx = (Wp > 1) ? (float)px * (ns - 1) / (Wp - 1) : 0.0f;
@@ -682,6 +678,25 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
                     tok++;
                 }
     dump_stage("inp_pos_emb", x, n, C);
+
+    // Opt-in GPU tower. The CPU keeps the patch embedding and the reference
+    // path; a device failure falls back here without touching x.
+    if (getenv("KEPLER_VISION_GPU")) {
+        float *gres = NULL;
+        int gnt = 0;
+        if (vision_encode_gpu(v, x, n, rows, cols, &gres, &gnt) == 0 && gres) {
+            free(rows); free(cols);
+            free(x); free(qkv); free(att); free(ff);
+            *out = gres;
+            if (n_tokens) *n_tokens = gnt;
+            return 0;
+        }
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "[vision] GPU path unavailable; encoding on the CPU\n");
+        }
+    }
 
     for (int il = 0; il < v->L; il++) {
         VL *l = &v->layers[il];

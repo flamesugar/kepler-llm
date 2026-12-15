@@ -1497,7 +1497,7 @@ scopy_kernel(4, "scopy_4")
 scopy_kernel(8, "scopy_8")
 
 
-def unary_f32(kernel, body, out_dtype="f32"):
+def unary_f32(kernel, body, out_dtype="f32", nf=6):
     e(f".visible .entry {kernel}(")
     e("    .param .u64 o_ptr,")
     e("    .param .u64 a_ptr,")
@@ -1505,7 +1505,7 @@ def unary_f32(kernel, body, out_dtype="f32"):
     e("    .param .f32 alpha")
     e(")")
     e("{")
-    hdr_regs(ints=16, i64=8, f32=6, preds=4)
+    hdr_regs(ints=16, i64=8, f32=nf, preds=4)
     e("    ld.param.u32 %r0, [n];")
     e("    mov.u32 %r1, %ctaid.x;")
     e("    shl.b32 %r1, %r1, 8;")
@@ -2502,6 +2502,470 @@ def softmax(log):
 softmax(False)
 softmax(True)
 
+
+# ---------------------------------------------------------------------------
+# Vision tower (CLIP ViT, src/vision_gpu.c)
+#
+# MatMul with the right operand transposed plus four cheap elementwise
+# kernels. With these, the whole tower runs from the layouts the weights
+# already have: `mm_f32_nt` reads a weight matrix as [out, in] and an
+# activation as [row, in] with an explicit row stride, so nothing has to be
+# transposed or repacked between operators. `vision_qkv_rope` folds the qkv
+# bias and the 2D rotary embedding into one pass over the interleaved q/k/v
+# rows.
+
+def matmul_f32_tile_nt(name):
+    """out[M,N] = A[M,K] * B[N,K]^T, one batch, explicit row strides.
+
+    Same 4x4 register tile as matmul_f32_tile, but B is walked down its N
+    rows instead of across its columns. A row and a B row are both read as
+    one 4-wide vector per K step, so the lane's four outputs reuse the same
+    two vectors and the inner loop stays at eight loads per 64 fma.
+    astride/bstride/ostride are row strides in elements and must be multiples
+    of four: the vector loads are 16-byte aligned.
+    """
+    rows = cols = 4
+    a_base = 16
+    b_base = 32
+    e(f".visible .entry {name}(")
+    plist = (("o_ptr", "u64"), ("a_ptr", "u64"), ("b_ptr", "u64"),
+             ("M", "u32"), ("K", "u32"), ("N", "u32"),
+             ("astride", "u32"), ("bstride", "u32"), ("ostride", "u32"),
+             ("cg", "u32"))
+    for pi, (pname, ptype) in enumerate(plist):
+        e(f"    .param .{ptype} {pname}" + ("," if pi + 1 < len(plist) else ""))
+    e(")")
+    e("{")
+    hdr_regs(ints=40, i64=24, f32=48, preds=12)
+    e("    ld.param.u32 %r6, [K];")
+    e("    ld.param.u32 %r7, [N];")
+    e("    ld.param.u32 %r8, [M];")
+    e("    ld.param.u32 %r9, [cg];")
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r29, %tid.x;")
+    e("    add.u32 %r11, %r0, %r29;")
+    e("    div.u32 %r12, %r11, %r9;")       # row group
+    e("    rem.u32 %r14, %r11, %r9;")       # column group
+    e("    shl.b32 %r3, %r14, 2;")          # first output column
+    e("    shl.b32 %r4, %r12, 2;")          # first output row
+    e("    setp.ge.u32 %p0, %r3, %r7;")
+    e("    setp.ge.u32 %p1, %r4, %r8;")
+    e("    or.pred %p2, %p0, %p1;")
+    e("    @%p2 ret;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u32 %r13, [astride];")
+    e("    ld.param.u32 %r15, [bstride];")
+    e("    ld.param.u32 %r17, [ostride];")
+    for r in range(rows):
+        e(f"    add.u32 %r28, %r4, {r};")
+        e("    setp.lt.u32 %p8, %r28, %r8;")
+        e("    selp.u32 %r28, %r28, %r4, %p8;")   # duplicate the first row
+        e("    mul.lo.u32 %r14, %r28, %r13;")
+        e(f"    cvt.u64.u32 %rd{7 + r}, %r14;")
+        e(f"    shl.b64 %rd{7 + r}, %rd{7 + r}, 2;")
+        e(f"    add.u64 %rd{7 + r}, %rd{7 + r}, %rd1;")
+    for c in range(cols):
+        e(f"    add.u32 %r28, %r3, {c};")
+        e(f"    setp.lt.u32 %p{3 + c}, %r28, %r7;")
+        e(f"    selp.u32 %r28, %r28, %r3, %p{3 + c};")
+        e("    mul.lo.u32 %r14, %r28, %r15;")
+        e(f"    cvt.u64.u32 %rd{11 + c}, %r14;")
+        e(f"    shl.b64 %rd{11 + c}, %rd{11 + c}, 2;")
+        e(f"    add.u64 %rd{11 + c}, %rd{11 + c}, %rd2;")
+    for q in range(rows * cols):
+        e(f"    mov.f32 %f{q}, 0f00000000;")
+    e("    mov.u32 %r26, 0;")
+    e("    and.b32 %r27, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r27;")
+    e("FNT4:")
+    e("    setp.ge.u32 %p0, %r26, %r27;")
+    e("    @%p0 bra FNTT;")
+    for r in range(rows):
+        v = ", ".join(f"%f{a_base + 4 * r + d}" for d in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd{7 + r}];")
+        e(f"    add.u64 %rd{7 + r}, %rd{7 + r}, 16;")
+    for c in range(cols):
+        v = ", ".join(f"%f{b_base + 4 * c + d}" for d in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd{11 + c}];")
+        e(f"    add.u64 %rd{11 + c}, %rd{11 + c}, 16;")
+    for d in range(4):
+        for c in range(cols):
+            for r in range(rows):
+                e(f"    fma.rn.f32 %f{rows * c + r}, %f{a_base + 4 * r + d}, "
+                  f"%f{b_base + 4 * c + d}, %f{rows * c + r};")
+    e("    add.u32 %r26, %r26, 4;")
+    e("    bra FNT4;")
+    e("FNTT:")
+    e("    setp.ge.u32 %p0, %r26, %r6;")
+    e("    @%p0 bra FNTD;")
+    for r in range(rows):
+        e(f"    ld.global.f32 %f{a_base + 4 * r}, [%rd{7 + r}];")
+        e(f"    add.u64 %rd{7 + r}, %rd{7 + r}, 4;")
+    for c in range(cols):
+        e(f"    ld.global.f32 %f{b_base + 4 * c}, [%rd{11 + c}];")
+        e(f"    add.u64 %rd{11 + c}, %rd{11 + c}, 4;")
+    for c in range(cols):
+        for r in range(rows):
+            e(f"    fma.rn.f32 %f{rows * c + r}, %f{a_base + 4 * r}, "
+              f"%f{b_base + 4 * c}, %f{rows * c + r};")
+    e("    add.u32 %r26, %r26, 1;")
+    e("    bra FNTT;")
+    e("FNTD:")
+    for c in range(cols):
+        for r in range(rows):
+            e(f"    add.u32 %r28, %r4, {r};")
+            e("    setp.lt.u32 %p8, %r28, %r8;")
+            e(f"    and.pred %p9, %p8, %p{3 + c};")
+            e("    mul.lo.u32 %r14, %r28, %r17;")
+            e("    add.u32 %r14, %r14, %r3;")
+            e(f"    add.u32 %r14, %r14, {c};")
+            e("    cvt.u64.u32 %rd22, %r14;")
+            e("    shl.b64 %rd22, %rd22, 2;")
+            e("    add.u64 %rd22, %rd22, %rd0;")
+            e(f"    @%p9 st.global.f32 [%rd22], %f{rows * c + r};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+matmul_f32_tile_nt("mm_f32_nt")
+
+
+def matmul_f32_tile_nn(name):
+    """out[M,N] = A[M,K] * B[K,N], one batch, explicit row strides.
+
+    The mirror of mm_f32_nt: B is walked down K (a row of N columns per step),
+    which is what the attention value matrix needs (P[n,n] * V[n,D]) and what
+    the ONNX MatMul kernel already assumes, but here every stride is a
+    parameter and the batch loop is gone.
+    """
+    rows = cols = 4
+    a_base = 16
+    b_base = 32
+    e(f".visible .entry {name}(")
+    plist = (("o_ptr", "u64"), ("a_ptr", "u64"), ("b_ptr", "u64"),
+             ("M", "u32"), ("K", "u32"), ("N", "u32"),
+             ("astride", "u32"), ("bstride", "u32"), ("ostride", "u32"),
+             ("cg", "u32"))
+    for pi, (pname, ptype) in enumerate(plist):
+        e(f"    .param .{ptype} {pname}" + ("," if pi + 1 < len(plist) else ""))
+    e(")")
+    e("{")
+    hdr_regs(ints=40, i64=24, f32=48, preds=12)
+    e("    ld.param.u32 %r6, [K];")
+    e("    ld.param.u32 %r7, [N];")
+    e("    ld.param.u32 %r8, [M];")
+    e("    ld.param.u32 %r9, [cg];")
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r29, %tid.x;")
+    e("    add.u32 %r11, %r0, %r29;")
+    e("    div.u32 %r12, %r11, %r9;")
+    e("    rem.u32 %r14, %r11, %r9;")
+    e("    shl.b32 %r3, %r14, 2;")
+    e("    shl.b32 %r4, %r12, 2;")
+    e("    setp.ge.u32 %p0, %r3, %r7;")
+    e("    setp.ge.u32 %p1, %r4, %r8;")
+    e("    or.pred %p2, %p0, %p1;")
+    e("    @%p2 ret;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    ld.param.u32 %r13, [astride];")
+    e("    ld.param.u32 %r15, [bstride];")
+    e("    ld.param.u32 %r17, [ostride];")
+    for r in range(rows):
+        e(f"    add.u32 %r28, %r4, {r};")
+        e("    setp.lt.u32 %p8, %r28, %r8;")
+        e("    selp.u32 %r28, %r28, %r4, %p8;")
+        e("    mul.lo.u32 %r14, %r28, %r13;")
+        e(f"    cvt.u64.u32 %rd{7 + r}, %r14;")
+        e(f"    shl.b64 %rd{7 + r}, %rd{7 + r}, 2;")
+        e(f"    add.u64 %rd{7 + r}, %rd{7 + r}, %rd1;")
+    for c in range(cols):
+        e(f"    add.u32 %r28, %r3, {c};")
+        e(f"    setp.lt.u32 %p{3 + c}, %r28, %r7;")
+    e("    cvt.u64.u32 %rd5, %r3;")
+    e("    shl.b64 %rd5, %rd5, 2;")
+    e("    add.u64 %rd5, %rd5, %rd2;")
+    e("    cvt.u64.u32 %rd6, %r15;")
+    e("    shl.b64 %rd6, %rd6, 2;")
+    for q in range(rows * cols):
+        e(f"    mov.f32 %f{q}, 0f00000000;")
+    e("    mov.u32 %r26, 0;")
+    e("    and.b32 %r27, %r6, 3;")
+    e("    sub.u32 %r27, %r6, %r27;")
+    e("FNN4:")
+    e("    setp.ge.u32 %p0, %r26, %r27;")
+    e("    @%p0 bra FNNT;")
+    for r in range(rows):
+        v = ", ".join(f"%f{a_base + 4 * r + d}" for d in range(4))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd{7 + r}];")
+        e(f"    add.u64 %rd{7 + r}, %rd{7 + r}, 16;")
+    for d in range(4):
+        v = ", ".join(f"%f{b_base + c}" for c in range(cols))
+        e(f"    ld.global.v4.f32 {{{v}}}, [%rd5];")
+        e("    add.u64 %rd5, %rd5, %rd6;")
+        for c in range(cols):
+            for r in range(rows):
+                e(f"    fma.rn.f32 %f{rows * c + r}, %f{a_base + 4 * r + d}, "
+                  f"%f{b_base + c}, %f{rows * c + r};")
+    e("    add.u32 %r26, %r26, 4;")
+    e("    bra FNN4;")
+    e("FNNT:")
+    e("    setp.ge.u32 %p0, %r26, %r6;")
+    e("    @%p0 bra FNND;")
+    for r in range(rows):
+        e(f"    ld.global.f32 %f{a_base + 4 * r}, [%rd{7 + r}];")
+        e(f"    add.u64 %rd{7 + r}, %rd{7 + r}, 4;")
+    for c in range(cols):
+        e(f"    mov.f32 %f{b_base + c}, 0f00000000;")
+        if c:
+            e(f"    add.u64 %rd22, %rd5, {4 * c};")
+            e(f"    @%p{3 + c} ld.global.f32 %f{b_base + c}, [%rd22];")
+        else:
+            e(f"    @%p3 ld.global.f32 %f{b_base}, [%rd5];")
+        for r in range(rows):
+            e(f"    fma.rn.f32 %f{rows * c + r}, %f{a_base + 4 * r}, "
+              f"%f{b_base + c}, %f{rows * c + r};")
+    e("    add.u64 %rd5, %rd5, %rd6;")
+    e("    add.u32 %r26, %r26, 1;")
+    e("    bra FNNT;")
+    e("FNND:")
+    for c in range(cols):
+        for r in range(rows):
+            e(f"    add.u32 %r28, %r4, {r};")
+            e("    setp.lt.u32 %p8, %r28, %r8;")
+            e(f"    and.pred %p9, %p8, %p{3 + c};")
+            e("    mul.lo.u32 %r14, %r28, %r17;")
+            e("    add.u32 %r14, %r14, %r3;")
+            e(f"    add.u32 %r14, %r14, {c};")
+            e("    cvt.u64.u32 %rd22, %r14;")
+            e("    shl.b64 %rd22, %rd22, 2;")
+            e("    add.u64 %rd22, %rd22, %rd0;")
+            e(f"    @%p9 st.global.f32 [%rd22], %f{rows * c + r};")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+matmul_f32_tile_nn("mm_f32_nn")
+
+
+# exact GELU: 0.5 x (1 + erf(x/sqrt(2))), same A&S 7.1.26 polynomial as u_erf.
+# %f6 keeps x, %f0 carries erf(x/sqrt2); the polynomial reuses %f1..%f5.
+unary_f32("vision_gelu", [
+    "mov.f32 %f6, %f0;",
+    "mul.f32 %f0, %f0, 0f3F3504F3;",
+    "mov.f32 %f4, 0f3F800000;",
+    "setp.lt.f32 %p1, %f0, 0f00000000;",
+    "@%p1 neg.f32 %f4, %f4;",
+    "abs.f32 %f5, %f0;",
+    "mul.f32 %f1, %f5, 0f3EA7BA05;",
+    "add.f32 %f1, %f1, 0f3F800000;",
+    "mov.f32 %f2, 0f3F800000;",
+    "div.rn.f32 %f1, %f2, %f1;",
+    "mov.f32 %f2, 0f3F87DC22;",
+    "fma.rn.f32 %f2, %f2, %f1, 0fBFBA00E3;",
+    "fma.rn.f32 %f2, %f2, %f1, 0f3FB5F0E3;",
+    "fma.rn.f32 %f2, %f2, %f1, 0fBE91A98E;",
+    "fma.rn.f32 %f2, %f2, %f1, 0f3E827906;",
+    "mul.f32 %f2, %f2, %f1;",
+    "mul.f32 %f3, %f5, %f5;",
+    "neg.f32 %f3, %f3;",
+    "mul.f32 %f3, %f3, 0f3FB8AA3B;",
+    "ex2.approx.f32 %f3, %f3;",
+    "mul.f32 %f2, %f2, %f3;",
+    "mov.f32 %f3, 0f3F800000;",
+    "sub.f32 %f2, %f3, %f2;",
+    "mul.f32 %f0, %f2, %f4;",
+    "mul.f32 %f6, %f6, 0f3F000000;",
+    "add.f32 %f0, %f0, 0f3F800000;",
+    "mul.f32 %f0, %f6, %f0;",
+], nf=8)
+
+
+def vision_bias():
+    """o[i] = a[i] + b[i % cols] for a [rows, cols] tile held flat."""
+    e(".visible .entry vision_bias(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 cols,")
+    e("    .param .u32 total")
+    e(")")
+    e("{")
+    hdr_regs(ints=16, i64=8, f32=4, preds=4)
+    e("    ld.param.u32 %r0, [total];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [cols];")
+    e("    rem.u32 %r4, %r1, %r3;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    cvt.u64.u32 %rd3, %r1;")
+    e("    shl.b64 %rd4, %rd3, 2;")
+    e("    add.u64 %rd5, %rd4, %rd1;")
+    e("    add.u64 %rd6, %rd4, %rd0;")
+    e("    ld.global.f32 %f0, [%rd5];")
+    e("    cvt.u64.u32 %rd3, %r4;")
+    e("    shl.b64 %rd3, %rd3, 2;")
+    e("    add.u64 %rd3, %rd3, %rd2;")
+    e("    ld.global.f32 %f1, [%rd3];")
+    e("    add.f32 %f0, %f0, %f1;")
+    e("    st.global.f32 [%rd6], %f0;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+vision_bias()
+
+
+def vision_add():
+    """o[i] = a[i] + b[i], the residual connection of a ViT block."""
+    e(".visible .entry vision_add(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 n")
+    e(")")
+    e("{")
+    hdr_regs(ints=12, i64=8, f32=4, preds=4)
+    e("    ld.param.u32 %r0, [n];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    cvt.u64.u32 %rd3, %r1;")
+    e("    shl.b64 %rd4, %rd3, 2;")
+    e("    ld.param.u64 %rd0, [o_ptr];")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    ld.param.u64 %rd2, [b_ptr];")
+    e("    add.u64 %rd5, %rd4, %rd1;")
+    e("    add.u64 %rd6, %rd4, %rd2;")
+    e("    add.u64 %rd7, %rd4, %rd0;")
+    e("    ld.global.f32 %f0, [%rd5];")
+    e("    ld.global.f32 %f1, [%rd6];")
+    e("    add.f32 %f0, %f0, %f1;")
+    e("    st.global.f32 [%rd7], %f0;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+vision_add()
+
+
+def vision_qkv_rope():
+    """Bias + 2D vision RoPE on the interleaved qkv activations, in place.
+
+    qkv is [n, 3*H*D] (q, k, v). Pairs are half-split (i with i+D/2); sectors
+    0..D/4-1 rotate by the row position and the rest by the column position.
+    cs/sn hold cos/sin(theta) per (token, pair) so the kernel does no trig.
+    Only the i < D/2 thread of a pair writes, which keeps the in-place update
+    race free. `scale` is applied to the q part only: the attention kernel then
+    works on raw dot products, which is exactly softmax(q k^T / sqrt(D)).
+    """
+    e(".visible .entry vision_qkv_rope(")
+    e("    .param .u64 qkv_ptr,")
+    e("    .param .u64 bias_ptr,")
+    e("    .param .u64 cs_ptr,")
+    e("    .param .u64 sn_ptr,")
+    e("    .param .u32 H,")
+    e("    .param .u32 D,")
+    e("    .param .u32 total,")
+    e("    .param .f32 scale")            # folded into q: 1/sqrt(head_dim)
+    e(")")
+    e("{")
+    hdr_regs(ints=24, i64=16, f32=10, preds=4)
+    e("    ld.param.f32 %f8, [scale];")
+    e("    ld.param.u32 %r0, [total];")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    shl.b32 %r1, %r1, 8;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    add.u32 %r1, %r1, %r2;")
+    e("    setp.ge.u32 %p0, %r1, %r0;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [H];")
+    e("    ld.param.u32 %r4, [D];")
+    e("    mul.lo.u32 %r5, %r3, %r4;")       # C
+    e("    mul.lo.u32 %r6, %r5, 3;")         # row width
+    e("    div.u32 %r7, %r1, %r6;")          # token
+    e("    rem.u32 %r8, %r1, %r6;")          # index inside the row
+    e("    div.u32 %r9, %r8, %r5;")          # part: 0 q, 1 k, 2 v
+    e("    rem.u32 %r10, %r8, %r5;")
+    e("    div.u32 %r11, %r10, %r4;")        # head
+    e("    rem.u32 %r12, %r10, %r4;")        # i
+    e("    cvt.u64.u32 %rd0, %r1;")
+    e("    shl.b64 %rd1, %rd0, 2;")
+    e("    ld.param.u64 %rd2, [qkv_ptr];")
+    e("    add.u64 %rd3, %rd1, %rd2;")        # &qkv[idx]
+    e("    ld.global.f32 %f0, [%rd3];")
+    e("    cvt.u64.u32 %rd0, %r8;")
+    e("    shl.b64 %rd0, %rd0, 2;")
+    e("    ld.param.u64 %rd4, [bias_ptr];")
+    e("    add.u64 %rd5, %rd0, %rd4;")
+    e("    ld.global.f32 %f1, [%rd5];")
+    e("    add.f32 %f0, %f0, %f1;")
+    e("    setp.ge.u32 %p1, %r9, 2;")
+    e("    @!%p1 bra VQROT;")
+    e("    st.global.f32 [%rd3], %f0;")       # v: bias only
+    e("    ret;")
+    e("VQROT:")
+    e("    shr.u32 %r13, %r4, 1;")           # rot = D/2
+    e("    setp.ge.u32 %p2, %r12, %r13;")
+    e("    @%p2 ret;")
+    e("    add.u32 %r15, %r1, %r13;")         # partner element
+    e("    cvt.u64.u32 %rd0, %r15;")
+    e("    shl.b64 %rd0, %rd0, 2;")
+    e("    add.u64 %rd6, %rd0, %rd2;")
+    e("    ld.global.f32 %f2, [%rd6];")
+    e("    add.u32 %r16, %r8, %r13;")
+    e("    cvt.u64.u32 %rd0, %r16;")
+    e("    shl.b64 %rd0, %rd0, 2;")
+    e("    add.u64 %rd7, %rd0, %rd4;")
+    e("    ld.global.f32 %f3, [%rd7];")
+    e("    add.f32 %f2, %f2, %f3;")
+    e("    mul.lo.u32 %r14, %r7, %r13;")
+    e("    add.u32 %r14, %r14, %r12;")       # angle index
+    e("    cvt.u64.u32 %rd0, %r14;")
+    e("    shl.b64 %rd0, %rd0, 2;")
+    e("    ld.param.u64 %rd8, [cs_ptr];")
+    e("    add.u64 %rd9, %rd0, %rd8;")
+    e("    ld.global.f32 %f4, [%rd9];")
+    e("    ld.param.u64 %rd10, [sn_ptr];")
+    e("    add.u64 %rd11, %rd0, %rd10;")
+    e("    ld.global.f32 %f5, [%rd11];")
+    e("    mul.f32 %f6, %f0, %f4;")
+    e("    neg.f32 %f7, %f5;")
+    e("    fma.rn.f32 %f6, %f2, %f7, %f6;")  # x0*c - x1*s
+    e("    setp.eq.u32 %p3, %r9, 0;")
+    e("    @%p3 mul.f32 %f6, %f6, %f8;")      # q carries the softmax scale
+    e("    st.global.f32 [%rd3], %f6;")
+    e("    mul.f32 %f6, %f0, %f5;")
+    e("    fma.rn.f32 %f6, %f2, %f4, %f6;")  # x0*s + x1*c
+    e("    @%p3 mul.f32 %f6, %f6, %f8;")
+    e("    st.global.f32 [%rd6], %f6;")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+vision_qkv_rope()
+
 open(OUT, "w").write("\n".join(L) + "\n")
 print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_i8fs(3), mm_i8fs82, mm_i8fs161, rowsum, colsum, mm_f32, ew(4), where, reduce, scopy(4), unary(10), cast(12), gather, "
-      f"dynquant(3), transpose(4), conv1d, convt1d, softmax(2), layernorm")
+      f"dynquant(3), transpose(4), conv1d, convt1d, softmax(2), layernorm, "
+      f"mm_f32_nt, mm_f32_nn, vision_gelu, vision_bias, vision_add, "
+      f"vision_qkv_rope")

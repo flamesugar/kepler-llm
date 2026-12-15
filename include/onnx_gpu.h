@@ -128,6 +128,30 @@ int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
 int og_layernorm(unsigned long long o, unsigned long long a,
                  unsigned long long gamma, unsigned long long beta,
                  int rows, int cols, float eps, int has_gamma, int has_beta);
+// out[M,N] = A[M,K] * B[N,K]^T (ONNX MatMul with transB=1). Explicit row
+// strides in elements, no batch. Strides must be multiples of four.
+int og_mm_f32_nt(unsigned long long o, unsigned long long a,
+                 unsigned long long b, int M, int K, int N,
+                 int astride, int bstride, int ostride);
+// out[M,N] = A[M,K] * B[K,N] with explicit row strides, no batch. Used for
+// attention P*V, where the value rows are interleaved in a wider tensor.
+int og_mm_f32_nn(unsigned long long o, unsigned long long a,
+                 unsigned long long b, int M, int K, int N,
+                 int astride, int bstride, int ostride);
+// Exact GELU over n elements.
+int og_vision_gelu(unsigned long long o, unsigned long long a, int n);
+// o[i] = a[i] + bias[i % cols], a [rows, cols] tile held flat.
+int og_vision_bias(unsigned long long o, unsigned long long a,
+                   unsigned long long bias, int cols, int total);
+// Elementwise sum (residual connection).
+int og_vision_add(unsigned long long o, unsigned long long a,
+                  unsigned long long b, int n);
+// qkv bias + 2D vision RoPE in place on [n, 3*H*D]; cs/sn are cos/sin of the
+// per-(token, pair) angles, laid out as [token][pair]. `scale` multiplies the
+// q part only (1/sqrt(head_dim)) so the attention GEMM needs no extra pass.
+int og_vision_qkv_rope(unsigned long long qkv, unsigned long long bias,
+                       unsigned long long cs, unsigned long long sn,
+                       int H, int D, int total, float scale);
 // Gather along one axis; indices are 1-D or scalar, int32 or int64.
 int og_gather(unsigned long long o, unsigned long long a,
               unsigned long long idx, int outer, int axis_dim, int inner,
