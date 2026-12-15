@@ -343,7 +343,7 @@ tests/test_vision: tests/test_vision.c src/vision.o src/gguf.o src/qfmt.o src/qf
 tests/test_families: tests/test_families.c src/families.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_gemm_f32: tests/test_gemm_f32.c src/gemm_f32.o src/par.o
+tests/test_gemm_f32: tests/test_gemm_f32.c src/gemm_f32.o src/par.o src/cpu_isa.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_model_dir: tests/test_model_dir.c src/model_dir.o src/manifest.o src/families.o
@@ -609,6 +609,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_vision
 	./tests/test_families
 	./tests/test_gemm_f32
+	KLLM_CPU_ISA=sse41 ./tests/test_gemm_f32
 	./tests/test_model_dir
 	./tests/test_chat_ui
 	./tests/test_session_log
