@@ -187,7 +187,7 @@ GEMM по пикселям, и пересылать их на карту дор�
 | `src/onnx.c`, `src/onnx_exec.c` | парсер ONNX и backend-neutral исполнитель графа |
 | `src/onnx_gpu.c` | CUDA-ядра операторов ONNX |
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
-| `src/vision_gpu.c` | башня CLIP и проектор на карте (`KEPLER_VISION_GPU=1`) |
+| `src/vision_gpu.c` | башня CLIP и проектор на карте (авто с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/manifest.c` | чтение `kepler.json`: рёбра графа и параметры пайплайна |
 | `src/model_dir.c` | общие правила: каталог/файл, путь манифеста, side-файлы, `kind` |

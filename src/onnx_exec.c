@@ -534,6 +534,19 @@ int ox_set_gpu(OnnxExec *x, int on, char *err, size_t errcap) {
     return ox_set_accel(x, on ? "cuda" : "cpu", err, errcap);
 }
 
+int ox_select_backend(OnnxExec *x, const char *env_var, const char *tag,
+                      char *err, size_t errcap) {
+    const char *ge = env_var ? getenv(env_var) : NULL;
+    if (!ge) return 0;
+    if (strcmp(ge, "0") != 0) {
+        if (ox_set_gpu(x, 1, err, errcap)) return -1;
+        fprintf(stderr, "[%s] gpu backend: %s\n", tag, ox_backend_name(x));
+    } else {
+        if (ox_set_gpu(x, 0, err, errcap)) return -1;
+    }
+    return 0;
+}
+
 const char *ox_backend_name(const OnnxExec *x) {
     return x && x->accel ? x->accel_name : NULL;
 }

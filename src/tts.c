@@ -789,13 +789,7 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     if (!t->exec) goto bad;
     // KEPLER_TTS_GPU=1 offloads the graph; =0 forces CPU; unset follows the
     // executor default (KEPLER_ONNX_GPU).
-    const char *ge = getenv("KEPLER_TTS_GPU");
-    if (ge && strcmp(ge, "0") != 0) {
-        if (ox_set_gpu(t->exec, 1, err, cap)) goto bad;
-        fprintf(stderr, "[tts] gpu backend: %s\n", ox_backend_name(t->exec));
-    } else if (ge) {
-        ox_set_gpu(t->exec, 0, err, cap);
-    }
+    if (ox_select_backend(t->exec, "KEPLER_TTS_GPU", "tts", err, cap)) goto bad;
     ox_track_peak(t->exec, 1);
     t->dev_base = og_dev_bytes();
     if (vocab_load(v, &t->vocab, err, cap)) goto bad;

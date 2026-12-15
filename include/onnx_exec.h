@@ -101,6 +101,13 @@ int ox_set_accel(OnnxExec *x, const char *name, char *err, size_t errcap);
 // boolean shorthand for old callers; ox_set_accel is the general form.
 int ox_set_gpu(OnnxExec *x, int on, char *err, size_t errcap);
 
+// Pipeline-facing backend choice: the variable named by env_var overrides the
+// executor default the same way everywhere (=0 forces the CPU, any other value
+// asks for the card, unset leaves whatever ox_create chose). tag names the
+// pipeline in the one-line stderr notice. Returns 0 on success.
+int ox_select_backend(OnnxExec *x, const char *env_var, const char *tag,
+                      char *err, size_t errcap);
+
 // Device name of the backend in use, or NULL for CPU.
 const char *ox_backend_name(const OnnxExec *x);
 

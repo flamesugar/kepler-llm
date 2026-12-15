@@ -20,7 +20,7 @@ static const KllmFamily families[] = {
       "GigaAM-v4 CTC with its 64-mel frontend",
       "tools/asr_native --model DIR FILE.wav" },
     { "vision", "qwen3vl", "supported",
-      "CLIP tower + qwen3vl_merger projector (CPU path)",
+      "CLIP tower + qwen3vl_merger projector (CPU or GPU)",
       "vision_probe DIR out.bin W H pattern; chat --mmproj DIR" },
 };
 
