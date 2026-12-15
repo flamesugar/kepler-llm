@@ -550,14 +550,15 @@ perf-gate: tools/bench
 PERF_AUDIO_BASE ?= build/perf_audio_baseline.json
 PERF_AUDIO_CUR  ?= build/perf_audio_current.json
 PERF_TTS_GPU    ?= 1
+PERF_ASR_GPU    ?= 1
 perf-audio-baseline: tools/tts_native tools/asr_native
 	@mkdir -p build
-	KEPLER_TTS_GPU=$(PERF_TTS_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_BASE)
+	KEPLER_TTS_GPU=$(PERF_TTS_GPU) KEPLER_ASR_GPU=$(PERF_ASR_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_BASE)
 	@echo "perf: audio baseline -> $(PERF_AUDIO_BASE)"
 
 perf-audio-gate: tools/tts_native tools/asr_native
 	@mkdir -p build
-	KEPLER_TTS_GPU=$(PERF_TTS_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_CUR)
+	KEPLER_TTS_GPU=$(PERF_TTS_GPU) KEPLER_ASR_GPU=$(PERF_ASR_GPU) $(PY) tools/perf_audio.py --out $(PERF_AUDIO_CUR)
 	$(PY) tools/perf_audio.py --baseline $(PERF_AUDIO_BASE) --current $(PERF_AUDIO_CUR)
 
 # Vision is optional: without an mmproj the baseline records that and the
