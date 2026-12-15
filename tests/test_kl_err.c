@@ -35,7 +35,9 @@ int main(void) {
     // NULL handles must be safe to release.
     kl_model_unref(NULL);
     kl_session_free(NULL);
-    ok(1, "NULL free/unref are no-ops");
+    kl_session_cancel(NULL);
+    kl_session_set_timeout(NULL, 10);
+    ok(1, "NULL free/unref/cancel/timeout are no-ops");
 
     printf("%d failure(s)\n", fails);
     return fails ? 1 : 0;

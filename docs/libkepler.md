@@ -202,6 +202,12 @@ const float *kl_logits(kl_session *s);
 typedef int (*kl_token_fn)(void *ud, int id, const char *piece, int stop);
 kl_status kl_generate(kl_session *s, const int *prompt, int n,
                       const SampleParams *p, kl_token_fn fn, void *ud);
+// Кооперативная отмена/таймаут: проверяются между токенами (включая
+// момент сразу после prefill). cancel() можно звать из другого потока или
+// из callback; флаг сбрасывается в начале следующего kl_generate().
+// Таймаут <= 0 выключает дедлайн. Статусы: KL_ECANCELED, KL_ETIMEDOUT.
+void kl_session_cancel(kl_session *s);
+void kl_session_set_timeout(kl_session *s, int timeout_ms);
 ```
 
 Правила:
@@ -363,10 +369,11 @@ make kernel-packs SM_PACKS="30 50 61 75 86"
 
 ### 5. Дальше
 
-- очередь запросов, отмена, таймауты на уровне библиотеки (в `serve`
-  ограниченная FIFO-очередь к одному рабочему потоку и 503 по таймауту уже
-  сделаны); snapshot/prefix cache на уровне модели (один горячий системный
-  префикс);
+- очередь запросов на уровне библиотеки (в `serve` ограниченная FIFO к
+  одному рабочему потоку и 503 по таймауту уже сделаны; в API есть
+  кооперативные `kl_session_cancel`/`kl_session_set_timeout` и статусы
+  `KL_ECANCELED`/`KL_ETIMEDOUT`, проверяемые между токенами);
+  snapshot/prefix cache на уровне модели (один горячий системный префикс);
 - метрики: tok/s, prompt eval, cached_tokens, VRAM;
 - `tools/serve.c` — тонкий слой над библиотекой;
 - биндинги: Python через `ctypes` и header-only C++17 `kepler.hpp` —

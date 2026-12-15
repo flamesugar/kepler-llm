@@ -31,6 +31,8 @@ KL_EGPU = 4
 KL_EIO = 5
 KL_ECTX = 6
 KL_EUNSUPPORTED = 7
+KL_ECANCELED = 8
+KL_ETIMEDOUT = 9
 
 
 class KeplError(Exception):
@@ -201,6 +203,10 @@ def load_library(path: Optional[str] = None) -> ctypes.CDLL:
     lib.kl_sample.restype = ctypes.c_int
     lib.sp_defaults.argtypes = [ctypes.POINTER(_SampleParams)]
     lib.kl_generate.restype = ctypes.c_int
+    lib.kl_session_cancel.argtypes = [ctypes.c_void_p]
+    lib.kl_session_cancel.restype = None
+    lib.kl_session_set_timeout.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.kl_session_set_timeout.restype = None
 
     _lib = lib
     return lib
@@ -389,6 +395,17 @@ class Session:
         if rc != KL_OK:
             raise KeplError(f"generate failed ({rc})", rc)
         return b"".join(chunks).decode(errors="replace")
+
+    def cancel(self) -> None:
+        """Ask a running generate() to stop after the current token.
+        Safe to call from another thread; the flag clears on the next generate."""
+        if self._handle:
+            load_library().kl_session_cancel(self._handle)
+
+    def set_timeout(self, timeout_ms: int) -> None:
+        """Abort generate() with KL_ETIMEDOUT after timeout_ms (0 disables)."""
+        if self._handle:
+            load_library().kl_session_set_timeout(self._handle, int(timeout_ms))
 
     def close(self) -> None:
         if self._handle:

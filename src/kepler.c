@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef KEPLER_VERSION
@@ -31,7 +33,15 @@ struct kl_model {
 struct kl_session {
     Runtime  *rt;
     kl_model *m;      // holds one reference for the session's lifetime
+    _Atomic int cancel;
+    int timeout_ms;
 };
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 void kl_error_init(kl_error *err) {
     if (!err) return;
@@ -255,8 +265,17 @@ void kl_session_free(kl_session *s) {
 
 kl_status kl_session_reset(kl_session *s) {
     if (!s) return KL_EINVAL;
+    atomic_store(&s->cancel, 0);
     rt_reset(s->rt);
     return KL_OK;
+}
+
+void kl_session_cancel(kl_session *s) {
+    if (s) atomic_store(&s->cancel, 1);
+}
+
+void kl_session_set_timeout(kl_session *s, int timeout_ms) {
+    if (s) s->timeout_ms = timeout_ms > 0 ? timeout_ms : 0;
 }
 
 int kl_session_n_ctx(const kl_session *s) { return s ? rt_n_ctx(s->rt) : 0; }
@@ -299,12 +318,16 @@ const float *kl_logits(kl_session *s) { return s ? rt_logits(s->rt) : NULL; }
 kl_status kl_generate(kl_session *s, const int *prompt, int n,
                       const SampleParams *p, kl_token_fn fn, void *ud) {
     if (!s || !prompt || n <= 0) return KL_EINVAL;
+    atomic_store(&s->cancel, 0);
+    long long deadline = s->timeout_ms > 0 ? mono_ms() + s->timeout_ms : 0;
     if (rt_prefill(s->rt, prompt, n) != 0) return KL_EINVAL;
 
     SampleParams def;
     if (!p) { sp_defaults(&def); p = &def; }
 
     for (;;) {
+        if (atomic_load(&s->cancel)) return KL_ECANCELED;
+        if (deadline && mono_ms() >= deadline) return KL_ETIMEDOUT;
         int id = rt_sample(s->rt, p);
         if (id < 0) return KL_EIO;
         const unsigned char *bytes = NULL;
@@ -320,6 +343,8 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
         int rc = fn ? fn(ud, id, piece ? piece : "", stop) : 0;
         free(piece);
         if (rc || stop) return KL_OK;
+        if (atomic_load(&s->cancel)) return KL_ECANCELED;
+        if (deadline && mono_ms() >= deadline) return KL_ETIMEDOUT;
         if (rt_feed(s->rt, id) != 0) return KL_ECTX;
     }
 }

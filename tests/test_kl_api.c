@@ -19,6 +19,15 @@ static int on_token(void *ud, int id, const char *piece, int stop) {
     return (*n >= 8 || stop) ? 1 : 0;
 }
 
+typedef struct { kl_session *s; int n; } CancelCtx;
+static int on_token_cancel(void *ud, int id, const char *piece, int stop) {
+    CancelCtx *c = ud;
+    (void)id; (void)piece; (void)stop;
+    c->n++;
+    if (c->n == 1) kl_session_cancel(c->s);
+    return 0;   // keep going: cancellation alone must stop the loop
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1]
                                 : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
@@ -147,6 +156,28 @@ int main(int argc, char **argv) {
                    kl_session_pos(b), kl_session_pos(a));
             fails++;
         }
+    }
+
+    // Cooperative timeout and cancellation are checked between tokens.
+    kl_session_reset(b);
+    kl_session_set_timeout(b, 1);
+    if (kl_generate(b, ids, n, &sp, NULL, NULL) != KL_ETIMEDOUT) {
+        printf("  FAIL timeout did not return KL_ETIMEDOUT\n"); fails++;
+    }
+    kl_session_set_timeout(b, 0);
+
+    kl_session_reset(b);
+    CancelCtx cc = { b, 0 };
+    kl_status crc = kl_generate(b, ids, n, &sp, on_token_cancel, &cc);
+    if (crc != KL_ECANCELED || cc.n != 1) {
+        printf("  FAIL cancel rc=%d tokens=%d\n", (int)crc, cc.n); fails++;
+    }
+
+    // The cancel flag is cleared on the next generate / reset.
+    kl_session_reset(b);
+    gen = 0;
+    if (kl_generate(b, ids, n, &sp, on_token, &gen) != KL_OK || gen == 0) {
+        printf("  FAIL generate after cancel produced %d\n", gen); fails++;
     }
 
     if (fails == 0) printf("  PASS vocab=%d sample=%d generated=%d\n", V, tok, gen);

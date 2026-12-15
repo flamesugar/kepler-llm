@@ -35,7 +35,9 @@ typedef enum {
     KL_EGPU,         // GPU init or upload failed
     KL_EIO,          // file/GGUF parse error
     KL_ECTX,         // context length not available
-    KL_EUNSUPPORTED  // option not implemented yet
+    KL_EUNSUPPORTED, // option not implemented yet
+    KL_ECANCELED,    // stopped by kl_session_cancel()
+    KL_ETIMEDOUT     // exceeded kl_session_set_timeout()
 } kl_status;
 
 typedef struct {
@@ -125,6 +127,14 @@ const float *kl_logits(kl_session *s);
 typedef int (*kl_token_fn)(void *ud, int id, const char *piece, int stop);
 kl_status kl_generate(kl_session *s, const int *prompt, int n,
                       const SampleParams *p, kl_token_fn fn, void *ud);
+
+// Cooperative cancellation and timeout for kl_generate(). They are checked
+// between tokens (including right before the first token after prefill), so a
+// long prefill is not interrupted mid-forward pass. The cancel flag is safe to
+// set from another thread or from the token callback; it is cleared when a new
+// kl_generate() starts. A timeout <= 0 disables the deadline.
+void kl_session_cancel(kl_session *s);
+void kl_session_set_timeout(kl_session *s, int timeout_ms);
 
 #ifdef __cplusplus
 }
