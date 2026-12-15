@@ -3168,17 +3168,37 @@ static void cycle_mode(Chat *c) {
     mode_switch(c, (c->mode + 1) % 3);
 }
 
+// Terminal keys can bounce or repeat while held. Ignore a stop that arrives
+// immediately after start, and after a stop swallow the repeat tail until the
+// key has been quiet for a moment; otherwise one held Ctrl+G would start and
+// stop dictation in a loop.
+#define VOICE_KEY_DEBOUNCE_MS 150.0
+#define VOICE_KEY_TAIL_MS     400.0
+static double g_voice_start_ms;
+static int g_voice_key_stopped;
+
 // Polled by the recorder while the microphone is live: a second Ctrl+G ends
-// the clip at once, without waiting for the VAD silence timeout. Other typed
-// bytes are put back for the line editor after recording finishes.
+// the clip at once, without waiting for the VAD silence timeout. Only Ctrl+G
+// is consumed; any other typed-ahead bytes stay untouched for the line editor.
 static int voice_stop_poll(void *ctx) {
     (void)ctx;
     if (!g_raw_on) return 0;
-    unsigned char ch = 0;
-    int r = key_timeout(&ch, 0);
-    if (r == 1 && ch == 0x07) return 1;
-    if (r == 1 && g_in_i > 0) g_in_i--;
-    return g_intr != 0;
+    for (;;) {
+        if (g_in_i >= g_in_n) {
+            struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+            int pr = poll(&p, 1, 0);
+            if (pr <= 0 || !(p.revents & POLLIN)) return g_intr != 0;
+            g_in_i = g_in_n = 0;
+            ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
+            if (n <= 0) return g_intr != 0;
+            g_in_n = (size_t)n;
+        }
+        if (g_in[g_in_i] != 0x07) return g_intr != 0;
+        g_in_i++;
+        if (now_ms() - g_voice_start_ms < VOICE_KEY_DEBOUNCE_MS) continue;
+        g_voice_key_stopped = 1;
+        return 1;
+    }
 }
 
 static char *read_message_tty(Chat *c, const char *prompt) {
@@ -3187,6 +3207,7 @@ static char *read_message_tty(Chat *c, const char *prompt) {
     le_init(&e);
     int pal = 0, psel = 0;
     int dict_parts = 0;      // Ctrl+G insertions in the current input line
+    double last_ctrl_g = -1e9;
     if (ui_on()) {
         cui_set_input(g_cui, "", 0, 0);
         cui_clear_palette(g_cui);
@@ -3271,6 +3292,12 @@ static char *read_message_tty(Chat *c, const char *prompt) {
         }
 
         if (ch == 0x07) {                    // Ctrl+G: dictate into the line
+            double t = now_ms();
+            if (t - last_ctrl_g < VOICE_KEY_TAIL_MS) {
+                last_ctrl_g = t;             // still-held key repeat: swallow
+                continue;
+            }
+            last_ctrl_g = t;
             // A longer configured pause keeps the microphone open across
             // sentences; allow a correspondingly longer single turn.
             int max_ms = c->cfg.dict_silence > 700 ? 60000 : 15000;
@@ -3280,8 +3307,11 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             if (ui_on())
                 cui_set_hint(g_cui, trc("Ctrl+G stop recording",
                                         "Ctrl+G — остановить запись"));
+            g_voice_start_ms = t;
+            g_voice_key_stopped = 0;
             char *spoken = chat_voice_record_ex(max_ms, &c->cfg,
                                                 voice_stop_poll, NULL);
+            if (g_voice_key_stopped) last_ctrl_g = now_ms();
             if (ui_on()) cui_set_hint(g_cui, NULL);
             if (spoken) {
                 for (const char *p = spoken; *p; p++)
