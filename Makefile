@@ -441,6 +441,11 @@ serve-test: all
 	$(PY) tests/test_serve_snapshot.py "$(MODEL)"
 	$(PY) tests/test_serve_prefix_cache.py "$(MODEL)"
 
+# One real agent turn through the file tools (model must edit a temp file
+# within the time limit). Local only: needs a model.
+agent-test: all
+	$(PY) tests/test_agent_e2e.py "$(MODEL)"
+
 # Tool calling on a real checkpoint (slow: a few generations on the GPU).
 # Pass an already loaded server with SERVE_PORT to skip the second copy of
 # the model in RAM (a 4B Q4 model with a large context is ~5 GB on the CPU).
