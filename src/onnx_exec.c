@@ -1605,24 +1605,45 @@ static int exec_range(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *s = map_find(x, n->inputs[0])->t;
     const OtTensor *l = map_find(x, n->inputs[1])->t;
     const OtTensor *d = map_find(x, n->inputs[2])->t;
-    double start, limit, delta;
-    if (s->dtype == ONNX_INT64) {
-        start = (double)i64_at(s, 0);
-        limit = (double)i64_at(l, 0);
-        delta = (double)i64_at(d, 0);
-    } else {
-        start = fp(s)[0]; limit = fp(l)[0]; delta = fp(d)[0];
+    // Integer ranges use exact arithmetic: a double cannot even represent
+    // two adjacent int64 values above 2^53, so the old path produced an empty
+    // tensor for start=2^60, limit=start+3, delta=1.
+    int is_int = s->dtype != ONNX_FLOAT && s->dtype != ONNX_DOUBLE;
+    if (is_int) {
+        int64_t start = i64_at(s, 0), limit = i64_at(l, 0);
+        int64_t delta = i64_at(d, 0);
+        if (delta == 0) return fail(err, cap, "range delta 0");
+        __int128 diff = (__int128)limit - (__int128)start;
+        __int128 dv = delta;
+        __int128 q = diff / dv, r = diff % dv;
+        // ceil(diff/dv): add one when the truncated remainder has the same
+        // sign as the divisor (so the exact quotient is above q).
+        __int128 cnt = q + ((r != 0 && ((diff > 0) == (dv > 0))) ? 1 : 0);
+        if (cnt < 0) cnt = 0;
+        if (cnt > (__int128)INT64_MAX)
+            return fail(err, cap, "range length too large");
+        int64_t count = (int64_t)cnt;
+        int64_t od[1] = { count };
+        OtTensor *o = ot_new(s->dtype, 1, od);
+        if (!o) return fail(err, cap, "out of memory");
+        for (int64_t i = 0; i < count; i++)
+            i_store(o, (size_t)i,
+                    (int64_t)((__int128)start + (__int128)i * (__int128)delta));
+        if (map_put(x, n->outputs[0], o)) {
+            ot_release(o);
+            return fail(err, cap, "out of memory");
+        }
+        return 0;
     }
+    double start = fp(s)[0], limit = fp(l)[0], delta = fp(d)[0];
     if (delta == 0) return fail(err, cap, "range delta 0");
     int64_t count = (int64_t)ceil((limit - start) / delta);
     if (count < 0) count = 0;
     int64_t od[1] = { count };
     OtTensor *o = ot_new(s->dtype, 1, od);
     if (!o) return fail(err, cap, "out of memory");
-    for (int64_t i = 0; i < count; i++) {
-        if (o->dtype == ONNX_INT64) ((int64_t *)o->data)[i] = (int64_t)(start + (double)i * delta);
-        else fw(o)[i] = (float)(start + (double)i * delta);
-    }
+    for (int64_t i = 0; i < count; i++)
+        fw(o)[i] = (float)(start + (double)i * delta);
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -1673,12 +1694,17 @@ static int exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     OtTensor *o = ot_new(a->dtype, nd, od);
     if (!o) return fail(err, cap, "out of memory");
     size_t ia = 0, ib = 0;
+    int is_int = a->dtype != ONNX_FLOAT && a->dtype != ONNX_DOUBLE;
     int idx[OX_MAX_DIM] = {0};
     for (size_t k = 0; k < n_out; k++) {
-        if (a->dtype == ONNX_INT64) {
+        if (is_int) {
             int64_t x = i64_at(a, ia), y = i64_at(b, ib);
-            int64_t r = fmod ? x % y : ((x % y) + y) % y;
-            ((int64_t *)o->data)[k] = r;
+            int64_t r = 0;
+            if (y != 0) {
+                r = x % y;
+                if (!fmod && r != 0 && ((r < 0) != (y < 0))) r += y;
+            }
+            i_store(o, k, r);
         } else {
             float x = fp(a)[ia], y = fp(b)[ib];
             fw(o)[k] = fmod ? fmodf(x, y) : x - y * floorf(x / y);
@@ -1910,9 +1936,20 @@ static int32_t zp_at(const OtTensor *t, size_t i) {
 static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = map_find(x, n->inputs[0])->t;
     const OtTensor *b = map_find(x, n->inputs[1])->t;
-    if (a->ndim < 2 || b->ndim < 2) return fail(err, cap, "matmul rank < 2");
-    int64_t M = a->dim[a->ndim - 2], K = a->dim[a->ndim - 1];
-    int64_t K2 = b->dim[b->ndim - 2], N = b->dim[b->ndim - 1];
+    if (a->ndim < 1 || b->ndim < 1)
+        return fail(err, cap, "matmul on a scalar is not defined");
+    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT)
+        return fail(err, cap, "matmul: only f32 is implemented");
+    // ONNX promotes a 1-D A to [1,K] and a 1-D B to [K,1], then removes the
+    // added dimension from the result. Keep stack views so the shared GEMM
+    // path below handles every rank combination.
+    int a1 = a->ndim == 1, b1 = b->ndim == 1;
+    OtTensor av = *a, bv = *b;
+    const OtTensor *A = a, *B = b;
+    if (a1) { av.ndim = 2; av.dim[0] = 1; av.dim[1] = a->dim[0]; A = &av; }
+    if (b1) { bv.ndim = 2; bv.dim[0] = b->dim[0]; bv.dim[1] = 1; B = &bv; }
+    int64_t M = A->dim[A->ndim - 2], K = A->dim[A->ndim - 1];
+    int64_t K2 = B->dim[B->ndim - 2], N = B->dim[B->ndim - 1];
     if (K != K2) return fail(err, cap, "matmul K mismatch %lld vs %lld",
                              (long long)K, (long long)K2);
     // The shared GEMM takes int dimensions; a tensor this large cannot be
@@ -1920,29 +1957,26 @@ static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (M > INT32_MAX || K > INT32_MAX || N > INT32_MAX)
         return fail(err, cap, "matmul shape exceeds int32");
 
-    int abd = a->ndim - 2, bbd = b->ndim - 2;
+    int abd = A->ndim - 2, bbd = B->ndim - 2;
     int bd = abd > bbd ? abd : bbd;
     int64_t od[OX_MAX_DIM];
-    int nd = bd + 2;
-    if (nd > OX_MAX_DIM) return fail(err, cap, "rank too large");
+    int nd = 0;
     for (int i = 0; i < bd; i++) {
         int ia = abd - bd + i, ib = bbd - bd + i;
-        int64_t da = ia >= 0 ? a->dim[ia] : 1;
-        int64_t db = ib >= 0 ? b->dim[ib] : 1;
+        int64_t da = ia >= 0 ? A->dim[ia] : 1;
+        int64_t db = ib >= 0 ? B->dim[ib] : 1;
         if (da != db && da != 1 && db != 1)
             return fail(err, cap, "matmul batch mismatch");
-        od[i] = da > db ? da : db;
+        od[nd++] = da > db ? da : db;
     }
-    od[bd] = M;
-    od[bd + 1] = N;
+    if (nd > OX_MAX_DIM) return fail(err, cap, "rank too large");
+    if (!a1) od[nd++] = M;
+    if (!b1) od[nd++] = N;
     OtTensor *o = ot_new(a->dtype, nd, od);
     if (!o) return fail(err, cap, "out of memory");
 
     size_t batches = 1;
     for (int i = 0; i < bd; i++) batches *= (size_t)od[i];
-    size_t a_batch = 1, b_batch = 1;
-    for (int i = 0; i < abd; i++) a_batch *= (size_t)a->dim[i];
-    for (int i = 0; i < bbd; i++) b_batch *= (size_t)b->dim[i];
 
     for (size_t bt = 0; bt < batches; bt++) {
         // Decompose bt into batch multi-index to map A/B operands.
@@ -1951,30 +1985,27 @@ static int exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             int idx[OX_MAX_DIM] = {0};
             size_t rem = bt;
             for (int i = bd - 1; i >= 0; i--) { idx[i] = (int)(rem % (size_t)od[i]); rem /= (size_t)od[i]; }
-            size_t asz[OX_MAX_DIM], bsz[OX_MAX_DIM];
-            (void)asz; (void)bsz;
             // Map output batch index onto A batch index (broadcast = 0).
             size_t astep = 1, bstep = 1;
             for (int i = abd - 1; i >= 0; i--) {
                 int oi = bd - abd + i;
-                if (a->dim[i] != 1) ai += (size_t)idx[oi] * astep;
-                astep *= (size_t)a->dim[i];
+                if (A->dim[i] != 1) ai += (size_t)idx[oi] * astep;
+                astep *= (size_t)A->dim[i];
             }
             for (int i = bbd - 1; i >= 0; i--) {
                 int oi = bd - bbd + i;
-                if (b->dim[i] != 1) bi += (size_t)idx[oi] * bstep;
-                bstep *= (size_t)b->dim[i];
+                if (B->dim[i] != 1) bi += (size_t)idx[oi] * bstep;
+                bstep *= (size_t)B->dim[i];
             }
         }
-        const float *A = fp(a) + ai * (size_t)M * (size_t)K;
-        const float *B = fp(b) + bi * (size_t)K * (size_t)N;
-        float *O = fw(o) + bt * (size_t)M * (size_t)N;
+        const float *Ap = fp(A) + ai * (size_t)M * (size_t)K;
+        const float *Bp = fp(B) + bi * (size_t)K * (size_t)N;
+        float *Op = fw(o) + bt * (size_t)M * (size_t)N;
         // Shared fp32 GEMM: rows are split across the worker pool and the
         // summation order over k per element is fixed, so results stay
         // bit-identical to the old local loop.
-        gemm_f32_nn(A, (int)M, (int)K, B, (int)N, O, NULL);
+        gemm_f32_nn(Ap, (int)M, (int)K, Bp, (int)N, Op, NULL);
     }
-    (void)a_batch; (void)b_batch;
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
 }

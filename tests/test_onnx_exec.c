@@ -676,6 +676,98 @@ static void check_regressions(void) {
     free(path);
 }
 
+// Arithmetic edge cases found by the broader ORT operator suite: Range must
+// use exact int64 math for large starts, Mod handles all integer dtypes with
+// signed floor semantics, and MatMul accepts 1-D operands.
+static void check_math_regressions(void) {
+    Shape s4 = {{4}, 1}, s3 = {{3}, 1}, s2 = {{2}, 1}, s32 = {{3, 2}, 2};
+    Shape sc = {{0}, 0};
+    static const int32_t ma[4] = { -7, -7, 7, 7 };
+    static const int32_t mb[4] = { 3, -3, 3, -3 };
+    static const int64_t rs = (int64_t)1 << 60, rl = ((int64_t)1 << 60) + 3;
+    static const int64_t rd = 1;
+    static const float va[3] = { 1, 2, 3 }, vb[3] = { 0.5f, -1, 2 };
+    static const float m32[6] = { 1, 0, 0, 1, 1, 1 };
+
+    Buf t_ma = tensor_proto("ma", ONNX_INT32, &s4, ma, sizeof ma);
+    Buf t_mb = tensor_proto("mb", ONNX_INT32, &s4, mb, sizeof mb);
+    Buf t_rs = tensor_proto("rs", ONNX_INT64, &sc, &rs, sizeof rs);
+    Buf t_rl = tensor_proto("rl", ONNX_INT64, &sc, &rl, sizeof rl);
+    Buf t_rd = tensor_proto("rd", ONNX_INT64, &sc, &rd, sizeof rd);
+    Buf t_va = tensor_proto("va", ONNX_FLOAT, &s3, va, sizeof va);
+    Buf t_vb = tensor_proto("vb", ONNX_FLOAT, &s3, vb, sizeof vb);
+    Buf t_m32 = tensor_proto("m32", ONNX_FLOAT, &s32, m32, sizeof m32);
+
+    const char *in_mod[2] = { "ma", "mb" };
+    const char *in_rng[3] = { "rs", "rl", "rd" };
+    const char *in_mm1[2] = { "va", "vb" };
+    const char *in_mm2[2] = { "va", "m32" };
+    Buf n_mod = node_ins("Mod", in_mod, 2, "mod_y");
+    Buf n_rng = node_ins("Range", in_rng, 3, "range_y");
+    Buf n_mm1 = node_ins("MatMul", in_mm1, 2, "mm1_y");
+    Buf n_mm2 = node_ins("MatMul", in_mm2, 2, "mm2_y");
+
+    Buf o_mod = value_info("mod_y", ONNX_INT32, &s4);
+    Buf o_rng = value_info("range_y", ONNX_INT64, &s3);
+    Buf o_mm1 = value_info("mm1_y", ONNX_FLOAT, &sc);
+    Buf o_mm2 = value_info("mm2_y", ONNX_FLOAT, &s2);
+
+    Buf graph = {0}, model = {0}, opset = {0};
+    Buf nodes[4] = { n_mod, n_rng, n_mm1, n_mm2 };
+    for (int i = 0; i < 4; i++) fld_msg(&graph, 1, &nodes[i]);
+    Buf inits[8] = { t_ma, t_mb, t_rs, t_rl, t_rd, t_va, t_vb, t_m32 };
+    for (int i = 0; i < 8; i++) fld_msg(&graph, 5, &inits[i]);
+    Buf outs[4] = { o_mod, o_rng, o_mm1, o_mm2 };
+    for (int i = 0; i < 4; i++) fld_msg(&graph, 12, &outs[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 17);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "math: temp file");
+    free(t_ma.p); free(t_mb.p); free(t_rs.p); free(t_rl.p); free(t_rd.p);
+    free(t_va.p); free(t_vb.p); free(t_m32.p);
+    free(n_mod.p); free(n_rng.p); free(n_mm1.p); free(n_mm2.p);
+    free(o_mod.p); free(o_rng.p); free(o_mm1.p); free(o_mm2.p);
+    free(graph.p); free(model.p); free(opset.p);
+    if (!path) return;
+
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    check(g != NULL, "math: model loads");
+    OnnxExec *x = g ? ox_create(g, err, sizeof err) : NULL;
+    check(x != NULL, "math: exec create");
+    if (x) {
+        check(ox_run(x, err, sizeof err) == 0, "math: run");
+        const OtTensor *t = ox_get(x, "mod_y");
+        static const int32_t want_mod[4] = { 2, -1, 1, -2 };
+        check(t && t->nelem == 4 &&
+              !memcmp(t->data, want_mod, sizeof want_mod),
+              "math: int32 Mod follows floor-division sign rules");
+        t = ox_get(x, "range_y");
+        static const int64_t want_rng[3] = { (int64_t)1 << 60,
+                                             ((int64_t)1 << 60) + 1,
+                                             ((int64_t)1 << 60) + 2 };
+        check(t && t->nelem == 3 &&
+              !memcmp(t->data, want_rng, sizeof want_rng),
+              "math: int64 Range stays exact above 2^53");
+        t = ox_get(x, "mm1_y");
+        check(t && t->nelem == 1 && ((const float *)t->data)[0] == 4.5f,
+              "math: MatMul 1-D x 1-D yields a scalar");
+        t = ox_get(x, "mm2_y");
+        static const float want_mm2[2] = { 4, 5 };
+        check(t && t->nelem == 2 &&
+              !memcmp(t->data, want_mm2, sizeof want_mm2),
+              "math: MatMul 1-D x 2-D removes the added dimension");
+    }
+    if (x) ox_free(x);
+    if (g) onnx_free(g);
+    unlink(path);
+    free(path);
+    (void)sc;
+}
+
 int main(void) {
     mi_fill();
     Buf m = build_model();
@@ -1077,6 +1169,7 @@ int main(void) {
     free(m.p);
     free(path);
     check_regressions();
+    check_math_regressions();
     printf(fails ? "test_onnx_exec: %d failure(s)\n" : "test_onnx_exec: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

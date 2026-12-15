@@ -223,6 +223,190 @@ def build_cases(h, np, rng):
     add("equal_int64", [h.make_node("Equal", ["a", "b"], ["y"])],
         {"a": np.array([1, 2, 3], dtype=np.int64),
          "b": np.array([1, 5, 3], dtype=np.int64)}, ["y"])
+
+    # --- broader operator coverage -----------------------------------------
+    # Arithmetic broadcasting and integer dtypes.
+    xa = rng.standard_normal((2, 3, 1)).astype(np.float32)
+    xb = np.array([0.5, -1.25, 2.0, 3.5], dtype=np.float32)
+    add("ew_broadcast_f32", [
+        h.make_node("Add", ["a", "b"], ["add"]),
+        h.make_node("Sub", ["a", "b"], ["sub"]),
+        h.make_node("Mul", ["a", "b"], ["mul"]),
+        h.make_node("Div", ["a", "b"], ["div"])],
+        {"a": xa, "b": xb}, ["add", "sub", "mul", "div"])
+    ia = np.arange(-6, 6, dtype=np.int32).reshape(3, 4)
+    ib = np.array([1, 2, 3, 4], dtype=np.int32)
+    add("ew_int32", [
+        h.make_node("Add", ["a", "b"], ["add"]),
+        h.make_node("Sub", ["a", "b"], ["sub"]),
+        h.make_node("Mul", ["a", "b"], ["mul"]),
+        h.make_node("Div", ["a", "b"], ["div"])],
+        {"a": ia, "b": ib}, ["add", "sub", "mul", "div"])
+    ca = np.array([1.0, 2.0, 3.0, 2.0], dtype=np.float32)
+    cb = np.array([1.0, 2.5, 2.0, 2.0], dtype=np.float32)
+    add("compare_ops", [
+        h.make_node("Less", ["a", "b"], ["lt"]),
+        h.make_node("LessOrEqual", ["a", "b"], ["le"]),
+        h.make_node("Greater", ["a", "b"], ["gt"])],
+        {"a": ca, "b": cb}, ["lt", "le", "gt"])
+    add("logical_or", [h.make_node("Or", ["a", "b"], ["y"])],
+        {"a": cond, "b": np.array([0, 0, 1], dtype=bool)}, ["y"])
+
+    # Unary kernels not covered by the model graphs.
+    xu = np.array([0.25, 1.0, 2.5, 4.0], dtype=np.float32)
+    add("unary_float", [
+        h.make_node("Sqrt", ["x"], ["sqrt"]),
+        h.make_node("Reciprocal", ["x"], ["recip"]),
+        h.make_node("Sigmoid", ["x"], ["sigmoid"]),
+        h.make_node("Tanh", ["x"], ["tanh"]),
+        h.make_node("Exp", ["x"], ["exp"]),
+        h.make_node("Neg", ["x"], ["neg"]),
+        h.make_node("Ceil", ["x"], ["ceil"]),
+        h.make_node("Relu", ["x"], ["relu"])],
+        {"x": xu}, ["sqrt", "recip", "sigmoid", "tanh", "exp", "neg",
+                     "ceil", "relu"])
+    add("isnan_values", [h.make_node("IsNaN", ["x"], ["y"])],
+        {"x": np.array([0.0, np.nan, np.inf, -np.inf], dtype=np.float32)},
+        ["y"])
+    add("not_bool", [h.make_node("Not", ["x"], ["y"])],
+        {"x": np.array([1, 0, 1], dtype=bool)}, ["y"])
+
+    # Reductions on integer data and with omitted axes attributes.
+    xi = np.array([[1, -2, 3], [4, 5, -6]], dtype=np.int64)
+    add("reduce_sum_i64", [h.make_node("ReduceSum", ["x", "axes"], ["y"],
+                                       keepdims=0)],
+        {"x": xi, "axes": np.array([1], dtype=np.int64)}, ["y"])
+    add("reduce_mean_default", [h.make_node("ReduceMean", ["x"], ["y"],
+                                           keepdims=0)],
+        {"x": x4}, ["y"])
+
+    # Shape / movement edge cases.
+    add("shape_slice", [h.make_node("Shape", ["x"], ["y"], start=1, end=-1)],
+        {"x": np.zeros((2, 3, 4, 5), dtype=np.float32)}, ["y"])
+    add("squeeze_default", [h.make_node("Squeeze", ["x"], ["y"])],
+        {"x": np.arange(6, dtype=np.float32).reshape(1, 3, 1, 2)}, ["y"])
+    add("concat_axis0", [h.make_node("Concat", ["a", "b"], ["y"], axis=0)],
+        {"a": np.ones((1, 3), dtype=np.float32),
+         "b": np.full((2, 3), 2.0, dtype=np.float32)}, ["y"])
+    add("gather_scalar_index", [h.make_node("Gather", ["x", "i"], ["y"],
+                                            axis=0)],
+        {"x": np.arange(6, dtype=np.float32).reshape(3, 2),
+         "i": np.array(1, dtype=np.int64)}, ["y"])
+    add("gather_elements_neg", [h.make_node("GatherElements", ["x", "i"],
+                                            ["y"], axis=-1)],
+        {"x": np.arange(2 * 4, dtype=np.float32).reshape(2, 4),
+         "i": np.array([[-1, 0], [1, -2]], dtype=np.int64)}, ["y"])
+    add("gather_nd_neg", [h.make_node("GatherND", ["x", "i"], ["y"])],
+        {"x": np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4),
+         "i": np.array([[-1, -2]], dtype=np.int64)}, ["y"])
+    add("slice_positive_step", [h.make_node(
+        "Slice", ["x", "starts", "ends", "axes", "steps"], ["y"])],
+        {"x": np.arange(5 * 6, dtype=np.float32).reshape(5, 6),
+         "starts": np.array([0, 1], dtype=np.int64),
+         "ends": np.array([5, 6], dtype=np.int64),
+         "axes": np.array([0, 1], dtype=np.int64),
+         "steps": np.array([2, 1], dtype=np.int64)}, ["y"])
+    add("split_equal", [h.make_node("Split", ["x"], ["a", "b"], axis=-1)],
+        {"x": np.arange(8, dtype=np.float32).reshape(2, 4)}, ["a", "b"])
+    add("pad_zero_default", [h.make_node("Pad", ["x", "pads"], ["y"],
+                                         mode="constant")],
+        {"x": np.arange(6, dtype=np.float32).reshape(2, 3),
+         "pads": np.array([0, 1, 1, 0], dtype=np.int64)}, ["y"])
+    add("expand_scalar", [h.make_node("Expand", ["x", "s"], ["y"])],
+        {"x": np.array(2.5, dtype=np.float32),
+         "s": np.array([2, 3], dtype=np.int64)}, ["y"])
+    add("range_float", [h.make_node("Range", ["start", "limit", "delta"],
+                                    ["y"])],
+        {"start": np.array(0.5, dtype=np.float32),
+         "limit": np.array(2.0, dtype=np.float32),
+         "delta": np.array(0.5, dtype=np.float32)}, ["y"])
+    add("range_int64_large", [h.make_node("Range", ["start", "limit", "delta"],
+                                          ["y"])],
+        {"start": np.array(1 << 60, dtype=np.int64),
+         "limit": np.array((1 << 60) + 3, dtype=np.int64),
+         "delta": np.array(1, dtype=np.int64)}, ["y"])
+    add("range_int32", [h.make_node("Range", ["start", "limit", "delta"],
+                                    ["y"])],
+        {"start": np.array(7, dtype=np.int32),
+         "limit": np.array(-2, dtype=np.int32),
+         "delta": np.array(-2, dtype=np.int32)}, ["y"])
+    add("clip_int32", [h.make_node("Clip", ["x", "lo", "hi"], ["y"])],
+        {"x": np.array([-5, 0, 7, 12], dtype=np.int32),
+         "lo": np.array(-2, dtype=np.int32),
+         "hi": np.array(8, dtype=np.int32)}, ["y"])
+
+    # Mod integer/float, including negative operands and fmod.
+    ma = np.array([-7, -7, 7, 7], dtype=np.int32)
+    mb = np.array([3, -3, 3, -3], dtype=np.int32)
+    add("mod_int32_floor", [h.make_node("Mod", ["a", "b"], ["y"], fmod=0)],
+        {"a": ma, "b": mb}, ["y"])
+    add("mod_int32_fmod", [h.make_node("Mod", ["a", "b"], ["y"], fmod=1)],
+        {"a": ma, "b": mb}, ["y"])
+    mfa = np.array([-5.5, 5.5, -5.5, 5.5], dtype=np.float32)
+    mfb = np.array([2.0, 2.0, -2.0, -2.0], dtype=np.float32)
+    add("mod_float_fmod", [h.make_node("Mod", ["a", "b"], ["y"], fmod=1)],
+        {"a": mfa, "b": mfb}, ["y"])
+
+    # Cast matrix: float to int/uint/bool, bool to float, i64 to i32.
+    add("cast_float_targets", [
+        h.make_node("Cast", ["x"], ["to_i32"], to=I32),
+        h.make_node("Cast", ["x"], ["to_u8"], to=U8),
+        h.make_node("Cast", ["x"], ["to_i8"], to=I8),
+        h.make_node("Cast", ["x"], ["to_bool"], to=B)],
+        {"x": np.array([0.0, 1.9, 2.1], dtype=np.float32)},
+        ["to_i32", "to_u8", "to_i8", "to_bool"])
+    add("cast_bool_float", [h.make_node("Cast", ["x"], ["y"], to=F)],
+        {"x": np.array([True, False, True], dtype=bool)}, ["y"])
+    add("cast_i64_i32", [h.make_node("Cast", ["x"], ["y"], to=I32)],
+        {"x": np.array([-3, 0, 7], dtype=np.int64)}, ["y"])
+
+    # LayerNormalization default axis and scale-only form.
+    add("layernorm_default_axis", [h.make_node(
+        "LayerNormalization", ["x", "s", "b"], ["y"], epsilon=1e-5)],
+        {"x": rng.standard_normal((2, 4, 3)).astype(np.float32),
+         "s": rng.standard_normal((3,)).astype(np.float32),
+         "b": rng.standard_normal((3,)).astype(np.float32)}, ["y"])
+    add("layernorm_no_bias", [h.make_node(
+        "LayerNormalization", ["x", "s"], ["y"], axis=1, epsilon=1e-5)],
+        {"x": rng.standard_normal((2, 3)).astype(np.float32),
+         "s": rng.standard_normal((3,)).astype(np.float32)}, ["y"])
+
+    # ScatterND remaining reductions and int32 data.
+    sd_base = np.ones((3, 2), dtype=np.float32)
+    add("scatter_nd_reductions", [
+        h.make_node("ScatterND", ["x", "i", "u"], ["mul"], reduction="mul"),
+        h.make_node("ScatterND", ["x", "i", "u"], ["mn"], reduction="min"),
+        h.make_node("ScatterND", ["x", "i", "u"], ["mx"], reduction="max")],
+        {"x": sd_base,
+         "i": np.array([[1], [1]], dtype=np.int64),
+         "u": np.array([[2, 3], [4, 5]], dtype=np.float32)},
+        ["mul", "mn", "mx"])
+    add("scatter_nd_int32", [h.make_node(
+        "ScatterND", ["x", "i", "u"], ["y"])],
+        {"x": np.zeros((2, 3), dtype=np.int32),
+         "i": np.array([[1]], dtype=np.int64),
+         "u": np.array([[7, 8, 9]], dtype=np.int32)}, ["y"])
+
+    # Conv / ConvTranspose without optional bias.
+    add("conv1d_no_bias", [h.make_node("Conv", ["x", "w"], ["y"])],
+        {"x": rng.standard_normal((1, 2, 5)).astype(np.float32),
+         "w": rng.standard_normal((3, 2, 2)).astype(np.float32)}, ["y"])
+    add("convtranspose1d_basic", [h.make_node(
+        "ConvTranspose", ["x", "w"], ["y"])],
+        {"x": rng.standard_normal((1, 2, 3)).astype(np.float32),
+         "w": rng.standard_normal((2, 3, 2)).astype(np.float32)}, ["y"])
+
+    # MatMul 1-D operands: ONNX promotes a vector to [1,K] or [K,1] and
+    # removes the added dimension from the output.
+    v3 = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    m32 = np.arange(6, dtype=np.float32).reshape(3, 2)
+    m23 = np.arange(6, dtype=np.float32).reshape(2, 3)
+    add("matmul_1d_2d", [h.make_node("MatMul", ["a", "b"], ["y"])],
+        {"a": v3, "b": m32}, ["y"])
+    add("matmul_2d_1d", [h.make_node("MatMul", ["a", "b"], ["y"])],
+        {"a": m23, "b": np.array([2.0, -1.0, 0.5], dtype=np.float32)}, ["y"])
+    add("matmul_1d_1d", [h.make_node("MatMul", ["a", "b"], ["y"])],
+        {"a": v3, "b": np.array([0.5, -1.0, 2.0], dtype=np.float32)}, ["y"])
     return cases
 
 
