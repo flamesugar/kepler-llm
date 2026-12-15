@@ -63,7 +63,8 @@ int gpu_ops_attn_prep(unsigned long long q, unsigned long long k, unsigned long 
                       int nhead, int nkv, float eps);
 int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned long long vc,
                         unsigned long long out, unsigned long long scores,
-                        unsigned long long pos_ptr, int hd, int nkv, int rep, int nhead, int smax, float scale);
+                        unsigned long long pos_ptr, int hd, int nkv, int rep, int nhead,
+                        int smax, float scale, int gate_type);
 // Quantised K/V cache (Kepler has no dp4a; bytes are unpacked with shifts).
 // K is int8 or q6; V is int8, q4 or q6, chosen independently.
 int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned long long v,
@@ -75,7 +76,8 @@ int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned lo
 int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
                            unsigned long long vc, unsigned long long vs, unsigned long long out,
                            unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,
-                           int rep, int nhead, int smax, int vtype, int ktype, float scale);
+                           int rep, int nhead, int smax, int vtype, int ktype, float scale,
+                           int gate_type);
 // Batched q8 decode for prefill: grid.y is the query row, pos = pos0 + row, and
 // q/out/scores are strided per token. One launch reads out a whole chunk.
 int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
@@ -83,7 +85,7 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
                              unsigned long long vs, unsigned long long out,
                              unsigned long long scores, int pos0,
                              int hd, int nkv, int rep, int nhead, int smax,
-                             int vtype, int ktype, float scale, int ntok,
+                             int vtype, int ktype, float scale, int gate_type, int ntok,
                              unsigned long long qstride,
                              unsigned long long scstride,
                              unsigned long long ostride);
@@ -93,7 +95,7 @@ int gpu_ops_attn_prefill_tile(unsigned long long q, unsigned long long kc,
                               unsigned long long ks, unsigned long long vc,
                               unsigned long long vs, unsigned long long out,
                               int pos0, int ntok, unsigned long long qstride,
-                              unsigned long long ostride, float scale);
+                              unsigned long long ostride, float scale, int gate_type);
 // Split-K decode: nchunks blocks per head group write partial softmaxes, then a
 // merge kernel combines them. Turns the old single-block serial scan of the KV
 // cache into a bandwidth-bound pass.
@@ -102,16 +104,7 @@ int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, un
                                  unsigned long long part, unsigned long long ml,
                                  unsigned long long out, unsigned long long pos_ptr,
                                  int hd, int nkv, int rep, int nhead, int smax, int vtype,
-                                 int ktype, float scale, int chunk);
-// Split-K decode: nchunks blocks per head group write partial softmaxes, then a
-// merge kernel combines them. Turns the old single-block serial scan of the KV
-// cache into a bandwidth-bound pass.
-int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
-                                 unsigned long long vc, unsigned long long vs,
-                                 unsigned long long part, unsigned long long ml,
-                                 unsigned long long out, unsigned long long pos_ptr,
-                                 int hd, int nkv, int rep, int nhead, int smax, int vtype,
-                                 int ktype, float scale, int chunk);
+                                 int ktype, float scale, int chunk, int gate_type);
 
 // legacy host-facing GDN (used by the CPU-validation path)
 int  gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,

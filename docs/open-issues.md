@@ -24,10 +24,11 @@ add/matmul), `gemm_f32`, `OnnxPipeline`, общий `model_dir` и реестр�
   работают; генерации изображений и музыки пока нет, зрение и просмотр
   обкатаны меньше текста. Новые модели аудио/зрения подключаются через
   `kepler.json`; расширение поддержки моделей и железа — отдельная очередь.
-- **LLM-расширения:** `output_gate_type: swish` для Qwen3.8 27B, проверка
-  на настоящей 27B (нужен хост с большей VRAM) и остальные пункты P1
-  ниже. Interleaved mrope для текстового пути отложен; vision-башня уже
-  использует свою 2D RoPE.
+- **LLM-расширения:** для Qwen3.8-27B уже поддержаны untied `output.weight`,
+  GDN 48/16 (`tests/test_gdn`) и `output_gate_type: swish` (`tests/test_untied`,
+  `tests/test_attn`, `tests/test_attn_q8`); остаётся проверка на настоящей
+  27B (нужен хост с большей VRAM) и остальные пункты P1 ниже. Interleaved
+  mrope для текстового пути отложен; vision-башня уже использует свою 2D RoPE.
 - **Производительность:** новых значимых гипотез по decode/prefill не
   осталось; AVX2-путь входит в сборку, но на GT 740M (Ivy Bridge, AVX1 без
   FMA) не исполняется — проверять на AVX2-хосте. Мерять только на реальном
@@ -99,11 +100,17 @@ q/k читает по k-голове, а state/decay/beta/v — по v-голо�
 Осталась только проверка на настоящей 27B (нужна машина с >16 ГБ VRAM,
 на GT 740M не влезет).
 
-### 2. `output_gate_type: swish` vs `sigmoid`
+### 2. `output_gate_type: swish` vs `sigmoid` — ЗАКРЫТО
 
-В `attn_decode` гейт зашит как sigmoid. У 27B в конфиге `swish`. Вынести
-активацию в параметр ядра, проверить по llama.cpp-эталону. Для Flash-Next —
-`sigmoid`; для 3.5 — sigmoid. Работа: ~20 строк.
+`<arch>.output_gate_type` читается в `QwHparams.output_gate_type`: по
+умолчанию `sigmoid`, `swish`/`silu` включают `g*sigmoid(g)`, неизвестное
+значение отклоняется при загрузке. Режим передан во все attention-ядра:
+CPU (AVX и scalar), GPU f16 decode, q8 decode/part/split-K, batched q8 и
+tiled prefill. Для старых моделей без ключа поведение осталось sigmoid.
+Покрытие: `tests/test_untied` (парсинг, отказ, CPU AVX/scalar),
+`tests/test_attn` (f16 GPU, sigmoid+swish), `tests/test_attn_q8` (q8
+decode/split/tile, swish). Сверка с llama.cpp на настоящей 27B остаётся
+вместе с общей проверкой 27B выше.
 
 ### 3. mrope (interleaved)
 
@@ -198,7 +205,8 @@ ssm_out, затем fp32-аккумуляция в GEMV (уже есть) и с�
    CPU `qf_gemv_cpu_b`, hybrid prefill ×1.67–1.73 (см. §P1).
 2. Per-shape launch-конфиг — закрыто таблицей `include/launch_plan.h` (см. P2 выше).
 3. Токенизатор + сэмплер + HTTP (делает движок пригодным).
-4. GDN 48/16 — закрыто (`tests/test_gdn`); остался swish-гейт для 3.8.
+4. GDN 48/16 и swish-гейт для 3.8 — закрыты (`tests/test_gdn`,
+   `tests/test_untied`, `tests/test_attn`, `tests/test_attn_q8`).
 5. MTP только после п.1, со стоп-критерием acceptance < 50%.
 6. MoE/QSA/n-gram/gated residual — только если появится реальная Qwen4-модель,
    влезающая в память; на 2 ГБ VRAM это не самоцель.

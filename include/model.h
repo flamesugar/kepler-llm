@@ -8,11 +8,16 @@
 
 #define QW_MAX_LAYER 80
 
+// Attention output gate activation: Qwen3.5 uses sigmoid, Qwen3.8-27B uses
+// swish (x * sigmoid(x)). The value comes from <arch>.output_gate_type.
+enum { QW_GATE_SIGMOID = 0, QW_GATE_SWISH = 1 };
+
 typedef struct {
     int n_embd, n_layer, n_layer_all, n_ff;
     int n_head, n_head_kv, head_dim;      // full attention
     int n_rot, rope_sections[4];
     int imrope;           // interleaved mrope: sections split n_rot/2 into t/h/w
+    int output_gate_type; // QW_GATE_SIGMOID or QW_GATE_SWISH
     float freq_base, eps;
     int n_vocab;
     int ctx_train;        // model's context_length (0 = unknown)

@@ -1196,9 +1196,9 @@ Roadmap (ключи уже принимаются, движок пока их н
 - `src/forward_cpu.c`, `src/forward_gpu.c`, `src/gpu_model.c` ветвятся по
   `is_recr`; у qwen3 везде плотное внимание без гейта на выходе,
   другой `ffn_norm`, нет GDN-состояния и conv-кольца;
-- ядра `attn_prep`/`attn_decode` рассчитаны на QK-norm + `sigmoid(gate)`;
-  для qwen3 нужен вариант без гейта (или константный gate) и другие
-  размеры проекций.
+- ядра `attn_prep`/`attn_decode` рассчитаны на QK-norm + гейт
+  (`sigmoid` или `swish` по `<arch>.output_gate_type`); для qwen3 нужен
+  вариант без гейта (или константный gate) и другие размеры проекций.
 
 Итого ≈ 500–700 строк в 5 файлах + отдельная приёмка greedy против CPU.
 Поэтому `kepler run/info` и загрузчик честно сообщают «architecture 'qwen3'

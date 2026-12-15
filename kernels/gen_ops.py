@@ -868,7 +868,7 @@ e("")
 
 # ---------------------------------------------------------- attn_decode ------
 # One warp per query head. Scores live in dynamic shared memory (8 warps).
-# out[hh] = sigmoid(gate) * softmax(q.K^T / sqrt(hd)) V
+# out[hh] = gate_act(gate) * softmax(q.K^T / sqrt(hd)) V  (gate_type: 0 sigmoid, 1 swish)
 e(".visible .entry attn_decode(")
 e("    .param .u64 q_ptr,")
 e("    .param .u64 kc_ptr,")
@@ -881,7 +881,8 @@ e("    .param .u32 nkv,")
 e("    .param .u32 rep,")
 e("    .param .u32 nhead,")
 e("    .param .u32 smax,")
-e("    .param .f32 scale")
+e("    .param .f32 scale,")
+e("    .param .u32 gate_type")
 e(")")
 e("{")
 e("    .reg .u32 %r<48>;")
@@ -889,6 +890,10 @@ e("    .reg .u64 %rd<48>;")
 e("    .reg .f32 %f<48>;")
 e("    .reg .b16 %rs<4>;")
 e("    .reg .pred %p<16>;")
+e("    .reg .u32 %gt;")
+e("    .reg .pred %psw;")
+e("    ld.param.u32 %gt, [gate_type];")
+e("    setp.eq.u32 %psw, %gt, 1;")
 e("    ld.param.u32 %r0, [hd];")
 e("    ld.param.u32 %r1, [nkv];")
 e("    ld.param.u32 %r2, [rep];")
@@ -1016,7 +1021,8 @@ e("    neg.f32 %f14, %f13;")
 e("    mul.f32 %f14, %f14, 0f3FB8AA3B;")
 e("    ex2.approx.f32 %f14, %f14;")
 e("    add.f32 %f14, %f14, 0f3F800000;")
-e("    div.rn.f32 %f15, 0f3F800000, %f14;")
+e("    selp.f32 %f15, %f13, 0f3F800000, %psw;")
+e("    div.rn.f32 %f15, %f15, %f14;")
 e("    mul.f32 %f10, %f10, %f15;")
 e("    ld.param.u64 %rd19, [out_ptr];")
 e("    mul.lo.u32 %r28, %r10, %r0;")
@@ -1084,26 +1090,30 @@ _ATTN_V4_TAIL = r"""    add.u32 %r27, %r24, %r0;
     mul.wide.u32 %rd42, %r27, 4;
     add.s64 %rd43, %rd2, %rd42;
     ld.global.v4.f32 {%f3, %f6, %f19, %f20}, [%rd43];
-    neg.f32 %f3, %f3;
-    mul.f32 %f3, %f3, 0f3FB8AA3B;
-    ex2.approx.f32 %f3, %f3;
-    add.f32 %f3, %f3, 0f3F800000;
-    div.rn.f32 %f3, 0f3F800000, %f3;
-    neg.f32 %f6, %f6;
-    mul.f32 %f6, %f6, 0f3FB8AA3B;
-    ex2.approx.f32 %f6, %f6;
-    add.f32 %f6, %f6, 0f3F800000;
-    div.rn.f32 %f6, 0f3F800000, %f6;
-    neg.f32 %f19, %f19;
-    mul.f32 %f19, %f19, 0f3FB8AA3B;
-    ex2.approx.f32 %f19, %f19;
-    add.f32 %f19, %f19, 0f3F800000;
-    div.rn.f32 %f19, 0f3F800000, %f19;
-    neg.f32 %f20, %f20;
-    mul.f32 %f20, %f20, 0f3FB8AA3B;
-    ex2.approx.f32 %f20, %f20;
-    add.f32 %f20, %f20, 0f3F800000;
-    div.rn.f32 %f20, 0f3F800000, %f20;
+    neg.f32 %f21, %f3;
+    mul.f32 %f21, %f21, 0f3FB8AA3B;
+    ex2.approx.f32 %f21, %f21;
+    add.f32 %f21, %f21, 0f3F800000;
+    selp.f32 %f3, %f3, 0f3F800000, %psw;
+    div.rn.f32 %f3, %f3, %f21;
+    neg.f32 %f21, %f6;
+    mul.f32 %f21, %f21, 0f3FB8AA3B;
+    ex2.approx.f32 %f21, %f21;
+    add.f32 %f21, %f21, 0f3F800000;
+    selp.f32 %f6, %f6, 0f3F800000, %psw;
+    div.rn.f32 %f6, %f6, %f21;
+    neg.f32 %f21, %f19;
+    mul.f32 %f21, %f21, 0f3FB8AA3B;
+    ex2.approx.f32 %f21, %f21;
+    add.f32 %f21, %f21, 0f3F800000;
+    selp.f32 %f19, %f19, 0f3F800000, %psw;
+    div.rn.f32 %f19, %f19, %f21;
+    neg.f32 %f21, %f20;
+    mul.f32 %f21, %f21, 0f3FB8AA3B;
+    ex2.approx.f32 %f21, %f21;
+    add.f32 %f21, %f21, 0f3F800000;
+    selp.f32 %f20, %f20, 0f3F800000, %psw;
+    div.rn.f32 %f20, %f20, %f21;
     mul.f32 %f10, %f10, %f3;
     mul.f32 %f15, %f15, %f6;
     mul.f32 %f17, %f17, %f19;
@@ -1746,7 +1756,8 @@ PQ8_END:
     .param .u32 smax,
     .param .u32 vtype,
     .param .u32 ktype,
-    .param .f32 scale
+    .param .f32 scale,
+    .param .u32 gate_type
 )
 {
     .reg .u32 %r<64>;
@@ -1754,6 +1765,10 @@ PQ8_END:
     .reg .f32 %f<48>;
     .reg .s32 %s<8>;
     .reg .pred %p<24>;
+    .reg .u32 %gt;
+    .reg .pred %psw;
+    ld.param.u32 %gt, [gate_type];
+    setp.eq.u32 %psw, %gt, 1;
     ld.param.u32 %r0, [hd];
     ld.param.u32 %r1, [nkv];
     ld.param.u32 %r2, [rep];
@@ -2151,7 +2166,8 @@ DQ8_V2D:
     mul.f32 %f14, %f14, 0f3FB8AA3B;
     ex2.approx.f32 %f14, %f14;
     add.f32 %f14, %f14, 0f3F800000;
-    div.rn.f32 %f15, 0f3F800000, %f14;
+    selp.f32 %f15, %f13, 0f3F800000, %psw;
+    div.rn.f32 %f15, %f15, %f14;
     mul.f32 %f10, %f10, %f15;
     ld.param.u64 %rd44, [out_ptr];
     add.s64 %rd44, %rd44, %rd52;
@@ -2274,7 +2290,8 @@ DQ8_V1D:
     .param .u32 vtype,
     .param .u32 ktype,
     .param .f32 scale,
-    .param .u32 chunk
+    .param .u32 chunk,
+    .param .u32 gate_type
 )
 {
     .shared .align 4 .f32 shs[4096];
@@ -2283,7 +2300,11 @@ DQ8_V1D:
     .reg .f32 %f<48>;
     .reg .s32 %s<8>;
     .reg .pred %p<24>;
+    .reg .u32 %gt;
+    .reg .pred %psw;
 
+    ld.param.u32 %gt, [gate_type];
+    setp.eq.u32 %psw, %gt, 1;
     ld.param.u32 %r0, [hd];
     ld.param.u32 %r1, [nkv];
     ld.param.u32 %r2, [rep];
@@ -2596,7 +2617,8 @@ DQ8P_V2D:
     mul.f32 %f14, %f14, 0f3FB8AA3B;
     ex2.approx.f32 %f14, %f14;
     add.f32 %f14, %f14, 0f3F800000;
-    div.rn.f32 %f15, 0f3F800000, %f14;
+    selp.f32 %f15, %f13, 0f3F800000, %psw;
+    div.rn.f32 %f15, %f15, %f14;
     mul.f32 %f10, %f10, %f15;
     ld.param.u64 %rd44, [part_ptr];
     mul.lo.u32 %r28, %r6, %r3;

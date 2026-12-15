@@ -423,6 +423,20 @@ QF_AVX_FN static void avx_sigmoid_mul(float *y, const float *g, int n) {
     for (; i < n; i++) y[i] *= 1.0f / (1.0f + expf(-g[i]));
 }
 
+// swish(g)*y = g*sigmoid(g)*y, for Qwen3.8 output_gate_type=swish.
+QF_AVX_FN static void avx_swish_mul(float *y, const float *g, int n) {
+    const __m256 one = _mm256_set1_ps(1.0f), zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 gv = _mm256_loadu_ps(g + i);
+        __m256 e = exp_ps256(_mm256_sub_ps(zero, gv));
+        __m256 s = _mm256_div_ps(gv, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(y + i), s));
+    }
+    for (; i < n; i++) y[i] *= g[i] / (1.0f + expf(-g[i]));
+}
+
+
 QF_AVX_FN static void avx_axpy_f(float *y, float p, const float *x, int n) {
     __m256 pv = _mm256_set1_ps(p);
     int i = 0;
@@ -654,7 +668,8 @@ typedef struct {
 QF_AVX_FN static void attn_head_avx(const float *qrow, const float *gate,
                                     const float *kc, const float *vc,
                                     int pos, int KVH, int kvh, int D,
-                                    float kq_scale, float *scores, float *oh) {
+                                    float kq_scale, float *scores, float *oh,
+                                    int gate_type) {
     float maxs = -INFINITY;
     const size_t stride = (size_t)KVH * D;
     for (int t = 0; t <= pos; t++) {
@@ -670,7 +685,8 @@ QF_AVX_FN static void attn_head_avx(const float *qrow, const float *gate,
         const float *vt = vc + (size_t)t * stride + kvh * D;
         avx_axpy_f(oh, scores[t] * invs, vt, D);
     }
-    avx_sigmoid_mul(oh, gate, D);
+    if (gate_type == QW_GATE_SWISH) avx_swish_mul(oh, gate, D);
+    else avx_sigmoid_mul(oh, gate, D);
 }
 #endif
 
@@ -694,7 +710,8 @@ static void attn_head_worker(void *arg, int hh) {
 #if QF_HAVE_AVX_FN
     if (attn_simd_get()) {
         attn_head_avx(qrow, gate, a->st->kcache[a->il], a->st->vcache[a->il],
-                      pos, a->KVH, kvh, D, a->kq_scale, scores, oh);
+                      pos, a->KVH, kvh, D, a->kq_scale, scores, oh,
+                      h->output_gate_type);
         return;
     }
 #endif
@@ -714,9 +731,16 @@ static void attn_head_worker(void *arg, int hh) {
         const float *vt = a->st->vcache[a->il] + (size_t)t * a->KVH * D + kvh * D;
         attn_axpy(oh, p, vt, D, simd);
     }
-    for (int i = 0; i < D; i++) {
-        float gv = gate[i];
-        oh[i] *= 1.0f / (1.0f + expf(-gv));
+    if (h->output_gate_type == QW_GATE_SWISH) {
+        for (int i = 0; i < D; i++) {
+            float gv = gate[i];
+            oh[i] *= gv / (1.0f + expf(-gv));
+        }
+    } else {
+        for (int i = 0; i < D; i++) {
+            float gv = gate[i];
+            oh[i] *= 1.0f / (1.0f + expf(-gv));
+        }
     }
 }
 
@@ -730,7 +754,7 @@ QF_AVX_FN static void attn_kv_avx(const float *qg, const float *gate_all,
                                   const float *kc, const float *vc, int pos,
                                   int KVH, int kvh, int D, int rep,
                                   float kq_scale, float *scores, float *out,
-                                  float *inv) {
+                                  float *inv, int gate_type) {
     const size_t stride = (size_t)KVH * D;
     const int n = pos + 1, q0 = kvh * rep;
     float maxs[8];
@@ -756,9 +780,12 @@ QF_AVX_FN static void attn_kv_avx(const float *qg, const float *gate_all,
             avx_axpy_f(out + (size_t)(q0 + r) * D,
                        scores[(size_t)r * n + t] * inv[r], vt, D);
     }
-    for (int r = 0; r < rep; r++)
-        avx_sigmoid_mul(out + (size_t)(q0 + r) * D,
-                        gate_all + (size_t)(q0 + r) * D, D);
+    for (int r = 0; r < rep; r++) {
+        float *oh = out + (size_t)(q0 + r) * D;
+        const float *gh = gate_all + (size_t)(q0 + r) * D;
+        if (gate_type == QW_GATE_SWISH) avx_swish_mul(oh, gh, D);
+        else avx_sigmoid_mul(oh, gh, D);
+    }
 }
 #endif
 
@@ -781,7 +808,8 @@ static void attn_kv_worker(void *arg, int kvh) {
 #if QF_HAVE_AVX_FN
     if (attn_simd_get()) {
         attn_kv_avx(a->qg, gate, a->st->kcache[a->il], a->st->vcache[a->il],
-                    pos, a->KVH, kvh, D, rep, a->kq_scale, scores, a->out, inv);
+                    pos, a->KVH, kvh, D, rep, a->kq_scale, scores, a->out, inv,
+                    h->output_gate_type);
         return;
     }
 #endif
@@ -805,8 +833,15 @@ static void attn_kv_worker(void *arg, int kvh) {
             attn_axpy(oh, sc[t] * iv,
                       a->st->vcache[a->il] + (size_t)t * a->KVH * D + kvh * D,
                       D, simd);
-        for (int i = 0; i < D; i++)
-            oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
+        if (h->output_gate_type == QW_GATE_SWISH) {
+            for (int i = 0; i < D; i++) {
+                float gv = gate[(size_t)(q0 + r) * D + i];
+                oh[i] *= gv / (1.0f + expf(-gv));
+            }
+        } else {
+            for (int i = 0; i < D; i++)
+                oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
+        }
     }
 }
 
@@ -912,7 +947,7 @@ static void attn_b_worker(void *arg, int task) {
         if (simd) {
             attn_kv_avx(qg, qg + (size_t)H * D, a->st->kcache[a->il],
                         a->st->vcache[a->il], pos, KVH, kvh, D, rep,
-                        a->kq_scale, scores, out, inv);
+                        a->kq_scale, scores, out, inv, h->output_gate_type);
             continue;
         }
 #endif
@@ -936,8 +971,15 @@ static void attn_b_worker(void *arg, int task) {
                 attn_axpy(oh, sc[t] * iv,
                           a->st->vcache[a->il] + (size_t)t * KVH * D + kvh * D,
                           D, simd);
-            for (int i = 0; i < D; i++)
-                oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
+            if (h->output_gate_type == QW_GATE_SWISH) {
+                for (int i = 0; i < D; i++) {
+                    float gv = gate[(size_t)(q0 + r) * D + i];
+                    oh[i] *= gv / (1.0f + expf(-gv));
+                }
+            } else {
+                for (int i = 0; i < D; i++)
+                    oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
+            }
         }
     }
 }

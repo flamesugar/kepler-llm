@@ -28,21 +28,23 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, int il) {
     }
     PMARK(P_GGEMV);
 
+    const int gt = h->output_gate_type;
     if (G->kv_ktype == 0) {
         gpu_ops_attn_decode(dqg, G->d_kcache[il], G->d_vcache[il], G->d_out,
                             G->d_scores, G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                            1.0f / sqrtf((float)D));
+                            1.0f / sqrtf((float)D), gt);
     } else if (getenv("KLLM_KV_NOSPLIT")) {
         gpu_ops_attn_decode_q8(dqg, G->d_kcache[il], G->d_kscale[il],
                                G->d_vcache[il], G->d_vscale[il], G->d_out,
                                G->d_scores, G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                               G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D));
+                               G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D), gt);
     } else {
         gpu_ops_attn_decode_split_q8(dqg, G->d_kcache[il], G->d_kscale[il],
                                      G->d_vcache[il], G->d_vscale[il],
                                      G->d_apart[il], G->d_aml[il], G->d_out,
                                      G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                                     G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D), G->kv_chunk);
+                                     G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D),
+                                     G->kv_chunk, gt);
     }
     PMARK(P_GOPS);
 }
@@ -60,6 +62,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
     const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
     QwGpuLayer *GL = &G->layers[il];
     const float scale = 1.0f / sqrtf((float)D);
+    const int gt = h->output_gate_type;
     static int skipd = -1;
     if (skipd < 0) skipd = getenv("KLLM_SKIP_ATTN_DEC") != NULL;
 
@@ -89,7 +92,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
             unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
             gpu_ops_attn_decode(qj, G->d_kcache[il], G->d_vcache[il], oj,
                                 G->d_scores, G->d_pos, D, KVH, H / KVH, H,
-                                G->max_t, scale);
+                                G->max_t, scale, gt);
         }
     } else if (nb < (G->kv_nchunk < 16 ? G->kv_nchunk : 16)) {
         // A handful of queries: split-K has far more blocks than a batched
@@ -107,7 +110,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                                          G->d_vcache[il], G->d_vscale[il],
                                          G->d_apart[il], G->d_aml[il], oj,
                                          G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                                         G->kv_vtype, G->kv_ktype, scale, G->kv_chunk);
+                                         G->kv_vtype, G->kv_ktype, scale, G->kv_chunk, gt);
         }
     } else if (G->kv_ktype == 1 && G->kv_vtype == 1 &&
                D == 256 && H == 8 && KVH == 2 &&
@@ -121,7 +124,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                                   G->d_vcache[il], G->d_vscale[il], gpu_bb.out,
                                   pos0, nb,
                                   (unsigned long long)gpu_bb.dqq * 4,
-                                  (unsigned long long)gpu_bb.dout * 4, scale);
+                                  (unsigned long long)gpu_bb.dout * 4, scale, gt);
     } else {
         const int ng = G->attn_ng > 0 ? G->attn_ng : 1;
         const unsigned long long qstride = (unsigned long long)gpu_bb.dqq * 4;
@@ -136,7 +139,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                 G->d_vcache[il], G->d_vscale[il],
                 gpu_bb.out + (size_t)j0 * gpu_bb.dout * 4, G->d_scores,
                 pos0 + j0, D, KVH, H / KVH, H, G->max_t,
-                G->kv_vtype, G->kv_ktype, scale, g, qstride, scstride, ostride);
+                G->kv_vtype, G->kv_ktype, scale, gt, g, qstride, scstride, ostride);
         }
     }
     PMARK(P_GOPS);

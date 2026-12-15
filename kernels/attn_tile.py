@@ -51,12 +51,14 @@ def _unpack4(e, src, fa, fb, fc, fd, ra, rb, rc, rd, sa, sb, sc, sd):
 
 
 def _sigmoid4(e, fa, fb, fc, fd, ft):
+    """Apply the output gate: sigmoid(f) or swish(f), selected by %psw."""
     for f in (fa, fb, fc, fd):
-        e(f"    neg.f32 %f{f}, %f{f};")
-        e(f"    mul.f32 %f{f}, %f{f}, {LOG2E};")
-        e(f"    ex2.approx.f32 %f{f}, %f{f};")
-        e(f"    add.f32 %f{f}, %f{f}, 0f3F800000;")
-        e(f"    div.rn.f32 %f{f}, 0f3F800000, %f{f};")
+        e(f"    neg.f32 %f{ft}, %f{f};")
+        e(f"    mul.f32 %f{ft}, %f{ft}, {LOG2E};")
+        e(f"    ex2.approx.f32 %f{ft}, %f{ft};")
+        e(f"    add.f32 %f{ft}, %f{ft}, 0f3F800000;")
+        e(f"    selp.f32 %f{f}, %f{f}, 0f3F800000, %psw;")
+        e(f"    div.rn.f32 %f{f}, %f{f}, %f{ft};")
 
 
 def emit():
@@ -73,7 +75,8 @@ def emit():
     e("    .param .u32 pos0,")
     e("    .param .u32 qstride,")
     e("    .param .u32 ostride,")
-    e("    .param .f32 scale")
+    e("    .param .f32 scale,")
+    e("    .param .u32 gate_type")
     e(")")
     e("{")
     e(f"    .shared .align 16 .b8 shkv[{SH_ALL}];")
@@ -82,6 +85,10 @@ def emit():
     e("    .reg .f32 %f<48>;")
     e("    .reg .s32 %s<8>;")
     e("    .reg .pred %p<16>;")
+    e("    .reg .u32 %gt;")
+    e("    .reg .pred %psw;")
+    e("    ld.param.u32 %gt, [gate_type];")
+    e("    setp.eq.u32 %psw, %gt, 1;")
 
     # --- identity ---------------------------------------------------------
     e("    ld.param.u32 %r0, [pos0];")

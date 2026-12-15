@@ -261,6 +261,20 @@ static int load_impl(QwModel *m, const char *path) {
     U32(full_attn_interval, "full_attention_interval");
 #undef U32
 #undef F32
+    h->output_gate_type = QW_GATE_SIGMOID;
+    snprintf(key, sizeof key, "%s.output_gate_type", a);
+    {
+        const char *gt = gguf_str(&m->gguf, key);
+        if (gt && *gt) {
+            if (!strcmp(gt, "swish") || !strcmp(gt, "silu"))
+                h->output_gate_type = QW_GATE_SWISH;
+            else if (strcmp(gt, "sigmoid")) {
+                fprintf(stderr, "%s: unsupported %s '%s' (expected sigmoid or swish)\n",
+                        path, key, gt);
+                return -1;
+            }
+        }
+    }
     {
         uint32_t n = 0;
         snprintf(key, sizeof key, "%s.nextn_predict_layers", a);

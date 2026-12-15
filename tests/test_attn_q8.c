@@ -10,6 +10,7 @@
 // cannot hide behind the intrinsic quantization error.
 #include "gpu.h"
 #include "gpu_ops.h"
+#include "model.h"
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -117,7 +118,7 @@ typedef struct {
 // kk: 0=f16, 1=q8, 3=q6. vv: 1=q8, 2=q4, 3=q6 (ignored when kk=0).
 static void run_pipeline(const Bufs *b, int kk, int vv, int T,
                          const float *kraw, const float *vraw, const float *qlast,
-                         float *out, int split) {
+                         float *out, int split, int gate_type, float *out_tile) {
     size_t row = (size_t)SMAX * KVH * HD;
     unsigned long long dkc = 0, dvc = 0, dks = 0, dvs = 0;
     if (kk == 0) {
@@ -156,7 +157,8 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
     int rc;
     if (kk == 0)
         rc = gpu_ops_attn_decode(b->dq, dkc, dvc, b->dout, b->dsc, b->dpos,
-                                 HD, KVH, H / KVH, H, SMAX, 1.0f / sqrtf((float)HD));
+                                 HD, KVH, H / KVH, H, SMAX, 1.0f / sqrtf((float)HD),
+                                 gate_type);
     else if (split) {
         unsigned long long dpart = 0, dml = 0;
         int ch = 128, nch = (SMAX + ch - 1) / ch;
@@ -168,16 +170,24 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
         }
         rc = gpu_ops_attn_decode_split_q8(b->dq, dkc, dks, dvc, dvs, dpart, dml, b->dout,
                                           b->dpos, HD, KVH, H / KVH, H, smax_arg, vv, kk,
-                                          1.0f / sqrtf((float)HD), ch);
+                                          1.0f / sqrtf((float)HD), ch, gate_type);
         gpu_stream_sync();          // partials are still in flight: free after
         gpu_ops_free(dpart); gpu_ops_free(dml);
     } else
         rc = gpu_ops_attn_decode_q8(b->dq, dkc, dks, dvc, dvs, b->dout, b->dsc,
                                     b->dpos, HD, KVH, H / KVH, H, SMAX, vv, kk,
-                                    1.0f / sqrtf((float)HD));
+                                    1.0f / sqrtf((float)HD), gate_type);
     if (rc) { printf("decode rc: %s\n", gpu_last_error()); _exit(1); }
     gpu_stream_sync();
     getf(b->dout, out, (size_t)H * HD);
+    if (out_tile) {
+        int trc = gpu_ops_attn_prefill_tile(b->dq, dkc, dks, dvc, dvs, b->dout,
+                                            T - 1, 1, 0, 0,
+                                            1.0f / sqrtf((float)HD), gate_type);
+        if (trc) { printf("tile rc: %s\n", gpu_last_error()); _exit(1); }
+        gpu_stream_sync();
+        getf(b->dout, out_tile, (size_t)H * HD);
+    }
     gpu_ops_free(dkc); gpu_ops_free(dvc);
     if (dks) gpu_ops_free(dks);
     if (dvs) gpu_ops_free(dvs);
@@ -240,11 +250,14 @@ int main(int argc, char **argv) {
         float *out_q6 = malloc((size_t)H * HD * 4);
         float *out_k6v8 = malloc((size_t)H * HD * 4);
         float *out_k8v6 = malloc((size_t)H * HD * 4);
+        float *out_sw = malloc((size_t)H * HD * 4);
+        float *out_sw_ns = malloc((size_t)H * HD * 4);
+        float *out_sw_tile = malloc((size_t)H * HD * 4);
         printf("T=%d f16/ref...\n", T); fflush(stdout);
         {
             float *_qg = malloc((size_t)H * HD * 2 * 4), *_ref = calloc((size_t)H * HD, 4);
             printf("T=%d f16...\n", T); fflush(stdout);
-            run_pipeline(&b, 0, 0, T, kraw, vraw, qlast, out_f16, 0);
+            run_pipeline(&b, 0, 0, T, kraw, vraw, qlast, out_f16, 0, QW_GATE_SIGMOID, NULL);
             // dq now holds the query normed+roped at position T-1; read it
             // after the pipeline, never before.
             getf(b.dq, _qg, (size_t)H * HD * 2);
@@ -277,15 +290,18 @@ int main(int argc, char **argv) {
             if (fr < 48ull << 20) { printf("skip T=%d: only %llu MB free\n", T, fr >> 20); continue; }
         }
         printf("T=%d q8...\n", T); fflush(stdout);
-        run_pipeline(&b, 1, 1, T, kraw, vraw, qlast, out_q8, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        run_pipeline(&b, 1, 1, T, kraw, vraw, qlast, out_q8, getenv("KLLM_NOSPLIT") ? 0 : 1, QW_GATE_SIGMOID, NULL);
         printf("T=%d q4...\n", T); fflush(stdout);
-        run_pipeline(&b, 1, 2, T, kraw, vraw, qlast, out_q4, 1);
+        run_pipeline(&b, 1, 2, T, kraw, vraw, qlast, out_q4, 1, QW_GATE_SIGMOID, NULL);
         printf("T=%d q6...\n", T); fflush(stdout);
-        run_pipeline(&b, 3, 3, T, kraw, vraw, qlast, out_q6, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        run_pipeline(&b, 3, 3, T, kraw, vraw, qlast, out_q6, getenv("KLLM_NOSPLIT") ? 0 : 1, QW_GATE_SIGMOID, NULL);
         printf("T=%d q6k/q8v...\n", T); fflush(stdout);
-        run_pipeline(&b, 3, 1, T, kraw, vraw, qlast, out_k6v8, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        run_pipeline(&b, 3, 1, T, kraw, vraw, qlast, out_k6v8, getenv("KLLM_NOSPLIT") ? 0 : 1, QW_GATE_SIGMOID, NULL);
         printf("T=%d q8k/q6v...\n", T); fflush(stdout);
-        run_pipeline(&b, 1, 3, T, kraw, vraw, qlast, out_k8v6, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        run_pipeline(&b, 1, 3, T, kraw, vraw, qlast, out_k8v6, getenv("KLLM_NOSPLIT") ? 0 : 1, QW_GATE_SIGMOID, NULL);
+        printf("T=%d q8 swish...\n", T); fflush(stdout);
+        run_pipeline(&b, 1, 1, T, kraw, vraw, qlast, out_sw, 1, QW_GATE_SWISH, out_sw_tile);
+        run_pipeline(&b, 1, 1, T, kraw, vraw, qlast, out_sw_ns, 0, QW_GATE_SWISH, NULL);
 
         float *qg = malloc((size_t)H * HD * 2 * 4);
         getf(b.dq, qg, (size_t)H * HD * 2);
@@ -308,6 +324,19 @@ int main(int argc, char **argv) {
             }
             for (int i = 0; i < HD; i++) ref[(size_t)hh * HD + i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
         }
+        float *ref_sw = malloc((size_t)H * HD * 4);
+        for (int hh = 0; hh < H; hh++) {
+            const float *gh = qg + (size_t)hh * HD * 2 + HD;
+            for (int i = 0; i < HD; i++)
+                ref_sw[(size_t)hh * HD + i] = ref[(size_t)hh * HD + i] * gh[i];
+        }
+        double csw = cosine(out_sw, ref_sw, H * HD);
+        double csw_ns = cosine(out_sw_ns, ref_sw, H * HD);
+        double csw_tile = cosine(out_sw_tile, ref_sw, H * HD);
+        printf("        swish/ref split=%.6f nosplit=%.6f tile=%.6f\n",
+               csw, csw_ns, csw_tile);
+        if (csw < 0.999 || csw_ns < 0.999 || csw_tile < 0.999) fails++;
+        free(ref_sw);
         // The same 4-bit quantizer applied on the CPU, to separate kernel
         // error from the intrinsic error of a 4-bit V cache.
         float *vq4 = malloc((size_t)T * KVH * HD * 4);
@@ -440,6 +469,7 @@ int main(int argc, char **argv) {
         free(kraw); free(vraw); free(kref); free(vref);
         free(out_f16); free(out_q8); free(out_q4); free(out_q6);
         free(out_k6v8); free(out_k8v6); free(qg); free(ref);
+        free(out_sw); free(out_sw_ns); free(out_sw_tile);
     }
     printf("%s\n", fails ? "q8 attention FAIL" : "q8 attention OK");
     return fails ? 1 : 0;

@@ -9,6 +9,7 @@
 //
 // Everything is CPU-only and needs no model file. Run: ./tests/test_untied
 #include "model.h"
+#include "forward.h"
 #include "qfmt.h"
 #include "gpu.h"
 #include "gpu_model.h"
@@ -56,12 +57,53 @@ static void write_f32(FILE *f, size_t n, float val) {
 
 static size_t align32(size_t n) { return (n + 31) & ~(size_t)31; }
 
-int main(void) {
+static void check_cpu_attention_gate(QwModel *m) {
+    QwHparams *hp = &m->hp;
+    const int H = hp->n_head, KVH = hp->n_head_kv, D = hp->head_dim;
+    const int n = H * D;
+    float *qg = calloc((size_t)2 * n, 4);
+    float *gate = calloc((size_t)n, 4);
+    float *kk = calloc((size_t)KVH * D, 4), *vv = calloc((size_t)KVH * D, 4);
+    for (int i = 0; i < n; i++) {
+        qg[i] = 0.05f * (float)((i * 7) % 11 - 5) + 0.01f;
+        gate[i] = 0.4f * (float)((i * 5) % 9 - 4);
+        qg[n + i] = gate[i];
+    }
+    for (int i = 0; i < KVH * D; i++) {
+        kk[i] = 0.03f * (float)((i * 3) % 7 - 3);
+        vv[i] = 1.0f + 0.01f * (float)(i % 13);
+    }
+    QwState *st = qw_state_new(m, 2);
+    float *out_sig = calloc((size_t)n, 4), *out_sw = calloc((size_t)n, 4);
+    hp->output_gate_type = QW_GATE_SIGMOID;
+    qw_attn_decode(m, st, 0, 0, qg, kk, vv, out_sig);
+    hp->output_gate_type = QW_GATE_SWISH;
+    qw_attn_decode(m, st, 0, 0, qg, kk, vv, out_sw);
+    float maxv = 0;
+    for (int i = 0; i < n; i++) if (fabsf(out_sig[i]) > maxv) maxv = fabsf(out_sig[i]);
+    int ok = maxv > 1e-4f;
+    float maxerr = 0;
+    for (int i = 0; i < n; i++) {
+        float exp_sw = out_sig[i] * gate[i];
+        float err = fabsf(out_sw[i] - exp_sw);
+        float rel = err / (1.0f + fabsf(exp_sw));
+        if (rel > maxerr) maxerr = rel;
+        if (rel > 1e-3f) ok = 0;
+    }
+    printf("  %s CPU attention gate: sigmoid*n_gate == swish (maxrel=%.2e)\n",
+           ok ? "PASS" : "FAIL", maxerr);
+    if (!ok) fails++;
+    free(qg); free(gate); free(kk); free(vv);
+    free(out_sig); free(out_sw);
+    qw_state_free(st, m);
+}
+
+static void check_model(const char *gate, int expect_gate, int expect_fail) {
     char path[] = "/tmp/kllm_untied_XXXXXX";
     int fd = mkstemp(path);
-    if (fd < 0) { perror("mkstemp"); return 1; }
+    if (fd < 0) { perror("mkstemp"); fails++; return; }
     FILE *f = fdopen(fd, "wb");
-    if (!f) { perror("fdopen"); return 1; }
+    if (!f) { perror("fdopen"); fails++; return; }
 
     const int E = 32, F = 64, V = 8, HD = 32, NH = 1, NKV = 1;
     const int QD = NH * HD * 2, KD = NKV * HD;
@@ -96,7 +138,7 @@ int main(void) {
     fwrite("GGUF", 1, 4, f);
     w4(f, 3);
     w8(f, (uint64_t)n);
-    w8(f, 16);                                   // kv count
+    w8(f, gate ? 17 : 16);                       // kv count
     wkv_str(f, "general.architecture", "qwen35");
     wkv_u32(f, "qwen35.embedding_length", E);
     wkv_u32(f, "qwen35.block_count", 1);
@@ -113,6 +155,7 @@ int main(void) {
     wkv_u32(f, "qwen35.ssm.time_step_rank", 1);
     wkv_u32(f, "qwen35.ssm.group_count", 1);
     wkv_u32(f, "qwen35.full_attention_interval", 1);   // every layer is attention
+    if (gate) wkv_str(f, "qwen35.output_gate_type", gate);
 
     for (int i = 0; i < n; i++) {
         wstr(f, t[i].name);
@@ -137,7 +180,22 @@ int main(void) {
 
     // ---- load and check ----
     QwModel m;
-    if (qw_load(&m, path)) { printf("  FAIL qw_load\n"); fails++; unlink(path); return 1; }
+    int lr = qw_load(&m, path);
+    if (expect_fail) {
+        if (!lr) { printf("  FAIL unknown output_gate_type accepted\n"); fails++; qw_free(&m); }
+        else printf("  PASS rejected unknown output_gate_type '%s'\n", gate);
+        unlink(path);
+        return;
+    }
+    if (lr) { printf("  FAIL qw_load (gate=%s)\n", gate ? gate : "default"); fails++; unlink(path); return; }
+    if (expect_gate >= 0 && m.hp.output_gate_type != expect_gate) {
+        printf("  FAIL output_gate_type=%d, expected %d (%s)\n",
+               m.hp.output_gate_type, expect_gate, gate ? gate : "default");
+        fails++;
+    } else {
+        printf("  PASS output_gate_type=%d (%s)\n",
+               m.hp.output_gate_type, gate ? gate : "default");
+    }
 
     if (!m.has_output) { printf("  FAIL has_output=0 (untied head ignored)\n"); fails++; }
     else printf("  PASS has_output=1\n");
@@ -179,8 +237,15 @@ int main(void) {
         printf("  SKIP gpu upload: no device\n");
     }
 
+    check_cpu_attention_gate(&m);
     qw_free(&m);
     unlink(path);
-    printf("%s\n", fails ? "FAILURES" : "untied head OK");
+}
+
+int main(void) {
+    check_model(NULL, QW_GATE_SIGMOID, 0);
+    check_model("swish", QW_GATE_SWISH, 0);
+    check_model("bogus", -1, 1);
+    printf("%s\n", fails ? "FAILURES" : "gate + untied head OK");
     return fails ? 1 : 0;
 }

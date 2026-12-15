@@ -38,7 +38,8 @@ attn-ветка (full attention каждые 4 слоя) или GDN-ветка:
   ATTN:   qg = W_q @ xn; k = W_k @ xn; v = W_v @ xn   (qg = [q | gate], 4096)
           q,k = rmsnorm_heads, rope(q), rope(k), k/v -> KV cache
           out = attn_decode(q, kcache, vcache, pos)   (один warp на голову)
-          out *= sigmoid(gate)               (внутри attn_decode, ДО o-proj)
+          out *= gate_act(gate)              (внутри attn_decode, ДО o-proj;
+                                               sigmoid по умолчанию, swish у 3.8)
           attn = W_o @ out
 x += attn
 ffn_res = x

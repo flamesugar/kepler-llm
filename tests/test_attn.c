@@ -3,6 +3,7 @@
 // stability and the sigmoid-gate order.
 #include "gpu.h"
 #include "gpu_ops.h"
+#include "model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +77,8 @@ static void run_len(int T, unsigned long long d_rope, int smax,
                     unsigned long long dq, unsigned long long dk, unsigned long long dv,
                     unsigned long long dkc, unsigned long long dvc,
                     unsigned long long dqw, unsigned long long dkw,
-                    unsigned long long d_out, unsigned long long d_sc, unsigned long long d_pos) {
+                    unsigned long long d_out, unsigned long long d_sc, unsigned long long d_pos,
+                    int gate_type) {
     float *q = malloc((size_t)H * HD * 2 * 4);
     float *k = malloc((size_t)KVH * HD * 4), *v = malloc((size_t)KVH * HD * 4);
     float *qw = malloc(HD * 4), *kw = malloc(HD * 4);
@@ -107,7 +109,7 @@ static void run_len(int T, unsigned long long d_rope, int smax,
     }
     { int last = T - 1; put(d_pos, (float *)&last, 1); }
     if (gpu_ops_attn_decode(dq, dkc, dvc, d_out, d_sc, d_pos, HD, KVH, H / KVH, H, smax,
-                            1.0f / sqrtf((float)HD))) {
+                            1.0f / sqrtf((float)HD), gate_type)) {
         printf("attn_decode launch: %s\n", gpu_last_error()); fails++; return;
     }
 
@@ -160,13 +162,17 @@ static void run_len(int T, unsigned long long d_rope, int smax,
             const float *vt = vc_ref + ((size_t)t * KVH + kvh) * HD;
             for (int i = 0; i < HD; i++) ref[i] += p * vt[i];
         }
-        for (int i = 0; i < HD; i++)
-            ref[i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
+        for (int i = 0; i < HD; i++) {
+            float gv = qh[HD + i];
+            if (gate_type == QW_GATE_SWISH) ref[i] *= gv / (1.0f + expf(-gv));
+            else ref[i] *= 1.0f / (1.0f + expf(-gv));
+        }
         double e = maxdiff(ref, ogot + (size_t)hh * HD, HD);
         if (e > eo) eo = e;
         free(sc);
     }
-    printf("T=%-5d q=%.2e kcache=%.2e vcache=%.2e out=%.2e  %s\n", T, eq, ek, ev, eo,
+    printf("T=%-5d gate=%-7s q=%.2e kcache=%.2e vcache=%.2e out=%.2e  %s\n", T,
+           gate_type == QW_GATE_SWISH ? "swish" : "sigmoid", eq, ek, ev, eo,
            (eq < 2e-4 && ek < 3e-3 && ev < 3e-3 && eo < 3e-3) ? "OK" : "FAIL");
     if (!(eq < 2e-4 && ek < 3e-3 && ev < 3e-3 && eo < 3e-3)) fails++;
     free(q); free(k); free(v); free(qw); free(kw);
@@ -198,8 +204,12 @@ int main(void) {
     unsigned long long d_pos = alloc_dev(1, NULL);
 
     int lens[] = { 1, 64, 512, 2048 };
-    for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++)
-        run_len(lens[i], d_rope, smax, dq, dk, dv, dkc, dvc, dqw, dkw, d_out, d_sc, d_pos);
+    for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+        run_len(lens[i], d_rope, smax, dq, dk, dv, dkc, dvc, dqw, dkw, d_out, d_sc, d_pos,
+                QW_GATE_SIGMOID);
+        run_len(lens[i], d_rope, smax, dq, dk, dv, dkc, dvc, dqw, dkw, d_out, d_sc, d_pos,
+                QW_GATE_SWISH);
+    }
 
     printf("%s\n", fails ? "FAILURES" : "attention OK");
     return fails ? 1 : 0;
