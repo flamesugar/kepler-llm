@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -154,7 +155,8 @@ def main():
 
     port = free_port()
     env = dict(os.environ, KLLM_HEADER_TIMEOUT="1", KLLM_BODY_TIMEOUT="2",
-               KLLM_PREFIX_DIR="off")
+               KLLM_PREFIX_DIR="off", KLLM_QUEUE_MAX="2",
+               KLLM_QUEUE_TIMEOUT="1")
     proc = subprocess.Popen(
         [os.path.join(ROOT, "tools", "serve"), "-m", weird,
          "--port", str(port), "--ctx", "256"],
@@ -284,6 +286,40 @@ def main():
                        b"{", 6.0)
         check(took is not None and took < 5.0,
               f"slow body is dropped (took {took})")
+
+        # Request queue: occupy the single worker with a slow body, then queue
+        # one request (it must get a timeout 503 around 1 s) and overflow the
+        # queue with a second one (it must get an immediate "full" 503).
+        slow = threading.Thread(
+            target=dribble,
+            args=(port, b"POST /api/version HTTP/1.1\r\nContent-Length: 200\r\n\r\n",
+                  b"{", 4.0),
+            daemon=True)
+        slow.start()
+        time.sleep(0.25)
+        t0 = time.time()
+        results = [None, None]
+
+        def queued_call(i):
+            results[i] = get(port, "/api/version")
+
+        q1 = threading.Thread(target=queued_call, args=(0,), daemon=True)
+        q2 = threading.Thread(target=queued_call, args=(1,), daemon=True)
+        q1.start()
+        time.sleep(0.1)
+        q2.start()
+        time.sleep(0.1)
+        status_full, body_full = get(port, "/api/version")
+        check(status_full == 503 and b"full" in body_full,
+              "queue overflow is rejected immediately with 503")
+        q1.join(timeout=4.0)
+        q2.join(timeout=4.0)
+        took = time.time() - t0
+        status_q, body_q = results[0] or (0, b"")
+        check(status_q == 503 and b"timeout" in body_q,
+              "queued request hits KLLM_QUEUE_TIMEOUT with 503")
+        check(0.8 <= took <= 2.4, f"queued request times out promptly ({took:.2f} s)")
+        slow.join(timeout=4.0)
 
         status, _ = get(port, "/api/version")
         check(status == 200, "server still answers after bad requests")

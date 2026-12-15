@@ -3,8 +3,8 @@
 // (NDJSON streaming), /v1/models, /v1/chat/completions (SSE), /api/embed,
 // /api/embeddings, /v1/embeddings, /v1/audio/transcriptions,
 // /v1/audio/speech.
-// Optional JSON grammar for structured output. Single global runtime, one
-// connection at a time.
+// Optional JSON grammar for structured output. Single global runtime driven
+// by one worker; connections wait in a bounded FIFO request queue.
 #include "runtime.h"
 #include "think.h"
 #include "jsongram.h"
@@ -33,6 +33,7 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <pthread.h>
 
 #ifndef PORT
 #define PORT 11434
@@ -1082,7 +1083,7 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
     }
     if (snap_at > cached && rt_prefill(rt, ids + cached, snap_at - cached)) { free(ids); return -1; }
     // Keep the start of this prompt for the next request. Taken only under
-    // the default single-threaded server (rt_snapshot copies RT state).
+    // the default single-worker server (rt_snapshot copies RT state).
     int snap_on = 1;
     { const char *e = getenv("KLLM_SNAP");
       if (e && (*e == '0' || *e == 'n' || *e == 'N')) snap_on = 0; }
@@ -2524,6 +2525,260 @@ static int handle_speech(int fd, const char *body, size_t blen) {
     return rc;
 }
 
+static int serve_connection(int c) {
+    sock_timeouts(c);
+
+    char head[8192];
+    int hlen = read_header(c, head, sizeof head);
+    if (hlen < 0) { close(c); return 0; }
+    int method; char path[256];
+    if (parse_req_line(head, &method, path, sizeof path) < 0) { close(c); return 0; }
+    int cl = get_content_length(head);
+    char *body = NULL; size_t blen = 0;
+    if (cl < 0) {
+        http_reply(c, 413, "Payload Too Large",
+                   "{\"error\":\"bad or too large Content-Length\"}\n");
+        close(c);
+        return 0;
+    }
+    if (read_body(c, &body, &blen, (size_t)cl) < 0) {
+        free(body);
+        http_reply(c, 400, "Bad Request", "{\"error\":\"truncated request body\"}\n");
+        close(c);
+        return 0;
+    }
+    if (method == 1 && !find_ci(head, "multipart/form-data") &&
+        json_body_bad(body, blen)) {
+        free(body);
+        reply_error(c, 400, "Bad Request", "request body is not a JSON object");
+        close(c);
+        return 0;
+    }
+    uint64_t req_t0 = now_ns();
+    g_status = 0;
+
+    int rc = -1;
+    if (!strcmp(path, "/api/version") && method == 0) {
+        char b[64];
+        snprintf(b, sizeof b, "{\"version\":\"%s\"}\n", KEPLER_VERSION);
+        rc = http_reply(c, 200, "OK", b);
+    } else if (!strcmp(path, "/api/tags") && method == 0) {
+        char *b = NULL; size_t n = 0, cap = 0;
+        BUF_S(b, n, cap, "{\"models\":[{\"name\":\"");
+        json_escape_cat(&b, &n, &cap, g_model_name);
+        BUF_S(b, n, cap, "\"}]}\n");
+        BUF_C(b, n, cap, 0);
+        rc = b ? http_reply(c, 200, "OK", b) : -1;
+        free(b);
+    } else if (!strcmp(path, "/api/show")) {
+        char *b = NULL; size_t n = 0, cap = 0;
+        BUF_S(b, n, cap, "{\"model\":\"");
+        json_escape_cat(&b, &n, &cap, g_model_name);
+        char tail[160];
+        snprintf(tail, sizeof tail,
+            "\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen35\","
+            "\"families\":[\"qwen35\"]},\"model_info\":{\"general.architecture\":\"qwen35\","
+            "\"context_length\":%d},\"backend\":\"%s\"}\n",
+            g_ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu");
+        BUF_S(b, n, cap, tail);
+        BUF_C(b, n, cap, 0);
+        rc = b ? http_reply(c, 200, "OK", b) : -1;
+        free(b);
+    } else if (!strcmp(path, "/api/ps") && method == 0) {
+        char *b = NULL; size_t n = 0, cap = 0;
+        BUF_S(b, n, cap, "{\"models\":[{\"name\":\"");
+        json_escape_cat(&b, &n, &cap, g_model_name);
+        BUF_S(b, n, cap, "\",\"size\":0}]}\n");
+        BUF_C(b, n, cap, 0);
+        rc = b ? http_reply(c, 200, "OK", b) : -1;
+        free(b);
+    } else if (!strcmp(path, "/api/embed") && method == 1)
+        rc = handle_embed(c, body, blen, 0);
+    else if (!strcmp(path, "/api/embeddings") && method == 1)
+        rc = handle_embed(c, body, blen, 2);
+    else if (!strcmp(path, "/v1/embeddings") && method == 1)
+        rc = handle_embed(c, body, blen, 1);
+    else if (!strcmp(path, "/api/generate") && method == 1)
+        rc = handle_generate(c, body, blen);
+    else if (!strcmp(path, "/api/chat") && method == 1)
+        rc = handle_chat(c, body, blen);
+    else if (!strcmp(path, "/v1/chat/completions") && method == 1)
+        rc = handle_openai_chat(c, body, blen);
+    else if (!strcmp(path, "/v1/audio/transcriptions") && method == 1)
+        rc = handle_transcriptions(c, head, body, blen);
+    else if (!strcmp(path, "/v1/audio/speech") && method == 1)
+        rc = handle_speech(c, body, blen);
+    else if (!strcmp(path, "/v1/models") && method == 0) {
+        char b[512];
+        snprintf(b, sizeof b,
+            "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
+            "\"created\":0,\"owned_by\":\"kepler\"}]}\n", g_model_name);
+        rc = http_reply(c, 200, "OK", b);
+    }
+    else
+        rc = http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
+
+    if (rc && !g_status) {
+        const char *why = rt_last_error();
+        reply_error(c, 500, "Internal Server Error",
+                    why && *why ? why : "generation failed");
+    }
+    double req_ms = (double)(now_ns() - req_t0) / 1e6;
+    fprintf(stderr, "serve: %s %s -> %d%s (%.1f ms)\n",
+            method == 0 ? "GET" : method == 1 ? "POST" : "OTHER", path,
+            g_status ? g_status : (rc ? 499 : 200),
+            rc && !g_status ? " client-gone" : "", req_ms);
+    free(body);
+    close(c);
+    return 0;
+}
+
+// ---- request queue ---------------------------------------------------------
+// One worker owns the single runtime/device, so requests are serialised, but
+// the accept loop does not block behind a long generation or a slow client:
+// connections wait in a bounded FIFO. A waiter that exceeds
+// KLLM_QUEUE_TIMEOUT gets 503 instead of pinning a socket forever, and a full
+// queue fails immediately. KLLM_QUEUE_MAX defaults to 8 (hard max 32).
+#define SRV_QMAX 32
+typedef struct { int fd; double t_enq; } QueuedReq;
+static QueuedReq g_q[SRV_QMAX];
+static int g_q_head, g_q_count;
+static int g_q_max = 8;
+static double g_q_timeout = 60.0;
+static int g_q_stop;
+static int g_q_started;
+static pthread_mutex_t g_q_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_q_cv  = PTHREAD_COND_INITIALIZER;
+static pthread_t g_q_thread;
+
+static double now_sec(void) {
+    return (double)now_ns() / 1e9;
+}
+
+// Raw 503 writer usable from both the accept loop and the worker: it does not
+// touch the shared g_status that the request logger uses.
+static void queue_busy_reply(int fd, const char *reason) {
+    char body[128];
+    snprintf(body, sizeof body, "{\"error\":\"server busy: %s\"}\n", reason);
+    char head[256];
+    int n = snprintf(head, sizeof head,
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+        "Content-Length: %zu\r\nRetry-After: 1\r\nConnection: close\r\n\r\n",
+        strlen(body));
+    if (n <= 0 || swrite(fd, head, (size_t)n) == 0)
+        swrite(fd, body, strlen(body));
+    // Drain the unread request before close: closing with bytes still queued
+    // makes the kernel send RST, and the client can lose our 503 response.
+    shutdown(fd, SHUT_WR);
+    char tmp[512];
+    while (recv(fd, tmp, sizeof tmp, MSG_DONTWAIT) > 0) {}
+}
+
+static int queue_push(int fd) {
+    pthread_mutex_lock(&g_q_mtx);
+    if (g_q_stop || g_q_count >= g_q_max) {
+        pthread_mutex_unlock(&g_q_mtx);
+        return -1;
+    }
+    QueuedReq *q = &g_q[(g_q_head + g_q_count) % SRV_QMAX];
+    q->fd = fd;
+    q->t_enq = now_sec();
+    g_q_count++;
+    pthread_cond_signal(&g_q_cv);
+    pthread_mutex_unlock(&g_q_mtx);
+    return 0;
+}
+
+static void queue_expire(void) {
+    int expired[SRV_QMAX];
+    int nexp = 0;
+    double now = now_sec();
+    pthread_mutex_lock(&g_q_mtx);
+    int keep = 0;
+    for (int i = 0; i < g_q_count; i++) {
+        QueuedReq *q = &g_q[(g_q_head + i) % SRV_QMAX];
+        if (g_q_timeout > 0 && now - q->t_enq >= g_q_timeout)
+            expired[nexp++] = q->fd;
+        else
+            g_q[(g_q_head + keep++) % SRV_QMAX] = *q;
+    }
+    g_q_count = keep;
+    pthread_mutex_unlock(&g_q_mtx);
+    for (int i = 0; i < nexp; i++) {
+        queue_busy_reply(expired[i], "request queue timeout");
+        close(expired[i]);
+    }
+}
+
+// Connections refused because the queue is full may not have sent their
+// request bytes yet; writing 503 and closing immediately would race with the
+// client's send and turn the reply into RST. Hold them briefly until their
+// request is readable (or 1 s passes), drain it, then answer.
+#define SRV_REJMAX 32
+typedef struct { int fd; double deadline; const char *reason; } RejectReq;
+static RejectReq g_rej[SRV_REJMAX];
+static int g_nrej;
+
+static void queue_reject_add(int fd, const char *reason) {
+    if (g_nrej < SRV_REJMAX) {
+        RejectReq *r = &g_rej[g_nrej++];
+        r->fd = fd;
+        r->deadline = now_sec() + 1.0;
+        r->reason = reason;
+    } else {
+        queue_busy_reply(fd, reason);
+        close(fd);
+    }
+}
+
+static void queue_reject_poll(void) {
+    double now = now_sec();
+    int keep = 0;
+    for (int i = 0; i < g_nrej; i++) {
+        RejectReq *r = &g_rej[i];
+        struct pollfd pfd = { r->fd, POLLIN, 0 };
+        int ready = poll(&pfd, 1, 0) > 0;
+        if (ready) {
+            char tmp[1024];
+            while (recv(r->fd, tmp, sizeof tmp, MSG_DONTWAIT) > 0) {}
+        }
+        if (ready || now >= r->deadline) {
+            queue_busy_reply(r->fd, r->reason);
+            close(r->fd);
+        } else {
+            g_rej[keep++] = *r;
+        }
+    }
+    g_nrej = keep;
+}
+
+static void queue_reject_flush(void) {
+    for (int i = 0; i < g_nrej; i++) {
+        queue_busy_reply(g_rej[i].fd, g_rej[i].reason);
+        close(g_rej[i].fd);
+    }
+    g_nrej = 0;
+}
+
+static void *queue_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_q_mtx);
+        while (g_q_count == 0 && !g_q_stop)
+            pthread_cond_wait(&g_q_cv, &g_q_mtx);
+        if (g_q_stop) {
+            pthread_mutex_unlock(&g_q_mtx);
+            break;                 // main drains queued fds on shutdown
+        }
+        QueuedReq q = g_q[g_q_head];
+        g_q_head = (g_q_head + 1) % SRV_QMAX;
+        g_q_count--;
+        pthread_mutex_unlock(&g_q_mtx);
+        serve_connection(q.fd);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
@@ -2665,116 +2920,63 @@ int main(int argc, char **argv) {
             g_model_name, host, port, ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu",
             g_pfx_dir[0] ? g_pfx_dir : "off");
 
+    const char *qm = getenv("KLLM_QUEUE_MAX");
+    if (qm && *qm) {
+        int v = atoi(qm);
+        if (v >= 1 && v <= SRV_QMAX) g_q_max = v;
+    }
+    const char *qt = getenv("KLLM_QUEUE_TIMEOUT");
+    if (qt && *qt) {
+        g_q_timeout = atof(qt);
+        if (g_q_timeout < 0) g_q_timeout = 0;
+    }
+    if (pthread_create(&g_q_thread, NULL, queue_worker, NULL)) {
+        fprintf(stderr, "serve: cannot start worker: %s\n", strerror(errno));
+        close(srv);
+        rt_snapshot_free(g_snap);
+        if (g_asr) asr_close(g_asr);
+        if (g_tts) tts_close(g_tts);
+        if (g_vis) vision_free(g_vis);
+        rt_free(g_rt);
+        slot_pool_destroy(g_pool);
+        return 1;
+    }
+    g_q_started = 1;
+    fprintf(stderr, "serve: queue max=%d timeout=%gs\n",
+            g_q_max, g_q_timeout);
+
     while (!g_done) {
+        queue_expire();
+        queue_reject_poll();
         struct pollfd pfd = { srv, POLLIN, 0 };
-        if (poll(&pfd, 1, 200) <= 0) continue;
+        int pr = poll(&pfd, 1, g_nrej ? 50 : 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
         int c = accept(srv, NULL, NULL);
         if (c < 0) continue;
-        sock_timeouts(c);
-
-        char head[8192];
-        int hlen = read_header(c, head, sizeof head);
-        if (hlen < 0) { close(c); continue; }
-        int method; char path[256];
-        if (parse_req_line(head, &method, path, sizeof path) < 0) { close(c); continue; }
-        int cl = get_content_length(head);
-        char *body = NULL; size_t blen = 0;
-        if (cl < 0) {
-            http_reply(c, 413, "Payload Too Large",
-                       "{\"error\":\"bad or too large Content-Length\"}\n");
-            close(c);
-            continue;
-        }
-        if (read_body(c, &body, &blen, (size_t)cl) < 0) {
-            free(body);
-            http_reply(c, 400, "Bad Request", "{\"error\":\"truncated request body\"}\n");
-            close(c);
-            continue;
-        }
-        if (method == 1 && !find_ci(head, "multipart/form-data") &&
-            json_body_bad(body, blen)) {
-            free(body);
-            reply_error(c, 400, "Bad Request", "request body is not a JSON object");
-            close(c);
-            continue;
-        }
-        uint64_t req_t0 = now_ns();
-        g_status = 0;
-
-        int rc = -1;
-        if (!strcmp(path, "/api/version") && method == 0) {
-            char b[64];
-            snprintf(b, sizeof b, "{\"version\":\"%s\"}\n", KEPLER_VERSION);
-            rc = http_reply(c, 200, "OK", b);
-        } else if (!strcmp(path, "/api/tags") && method == 0) {
-            char *b = NULL; size_t n = 0, cap = 0;
-            BUF_S(b, n, cap, "{\"models\":[{\"name\":\"");
-            json_escape_cat(&b, &n, &cap, g_model_name);
-            BUF_S(b, n, cap, "\"}]}\n");
-            BUF_C(b, n, cap, 0);
-            rc = b ? http_reply(c, 200, "OK", b) : -1;
-            free(b);
-        } else if (!strcmp(path, "/api/show")) {
-            char *b = NULL; size_t n = 0, cap = 0;
-            BUF_S(b, n, cap, "{\"model\":\"");
-            json_escape_cat(&b, &n, &cap, g_model_name);
-            char tail[160];
-            snprintf(tail, sizeof tail,
-                "\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen35\","
-                "\"families\":[\"qwen35\"]},\"model_info\":{\"general.architecture\":\"qwen35\","
-                "\"context_length\":%d},\"backend\":\"%s\"}\n",
-                g_ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu");
-            BUF_S(b, n, cap, tail);
-            BUF_C(b, n, cap, 0);
-            rc = b ? http_reply(c, 200, "OK", b) : -1;
-            free(b);
-        } else if (!strcmp(path, "/api/ps") && method == 0) {
-            char *b = NULL; size_t n = 0, cap = 0;
-            BUF_S(b, n, cap, "{\"models\":[{\"name\":\"");
-            json_escape_cat(&b, &n, &cap, g_model_name);
-            BUF_S(b, n, cap, "\",\"size\":0}]}\n");
-            BUF_C(b, n, cap, 0);
-            rc = b ? http_reply(c, 200, "OK", b) : -1;
-            free(b);
-        } else if (!strcmp(path, "/api/embed") && method == 1)
-            rc = handle_embed(c, body, blen, 0);
-        else if (!strcmp(path, "/api/embeddings") && method == 1)
-            rc = handle_embed(c, body, blen, 2);
-        else if (!strcmp(path, "/v1/embeddings") && method == 1)
-            rc = handle_embed(c, body, blen, 1);
-        else if (!strcmp(path, "/api/generate") && method == 1)
-            rc = handle_generate(c, body, blen);
-        else if (!strcmp(path, "/api/chat") && method == 1)
-            rc = handle_chat(c, body, blen);
-        else if (!strcmp(path, "/v1/chat/completions") && method == 1)
-            rc = handle_openai_chat(c, body, blen);
-        else if (!strcmp(path, "/v1/audio/transcriptions") && method == 1)
-            rc = handle_transcriptions(c, head, body, blen);
-        else if (!strcmp(path, "/v1/audio/speech") && method == 1)
-            rc = handle_speech(c, body, blen);
-        else if (!strcmp(path, "/v1/models") && method == 0) {
-            char b[512];
-            snprintf(b, sizeof b,
-                "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
-                "\"created\":0,\"owned_by\":\"kepler\"}]}\n", g_model_name);
-            rc = http_reply(c, 200, "OK", b);
-        }
-        else
-            rc = http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
-
-        if (rc && !g_status) {
-            const char *why = rt_last_error();
-            reply_error(c, 500, "Internal Server Error",
-                        why && *why ? why : "generation failed");
-        }
-        double req_ms = (double)(now_ns() - req_t0) / 1e6;
-        fprintf(stderr, "serve: %s %s -> %d%s (%.1f ms)\n",
-                method == 0 ? "GET" : method == 1 ? "POST" : "OTHER", path,
-                g_status ? g_status : (rc ? 499 : 200),
-                rc && !g_status ? " client-gone" : "", req_ms);
-        free(body);
-        close(c);
-        if (g_done) break;          // only a signal stops the server
+        if (queue_push(c))
+            queue_reject_add(c, "request queue full");
+    }
+    pthread_mutex_lock(&g_q_mtx);
+    g_q_stop = 1;
+    pthread_cond_broadcast(&g_q_cv);
+    pthread_mutex_unlock(&g_q_mtx);
+    if (g_q_started) pthread_join(g_q_thread, NULL);
+    int pending[SRV_QMAX], npending = 0;
+    pthread_mutex_lock(&g_q_mtx);
+    while (g_q_count > 0) {
+        pending[npending++] = g_q[g_q_head].fd;
+        g_q_head = (g_q_head + 1) % SRV_QMAX;
+        g_q_count--;
+    }
+    pthread_mutex_unlock(&g_q_mtx);
+    queue_reject_flush();
+    for (int i = 0; i < npending; i++) {
+        queue_busy_reply(pending[i], "server is stopping");
+        close(pending[i]);
     }
 
     rt_snapshot_free(g_snap);
