@@ -6,11 +6,12 @@
 пакеты и пути установки остаются `kepler-llm` / `kepler`, чтобы не ломать
 существующие установки и ссылки.
 
-**Инференс LLM на NVIDIA Kepler (sm_30) — без CUDA toolkit, без nvcc, без Vulkan.**
+**Локальные LLM, распознавание и синтез речи, понимание изображений (preview) на NVIDIA Kepler (sm_30) — без CUDA toolkit, без nvcc, без Vulkan.**
 
 Движок работает с `libcuda` напрямую и несёт собственные PTX-ядра, которые
-драйвер JIT-компилирует при старте. Это небольшой читаемый C-движок для старых
-GPU, которые современные стеки уже плохо поддерживают.
+драйвер JIT-компилирует при старте; на CPU он тоже работает, просто медленнее.
+Это небольшой читаемый C-движок для старых GPU, которые современные стеки
+уже плохо поддерживают.
 
 > Этот README есть на русском (этот файл) и английском ([README.en.md](README.en.md)).
 >
@@ -20,7 +21,7 @@ GPU, которые современные стеки уже плохо подд
 > Linux и программирования: [docs/beginner.ru.md](docs/beginner.ru.md).
 
 > **Статус: рабочий движок в активной разработке.** На нём уже можно запускать
-> Qwen3.5-0.8B/2B, поднимать OpenAI-совместимый сервер и работать в
+> Qwen3.5-0.8B/2B/4B, поднимать OpenAI-совместимый сервер и работать в
 > полноэкранном чате, в том числе на CPU без GPU; есть нативные TTS/ASR и
 > preview-зрение Qwen3.5-VL. Проект молодой: глубже всего проверены Kepler
 > (sm_30) и несколько GGUF-квантов, API и конфиги ещё могут меняться, а на
@@ -126,10 +127,12 @@ CLI и API выдают одинаковый текст при том же пр�
 
 ## Установка
 
-Требуется: Linux x86-64 и драйвер NVIDIA с `libcuda` (Kepler или новее).
+Требуется Linux x86-64. Для GPU-пути нужен драйвер NVIDIA с `libcuda`
+(Kepler или новее); без GPU работает CPU-путь, но медленнее.
 **CUDA toolkit не нужен.** Установщик одной командой берёт готовый архив,
-если он опубликован в релизе; иначе собирает из исходников — тогда нужны
-ещё `gcc`, `make` и `python3`.
+если он опубликован в релизе, — тогда нужны только `curl` и `tar`; иначе
+собирает из исходников — тогда нужны ещё C-компилятор (`gcc`/`clang`),
+`make` и `python3`.
 
 Сборка хоста по умолчанию использует SSE4.1 (любой x86-64 с Nehalem, 2008).
 `make baseline` целится в SSE2 и на CPU без SSE4.1 сам переключается на
@@ -200,8 +203,12 @@ make install               # PREFIX=~/.local по умолчанию
 
 ## Модель
 
-Движок читает обычные GGUF с `general.architecture = qwen35`. Модели в
-репозиторий не входят. Быстрее всего:
+Текстовая LLM читает обычные GGUF с `general.architecture = qwen35` (сейчас
+поддерживается семейство Qwen3.5). Голосовые модели TTS/ASR — отдельные
+ONNX-графы (при необходимости с манифестом `kepler.json`), зрение —
+отдельный `mmproj*.gguf`. Модели в
+репозиторий и релизный архив не входят. Текстовую модель быстрее всего
+скачать так:
 
 ```sh
 kepler pull qwen3.5-0.8b      # ~533 МБ, хороший дефолт для карты на 2 ГБ
@@ -211,7 +218,16 @@ kepler pull --list            # встроенный список
 `kepler pull` качает с Hugging Face, докачивает после обрыва, проверяет
 сигнатуру GGUF и кладёт файл в `[model].dir` (по умолчанию `~/models`).
 Можно указать любой файл: `kepler pull hf:owner/repo/file.gguf` или прямую
-ссылку `https://`.
+ссылку `https://`. Встроенный список — `qwen3.5-0.8b`, `qwen3.5-2b` и
+`qwen3.5-4b` (4B рассчитан на карту побольше или GPU+CPU offload).
+
+Голос и зрение настраиваются отдельно: TTS по умолчанию ищется в
+`~/.local/share/kepler/tts/ru_vits` (запасной — `mms_rus`), ASR — GigaAM-v4
+из кэша Hugging Face или `~/.local/share/kepler/asr`, vision — `mmproj*.gguf`
+рядом с моделью либо в `~/.local/share/kepler/vision` по `kepler.json`.
+Проверить найденные пайплайны: `tools/model_info --scan
+~/.local/share/kepler`; пошагово — [docs/kepler-cli.md](docs/kepler-cli.md)
+и [docs/model-manifest.md](docs/model-manifest.md).
 
 Тот же файл можно скачать через Hugging Face CLI:
 
@@ -261,8 +277,11 @@ kepler chat model.gguf --ctx auto
 ### Чат: режимы и настройки
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
-модели локальные инструменты (`read_file`, `list_dir`, `write_file`,
-`run_command`); запись и команды сначала спрашивают `[y]es/[n]o/[a]lways`.
+модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
+`write_file`, `run_command`, а при подключённом vision-проекторе ещё
+`view_image` и `screenshot`; в `plan` — только чтение (`read_file`,
+`list_dir`, `view_image`). Запись и команды сначала спрашивают
+`[y]es/[n]o/[a]lways` (`--allow-tools` снимает вопросы для скриптов).
 Переключение — `--mode agent` или `/mode agent`; режим виден в строке
 состояния. Смена режима по ходу диалога не сбрасывает контекст: история и
 KV-кэш остаются, а на следующем ходе модель получает короткое служебное
@@ -275,6 +294,23 @@ KV-кэш остаются, а на следующем ходе модель п�
 или размер контекста (`/ctx`) не изменились, движок не перезапускается.
 Язык интерфейса — `/lang en|ru`; строки `ctx` и `language` есть и в панели
 `/settings`.
+
+Диалоги журналируются на диск: `/sessions` показывает сохранённые сессии,
+`/resume` продолжает выбранную (KV-снимок рядом с журналом избавляет от
+повторного prefill; `KLLM_CHAT_SNAP=0` отключает снимки, `/sessions clean`
+чистит старые). Вместо локального GGUF можно подключить запущенный сервер
+llama.cpp: `/model llama://127.0.0.1:8080` (движки на типовых портах
+находятся автоматически). В удалённом режиме KV-снимков и `/resume` нет.
+
+Голос: `Ctrl+G` в интерактивном чате — push-to-talk с потоковой
+расшифровкой прямо в строке ввода (удерживайте клавишу, пока говорите,
+отпустите — запись остановится); `--mic` и `--mic-file FILE.wav` дают
+разовый голосовой ввод. `Ctrl+T` или `/speak last` озвучивают последний
+ответ, `--speak-auto` включает озвучку каждого ответа. `--asr-list`
+показывает распознаватели, `--asr-auto-pull` разрешает скачивание
+недостающей модели. Зрение подключается флагом `--image` (нужен `--mmproj`
+или установленная vision-модель); в `agent` доступны `view_image` и
+`screenshot`.
 
 Параметры чата хранятся отдельно от `kepler.conf`, в
 `~/.config/kepler/chat.conf` (системный слой — `/etc/kepler/chat.conf`).
@@ -297,9 +333,17 @@ KV-кэш остаются, а на следующем ходе модель п�
 (Model Context Protocol). Серверы описываются в
 `~/.config/kepler/mcp.conf`, по строке на сервер: `имя команда` (stdio)
 или `имя http://host:port/path` (Streamable HTTP). MCP выключен, пока файла
-нет; каждый вызов спрашивает подтверждение, как `write_file`. Состояние
-показывает `/mcp`, список инструментов — `/mcp tools`, перечитать конфиг —
-`/mcp reload`.
+нет; каждый вызов спрашивает подтверждение, как `write_file` (кроме
+`--allow-tools` и уже разрешённого `always`). В `plan` MCP-инструментов нет.
+Состояние показывает `/mcp`, список инструментов — `/mcp tools`, перечитать
+конфиг — `/mcp reload`, включить/выключить на сессию — `/mcp on|off`.
+
+Раскладка LLM/ASR/TTS задаётся `place` в `kepler.conf`, переменной
+`KEPLER_PLACE` или флагом `--place`: `auto`, `voice_gpu`, `voice_cpu`,
+`llm_cpu`, `sequential`; в чате её можно переопределить строкой `place` в
+`chat.conf` и строкой `layout` в панели настроек. Один CUDA-контекст на
+процесс; `serve` держит резидентов в пуле и вытесняет простаивающие по
+бюджету RAM/VRAM.
 
 Подробности: [docs/kepler-cli.md](docs/kepler-cli.md).
 
@@ -374,27 +418,38 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `hd=256`; смешанный режим с q6 K идёт через batched-prefill, без
   tiled-ядра.
 - Токенизатор, сэмплер, JSON-грамматика, эмбеддинги.
+- Свой ONNX-исполнитель для TTS/ASR/vision на CPU и GPU (без onnxruntime и
+  Python): `kepler.json`-манифесты, автопоиск моделей, `tools/onnx_probe`,
+  `tools/onnx_run`, `make conform` против ONNX Runtime.
 - Речь: нативный TTS (VITS, `ru_vits`/MMS-TTS-RUS) на том же ONNX-исполнителе,
   без onnxruntime и Python; RTF ~1.0 на GT 740M. Озвучка ответов в чате,
-  `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native`. Новый голос
-  добавляется манифестом `kepler.json` — [docs/model-manifest.md](docs/model-manifest.md).
+  `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (в дереве
+  исходников). Новый голос добавляется манифестом `kepler.json` —
+  [docs/model-manifest.md](docs/model-manifest.md).
 - Распознавание: нативный GigaAM-v4 CTC со своим 64-mel фронтендом; на этой
   карте фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с), без
-  onnxruntime. `Ctrl+G` в чате, `tools/asr_native`.
+  onnxruntime. `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
+  `/v1/audio/transcriptions` и `input_audio` в `/v1/chat/completions`,
+  `tools/asr_native` (в дереве исходников).
 - Зрение: Qwen3.5-VL через отдельный `mmproj*.gguf` (свой CLIP-энкодер,
-  без llama.cpp). `chat --image фото.png --mmproj mmproj.gguf -p "что
-  здесь?"`. Энкодер сам выбирает CPU или GPU по размеру сетки патчей
-  (карта — начиная с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует
-  выбор), эмбеддинги патчей подставляются вместо `<|image_pad|>` с
-  попиксельными mrope-позициями (ряд/колонка).
+  без llama.cpp; preview). `chat --image фото.png --mmproj mmproj.gguf -p
+  "что здесь?"` (или `--image` с установленной vision-моделью). Энкодер сам
+  выбирает CPU или GPU по размеру сетки патчей (карта — начиная с 96
+  патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует выбор), эмбеддинги патчей
+  подставляются вместо `<|image_pad|>` с mrope-позициями ряд/колонка.
+  В `agent`-режиме доступны инструменты `view_image` и `screenshot`.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
-  инструментами, MCP-серверами, автосжатием контекста, отдельным файлом
-  настроек, мышью и ярлыками в меню приложений.
-- HTTP: `/api/generate`, `/api/chat`, `/v1/chat/completions` (stream и
-  `tools` — вызов функций в родном шаблоне модели), `/api/embed`,
-  `/v1/embeddings` (стиль Ollama/OpenAI).
-- Без CUDA toolkit и nvcc: PTX генерируется Python-скриптами и JIT-компилируется
-  установленным драйвером.
+  инструментами, MCP-серверами, автосжатием контекста, журналом и
+  `/resume`, удалённым движком llama.cpp, отдельным файлом настроек, голосом,
+  мышью и ярлыком в меню приложений.
+- HTTP: `/api/generate`, `/api/chat`, `/v1/chat/completions` (stream,
+  `tools`, изображения и `input_audio`), `/api/embed`, `/api/embeddings`,
+  `/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/audio/speech`
+  (wav/pcm, chunked), `/v1/models`, `/api/tags`, `/api/ps`, `/api/version`
+  (стиль Ollama/OpenAI).
+- Без CUDA toolkit и nvcc: PTX генерируется Python-скриптами и
+  JIT-компилируется установленным драйвером; ONNX-графы идут через тот же
+  исполнитель на своих ядрах.
 
 ## Статус
 
@@ -403,11 +458,12 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 
 Что уже работает практически:
 
-- Qwen3.5-0.8B/2B в GGUF (Q4/Q5/Q6/Q8) — на GPU, CPU или гибридно, когда
+- Qwen3.5-0.8B/2B/4B в GGUF (Q4/Q5/Q6/Q8) — на GPU, CPU или гибридно, когда
   веса не влезают в VRAM;
 - `serve` как OpenAI/Ollama-совместимый endpoint для скриптов и приложений;
 - `kepler chat`: режимы chat/agent/plan, выбор модели, история, настройки,
-  MCP-инструменты и автосжатие контекста;
+  MCP-инструменты, автосжатие контекста, журнал/`/resume` и удалённый
+  llama.cpp;
 - нативные TTS/ASR (озвучка ответов и диктовка `Ctrl+G` потоком) и
   preview-зрение Qwen3.5-VL через `--image`;
 - проверки качества: `make test` сверяет логиты с llama.cpp, отдельные
@@ -487,6 +543,21 @@ TTS/ASR, preview-зрение, полноэкранный чат, MCP-серве
 | `KLLM_CHAT_PREFIX_DIR=DIR` | каталог кэша префикса (по умолчанию `~/.cache/kepler/prefix`) |
 | `KLLM_CHAT_SNAP=0` | не писать KV-снимок рядом с журналом (`/resume`) |
 | `KLLM_CHAT_SNAP_EVERY=N` | ходов между снимками (по умолчанию 4) |
+| `KLLM_MODEL=PATH` | модель по умолчанию для `chat`/`serve` |
+| `KEPLER_CONFIG=FILE` | альтернативный путь к `kepler.conf` |
+| `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | раскладка LLM/ASR/TTS |
+| `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | бюджеты пула резидентов `serve` |
+| `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | путь `chat.conf` и каталог журналов сессий |
+| `KLLM_MCP_CONFIG=FILE` | путь к `mcp.conf` |
+| `KLLM_ENGINE_PORTS=8080,18081` | порты поиска удалённых серверов llama.cpp |
+| `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
+| `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |
+| `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | бэкенд ASR и vision (CPU/GPU) |
+| `KEPLER_VISION_MMPROJ=PATH` | vision-проектор по умолчанию |
+| `AUDIO_OUT_CMD=CMD` | команда проигрывания PCM (для тестов/своего плеера) |
+
+Полный список переменных, ключей `kepler.conf`/`chat.conf` и путей к
+моделям — в [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ## Python
 
@@ -531,6 +602,8 @@ std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
 
 | файл | о чём |
 |---|---|
+| [docs/kepler-cli.md](docs/kepler-cli.md) | CLI, конфиг, голос, зрение, API |
+| [docs/beginner.ru.md](docs/beginner.ru.md) | пошаговая инструкция для новичков |
 | [docs/architecture.md](docs/architecture.md) | шаг декода, память, граф, профиль |
 | [docs/model-manifest.md](docs/model-manifest.md) | `kepler.json`: пайплайн и рёбра как данные |
 | [docs/formats.md](docs/formats.md) | форматы квантов, раскладки, бюджет байт |
