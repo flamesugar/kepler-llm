@@ -257,7 +257,7 @@ static void handle_signal(int s) { (void)s; g_done = 1; }
 #include "speech_text.h"
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.1.5"
+#define KEPLER_VERSION "0.2.0"
 #endif
 
 // {"logit_bias":{"1234":5.0,"Paris":-2}} — numeric keys are token ids,

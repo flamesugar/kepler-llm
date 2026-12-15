@@ -37,7 +37,7 @@
 #include <pthread.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.1.5"
+#define KEPLER_VERSION "0.2.0"
 #endif
 
 static double now_ms(void) {

@@ -1,6 +1,10 @@
-# kepler-llm
+# KeplerAI (kepler-llm)
 
 [Русский](README.md) · **English**
+
+**KeplerAI** is the human-facing project name; the repository, `kepler`
+binary, packages and install paths stay `kepler-llm` / `kepler` so existing
+installs and links keep working.
 
 **LLM inference for NVIDIA Kepler (sm_30) — no CUDA toolkit, no nvcc, no Vulkan.**
 
@@ -18,7 +22,8 @@ GPUs that modern stacks no longer support well.
 
 > **Status: a working engine under active development.** It already runs
 > Qwen3.5-0.8B/2B, serves an OpenAI-compatible endpoint and includes a
-> full-screen terminal chat, including a CPU-only path. The project is young:
+> full-screen terminal chat, including a CPU-only path; native TTS/ASR and a
+> Qwen3.5-VL vision preview are included too. The project is young:
 > Kepler (sm_30) and a handful of GGUF quants are tested in depth, the API and
 > config format can still change, and unusual drivers may expose rough edges.
 > Fine for personal experiments and small jobs; for production, test your own
@@ -404,22 +409,29 @@ What works today:
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools and automatic context compaction;
+- native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
+  Qwen3.5-VL vision preview via `--image`;
 - quality gates: `make test` compares logits with llama.cpp, with separate
-  tests for quants, offload, long context and HTTP.
+  tests for quants, offload, long context and HTTP; `make test-fast` runs the
+  model-free suite.
 
 Where it is still rough:
 
 - one GPU family (Kepler, sm_30) and a narrow model set are tested in depth;
   other cards and drivers may surprise you;
 - the API, `chat.conf` format and flags may still change;
+- voice and vision are previews: verified on `ru_vits`/MMS, GigaAM-v4 and
+  Qwen3.5-VL, but there is no image or music generation yet, and vision has
+  seen less testing than text;
 - there are no production guarantees: backups, output checks and your own
   tests remain your responsibility.
 
 The project is moving, not frozen: CI builds it, runs the CPU tests and
-`make memcheck`; recent work added the full-screen chat, MCP servers,
-automatic context compaction, serialised model loads, a safer VRAM plan and a
-split of the heavy modules. See [docs/history.md](docs/history.md) for the
-changelog and reproducible numbers.
+`make memcheck`; recent work added a native ONNX runtime, TTS/ASR, vision
+preview, the full-screen chat, MCP servers, automatic context compaction,
+serialised model loads, a safer VRAM plan and a split of the heavy modules.
+See [docs/history.md](docs/history.md) for the changelog and reproducible
+numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 
