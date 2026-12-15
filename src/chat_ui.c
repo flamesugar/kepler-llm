@@ -363,7 +363,16 @@ static void vl_push(VLines *vl, const char *s, size_t n, CuiStyle st, int first)
 }
 
 static int style_indent(CuiStyle st) {
-    return (st == CUI_NOTE || st == CUI_STATS || st == CUI_ERROR) ? 2 : 4;
+    (void)st;
+    return 2;
+}
+
+// Blank separators are reserved for the main conversation turns. Notes,
+// stats and errors stay attached to the answer they belong to, so several
+// status lines do not push the transcript off a small terminal.
+static int block_gap(CuiStyle prev, CuiStyle cur) {
+    (void)prev;
+    return cur == CUI_USER || cur == CUI_ASSIST || cur == CUI_TOOL;
 }
 
 // Wrap one block. Word breaks are preferred; a word longer than the viewport
@@ -375,7 +384,7 @@ static void wrap_block(const Block *b, int width, VLines *vl) {
     const char *end = b->s + b->len;
     int first = 1;
 
-    for (;;) {
+    while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
         if (ll == 0) {
@@ -416,20 +425,17 @@ static void wrap_block(const Block *b, int width, VLines *vl) {
 static void draw_vline(Out *o, const VLine *l, int width) {
     switch (l->st) {
     case CUI_USER:
-        o_puts(o, C_ACCENT "  \xe2\x94\x83 " C_RESET);
+        o_puts(o, C_ACCENT "\xe2\x94\x83 " C_RESET);
         break;
     case CUI_ASSIST:
-        o_puts(o, "  ");
         if (l->first) o_puts(o, C_ACCENT "\xe2\x97\x8f " C_RESET);
         else o_puts(o, "  ");
         break;
     case CUI_THINK:
-        o_puts(o, "  ");
         if (l->first) o_puts(o, C_DIM "\xc2\xb7 " C_RESET);
         else o_puts(o, "  ");
         break;
     case CUI_TOOL:
-        o_puts(o, "  ");
         if (l->first) o_puts(o, C_GREEN "\xe2\x8f\xba " C_RESET);
         else o_puts(o, "  ");
         break;
@@ -497,7 +503,7 @@ static void render_locked(ChatUI *u) {
     u->prev_w = w;
     u->prev_h = h;
     int view_top = 2;
-    int view_h = h - 6;              // rows 2..h-5
+    int view_h = h - 5;              // rows 2..h-4 (input starts at h-3)
     if (view_h < 1) view_h = 1;
     u->view_top = view_top;
     u->view_h = view_h;
@@ -505,7 +511,8 @@ static void render_locked(ChatUI *u) {
     // Flatten the transcript and clamp the scroll offset.
     VLines vl = {0};
     for (int i = 0; i < u->nblk; i++) {
-        if (i > 0) vl_push(&vl, "", 0, CUI_NOTE, 0);
+        if (i > 0 && block_gap(u->blk[i - 1].st, u->blk[i].st))
+            vl_push(&vl, "", 0, CUI_NOTE, 0);
         wrap_block(&u->blk[i], w, &vl);
     }
     u->total = vl.n;
@@ -555,7 +562,7 @@ static void render_locked(ChatUI *u) {
     if (u->nblk == 0 && !u->pal_open) {
         int logo_w = text_cols(g_logo[0], strlen(g_logo[0]));
         int logo_n = (int)(sizeof g_logo / sizeof g_logo[0]);
-        int need = logo_n + 6;
+        int need = logo_n + 5;
         if (w >= logo_w + 2 && view_h >= need) {
             int top = view_top + (view_h - need) / 2;
             for (int i = 0; i < logo_n; i++)
@@ -697,27 +704,16 @@ static void render_locked(ChatUI *u) {
         }
     }
 
-    // A framed input box gives the chat a little depth: top rule, text row,
-    // and a bottom rule that doubles as the build/model line.
-    int row_rule = h - 4, row_in = h - 3, row_build = h - 2, row_hint = h - 1, row_bar = h;
-
-    row_begin(&o, row_rule);
-    const char *msg_title = L(u, "message", "сообщение");
-    o_puts(&o, "  " C_BORDER "╭─ " C_RESET C_DIM);
-    o_puts(&o, msg_title);
-    o_puts(&o, C_RESET C_BORDER " ");
-    {
-        int used = 6 + text_cols(msg_title, strlen(msg_title));
-        int n = w - used - 1;
-        while (n-- > 0) o_puts(&o, "─");
-        o_puts(&o, "╮" C_RESET);
-    }
+    // Compact prompt: no heavy frame around the editor. A single accent
+    // marker introduces the input row; the status row below carries model,
+    // backend, context and progress, and the hint row stays one line high.
+    int row_in = h - 3, row_build = h - 2, row_hint = h - 1, row_bar = h;
 
     // Input line: single-row editor, horizontally scrolled around the cursor.
     row_begin(&o, row_in);
-    o_puts(&o, "  " C_BORDER "\xe2\x94\x82" C_RESET " " C_ACCENT "\xe2\x9d\xaf " C_RESET);
-    u->in_x0 = 6;
-    int avail = w - 7;                       // room between the two borders
+    o_puts(&o, "  " C_ACCENT "\xe2\x9d\xaf " C_RESET);
+    u->in_x0 = 4;
+    int avail = w - 5;                       // keep one column clear on the right
     if (avail < 4) avail = 4;
     int cur_col = 0;
     {
@@ -759,17 +755,9 @@ static void render_locked(ChatUI *u) {
         u->cur_col = u->in_x0 + (cur_col - (int)s0) + 1;
     }
     u->cur_row = row_in;
-    o_printf(&o, "\x1b[%d;%dH" C_BORDER "\xe2\x94\x82" C_RESET, row_in, w);
 
-    // Bottom rule with short labels on the left and progress on the right.
+    // Status row: short labels on the left and progress on the right.
     row_begin(&o, row_build);
-    o_puts(&o, "  " C_BORDER "\xe2\x95\xb0");
-    {
-        int n = w - 4;
-        while (n-- > 0) o_puts(&o, "\xe2\x94\x80");
-        o_puts(&o, "\xe2\x95\xaf" C_RESET);
-    }
-    o_printf(&o, "\x1b[%d;5H ", row_build);   // breathing room after ╰─
     {
         char ctx[16], left[512], right[320] = "";
         short_ctx(u->ctx, ctx, sizeof ctx);
@@ -799,9 +787,9 @@ static void render_locked(ChatUI *u) {
             rx = w - rc - 2;
             if (rx < 14) { right[0] = 0; rx = 0; }
         }
-        int lavail = (rx > 0 ? rx - 6 : w - 7);
+        int lavail = (rx > 0 ? rx - 4 : w - 4);
         if (lavail < 0) lavail = 0;
-        o_printf(&o, "\x1b[%d;6H" C_DIM, row_build);
+        o_printf(&o, "\x1b[%d;3H" C_DIM, row_build);
         o_text(&o, left, strlen(left), lavail);
         o_puts(&o, C_RESET);
         if (right[0]) {
