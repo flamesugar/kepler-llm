@@ -34,6 +34,19 @@ long long asr_vram_mb(const AsrEngine *a);
 // a malloc'd UTF-8 string (possibly empty) or NULL with err set.
 char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap);
 
+// Windowed streaming dictation. GigaAM-v4 CTC runs on the whole window, so
+// the stream slides a 4 s window every 1.5 s and joins hypotheses over the
+// overlap; no audio is lost and only one window is resident in the graph.
+// Push 16 kHz mono PCM, call asr_stream_ready() to decide when to run another
+// window, and asr_stream_update(..., final=1) to flush the tail. update()
+// returns the cumulative transcript (malloc'd, possibly empty) or NULL.
+typedef struct AsrStream AsrStream;
+AsrStream *asr_stream_open(AsrEngine *a, char *err, size_t cap);
+void asr_stream_close(AsrStream *s);
+int  asr_stream_push(AsrStream *s, const short *pcm, int n);   // 16 kHz mono
+int  asr_stream_ready(const AsrStream *s, int final);
+char *asr_stream_update(AsrStream *s, int final, char *err, size_t cap);
+
 // Default locations for diagnostics; each returns a static buffer or NULL.
 const char *asr_default_model(void);
 const char *asr_default_vocab(void);

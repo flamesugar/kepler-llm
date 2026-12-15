@@ -76,6 +76,12 @@ int main(void) {
     free(line);
 
     reset();
+    le_set(&e, "base", 4, 2);
+    check(is("base") && e.pos == 2, "le_set restores a line and cursor");
+    type("X");
+    check(is("baXse"), "typing continues from the restored cursor");
+
+    reset();
     type("first");
     le_feed(&e, '\r');
     line = le_take_line(&e); free(line);

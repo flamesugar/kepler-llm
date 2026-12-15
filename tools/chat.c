@@ -515,7 +515,7 @@ static void help(void) {
           "  Shift+Tab — режимы; Ctrl+P — палитра команд.\n"
           "  Ctrl+O — захват мыши для выделения текста; PgUp/PgDn — прокрутка.\n"
           "  Ctrl+G — голосовой ввод: удерживайте и говорите, отпустите — стоп;\n"
-          "  распознанный текст вставляется в строку.\n"
+          "  текст появляется в строке по ходу речи и уточняется после стопа.\n"
           "  Enter — отправить; Ctrl+J, Shift+Enter или Alt+Enter — перенос строки;\n"
           "  многострочная вставка остаётся одним сообщением. Стрелки — история.\n");
         return;
@@ -554,7 +554,7 @@ static void help(void) {
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
       "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
       "  Ctrl+G is push-to-talk: hold it while speaking, release to stop; the\n"
-      "  transcript is inserted into the input line.\n"
+      "  transcript appears live in the input line and is refined on release.\n"
       "  Ctrl+T speaks the last answer; /speak [on|off|auto|stop] controls it.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
@@ -3322,15 +3322,24 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             g_voice_last_key_ms = t;
             g_voice_repeat_gap_ms = 0.0;
             g_voice_have_repeat = 0;
-            char *spoken = chat_voice_record_ex(max_ms, &c->cfg,
-                                                voice_stop_poll, NULL);
+            void *vp = chat_voice_preview_begin(&e, ui_on() ? g_cui : NULL);
+            char *spoken = chat_voice_record_stream(max_ms, &c->cfg,
+                                                    voice_stop_poll, NULL,
+                                                    chat_voice_preview_show, vp);
+            chat_voice_preview_end(vp);
             last_ctrl_g = now_ms();
-            if (ui_on()) cui_set_hint(g_cui, NULL);
+            int got_text = spoken != NULL;
             if (spoken) {
                 for (const char *p = spoken; *p; p++)
                     le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));
                 free(spoken);
                 dict_parts++;
+            }
+            if (ui_on()) {
+                cui_set_hint(g_cui, NULL);
+                cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+            }
+            if (got_text) {
                 // Holding the line in agent/plan keeps a long request whole:
                 // Enter is the only thing that sends it, and the status line
                 // says how to add the next phrase.
@@ -3340,8 +3349,6 @@ static char *read_message_tty(Chat *c, const char *prompt) {
                     chat_log(trc("[dictation: part %d, Enter sends, Ctrl+G adds more]\n",
                                  "[диктовка: часть %d, Enter — отправить, "
                                  "Ctrl+G — ещё]\n"), dict_parts);
-                if (ui_on())
-                    cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
             }
             continue;
         }

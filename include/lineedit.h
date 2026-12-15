@@ -40,6 +40,9 @@ char *le_take_line(LineEdit *e);
 
 void le_clear(LineEdit *e);       // empty the current line, keep history
 void le_reset(LineEdit *e);       // empty line + clear submit/eof/cancel
+// Replace the current line with `s[0..n)` and put the cursor at `pos`.
+// Used to restore a line when a live dictation preview is replaced.
+void le_set(LineEdit *e, const char *s, size_t n, size_t pos);
 void le_add_history(LineEdit *e, const char *s);
 
 // Render the buffer for display: newlines become U+21B5 (↵), UTF-8 preserved.

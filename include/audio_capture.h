@@ -75,6 +75,16 @@ int audio_record_push_to_talk(AudioCapture *cap, int rate, int max_ms,
                               AudioClip *out,
                               int (*stop_poll)(void *), void *ctx);
 
+// Same, and call `on_pcm` with every captured block while the recording is
+// live. The callback runs on the caller's thread between capture reads and
+// must return quickly (queue/copy, no inference); it is used to feed the
+// windowed streaming recogniser. `on_pcm` may be NULL.
+int audio_record_push_to_talk_feed(AudioCapture *cap, int rate, int max_ms,
+                                   AudioClip *out,
+                                   int (*stop_poll)(void *), void *ctx,
+                                   void (*on_pcm)(void *, const short *, int),
+                                   void *pcm_ctx);
+
 void audio_clip_free(AudioClip *c);
 
 // Write 16-bit mono PCM as RIFF/WAVE. Returns 0 on success.

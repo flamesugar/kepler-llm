@@ -8,8 +8,10 @@
 #include "chat_internal.h"
 #include "audio_capture.h"
 #include "asr.h"
+#include "gpu.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,37 +94,47 @@ static char *asr_run(const char *cmd, const char *suffix) {
     return out;
 }
 
+// Native ASR availability and one shared engine for the process. Opening it
+// on first use keeps startup cheap; the streaming worker uses the same engine
+// after binding the GPU context to its own thread.
+static AsrEngine *g_native;
+static int g_native_tried;
+static char g_native_err[512];
+
+static int native_wanted(const ChatConfig *cfg) {
+    const char *nat = getenv("KEPLER_ASR_NATIVE");
+    if (nat && (!strcmp(nat, "0") || !strcmp(nat, "off") || !strcmp(nat, "no")))
+        return 0;
+    if (getenv("KEPLER_ASR_CMD") || (cfg && cfg->asr_cmd[0]))
+        return 0;                       // explicit external command wins
+    if (nat && *nat) return 1;          // =1: force native even if discovery fails
+    return asr_default_model() != NULL;
+}
+
+static AsrEngine *native_get(const ChatConfig *cfg, int ru, int log) {
+    if (!native_wanted(cfg)) return NULL;
+    if (!g_native_tried) {
+        g_native_tried = 1;
+        if (log)
+            chat_log("[voice: %s]\n", ru
+                     ? "открываю нативный ASR (свои ядра, медленный CPU-эталон)..."
+                     : "opening native ASR (own kernels, slow CPU baseline)...");
+        g_native = asr_open(NULL, NULL, NULL, g_native_err, sizeof g_native_err);
+        if (!g_native && log)
+            chat_log(ru ? "[voice: нативный ASR недоступен: %s]\n"
+                        : "[voice: native ASR unavailable: %s]\n", g_native_err);
+    }
+    return g_native;
+}
+
 // Transcribe an existing WAV through the configured recogniser.
 char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
     const int ru = voice_ru(cfg);
     chat_log("[voice: %s...]\n", ru ? "распознаю" : "recognizing");
-    // The native engine is the working path when its assets are present and the
-    // user has not pinned an explicit external command. KEPLER_ASR_NATIVE=0
-    // forces the bridge, =1 forces native even if discovery fails loudly.
-    static AsrEngine *native;
-    static int native_tried;
-    const char *nat = getenv("KEPLER_ASR_NATIVE");
-    int want_native = 1;
-    if (nat && (!strcmp(nat, "0") || !strcmp(nat, "off") || !strcmp(nat, "no")))
-        want_native = 0;
-    if (getenv("KEPLER_ASR_CMD") || (cfg && cfg->asr_cmd[0]))
-        want_native = 0;                       // explicit external command wins
-    if (!nat && !want_native) want_native = 1;
-    if (!nat && !asr_default_model()) want_native = 0;
-
-    if (want_native) {
-        if (!native_tried) {
-            native_tried = 1;
-            char err[512] = {0};
-            chat_log("[voice: %s]\n", ru
-                     ? "открываю нативный ASR (свои ядра, медленный CPU-эталон)..."
-                     : "opening native ASR (own kernels, slow CPU baseline)...");
-            native = asr_open(NULL, NULL, NULL, err, sizeof err);
-            if (!native)
-                chat_log(ru ? "[voice: нативный ASR недоступен: %s]\n"
-                            : "[voice: native ASR unavailable: %s]\n", err);
-        }
+    if (native_wanted(cfg)) {
+        AsrEngine *native = native_get(cfg, ru, 1);
         if (native) {
+            gpu_bind_thread();
             char err[512] = {0};
             char *text = asr_transcribe_wav(native, wav, err, sizeof err);
             if (text) {
@@ -157,17 +169,163 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
     return text;
 }
 
+// ---- live (windowed) dictation -------------------------------------------
+//
+// The capture loop runs on the caller's thread and must keep polling the
+// push-to-talk key, so inference runs on a small worker thread. Captured
+// blocks go into a queue; the worker feeds the AsrStream and publishes the
+// latest cumulative hypothesis under a mutex. The capture loop drains the
+// published text on the caller's thread, where updating the terminal/UI is
+// safe.
+
+typedef struct {
+    AsrEngine *asr;
+    int started, failed, quit, done;
+    pthread_t th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    short *q;
+    int qn, qcap;
+    char *partial;
+    unsigned gen, seen;
+    char err[512];
+    void (*on_partial)(void *, const char *);
+    void *pctx;
+} VoiceStream;
+
+static void *voice_stream_worker(void *arg) {
+    VoiceStream *v = arg;
+    gpu_bind_thread();
+    char err[512] = {0};
+    AsrStream *st = asr_stream_open(v->asr, err, sizeof err);
+    if (!st) {
+        pthread_mutex_lock(&v->mu);
+        snprintf(v->err, sizeof v->err, "%s", err);
+        v->failed = 1;
+        v->done = 1;
+        pthread_mutex_unlock(&v->mu);
+        return NULL;
+    }
+    for (;;) {
+        pthread_mutex_lock(&v->mu);
+        while (!v->quit && v->qn == 0)
+            pthread_cond_wait(&v->cv, &v->mu);
+        if (v->quit) { pthread_mutex_unlock(&v->mu); break; }
+        int n = v->qn;
+        int prc = asr_stream_push(st, v->q, n);
+        v->qn = 0;
+        if (prc) {
+            snprintf(v->err, sizeof v->err, "asr: oom");
+            v->failed = 1;
+        }
+        int failed = v->failed;
+        int run = !failed && asr_stream_ready(st, 0);
+        pthread_mutex_unlock(&v->mu);
+        if (failed) break;
+        if (!run) continue;
+        err[0] = 0;
+        char *txt = asr_stream_update(st, 0, err, sizeof err);
+        if (!txt) {
+            pthread_mutex_lock(&v->mu);
+            snprintf(v->err, sizeof v->err, "%s", err);
+            v->failed = 1;
+            v->done = 1;
+            pthread_mutex_unlock(&v->mu);
+            break;
+        }
+        pthread_mutex_lock(&v->mu);
+        free(v->partial);
+        v->partial = txt;
+        v->gen++;
+        pthread_mutex_unlock(&v->mu);
+    }
+    asr_stream_close(st);
+    pthread_mutex_lock(&v->mu);
+    v->done = 1;
+    pthread_mutex_unlock(&v->mu);
+    return NULL;
+}
+
+static int voice_stream_start(VoiceStream *v, AsrEngine *asr,
+                              void (*on_partial)(void *, const char *),
+                              void *pctx) {
+    memset(v, 0, sizeof *v);
+    v->asr = asr;
+    v->on_partial = on_partial;
+    v->pctx = pctx;
+    pthread_mutex_init(&v->mu, NULL);
+    pthread_cond_init(&v->cv, NULL);
+    if (pthread_create(&v->th, NULL, voice_stream_worker, v)) {
+        pthread_cond_destroy(&v->cv);
+        pthread_mutex_destroy(&v->mu);
+        return -1;
+    }
+    v->started = 1;
+    return 0;
+}
+
+static void voice_stream_stop(VoiceStream *v) {
+    if (!v->started) return;
+    pthread_mutex_lock(&v->mu);
+    v->quit = 1;
+    pthread_cond_signal(&v->cv);
+    pthread_mutex_unlock(&v->mu);
+    pthread_join(v->th, NULL);
+    pthread_cond_destroy(&v->cv);
+    pthread_mutex_destroy(&v->mu);
+    free(v->q);
+    free(v->partial);
+    v->started = 0;
+}
+
+// Capture-thread side: queue the block, and if the worker published a newer
+// hypothesis deliver it to the UI callback on this thread.
+static void voice_stream_feed(void *ctx, const short *pcm, int n) {
+    VoiceStream *v = ctx;
+    char *fresh = NULL;
+    pthread_mutex_lock(&v->mu);
+    if (v->qn + n > v->qcap) {
+        int cap = v->qcap ? v->qcap : 16000;
+        while (cap < v->qn + n) cap *= 2;
+        short *nq = realloc(v->q, sizeof(short) * (size_t)cap);
+        if (nq) { v->q = nq; v->qcap = cap; }
+    }
+    if (v->qn + n <= v->qcap) {
+        memcpy(v->q + v->qn, pcm, sizeof(short) * (size_t)n);
+        v->qn += n;
+        pthread_cond_signal(&v->cv);
+    }
+    if (v->partial && v->gen != v->seen) {
+        v->seen = v->gen;
+        fresh = strdup(v->partial);
+    }
+    pthread_mutex_unlock(&v->mu);
+    if (fresh && v->on_partial) v->on_partial(v->pctx, fresh);
+    free(fresh);
+}
+
 // Record one voice turn from the default microphone and transcribe it.
-// With a `stop_poll` callback the REPL holds the turn open for as long as the
-// push-to-talk key is held (or the stop poll says the key was released).
-char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
-                           int (*stop_poll)(void *), void *ctx) {
+// With `stop_poll` the REPL holds the turn open for as long as the
+// push-to-talk key is held; `on_partial` receives live windowed text.
+char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
+                               int (*stop_poll)(void *), void *ctx,
+                               void (*on_partial)(void *, const char *),
+                               void *pctx) {
     AudioCapture *cap = audio_capture_open(16000);
     const int ru = voice_ru(cfg);
     if (!cap) {
         chat_log(ru ? "[voice: не удалось открыть микрофон: %s]\n"
                     : "[voice: cannot open microphone: %s]\n", audio_error());
         return NULL;
+    }
+    VoiceStream vs;
+    int streaming = 0;
+    // Live windows are only meaningful while the user holds the key; the
+    // one-shot --mic path keeps its single silence-terminated recording.
+    if (stop_poll) {
+        AsrEngine *asr = native_get(cfg, ru, 1);
+        if (asr && voice_stream_start(&vs, asr, on_partial, pctx) == 0)
+            streaming = 1;
     }
     const char *src = getenv("KEPLER_AUDIO_SRC");
     const char *srcarg = src ? src : "";
@@ -187,9 +345,17 @@ char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
     AudioClip clip = {0};
     int hang = cfg && cfg->dict_silence > 0 ? cfg->dict_silence : 700;
     if (hang < 200) hang = 200;
-    int rc = stop_poll
-        ? audio_record_push_to_talk(cap, 16000, max_ms, &clip, stop_poll, ctx)
-        : audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
+    int rc;
+    if (streaming)
+        rc = audio_record_push_to_talk_feed(cap, 16000, max_ms, &clip,
+                                            stop_poll, ctx,
+                                            voice_stream_feed, &vs);
+    else if (stop_poll)
+        rc = audio_record_push_to_talk(cap, 16000, max_ms, &clip,
+                                       stop_poll, ctx);
+    else
+        rc = audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
+    if (streaming) voice_stream_stop(&vs);
     audio_capture_close(cap);
     if (rc || clip.n == 0) {
         chat_log(ru ? "[voice: речь не обнаружена]\n"
@@ -211,6 +377,11 @@ char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
     char *text = chat_voice_transcribe(wav, cfg);
     unlink(wav);
     return text;
+}
+
+char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
+                           int (*stop_poll)(void *), void *ctx) {
+    return chat_voice_record_stream(max_ms, cfg, stop_poll, ctx, NULL, NULL);
 }
 
 char *chat_voice_record(int max_ms, const ChatConfig *cfg) {

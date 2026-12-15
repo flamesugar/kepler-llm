@@ -287,7 +287,8 @@ int audio_vad_bounds(const short *pcm, int n, int rate,
 
 static int record_capture(AudioCapture *cap, int rate, int max_ms,
                           int hang_ms, AudioClip *out,
-                          int (*stop_poll)(void *), void *ctx, int hold) {
+                          int (*stop_poll)(void *), void *ctx, int hold,
+                          void (*on_pcm)(void *, const short *, int), void *pcm_ctx) {
     if (!cap || !out) return -1;
     out->pcm = NULL;
     out->n = 0;
@@ -312,6 +313,7 @@ static int record_capture(AudioCapture *cap, int rate, int max_ms,
         if (r == 0) continue;
         double rms = 0.0;
         int is_speech = vad_block(&v, buf + n, r, &rms);
+        if (on_pcm) on_pcm(pcm_ctx, buf + n, r);
         n += r;
         if (!speech) {
             // Give the floor a short calibration window before arming.
@@ -351,13 +353,24 @@ static int record_capture(AudioCapture *cap, int rate, int max_ms,
 int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
                                   int hang_ms, AudioClip *out,
                                   int (*stop_poll)(void *), void *ctx) {
-    return record_capture(cap, rate, max_ms, hang_ms, out, stop_poll, ctx, 0);
+    return record_capture(cap, rate, max_ms, hang_ms, out, stop_poll, ctx, 0,
+                          NULL, NULL);
 }
 
 int audio_record_push_to_talk(AudioCapture *cap, int rate, int max_ms,
                               AudioClip *out,
                               int (*stop_poll)(void *), void *ctx) {
-    return record_capture(cap, rate, max_ms, 0, out, stop_poll, ctx, 1);
+    return record_capture(cap, rate, max_ms, 0, out, stop_poll, ctx, 1,
+                          NULL, NULL);
+}
+
+int audio_record_push_to_talk_feed(AudioCapture *cap, int rate, int max_ms,
+                                   AudioClip *out,
+                                   int (*stop_poll)(void *), void *ctx,
+                                   void (*on_pcm)(void *, const short *, int),
+                                   void *pcm_ctx) {
+    return record_capture(cap, rate, max_ms, 0, out, stop_poll, ctx, 1,
+                          on_pcm, pcm_ctx);
 }
 
 int audio_record_until_silence(AudioCapture *cap, int rate, int max_ms,

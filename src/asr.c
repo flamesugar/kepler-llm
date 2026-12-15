@@ -470,16 +470,16 @@ static char *ctc_decode(const AsrEngine *a, const float *lp, int T, int V) {
     return s;
 }
 
-char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
+// Run the graph on 16 kHz mono float PCM and greedily decode the CTC output.
+// Shared by the WAV path and the windowed streaming path.
+static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
+                            char *err, size_t cap) {
     if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
     int timing = getenv("ASR_TIMING") != NULL;
     struct timespec t0, t1, t2, t3, t4;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    Wave w = {0};
-    if (wave_read(wav, &w, err, cap)) return NULL;
     int T = 0;
-    float *feat = features(a, w.pcm, w.n, &T);
-    wave_free(&w);
+    float *feat = features(a, pcm, n, &T);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     if (!feat || T <= 0) { free(feat); snprintf(err, cap, "asr: audio too short"); return NULL; }
 
@@ -528,8 +528,258 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
         for (int i = 0; i < 4; i++)
             sec[i] = (double)(ts[i + 1]->tv_sec - ts[i]->tv_sec) +
                      (double)(ts[i + 1]->tv_nsec - ts[i]->tv_nsec) / 1e9;
-        fprintf(stderr, "[asr_t] read+feat %.3f bind %.3f run %.3f decode %.3f s\n",
+        fprintf(stderr, "[asr_t] feat %.3f bind %.3f run %.3f decode %.3f s\n",
                 sec[0], sec[1], sec[2], sec[3]);
     }
     return txt;
+}
+
+char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
+    if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
+    Wave w = {0};
+    if (wave_read(wav, &w, err, cap)) return NULL;
+    char *txt = transcribe_pcm(a, w.pcm, w.n, err, cap);
+    wave_free(&w);
+    return txt;
+}
+
+// ---- streaming windows ----------------------------------------------------
+
+// GigaAM-v4 CTC is a full-sequence encoder: its attention sees the whole
+// window, so true incremental state would require a new exported graph. The
+// streaming dictation path instead slides a fixed audio window, decodes each
+// window, and joins the hypotheses on the longest matching run of words. The
+// overlap is deliberately larger than the stride so the previous window's
+// tail is always inside the next one, and only words before the last complete
+// word are committed before the final window: a word cut by the window edge
+// is replaced instead of being duplicated.
+#define ASR_STREAM_WINDOW_MS  4000
+#define ASR_STREAM_FIRST_MS   1500
+#define ASR_STREAM_STRIDE_MS  1500
+#define ASR_STREAM_MATCH_MAX  12
+#define ASR_STREAM_HOLD_WORDS 2
+
+struct AsrStream {
+    AsrEngine *a;
+    float *pcm;
+    long n, cap;
+    long next_end;             // sample count that triggers the next window
+    int first_done;
+    char **words;              // committed complete words (owned strings)
+    int nwords, wcap;
+    int updates;
+};
+
+AsrStream *asr_stream_open(AsrEngine *a, char *err, size_t cap) {
+    if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
+    AsrStream *s = calloc(1, sizeof *s);
+    if (!s) { snprintf(err, cap, "asr: oom"); return NULL; }
+    s->a = a;
+    s->next_end = (long)ASR_RATE * ASR_STREAM_FIRST_MS / 1000;
+    return s;
+}
+
+void asr_stream_close(AsrStream *s) {
+    if (!s) return;
+    for (int i = 0; i < s->nwords; i++) free(s->words[i]);
+    free(s->words);
+    free(s->pcm);
+    free(s);
+}
+
+int asr_stream_push(AsrStream *s, const short *pcm, int n) {
+    if (!s || !pcm || n <= 0) return 0;
+    if (s->n + n > s->cap) {
+        long cap = s->cap ? s->cap : (long)ASR_RATE * 8;
+        while (cap < s->n + n) cap *= 2;
+        float *np = realloc(s->pcm, sizeof(float) * (size_t)cap);
+        if (!np) return -1;
+        s->pcm = np;
+        s->cap = cap;
+    }
+    for (int i = 0; i < n; i++) s->pcm[s->n + i] = (float)pcm[i] / 32768.0f;
+    s->n += n;
+    return 0;
+}
+
+int asr_stream_ready(const AsrStream *s, int final) {
+    if (!s) return 0;
+    if (final) return s->n > 0;
+    return s->n >= s->next_end;
+}
+
+static int is_punct(char c) {
+    return c == '.' || c == ',' || c == '!' || c == '?' || c == ';' ||
+           c == ':' || c == '-' || c == '"' || c == '\'' || c == '(' ||
+           c == ')' || c == '[' || c == ']' || c == 0x2c; // ASCII subset
+}
+
+// Normalise one word for hypothesis matching: drop edge punctuation and fold
+// ASCII/Cyrillic case. Kept bytes still fit in the same length for UTF-8
+// Cyrillic (D0 90..AF -> D0 B0..BF, D0 81 -> D1 91).
+static char *word_key(const char *w) {
+    size_t n = strlen(w);
+    while (n && is_punct(w[0])) { w++; n--; }
+    while (n && is_punct(w[n - 1])) n--;
+    char *k = malloc(n + 1);
+    if (!k) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = (unsigned char)w[i];
+        if (c >= 'A' && c <= 'Z') { k[j++] = (char)(c + 32); i++; }
+        else if (c == 0xD0 && i + 1 < n &&
+                 (unsigned char)w[i + 1] >= 0x90 && (unsigned char)w[i + 1] <= 0xAF) {
+            unsigned char b = (unsigned char)w[i + 1];
+            if (b == 0x81) { k[j++] = (char)0xD1; k[j++] = (char)0x91; i += 2; }
+            else { k[j++] = (char)0xD0; k[j++] = (char)(b + 0x20); i += 2; }
+        } else { k[j++] = (char)c; i++; }
+    }
+    k[j] = 0;
+    return k;
+}
+
+static int stream_add_word(AsrStream *s, const char *w, size_t n) {
+    if (s->nwords == s->wcap) {
+        int cap = s->wcap ? s->wcap * 2 : 32;
+        char **nw = realloc(s->words, sizeof(char *) * (size_t)cap);
+        if (!nw) return -1;
+        s->words = nw;
+        s->wcap = cap;
+    }
+    char *copy = malloc(n + 1);
+    if (!copy) return -1;
+    memcpy(copy, w, n);
+    copy[n] = 0;
+    s->words[s->nwords++] = copy;
+    return 0;
+}
+
+// Split a hypothesis into words, keeping punctuation attached to the word (so
+// "Привет, мир!" becomes two words). Returns malloc'd array; caller frees.
+static char **split_words(const char *text, int *count) {
+    *count = 0;
+    char **v = NULL;
+    int n = 0, cap = 0;
+    const char *p = text;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        const char *q = p;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') q++;
+        if (q > p) {
+            if (n == cap) {
+                int nc = cap ? cap * 2 : 16;
+                char **nv = realloc(v, sizeof(char *) * (size_t)nc);
+                if (!nv) { for (int i = 0; i < n; i++) free(v[i]); free(v); return NULL; }
+                v = nv; cap = nc;
+            }
+            v[n] = malloc((size_t)(q - p) + 1);
+            if (!v[n]) { for (int i = 0; i < n; i++) free(v[i]); free(v); return NULL; }
+            memcpy(v[n], p, (size_t)(q - p));
+            v[n][q - p] = 0;
+            n++;
+        }
+        p = q;
+    }
+    *count = n;
+    return v;
+}
+
+static void free_words(char **v, int n) {
+    if (!v) return;
+    for (int i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
+// Join committed words and optional pending tail into one malloc'd string.
+static char *stream_render(const AsrStream *s, char **tail, int ntail) {
+    size_t cap = s->nwords * 16 + ntail * 16 + 16;
+    for (int i = 0; i < s->nwords; i++) cap += strlen(s->words[i]);
+    for (int i = 0; i < ntail; i++) cap += strlen(tail[i]);
+    char *out = malloc(cap + 1);
+    if (!out) return NULL;
+    size_t n = 0;
+    for (int i = 0; i < s->nwords + ntail; i++) {
+        const char *w = i < s->nwords ? s->words[i] : tail[i - s->nwords];
+        size_t l = strlen(w);
+        if (i) out[n++] = ' ';
+        memcpy(out + n, w, l);
+        n += l;
+    }
+    out[n] = 0;
+    return out;
+}
+
+// Decode one window and fold it into the committed transcript. `final` keeps
+// the last word; otherwise the last word is shown but held back so the next
+// overlapping window can replace it if the window edge cut the word.
+char *asr_stream_update(AsrStream *s, int final, char *err, size_t cap) {
+    if (!s) { snprintf(err, cap, "asr: no stream"); return NULL; }
+    if (s->n <= 0) return strdup("");
+    long end = s->n;
+    long win = (long)ASR_RATE * ASR_STREAM_WINDOW_MS / 1000;
+    long start = end > win ? end - win : 0;
+    // The first update may be shorter than a full window; that is expected
+    // for the initial partial result. Later updates always use the full tail.
+    char *hyp = transcribe_pcm(s->a, s->pcm + start, end - start, err, cap);
+    if (!hyp) return NULL;
+    int nw = 0;
+    char **w = split_words(hyp, &nw);
+    free(hyp);
+    if (!w) { snprintf(err, cap, "asr: oom"); return NULL; }
+
+    int begin = 0;
+    if (s->nwords > 0 && nw > 0) {
+        char *ckey[ASR_STREAM_MATCH_MAX];
+        int cn = s->nwords < ASR_STREAM_MATCH_MAX ? s->nwords : ASR_STREAM_MATCH_MAX;
+        for (int k = 0; k < cn; k++)
+            ckey[k] = word_key(s->words[s->nwords - cn + k]);
+        int best_k = 0, best_j = -1;
+        for (int j = 0; j < nw; j++) {
+            int maxk = cn;
+            if (nw - j < maxk) maxk = nw - j;
+            for (int k = 1; k <= maxk; k++) {
+                char *wk = word_key(w[j + k - 1]);
+                int eq = wk && ckey[cn - k] && !strcmp(wk, ckey[cn - k]);
+                // Compare the whole run, not just its last word.
+                if (eq) {
+                    for (int q = 1; q < k && eq; q++) {
+                        char *wq = word_key(w[j + k - 1 - q]);
+                        if (!wq || !ckey[cn - k + q - 1] ||
+                            strcmp(wq, ckey[cn - k + q - 1])) eq = 0;
+                        free(wq);
+                    }
+                }
+                free(wk);
+                if (eq && (k > best_k || (k == best_k && j > best_j))) {
+                    best_k = k; best_j = j;
+                }
+            }
+        }
+        for (int k = 0; k < cn; k++) free(ckey[k]);
+        if (best_k > 0) begin = best_j + best_k;
+    }
+
+    int tail_n = nw - begin;
+    // Commit all new words except a short tail until the final flush. The tail
+    // absorbs a word that the window edge cut or misheard without enough
+    // right-hand context; the next overlapping window re-decodes it.
+    int commit = final ? tail_n :
+        (tail_n > ASR_STREAM_HOLD_WORDS ? tail_n - ASR_STREAM_HOLD_WORDS : 0);
+    for (int i = 0; i < commit; i++)
+        if (stream_add_word(s, w[begin + i], strlen(w[begin + i]))) {
+            free_words(w, nw); snprintf(err, cap, "asr: oom"); return NULL;
+        }
+    char **tail = w + begin + commit;
+    int ntail = tail_n - commit;
+    char *out = stream_render(s, tail, ntail);
+    free_words(w, nw);
+    if (!out) { snprintf(err, cap, "asr: oom"); return NULL; }
+    s->updates++;
+    if (!final) {
+        // Schedule the next window relative to the audio actually seen, so a
+        // slow worker catches up instead of queueing stale windows.
+        s->next_end = end + (long)ASR_RATE * ASR_STREAM_STRIDE_MS / 1000;
+        s->first_done = 1;
+    }
+    return out;
 }

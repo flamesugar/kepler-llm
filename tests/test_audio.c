@@ -16,6 +16,22 @@ static int ptt_stop_after_55_polls(void *ctx) {
     return ++*n > 55;
 }
 
+typedef struct {
+    long samples;
+    int blocks;
+    int peak;
+} FeedStats;
+
+static void ptt_feed(void *ctx, const short *pcm, int n) {
+    FeedStats *st = ctx;
+    st->samples += n;
+    st->blocks++;
+    for (int i = 0; i < n; i++) {
+        int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (v > st->peak) st->peak = v;
+    }
+}
+
 static void check(int ok, const char *what) {
     if (!ok) { printf("FAIL %s\n", what); fails++; }
     else     printf("ok   %s\n", what);
@@ -310,10 +326,15 @@ int main(void) {
         if (pcap) {
             AudioClip clip = {0};
             int polls = 0;
-            int rc = audio_record_push_to_talk(pcap, rate, 5000, &clip,
-                                               ptt_stop_after_55_polls, &polls);
+            FeedStats feed = {0};
+            int rc = audio_record_push_to_talk_feed(
+                pcap, rate, 5000, &clip, ptt_stop_after_55_polls, &polls,
+                ptt_feed, &feed);
             check(rc == 0, "ptt: record succeeds");
             check(polls >= 55, "ptt: stop_poll was polled");
+            check(feed.blocks >= 50 && feed.samples > 16000,
+                  "ptt: live feed received capture blocks");
+            check(feed.peak > 5000, "ptt: live feed saw the speech tone");
             check(clip.n > 7000, "ptt: silence pause did not end the turn");
             int peak = 0;
             for (int i = 0; i < clip.n; i++) {

@@ -69,6 +69,16 @@ void le_clear(LineEdit *e) {
     if (e->buf && e->cap) e->buf[0] = 0;
 }
 
+void le_set(LineEdit *e, const char *s, size_t n, size_t pos) {
+    if (!e) return;
+    le_ensure(e, n);
+    if (n + 1 > e->cap) return;               // allocation failed
+    if (s && n) memcpy(e->buf, s, n);
+    e->buf[n] = 0;
+    e->len = n;
+    e->pos = pos > n ? n : pos;
+}
+
 void le_reset(LineEdit *e) {
     le_clear(e);
     e->state = 0;
