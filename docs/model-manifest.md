@@ -1,0 +1,104 @@
+# `kepler.json`: модель как данные
+
+Каталог модели может содержать плоский `kepler.json`, который описывает
+пайплайн и имена в графе. Он читается до загрузки весов, поэтому новое
+семейство или новый чекпоинт известного семейства добавляется данными, а не
+правкой кода. Исторические имена остаются умолчаниями: без файла всё
+работает как раньше.
+
+## Где ищется
+
+| аргумент | манифест |
+|---|---|
+| каталог `DIR` | `DIR/kepler.json` |
+| файл `model.onnx` | `kepler.json` рядом с файлом |
+| `KEPLER_TTS_MANIFEST`, `KEPLER_ASR_MANIFEST`, `KEPLER_VISION_MANIFEST` | явный путь (приоритет) |
+
+Правила общие для TTS, ASR и vision (`src/model_dir.c`). Пути, названные в
+манифесте (`graph`, `vocab`, `mel`, `mmproj`), разрешаются относительно
+каталога модели; абсолютные пути берутся как есть.
+
+## Правила
+
+- Плоский JSON-объект; скалярные значения. Вложенные секции пропускаются,
+  поэтому манифест может расти, не ломая старые сборки.
+- Нет файла — действуют умолчания. Битый JSON — **ошибка загрузки**.
+- `kind` не совпал с пайплайном — **ошибка** до открытия графа/GGUF:
+  `manifest kind 'asr', expected 'tts'`.
+- Назван ребёнок графа, которого в графе нет, — **ошибка** при открытии, а не
+  «узел без входа» позже.
+- `family` не из списка — предупреждение; список смотрите через
+  `tools/model_info --list`.
+
+## Ключи
+
+| ключ | пайплайн | смысл | умолчание |
+|---|---|---|---|
+| `kind` | все | `tts`, `asr`, `vision` | не проверяется |
+| `family` | все | `vits`, `gigaam`, `qwen3vl` | не проверяется |
+| `graph` | tts, asr | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx` |
+| `mmproj` | vision | файл проектора в каталоге | `mmproj.gguf` |
+| `vocab` | asr | словарь CTC | кэш Hugging Face |
+| `mel` | asr | матрица мел-фильтров | `~/.local/share/kepler/asr/gigaam_v4_mel.f32` |
+| `audio_input` | asr | вход мел-признаков | `features` |
+| `length_input` | asr | вход длин | `feature_lengths` |
+| `logits_output` | asr | выход логитов | `e2e_log_probs` |
+| `text_input` | tts | вход токенов | `input_ids` |
+| `mask_input` | tts | вход маски | `attention_mask` |
+| `sid_input` | tts | вход идентификатора голоса | `sid` |
+| `audio_output` | tts | выход волны | `waveform` или `output` (авто) |
+| `rate` | tts | частота дискретизации | из `config.json`, иначе 16000 |
+| `text_profile` | tts | `mms` или `grapheme` | авто по модели |
+| `speaker` | tts | номер голоса | 0 |
+
+`vocab.json` и `config.json` для TTS задаются переменными
+`KEPLER_TTS_VOCAB`/`KEPLER_TTS_CONFIG` или лежат рядом с графом; это не ключи
+манифеста.
+
+## Примеры
+
+Голос ru_vits (графемный профиль, 16 кГц):
+
+```json
+{
+  "kind": "tts",
+  "family": "vits",
+  "text_profile": "grapheme",
+  "rate": 16000
+}
+```
+
+GigaAM с графом и side-файлами в том же каталоге:
+
+```json
+{
+  "kind": "asr",
+  "family": "gigaam",
+  "graph": "giga.onnx",
+  "vocab": "words.txt",
+  "mel": "filters.f32"
+}
+```
+
+Vision-модель:
+
+```json
+{
+  "kind": "vision",
+  "family": "qwen3vl",
+  "mmproj": "mmproj-0.8B-F16.gguf"
+}
+```
+
+## Проверка
+
+```sh
+tools/model_info DIR            # манифест, статус семейства, наличие файлов
+tools/model_info --scan DIR     # все kepler.json под каталогом
+tools/model_info --list         # какие семейства и статусы знает сборка
+tools/onnx_probe --ops GRAPH    # покрытие операторов CPU/GPU для графа
+```
+
+Статус `supported` в таблице семейств означает, что для семейства есть
+поведенческий тест и замер скорости на реальной модели; `experimental` —
+работает, но без этой гарантии. См. `src/families.c`.

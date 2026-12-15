@@ -511,6 +511,7 @@ std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
 | файл | о чём |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | шаг декода, память, граф, профиль |
+| [docs/model-manifest.md](docs/model-manifest.md) | `kepler.json`: пайплайн и рёбра как данные |
 | [docs/formats.md](docs/formats.md) | форматы квантов, раскладки, бюджет байт |
 | [docs/target-model.md](docs/target-model.md) | что движок берёт из GGUF |
 | [docs/acceptance.md](docs/acceptance.md) | гейты корректности до замеров tok/s |

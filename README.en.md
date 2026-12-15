@@ -511,6 +511,7 @@ fast CPU tests under valgrind (used in CI; install valgrind to run it locally).
 | file | contents |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | decode step, memory, graph, profile |
+| [docs/model-manifest.md](docs/model-manifest.md) | `kepler.json`: pipeline and edges as data |
 | [docs/formats.md](docs/formats.md) | quant formats, internal layouts, byte budget |
 | [docs/target-model.md](docs/target-model.md) | what the engine reads from GGUF |
 | [docs/acceptance.md](docs/acceptance.md) | correctness gates before any tok/s claim |
