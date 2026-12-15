@@ -168,8 +168,10 @@ typedef struct {
     unsigned char *gen_flags;    // per-position: 1 if the model generated it
     int gen_cap;
 
-    // vision: CPU path only. `mmproj` is resolved at startup (--mmproj or a
-    // mmproj*.gguf next to the model); the engine loads on the first image.
+    // vision: the backend is chosen per image (CPU for small grids, the card
+    // above the crossing; KEPLER_VISION_GPU forces one). `mmproj` is resolved
+    // at startup (--mmproj or a mmproj*.gguf next to the model); the engine
+    // loads on the first image.
     VisionEngine *vis;
     char mmproj[PATH_MAX];
 } Chat;
@@ -449,7 +451,7 @@ static void usage(const char *a0) {
         "      --lang en|ru     interface language (also stored in chat.conf)\n"
         "      --repl           force the interactive loop even without a TTY\n"
         "      --image FILE     attach an image to the prompt (needs --mmproj or a\n"
-        "                       mmproj*.gguf next to the model; runs on the CPU path)\n"
+        "                       mmproj*.gguf next to the model; CPU or GPU per size)\n"
         "      --mmproj FILE    vision projector GGUF for --image\n"
         "      --mic            record one voice turn and use it as the prompt\n"
         "                       (asr_cmd or kepler-asr transcribes)\n"
