@@ -36,12 +36,22 @@ int pipeline_resolve(OnnxPipeline *p, const char *kind, const char *model_arg,
                      const char *default_graph, const char *default_graph2,
                      char *err, size_t cap);
 
+// Same, using the registered defaults for `kind` (env manifest, conventional
+// graph names). An unlisted kind is an error.
+int pipeline_resolve_kind(OnnxPipeline *p, const char *kind,
+                          const char *model_arg,
+                          char *err, size_t cap);
+
 // Open p->graph and create the executor. env_offload names the pipeline's
 // backend override variable, tag the pipeline in its stderr notice. Tracks
 // the device peak and records dev_base. On failure everything is released
 // and -1 is returned; pipeline_close is still safe afterwards.
 int pipeline_open(OnnxPipeline *p, const char *env_offload, const char *tag,
                   char *err, size_t cap);
+
+// Same, using the registered backend override variable and tag for `kind`.
+int pipeline_open_kind(OnnxPipeline *p, const char *kind,
+                       char *err, size_t cap);
 
 // Release the executor, graph and manifest; safe on a zeroed or partially
 // opened pipeline. The struct is zeroed so a second call is a no-op.

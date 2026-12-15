@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int fails;
@@ -45,6 +46,18 @@ static int all_finite(const float *p, size_t n) {
 static void write_file(const char *path, const char *text) {
     FILE *f = fopen(path, "w");
     if (f) { fputs(text, f); fclose(f); }
+}
+
+static void mkdirs(const char *path) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(buf, 0700);
+        *p = '/';
+    }
+    mkdir(buf, 0700);
 }
 
 // kepler.json handling needs no model: a wrong kind must be refused before
@@ -89,6 +102,41 @@ static void manifest_checks(void) {
     check(vision_load(p) == NULL, "sibling manifest of another kind is refused");
     check(vision_error() && strstr(vision_error(), "expected 'vision'"),
           "sibling kind error names the expected kind");
+
+    // Default discovery: env wins, then an installed directory whose
+    // kepler.json names an existing mmproj, found without opening GGUF.
+    char home[] = "/tmp/kepler-vision-home-XXXXXX";
+    if (mkdtemp(home)) {
+        char *old_home = getenv("HOME");
+        char *saved = old_home ? strdup(old_home) : NULL;
+        setenv("HOME", home, 1);
+        unsetenv("KEPLER_VISION_MMPROJ");
+        check(vision_default_mmproj() == NULL, "no installed vision -> no default");
+        char vd[512], vp[512], want[512];
+        snprintf(vd, sizeof vd, "%s/.local/share/kepler/vision/custom", home);
+        mkdirs(vd);
+        snprintf(vp, sizeof vp, "%s/kepler.json", vd);
+        write_file(vp, "{\"kind\":\"vision\",\"family\":\"qwen3vl\","
+                       "\"mmproj\":\"proj.gguf\"}\n");
+        check(vision_default_mmproj() == NULL,
+              "installed manifest with missing mmproj is skipped");
+        snprintf(vp, sizeof vp, "%s/proj.gguf", vd);
+        write_file(vp, "not a gguf");
+        snprintf(want, sizeof want, "%s", vd);
+        const char *def = vision_default_mmproj();
+        check(def && !strcmp(def, want),
+              "installed vision directory is discovered by default");
+        setenv("KEPLER_VISION_MMPROJ", "/explicit/proj.gguf", 1);
+        def = vision_default_mmproj();
+        check(def && !strcmp(def, "/explicit/proj.gguf"),
+              "KEPLER_VISION_MMPROJ overrides installed discovery");
+        unsetenv("KEPLER_VISION_MMPROJ");
+        if (saved) { setenv("HOME", saved, 1); free(saved); }
+        else unsetenv("HOME");
+        char hcmd[600];
+        snprintf(hcmd, sizeof hcmd, "rm -rf '%s'", home);
+        if (system(hcmd)) { /* best effort */ }
+    }
 
     char cmd[600];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);

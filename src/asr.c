@@ -11,6 +11,7 @@
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "pipeline.h"
+#include "pipelines.h"
 #include "onnx_gpu.h"
 #include "clocksub.h"
 #include "slots.h"
@@ -73,14 +74,16 @@ static const char *hf_snapshot(const char *file, char *buf, size_t cap) {
 
 const char *asr_default_model(void) {
     static char buf[512];
-    const char *e = getenv("KEPLER_ASR_ONNX");
+    const KllmPipelineKind *k = kllm_pipeline_find("asr");
+    const char *e = k ? getenv(k->env_model) : NULL;
     if (e && *e) return e;
     // Prefer an installed directory with kepler.json under
     // ~/.local/share/kepler/asr; fall back to the historical Hugging Face cache.
     char dir[512];
-    if (model_find_installed("asr", NULL, "v4_ctc.int8.onnx", dir, sizeof dir))
+    if (kllm_pipeline_find_installed(k, dir, sizeof dir))
         return snprintf(buf, sizeof buf, "%s", dir) < (int)sizeof buf ? buf : NULL;
-    return hf_snapshot("v4_ctc.int8.onnx", buf, sizeof buf);
+    return hf_snapshot(k ? k->default_file : "v4_ctc.int8.onnx",
+                       buf, sizeof buf);
 }
 
 const char *asr_default_vocab(void) {
@@ -323,8 +326,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     // A model directory or the model's directory may carry a flat kepler.json
     // that names the graph file, the graph edges and the side files. Without
     // it the historical GigaAM names apply, so existing installs are untouched.
-    if (pipeline_resolve(&a->pipe, "asr", m, "KEPLER_ASR_MANIFEST",
-                         "v4_ctc.int8.onnx", NULL, err, cap)) goto bad;
+    if (pipeline_resolve_kind(&a->pipe, "asr", m, err, cap)) goto bad;
     m = a->pipe.graph;
     const char *v_ = manifest_get(&a->pipe.mf, "audio_input");
     snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
@@ -353,7 +355,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     if (!v) { snprintf(err, cap, "asr: no vocab (set KEPLER_ASR_VOCAB)"); goto bad; }
     if (!melp) { snprintf(err, cap, "asr: no mel matrix (set KEPLER_ASR_MEL)"); goto bad; }
 
-    if (pipeline_open(&a->pipe, "KEPLER_ASR_GPU", "asr", err, cap)) goto bad;
+    if (pipeline_open_kind(&a->pipe, "asr", err, cap)) goto bad;
     // A manifest that names an edge the graph does not have must fail here,
     // not later as a confusing "node is missing its input".
     if (!has_value(a->pipe.model->inputs, a->pipe.model->n_inputs, a->in_feat) ||

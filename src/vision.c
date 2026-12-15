@@ -13,6 +13,7 @@
 #include "manifest.h"
 #include "families.h"
 #include "model_dir.h"
+#include "pipelines.h"
 #include "clocksub.h"
 #include "slots.h"
 #include <math.h>
@@ -36,6 +37,19 @@
 static char g_err[192];
 
 const char *vision_error(void) { return g_err; }
+
+const char *vision_default_mmproj(void) {
+    const KllmPipelineKind *k = kllm_pipeline_find("vision");
+    if (!k) return NULL;
+    const char *e = getenv(k->env_model);
+    if (e && *e) return e;
+    // The directory, not the file: its kepler.json names the mmproj, the same
+    // way TTS discovery returns a directory and lets the manifest pick the
+    // graph.
+    static char buf[1024];
+    if (kllm_pipeline_find_installed(k, buf, sizeof buf)) return buf;
+    return NULL;
+}
 
 static void set_err(const char *what, const char *name) {
     snprintf(g_err, sizeof g_err, "%s%s%s", what, name ? ": " : "", name ? name : "");

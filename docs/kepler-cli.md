@@ -813,6 +813,9 @@ VITS на том же ONNX-исполнителе, что ASR и LLM. Голос
 можно передать вместо пути к `mmproj*.gguf` — `chat --mmproj DIR` и
 `vision_probe DIR` читают манифест до открытия GGUF. Без `mmproj` в
 каталоге ищется `mmproj.gguf`; манифест другой модальности отвергается.
+Если `--mmproj` не задан и рядом с моделью нет `mmproj*.gguf`, `chat`
+берёт установленную vision-модель из `~/.local/share/kepler/vision` по её
+`kepler.json` (или путь из `KEPLER_VISION_MMPROJ`).
 Кодирование выбирает бэкенд по размеру кадра: до 96 патч-токенов (24
 выходных) считает CPU, дальше карта; `KEPLER_VISION_GPU=1`/`=0` форсирует
 карту/CPU. `chat --image FILE` идёт тем же путём, что `vision_probe`.

@@ -130,17 +130,17 @@ int main(void) {
     snprintf(base, sizeof base, "%s/.local/share/kepler/tts", home);
     mkdirs(base);
     const char *pref[] = { "ru_vits", "mms_rus", NULL };
-    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 0 &&
+    check(model_find_installed("tts", pref, "graph", "model.onnx", out, sizeof out) == 0 &&
           out[0] == 0, "discovery: no installed model yet");
 
     snprintf(d2, sizeof d2, "%s/mms_rus", base);
     touch_model(d2, "model.onnx");
-    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 1 &&
+    check(model_find_installed("tts", pref, "graph", "model.onnx", out, sizeof out) == 1 &&
           !strcmp(out, d2), "discovery: legacy preferred directory without manifest");
 
     snprintf(d1, sizeof d1, "%s/ru_vits", base);
     touch_model(d1, "model.onnx");
-    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 1 &&
+    check(model_find_installed("tts", pref, "graph", "model.onnx", out, sizeof out) == 1 &&
           !strcmp(out, d1), "discovery: preferred order beats lexicographic order");
 
     unlink(strcat(strcpy(p, d1), "/model.onnx"));
@@ -149,7 +149,7 @@ int main(void) {
     touch_model(d3, "model.onnx");
     snprintf(p, sizeof p, "%s/kepler.json", d3);
     write_file(p, "{\"kind\":\"tts\",\"family\":\"vits\"}\n");
-    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 1 &&
+    check(model_find_installed("tts", pref, "graph", "model.onnx", out, sizeof out) == 1 &&
           !strcmp(out, d3), "discovery: manifest-declared model outside preferred names");
 
     // Other directories are skipped unless kind/family/graph all resolve.
@@ -172,7 +172,7 @@ int main(void) {
     }
     char want[1024];
     snprintf(want, sizeof want, "%s/a_valid", base);
-    check(model_find_installed("asr", NULL, "v4_ctc.int8.onnx", out, sizeof out) == 1 &&
+    check(model_find_installed("asr", NULL, "graph", "v4_ctc.int8.onnx", out, sizeof out) == 1 &&
           !strcmp(out, want), "discovery: mismatch/broken/missing-graph skipped, lexical pick");
 
     // A kind directory that is itself the model wins over its children.
@@ -183,7 +183,7 @@ int main(void) {
     char vf[1024];
     snprintf(vf, sizeof vf, "%s/mmproj.gguf", base);
     write_file(vf, "x");
-    check(model_find_installed("vision", NULL, "mmproj.gguf", out, sizeof out) == 1 &&
+    check(model_find_installed("vision", NULL, "mmproj", "mmproj.gguf", out, sizeof out) == 1 &&
           !strcmp(out, base), "discovery: kind directory itself can be the model");
 
     if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }

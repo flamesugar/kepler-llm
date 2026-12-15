@@ -13,6 +13,7 @@
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "pipeline.h"
+#include "pipelines.h"
 #include "onnx_gpu.h"
 #include "clocksub.h"
 #include "slots.h"
@@ -75,10 +76,9 @@ static const char *discovered_tts_dir(void) {
     static int tried;
     if (!tried) {
         tried = 1;
-        static const char *const preferred[] = { "ru_vits", "mms_rus", NULL };
         char dir[512];
-        if (model_find_installed("tts", preferred, "model.onnx", dir,
-                                 sizeof dir))
+        if (kllm_pipeline_find_installed(kllm_pipeline_find("tts"), dir,
+                                         sizeof dir))
             snprintf(buf, sizeof buf, "%s", dir);
     }
     return buf[0] ? buf : NULL;
@@ -92,7 +92,8 @@ static const char *default_path(const char *leaf, char *buf, size_t cap) {
 }
 
 const char *tts_default_model(void) {
-    const char *e = getenv("KEPLER_TTS_ONNX");
+    const KllmPipelineKind *k = kllm_pipeline_find("tts");
+    const char *e = k ? getenv(k->env_model) : NULL;
     if (e && *e) return e;
     return discovered_tts_dir();
 }
@@ -747,8 +748,7 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     if (!m) { snprintf(err, cap, "tts: no model (set KEPLER_TTS_ONNX)"); goto bad; }
     // kepler.json names the graph file and says which pipeline the directory
     // belongs to; the wrapper opens the manifest before touching the graph.
-    if (pipeline_resolve(&t->pipe, "tts", m, "KEPLER_TTS_MANIFEST",
-                         "model.onnx", "model_zero.onnx", err, cap)) goto bad;
+    if (pipeline_resolve_kind(&t->pipe, "tts", m, err, cap)) goto bad;
     m = t->pipe.graph;
 
     char vpath[512], cpath[512];
@@ -759,7 +759,7 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     if (!c) c = getenv("KEPLER_TTS_CONFIG");
     if (!c || !*c) { model_side_path(t->pipe.root, "config.json", cpath, sizeof cpath); c = cpath; }
 
-    if (pipeline_open(&t->pipe, "KEPLER_TTS_GPU", "tts", err, cap)) goto bad;
+    if (pipeline_open_kind(&t->pipe, "tts", err, cap)) goto bad;
     if (vocab_load(v, &t->vocab, err, cap)) goto bad;
     t->mms = vocab_is_mms(&t->vocab);
     if (model_exists(c)) t->rate = config_rate(c);

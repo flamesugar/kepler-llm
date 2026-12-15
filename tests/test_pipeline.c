@@ -132,6 +132,35 @@ int main(void) {
     pipeline_close(&pl);
     unsetenv("KLLM_TEST_PIPE_MANIFEST");
 
+    // 7. The registry supplies the same defaults without repeating them at
+    // every adapter, and an unlisted kind fails before any file is touched.
+    snprintf(dir, sizeof dir, "%s/g", td);
+    mkdir(dir, 0700);
+    snprintf(q, sizeof q, "%s/model_zero.onnx", dir);
+    put_file(q, "x");
+    rc = pipeline_resolve_kind(&pl, "tts", dir, err, sizeof err);
+    snprintf(want, sizeof want, "%s/model_zero.onnx", dir);
+    check(rc == 0 && !strcmp(pl.graph, want),
+          "registered tts defaults pick the second graph");
+    pipeline_close(&pl);
+
+    snprintf(dir, sizeof dir, "%s/h", td);
+    mkdir(dir, 0700);
+    snprintf(q, sizeof q, "%s/v4_ctc.int8.onnx", dir);
+    put_file(q, "x");
+    rc = pipeline_resolve_kind(&pl, "asr", dir, err, sizeof err);
+    snprintf(want, sizeof want, "%s/v4_ctc.int8.onnx", dir);
+    check(rc == 0 && !strcmp(pl.graph, want),
+          "registered asr defaults pick v4_ctc.int8.onnx");
+    pipeline_close(&pl);
+
+    rc = pipeline_resolve_kind(&pl, "no-such-kind", dir, err, sizeof err);
+    check(rc < 0 && contains(err, "unknown pipeline kind 'no-such-kind'"),
+          "unknown pipeline kind is an explicit error");
+    rc = pipeline_open_kind(&pl, "no-such-kind", err, sizeof err);
+    check(rc < 0 && contains(err, "unknown pipeline kind 'no-such-kind'"),
+          "unknown pipeline kind is an error when opening");
+
     char cmd[600];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", td);
     if (system(cmd) != 0) { printf("FAIL cleanup\n"); fails++; }

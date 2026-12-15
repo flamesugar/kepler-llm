@@ -87,6 +87,7 @@ const char *model_side_path(const char *model, const char *name,
 // 0: manifest exists but is invalid/mismatched or the graph is missing.
 // -1: no manifest at dir/kepler.json.
 static int installed_manifest_ok(const char *dir, const char *kind,
+                                 const char *file_key,
                                  const char *default_graph) {
     char mp[1024], err[256];
     model_manifest_path(dir, NULL, mp, sizeof mp);
@@ -98,7 +99,7 @@ static int installed_manifest_ok(const char *dir, const char *kind,
     int ok = !k || !*k || !strcmp(k, kind);
     const char *fam = manifest_get(&mf, "family");
     if (ok && fam && *fam && !kllm_family_find(kind, fam)) ok = 0;
-    const char *g = manifest_get(&mf, "graph");
+    const char *g = manifest_get(&mf, file_key ? file_key : "graph");
     if (ok) {
         if (!g || !*g) g = default_graph ? default_graph : "model.onnx";
         char gp[1024];
@@ -110,12 +111,14 @@ static int installed_manifest_ok(const char *dir, const char *kind,
 }
 
 int model_find_installed(const char *kind, const char *const *preferred,
-                         const char *default_graph, char *out, size_t cap) {
+                         const char *file_key, const char *default_graph,
+                         char *out, size_t cap) {
     if (!kind || !*kind || !out || cap == 0) return 0;
     out[0] = 0;
     const char *home = getenv("HOME");
     if (!home || !*home) return 0;
     const char *dg = default_graph ? default_graph : "model.onnx";
+    const char *fk = file_key ? file_key : "graph";
     char base[1024];
     if (snprintf(base, sizeof base, "%s/.local/share/kepler/%s", home, kind) >=
         (int)sizeof base)
@@ -128,7 +131,7 @@ int model_find_installed(const char *kind, const char *const *preferred,
         if (snprintf(d, sizeof d, "%s/%s", base, preferred[i]) >= (int)sizeof d)
             continue;
         if (!model_is_dir(d)) continue;
-        int st = installed_manifest_ok(d, kind, dg);
+        int st = installed_manifest_ok(d, kind, fk, dg);
         if (st == 1) { snprintf(out, cap, "%s", d); return 1; }
         if (st == -1) {
             model_side_path(d, dg, gp, sizeof gp);
@@ -137,7 +140,7 @@ int model_find_installed(const char *kind, const char *const *preferred,
     }
 
     // The kind directory itself may be one model rather than a container.
-    if (installed_manifest_ok(base, kind, dg) == 1) {
+    if (installed_manifest_ok(base, kind, fk, dg) == 1) {
         snprintf(out, cap, "%s", base);
         return 1;
     }
@@ -184,7 +187,7 @@ int model_find_installed(const char *kind, const char *const *preferred,
         char d[1024];
         if (snprintf(d, sizeof d, "%s/%s", base, names[i]) >= (int)sizeof d)
             continue;
-        if (installed_manifest_ok(d, kind, dg) == 1) {
+        if (installed_manifest_ok(d, kind, fk, dg) == 1) {
             snprintf(out, cap, "%s", d);
             found = 1;
         }

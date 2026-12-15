@@ -3,6 +3,7 @@
 
 #include "model_dir.h"
 #include "onnx_gpu.h"
+#include "pipelines.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -58,6 +59,18 @@ int pipeline_resolve(OnnxPipeline *p, const char *kind, const char *model_arg,
     return 0;
 }
 
+int pipeline_resolve_kind(OnnxPipeline *p, const char *kind,
+                          const char *model_arg, char *err, size_t cap) {
+    const KllmPipelineKind *k = kllm_pipeline_find(kind);
+    if (!k) {
+        if (p) memset(p, 0, sizeof *p);
+        snprintf(err, cap, "unknown pipeline kind '%s'", kind ? kind : "");
+        return -1;
+    }
+    return pipeline_resolve(p, kind, model_arg, k->env_manifest,
+                            k->default_file, k->alt_file, err, cap);
+}
+
 int pipeline_open(OnnxPipeline *p, const char *env_offload, const char *tag,
                   char *err, size_t cap) {
     p->model = onnx_load(p->graph, err, cap);
@@ -78,6 +91,16 @@ int pipeline_open(OnnxPipeline *p, const char *env_offload, const char *tag,
     ox_track_peak(p->exec, 1);
     p->dev_base = og_dev_bytes();
     return 0;
+}
+
+int pipeline_open_kind(OnnxPipeline *p, const char *kind,
+                       char *err, size_t cap) {
+    const KllmPipelineKind *k = kllm_pipeline_find(kind);
+    if (!k) {
+        snprintf(err, cap, "unknown pipeline kind '%s'", kind ? kind : "");
+        return -1;
+    }
+    return pipeline_open(p, k->env_backend, k->tag, err, cap);
 }
 
 void pipeline_close(OnnxPipeline *p) {

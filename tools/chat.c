@@ -450,9 +450,10 @@ static void usage(const char *a0) {
         "                       KEPLER_PLACE)\n"
         "      --lang en|ru     interface language (also stored in chat.conf)\n"
         "      --repl           force the interactive loop even without a TTY\n"
-        "      --image FILE     attach an image to the prompt (needs --mmproj or a\n"
-        "                       mmproj*.gguf next to the model; CPU or GPU per size)\n"
-        "      --mmproj FILE    vision projector GGUF for --image\n"
+        "      --image FILE     attach an image to the prompt (needs --mmproj,\n"
+        "                       KEPLER_VISION_MMPROJ, a mmproj*.gguf next to the\n"
+        "                       model or an installed vision model)\n"
+        "      --mmproj FILE    vision projector GGUF/directory for --image\n"
         "      --mic            record one voice turn and use it as the prompt\n"
         "                       (asr_cmd or kepler-asr transcribes)\n"
         "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
@@ -4414,7 +4415,7 @@ static int find_mmproj(const char *model, char *out, size_t cap) {
 static int vision_init(Chat *c) {
     if (c->vis) return 0;
     if (!c->mmproj[0]) {
-        chat_log("[vision: no mmproj; pass --mmproj FILE]\n");
+        chat_log("[vision: no mmproj; pass --mmproj FILE or set KEPLER_VISION_MMPROJ]\n");
         return -1;
     }
     c->vis = vision_load(c->mmproj);
@@ -4658,8 +4659,12 @@ int main(int argc, char **argv) {
         // the model. Image pads use per-patch mrope positions, which the GPU
         // rope kernels do not implement yet, so a vision-capable model keeps
         // the session on the CPU path. KLLM_VISION=0 opts out.
-        if (mmproj_path) snprintf(c.mmproj, sizeof c.mmproj, "%s", mmproj_path);
-        else find_mmproj(model, c.mmproj, sizeof c.mmproj);
+        if (mmproj_path) {
+            snprintf(c.mmproj, sizeof c.mmproj, "%s", mmproj_path);
+        } else if (find_mmproj(model, c.mmproj, sizeof c.mmproj) != 0) {
+            const char *def = vision_default_mmproj();
+            if (def) snprintf(c.mmproj, sizeof c.mmproj, "%s", def);
+        }
         const char *vo = getenv("KLLM_VISION");
         int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
         if (c.mmproj[0] && vision_on) setenv("KLLM_CPU", "1", 1);
@@ -4670,7 +4675,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!c.mmproj[0]) {
-            fprintf(stderr, "chat: --image needs --mmproj (no mmproj*.gguf next to the model)\n");
+            fprintf(stderr, "chat: --image needs --mmproj or KEPLER_VISION_MMPROJ "
+                            "(no mmproj*.gguf next to the model, none installed "
+                            "under ~/.local/share/kepler/vision)\n");
             return 1;
         }
     }

@@ -39,10 +39,13 @@ const char *model_side_path(const char *model, const char *name,
 // install without kepler.json when `default_graph` exists inside it. Other
 // immediate subdirectories are then visited in lexicographic order, but only
 // when their kepler.json names this kind, a known family (if set) and an
-// existing graph. Returns 1 and writes the directory into out, or 0 when no
-// candidate is found (out is left empty). `preferred` may be NULL.
+// existing model file (`file_key` names the manifest key, "graph" or
+// "mmproj"; when absent the key defaults to `default_graph`). Returns 1 and
+// writes the directory into out, or 0 when no candidate is found (out is left
+// empty). `preferred` may be NULL.
 int model_find_installed(const char *kind, const char *const *preferred,
-                         const char *default_graph, char *out, size_t cap);
+                         const char *file_key, const char *default_graph,
+                         char *out, size_t cap);
 
 // Check a loaded manifest against the pipeline kind. A missing kind is fine:
 // directories written before manifests existed keep working. A different
