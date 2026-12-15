@@ -75,6 +75,11 @@ const char *asr_default_model(void) {
     static char buf[512];
     const char *e = getenv("KEPLER_ASR_ONNX");
     if (e && *e) return e;
+    // Prefer an installed directory with kepler.json under
+    // ~/.local/share/kepler/asr; fall back to the historical Hugging Face cache.
+    char dir[512];
+    if (model_find_installed("asr", NULL, "v4_ctc.int8.onnx", dir, sizeof dir))
+        return snprintf(buf, sizeof buf, "%s", dir) < (int)sizeof buf ? buf : NULL;
     return hf_snapshot("v4_ctc.int8.onnx", buf, sizeof buf);
 }
 

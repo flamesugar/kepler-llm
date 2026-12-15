@@ -3,6 +3,7 @@
 
 #include "families.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +81,117 @@ const char *model_side_path(const char *model, const char *name,
     dir_of(model, out, cap);
     join(out, name, out, cap);
     return out;
+}
+
+// 1: manifest exists, matches kind/family and its graph exists.
+// 0: manifest exists but is invalid/mismatched or the graph is missing.
+// -1: no manifest at dir/kepler.json.
+static int installed_manifest_ok(const char *dir, const char *kind,
+                                 const char *default_graph) {
+    char mp[1024], err[256];
+    model_manifest_path(dir, NULL, mp, sizeof mp);
+    KeplerManifest mf;
+    int rc = manifest_load(&mf, mp, err, sizeof err);
+    if (rc > 0) return -1;
+    if (rc < 0) return 0;
+    const char *k = manifest_get(&mf, "kind");
+    int ok = !k || !*k || !strcmp(k, kind);
+    const char *fam = manifest_get(&mf, "family");
+    if (ok && fam && *fam && !kllm_family_find(kind, fam)) ok = 0;
+    const char *g = manifest_get(&mf, "graph");
+    if (ok) {
+        if (!g || !*g) g = default_graph ? default_graph : "model.onnx";
+        char gp[1024];
+        model_side_path(dir, g, gp, sizeof gp);
+        ok = model_exists(gp);
+    }
+    manifest_free(&mf);
+    return ok ? 1 : 0;
+}
+
+int model_find_installed(const char *kind, const char *const *preferred,
+                         const char *default_graph, char *out, size_t cap) {
+    if (!kind || !*kind || !out || cap == 0) return 0;
+    out[0] = 0;
+    const char *home = getenv("HOME");
+    if (!home || !*home) return 0;
+    const char *dg = default_graph ? default_graph : "model.onnx";
+    char base[1024];
+    if (snprintf(base, sizeof base, "%s/.local/share/kepler/%s", home, kind) >=
+        (int)sizeof base)
+        return 0;
+    if (!model_is_dir(base)) return 0;
+
+    // Historical names keep their precedence and may predate kepler.json.
+    for (int i = 0; preferred && preferred[i]; i++) {
+        char d[1024], gp[1024];
+        if (snprintf(d, sizeof d, "%s/%s", base, preferred[i]) >= (int)sizeof d)
+            continue;
+        if (!model_is_dir(d)) continue;
+        int st = installed_manifest_ok(d, kind, dg);
+        if (st == 1) { snprintf(out, cap, "%s", d); return 1; }
+        if (st == -1) {
+            model_side_path(d, dg, gp, sizeof gp);
+            if (model_exists(gp)) { snprintf(out, cap, "%s", d); return 1; }
+        }
+    }
+
+    // The kind directory itself may be one model rather than a container.
+    if (installed_manifest_ok(base, kind, dg) == 1) {
+        snprintf(out, cap, "%s", base);
+        return 1;
+    }
+
+    DIR *dp = opendir(base);
+    if (!dp) return 0;
+    char **names = NULL;
+    size_t n = 0, cap_n = 0;
+    struct dirent *e;
+    while ((e = readdir(dp)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char sub[1024];
+        if (snprintf(sub, sizeof sub, "%s/%s", base, e->d_name) >=
+            (int)sizeof sub)
+            continue;
+        if (!model_is_dir(sub)) continue;
+        if (n == cap_n) {
+            size_t nc = cap_n ? cap_n * 2 : 16;
+            char **p = realloc(names, nc * sizeof *p);
+            if (!p) break;
+            names = p;
+            cap_n = nc;
+        }
+        names[n] = strdup(e->d_name);
+        if (!names[n]) break;
+        n++;
+    }
+    closedir(dp);
+
+    // Lexicographic order makes discovery deterministic across filesystems
+    // and readdir implementations.
+    for (size_t i = 1; i < n; i++) {
+        char *key = names[i];
+        size_t j = i;
+        while (j > 0 && strcmp(names[j - 1], key) > 0) {
+            names[j] = names[j - 1];
+            j--;
+        }
+        names[j] = key;
+    }
+
+    int found = 0;
+    for (size_t i = 0; i < n && !found; i++) {
+        char d[1024];
+        if (snprintf(d, sizeof d, "%s/%s", base, names[i]) >= (int)sizeof d)
+            continue;
+        if (installed_manifest_ok(d, kind, dg) == 1) {
+            snprintf(out, cap, "%s", d);
+            found = 1;
+        }
+    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return found;
 }
 
 int model_check_manifest(const char *manifest_path, const KeplerManifest *m,

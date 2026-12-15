@@ -25,6 +25,25 @@ static void write_file(const char *path, const char *text) {
     if (f) { fputs(text, f); fclose(f); }
 }
 
+static void mkdirs(const char *path) {
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(buf, 0755);
+        *p = '/';
+    }
+    mkdir(buf, 0755);
+}
+
+static void touch_model(const char *dir, const char *name) {
+    char p[1024];
+    mkdirs(dir);
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    write_file(p, "x");
+}
+
 int main(void) {
     char root[] = "/tmp/kepler-model-dir-XXXXXX";
     if (!mkdtemp(root)) { printf("FAIL temp dir\n"); return 1; }
@@ -99,8 +118,79 @@ int main(void) {
           "a missing kind is accepted");
     manifest_free(&mf);
 
+    // Installed-model discovery: historical names keep precedence, legacy
+    // directories work without a manifest, and other subdirectories are
+    // selected only by a matching kepler.json with an existing graph.
+    char home[] = "/tmp/kepler-model-home-XXXXXX";
+    if (!mkdtemp(home)) { printf("FAIL temp home\n"); return 1; }
+    char *old_home = getenv("HOME");
+    char *saved_home = old_home ? strdup(old_home) : NULL;
+    setenv("HOME", home, 1);
+    char base[1024], d1[1024], d2[1024], d3[1024];
+    snprintf(base, sizeof base, "%s/.local/share/kepler/tts", home);
+    mkdirs(base);
+    const char *pref[] = { "ru_vits", "mms_rus", NULL };
+    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 0 &&
+          out[0] == 0, "discovery: no installed model yet");
+
+    snprintf(d2, sizeof d2, "%s/mms_rus", base);
+    touch_model(d2, "model.onnx");
+    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 1 &&
+          !strcmp(out, d2), "discovery: legacy preferred directory without manifest");
+
+    snprintf(d1, sizeof d1, "%s/ru_vits", base);
+    touch_model(d1, "model.onnx");
+    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 1 &&
+          !strcmp(out, d1), "discovery: preferred order beats lexicographic order");
+
+    unlink(strcat(strcpy(p, d1), "/model.onnx"));
+    unlink(strcat(strcpy(p, d2), "/model.onnx"));
+    snprintf(d3, sizeof d3, "%s/extra", base);
+    touch_model(d3, "model.onnx");
+    snprintf(p, sizeof p, "%s/kepler.json", d3);
+    write_file(p, "{\"kind\":\"tts\",\"family\":\"vits\"}\n");
+    check(model_find_installed("tts", pref, "model.onnx", out, sizeof out) == 1 &&
+          !strcmp(out, d3), "discovery: manifest-declared model outside preferred names");
+
+    // Other directories are skipped unless kind/family/graph all resolve.
+    snprintf(base, sizeof base, "%s/.local/share/kepler/asr", home);
+    mkdirs(base);
+    struct { const char *name, *json, *file; } cases[] = {
+        { "0badkind", "{\"kind\":\"tts\",\"family\":\"gigaam\"}\n", "v4_ctc.int8.onnx" },
+        { "1unknown", "{\"kind\":\"asr\",\"family\":\"nope\"}\n", "v4_ctc.int8.onnx" },
+        { "2nograph", "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"missing.onnx\"}\n", "v4_ctc.int8.onnx" },
+        { "3badjson", "{not json\n", "v4_ctc.int8.onnx" },
+        { "a_valid", "{\"kind\":\"asr\",\"family\":\"gigaam\"}\n", "v4_ctc.int8.onnx" },
+        { "b_valid", "{\"kind\":\"asr\",\"family\":\"gigaam\"}\n", "v4_ctc.int8.onnx" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char cd[1024];
+        snprintf(cd, sizeof cd, "%s/%s", base, cases[i].name);
+        touch_model(cd, cases[i].file);
+        snprintf(p, sizeof p, "%s/kepler.json", cd);
+        write_file(p, cases[i].json);
+    }
+    char want[1024];
+    snprintf(want, sizeof want, "%s/a_valid", base);
+    check(model_find_installed("asr", NULL, "v4_ctc.int8.onnx", out, sizeof out) == 1 &&
+          !strcmp(out, want), "discovery: mismatch/broken/missing-graph skipped, lexical pick");
+
+    // A kind directory that is itself the model wins over its children.
+    snprintf(base, sizeof base, "%s/.local/share/kepler/vision", home);
+    mkdirs(base);
+    snprintf(p, sizeof p, "%s/kepler.json", base);
+    write_file(p, "{\"kind\":\"vision\",\"family\":\"qwen3vl\"}\n");
+    char vf[1024];
+    snprintf(vf, sizeof vf, "%s/mmproj.gguf", base);
+    write_file(vf, "x");
+    check(model_find_installed("vision", NULL, "mmproj.gguf", out, sizeof out) == 1 &&
+          !strcmp(out, base), "discovery: kind directory itself can be the model");
+
+    if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }
+    else unsetenv("HOME");
+
     char cmd[1100];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", root, home);
     if (system(cmd)) { /* best effort */ }
     printf(fails ? "test_model_dir: %d failure(s)\n"
                  : "test_model_dir: all checks passed\n", fails);

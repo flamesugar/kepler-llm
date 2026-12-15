@@ -68,42 +68,47 @@ struct TtsEngine {
 // ---- path discovery -------------------------------------------------------
 
 // The default voice lives in tts/ru_vits (utrobinmv's Russian VITS). An
-// older MMS install in tts/mms_rus keeps working, so upgrading the engine
-// does not break a setup that only has the previous model on disk.
-static const char *default_path(const char *leaf) {
+// older MMS install in tts/mms_rus keeps working, and any other installed
+// directory with a kepler.json of kind=tts is discovered by model_dir.
+static const char *discovered_tts_dir(void) {
     static char buf[512];
-    const char *home = getenv("HOME");
-    if (!home) return NULL;
-    static const char *const dirs[] = { "ru_vits", "mms_rus" };
-    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
-        char probe[512];
-        snprintf(probe, sizeof probe,
-                 "%s/.local/share/kepler/tts/%s/model.onnx", home, dirs[i]);
-        struct stat st;
-        if (stat(probe, &st)) continue;
-        snprintf(buf, sizeof buf,
-                 "%s/.local/share/kepler/tts/%s/%s", home, dirs[i], leaf);
-        return buf;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        static const char *const preferred[] = { "ru_vits", "mms_rus", NULL };
+        char dir[512];
+        if (model_find_installed("tts", preferred, "model.onnx", dir,
+                                 sizeof dir))
+            snprintf(buf, sizeof buf, "%s", dir);
     }
-    return NULL;
+    return buf[0] ? buf : NULL;
+}
+
+static const char *default_path(const char *leaf, char *buf, size_t cap) {
+    const char *dir = discovered_tts_dir();
+    if (!dir) return NULL;
+    snprintf(buf, cap, "%s/%s", dir, leaf);
+    return buf;
 }
 
 const char *tts_default_model(void) {
     const char *e = getenv("KEPLER_TTS_ONNX");
     if (e && *e) return e;
-    return default_path("model.onnx");
+    return discovered_tts_dir();
 }
 
 const char *tts_default_vocab(void) {
+    static char buf[512];
     const char *e = getenv("KEPLER_TTS_VOCAB");
     if (e && *e) return e;
-    return default_path("vocab.json");
+    return default_path("vocab.json", buf, sizeof buf);
 }
 
 const char *tts_default_config(void) {
+    static char buf[512];
     const char *e = getenv("KEPLER_TTS_CONFIG");
     if (e && *e) return e;
-    return default_path("config.json");
+    return default_path("config.json", buf, sizeof buf);
 }
 
 // ---- small JSON reader for vocab.json ------------------------------------

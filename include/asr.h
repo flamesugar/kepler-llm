@@ -12,9 +12,11 @@
 typedef struct AsrEngine AsrEngine;
 
 // Paths may be NULL to use discovery: KEPLER_ASR_ONNX / KEPLER_ASR_VOCAB /
-// KEPLER_ASR_MEL, then the Hugging Face cache for the GigaAM-v4 int8 CTC
-// model, and ~/.local/share/kepler/asr/gigaam_v4_mel.f32 for the mel matrix.
-// model path may also be a directory (its v4_ctc.int8.onnx is used).
+// KEPLER_ASR_MEL, then an installed directory with kepler.json of kind=asr
+// under ~/.local/share/kepler/asr, then the Hugging Face cache for the
+// GigaAM-v4 int8 CTC model; the mel matrix defaults to
+// ~/.local/share/kepler/asr/gigaam_v4_mel.f32. The model path may also be a
+// directory (the manifest picks the graph, default v4_ctc.int8.onnx).
 AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
                     char *err, size_t cap);
 

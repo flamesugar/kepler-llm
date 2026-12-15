@@ -17,8 +17,10 @@ typedef struct TtsEngine TtsEngine;
 
 // `model` may be a directory containing model.onnx and vocab.json, or a file.
 // NULL uses discovery: KEPLER_TTS_ONNX / KEPLER_TTS_VOCAB / KEPLER_TTS_CONFIG,
-// then ~/.local/share/kepler/tts/ru_vits (or the older mms_rus). A missing
-// config means 16 kHz.
+// then ~/.local/share/kepler/tts/ru_vits (or the older mms_rus), then any
+// other installed directory with a kepler.json of kind=tts. The discovered
+// model is a directory, so its manifest picks the graph. A missing config
+// means 16 kHz.
 // KEPLER_TTS_SPEAKER picks the speaker of a multi-speaker graph (default 0).
 TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
                     char *err, size_t cap);

@@ -33,6 +33,17 @@ void model_root_dir(const char *path, char *out, size_t cap);
 const char *model_side_path(const char *model, const char *name,
                             char *out, size_t cap);
 
+// Find an installed model directory of `kind` under $HOME/.local/share/kepler/<kind>.
+// `preferred` is a NULL-terminated list of historical subdirectory names (for
+// example "ru_vits", "mms_rus"); each is tried in order and may be a legacy
+// install without kepler.json when `default_graph` exists inside it. Other
+// immediate subdirectories are then visited in lexicographic order, but only
+// when their kepler.json names this kind, a known family (if set) and an
+// existing graph. Returns 1 and writes the directory into out, or 0 when no
+// candidate is found (out is left empty). `preferred` may be NULL.
+int model_find_installed(const char *kind, const char *const *preferred,
+                         const char *default_graph, char *out, size_t cap);
+
 // Check a loaded manifest against the pipeline kind. A missing kind is fine:
 // directories written before manifests existed keep working. A different
 // kind is a hard error. An unknown family only warns, because it may be a
