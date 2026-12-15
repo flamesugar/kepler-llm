@@ -64,6 +64,7 @@ void chatc_defaults(ChatConfig *c) {
     // Native text selection is more important than click/wheel for most
     // terminals; Ctrl+O turns mouse capture on for this session.
     c->mouse = 0;
+    c->update_check = 1;
     snprintf(c->lang, sizeof c->lang, "en");
     snprintf(c->asr_model, sizeof c->asr_model, "gigaam-v4-e2e-ctc");
     c->asr_cmd[0] = 0;
@@ -190,6 +191,8 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         return parse_bool(val, &c->keep_auto);
     } else if (!strcmp(key, "mouse")) {
         return parse_bool(val, &c->mouse);
+    } else if (!strcmp(key, "update_check")) {
+        return parse_bool(val, &c->update_check);
     } else if (!strcmp(key, "lang") || !strcmp(key, "language")) {
         if (strcmp(val, "en") && strcmp(val, "ru")) return 1;
         snprintf(c->lang, sizeof c->lang, "%s", val);
@@ -346,6 +349,7 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "keep_mb %d\n", c->keep_mb) < 0;
     bad |= fprintf(f, "keep_auto %s\n", c->keep_auto ? "on" : "off") < 0;
     bad |= fprintf(f, "mouse %s\n", c->mouse ? "on" : "off") < 0;
+    bad |= fprintf(f, "update_check %s\n", c->update_check ? "on" : "off") < 0;
     bad |= fprintf(f, "lang %s\n", c->lang[0] ? c->lang : "en") < 0;
     if (c->speak_model[0]) bad |= fprintf(f, "speak_model %s\n", c->speak_model) < 0;
     bad |= fprintf(f, "speak %s\n", c->speak ? "on" : "off") < 0;
@@ -373,7 +377,7 @@ void chatc_print(FILE *f, const ChatConfig *c) {
     fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\n"
                "compact %s\ncompact_pct %d\nmcp %s\nlog %s\nsnap %s\n"
                "snap_every %d\nkeep_days %d\nkeep_mb %d\nkeep_auto %s\n"
-               "mouse %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n"
+               "mouse %s\nupdate_check %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n"
                "speak %s\nspeak_auto %s\nspeak_model %s\nspeak_max %d\n"
                "place %s\ndict_hold %s\ndict_silence %d\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
@@ -382,7 +386,8 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->mcp ? "on" : "off", c->log ? "on" : "off",
             c->snap ? "on" : "off", c->snap_every,
             c->keep_days, c->keep_mb, c->keep_auto ? "on" : "off",
-            c->mouse ? "on" : "off", c->lang[0] ? c->lang : "en",
+            c->mouse ? "on" : "off", c->update_check ? "on" : "off",
+            c->lang[0] ? c->lang : "en",
             c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc",
             c->asr_cmd, c->asr_auto_pull ? "on" : "off",
             c->speak ? "on" : "off", c->speak_auto ? "on" : "off",

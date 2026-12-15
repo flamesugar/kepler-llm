@@ -14,6 +14,7 @@
 #include "remote.h"
 #include "runtime.h"
 #include "session_log.h"
+#include "update_check.h"
 #include "think.h"
 #include "tool_guard.h"
 #include "config.h"
@@ -174,6 +175,8 @@ typedef struct {
     // loads on the first image.
     VisionEngine *vis;
     char mmproj[PATH_MAX];
+
+    UpdateCheck upd;             // background GitHub release check
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
@@ -509,6 +512,7 @@ static void help(void) {
           "  /session         суммарная статистика сессии\n"
           "  /settings        панель настроек (s — сохранить)\n"
           "  /set key value   изменить и сохранить настройку\n"
+          "  /update [check]  обновить программу (check — только проверить)\n"
           "  /mode chat|agent|plan  сменить режим (контекст сохраняется)\n"
           "  /reset /clear    очистить диалог (настройки остаются)\n"
           "  /stats on|off    строка статистики\n"
@@ -548,6 +552,7 @@ static void help(void) {
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
       "  /set key value   change one setting and save it\n"
+      "  /update [check]  update to the latest release (check only reports)\n"
       "  /mode chat|agent|plan  switch mode (keeps the conversation)\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
@@ -1683,6 +1688,101 @@ static void open_settings(Chat *c) {
            saved ? trc(", saved", ", сохранены") : "", path);
 }
 
+static int read_key(unsigned char *c);   // defined with the line editor
+
+static void update_found_cb(void *ctx, const char *latest) {
+    (void)ctx;
+    if (ui_on()) cui_set_update(g_cui, latest);
+}
+
+static int update_confirm(const char *tag) {
+    char q[160];
+    snprintf(q, sizeof q, "%s v%s?  [y/N]",
+             trc("update to", "обновить до"), tag);
+    if (g_raw_on) {
+        if (ui_on()) cui_set_ask(g_cui, q);
+        else { chat_log("%s ", q); fflush(stdout); }
+        int ok = 0;
+        for (;;) {
+            unsigned char k = 0;
+            int r = read_key(&k);
+            if (r <= 0) break;
+            if (k == 'y' || k == 'Y') { ok = 1; break; }
+            if (k == '\r' || k == '\n' || k == 'n' || k == 'N' || k == 0x1b) break;
+        }
+        if (ui_on()) cui_set_ask(g_cui, NULL);
+        return ok;
+    }
+    chat_log("%s ", q);
+    fflush(stdout);
+    char ans[32] = "";
+    if (!fgets(ans, sizeof ans, stdin)) return 0;
+    return ans[0] == 'y' || ans[0] == 'Y';
+}
+
+static int update_apply(Chat *c, const char *tag) {
+    update_check_stop(&c->upd);
+    if (ui_on()) {
+        cui_set_hint(g_cui, trc("updating kepler…", "обновление kepler…"));
+        cui_note(g_cui, CUI_NOTE, "[%s v%s ...]\n",
+                 trc("updating to", "обновление до"), tag);
+    } else {
+        chat_log("[%s v%s ...]\n", trc("updating to", "обновление до"), tag);
+        fflush(stdout);
+    }
+    char err[256] = "";
+    if (update_install(tag, err, sizeof err) != 0) {
+        if (ui_on()) {
+            cui_set_hint(g_cui, NULL);
+            cui_note(g_cui, CUI_ERROR, "[update failed: %s]\n", err[0] ? err : "error");
+        } else {
+            chat_log("[update failed: %s]\n", err[0] ? err : "error");
+        }
+        return -1;
+    }
+    if (ui_on()) {
+        cui_set_update(g_cui, NULL);
+        cui_set_hint(g_cui, NULL);
+        cui_note(g_cui, CUI_NOTE, "[updated to v%s; restart chat to use it]\n", tag);
+    } else {
+        chat_log("[updated to v%s; restart chat to use it]\n", tag);
+    }
+    return 0;
+}
+
+// /update [check] and a click on the version badge (confirm=1).
+static void update_command(Chat *c, int check_only, int confirm) {
+    char latest[64] = "";
+    int have = update_check_target(&c->upd, latest, sizeof latest);
+    if (!have) {
+        update_check_stop(&c->upd);
+        char err[128] = "";
+        if (update_check_fetch(latest, sizeof latest, err, sizeof err) != 0) {
+            chat_log("[update: %s]\n", err[0] ? err : "cannot check for updates");
+            return;
+        }
+    }
+    update_check_stop(&c->upd);
+    if (update_version_cmp(latest, KEPLER_VERSION) <= 0) {
+        if (ui_on()) cui_set_update(g_cui, NULL);
+        chat_log("[%s v%s]\n", trc("up to date:", "установлена последняя версия:"),
+                 KEPLER_VERSION);
+        return;
+    }
+    if (ui_on()) cui_set_update(g_cui, latest);
+    if (check_only) {
+        chat_log("[%s v%s (%s v%s)]\n",
+                 trc("available:", "доступна версия:"), latest,
+                 trc("current", "текущая"), KEPLER_VERSION);
+        return;
+    }
+    if (confirm && !update_confirm(latest)) {
+        chat_log("[%s]\n", trc("update cancelled", "обновление отменено"));
+        return;
+    }
+    update_apply(c, latest);
+}
+
 static int handle_cmd(Chat *c, char *line) {
     char *cmd = line + 1;
     char *arg = strchr(cmd, ' ');
@@ -1808,7 +1908,7 @@ static int handle_cmd(Chat *c, char *line) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
                    "max_steps compact compact_pct mcp log snap snap_every "
-                   "keep_days keep_mb keep_auto mouse model ctx seed lang\n");
+                   "keep_days keep_mb keep_auto mouse update_check model ctx seed lang\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -1826,6 +1926,9 @@ static int handle_cmd(Chat *c, char *line) {
             if (chatc_save(&c->cfg) == 0) chat_log("[saved to %s]\n", path);
             else chat_log("[could not write %s]\n", path);
         }
+    } else if (!strcmp(cmd, "update")) {
+        int check = !strcmp(arg, "check") || !strcmp(arg, "--check");
+        update_command(c, check, !check);
     } else if (!strcmp(cmd, "mode")) {
         int m = !strcmp(arg, "agent") ? MODE_AGENT
               : !strcmp(arg, "plan") ? MODE_PLAN
@@ -3064,6 +3167,7 @@ static const CuiCmd g_cmds[] = {
     { "/ctx",      "reload with a different context size", NULL, "другой размер контекста" },
     { "/set",      "change one setting and save it", NULL, "изменить и сохранить настройку" },
     { "/lang",     "interface language: en or ru", NULL, "язык интерфейса: en или ru" },
+    { "/update",   "check for and install a newer release", NULL, "проверить и установить новую версию" },
     { "/n",        "max new tokens", NULL, "макс. новых токенов" },
     { "/temp",     "temperature", NULL, "температура" },
     { "/topk",     "top-k", NULL, "top-k" },
@@ -3239,6 +3343,8 @@ static char *read_message_tty(Chat *c, const char *prompt) {
                 history_after_scroll(c, (g_mouse_b & 3) == 0 ? -1 : 1);
             if (hit == CUI_HIT_SETTINGS) {
                 open_settings(c);
+            } else if (hit == CUI_HIT_UPDATE) {
+                update_command(c, 0, 1);
             } else if (hit == CUI_HIT_PALETTE) {
                 char *cmd = NULL;
                 psel = item;
@@ -3493,6 +3599,7 @@ static const SRow g_srows[] = {
     { "mcp",         "MCP tools (stdio/HTTP)", "MCP-инструменты (stdio/HTTP)", 3, 0, 0, 0, 0, 0, 0 },
     { "log",         "session journal",      "журнал сессии",     3, 0, 0, 0, 0, 0, 0 },
     { "mouse",       "mouse",                "мышь",              3, 0, 0, 0, 0, 0, 0 },
+    { "update_check","check for updates",    "проверять обновления", 3, 0, 0, 0, 0, 0, 0 },
 };
 
 #define SROW_N ((int)(sizeof g_srows / sizeof g_srows[0]))
@@ -3524,6 +3631,7 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "mcp")) return &c->mcp;
     if (!strcmp(k, "log")) return &c->log;
     if (!strcmp(k, "mouse")) return &c->mouse;
+    if (!strcmp(k, "update_check")) return &c->update_check;
     if (!strcmp(k, "speak")) return &c->speak;
     if (!strcmp(k, "speak_auto")) return &c->speak_auto;
     return NULL;
@@ -4353,6 +4461,8 @@ static void repl(Chat *c) {
         } else {
             cui_set_lang(g_cui, c->cfg.lang);
             install_sigwinch();
+            if (c->cfg.update_check)
+                update_check_start(&c->upd, KEPLER_VERSION, update_found_cb, c);
         }
     }
     if (tty) mouse_set(c->cfg.mouse);
@@ -4379,6 +4489,7 @@ static void repl(Chat *c) {
     // Throttled saves leave the newest turns unsnapshotted; a clean exit is
     // the best moment to write the final state. A no-op when nothing changed.
     if (c->log && !c->snap_off && c->turn_no != c->snap_turn) snapshot_save(c);
+    update_check_stop(&c->upd);
     term_restore();
     if (g_cui) { cui_free(g_cui); g_cui = NULL; }
 }

@@ -318,7 +318,12 @@ model); `agent` also has `view_image` and `screenshot` tools.
 Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
 layer: `/etc/kepler/chat.conf`). Change and save one value with
 `/set temp 0.6`; open the panel with `/settings`, the `settings` button
-in the bottom bar, or `kepler chat --settings` with no model loaded.
+in the bottom bar, or `kepler chat --settings` with no model loaded. On
+startup the chat checks GitHub for a newer release; when one is available,
+a clickable `↑ vX.Y.Z` badge appears next to the version. Clicking it or
+running `/update` updates the installed copy (with confirmation),
+`/update check` only reports the version, and `update_check off` /
+`KLLM_UPDATE_CHECK=0` disables the check.
 `Ctrl+P` opens a command palette with descriptions and `Shift+Tab` cycles the
 modes. Mouse capture is off by default, so text selects and copies with a
 normal drag; `Ctrl+O` toggles capture for the session, and `PgUp`/`PgDn`
@@ -544,6 +549,8 @@ its own port and model.
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | LLM/ASR/TTS device placement |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | `serve` resident-pool budgets |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | chat config path and session journal directory |
+| `KLLM_UPDATE_CHECK=0` | do not check GitHub for new releases on chat start |
+| `KEPLER_UPDATE_URL=URL` | alternate release feed URL for the update check |
 | `KLLM_MCP_CONFIG=FILE` | `mcp.conf` path |
 | `KLLM_ENGINE_PORTS=8080,18081` | ports scanned for remote llama.cpp engines |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |

@@ -37,6 +37,7 @@ typedef enum {
     CUI_HIT_INPUT,
     CUI_HIT_SETTINGS,
     CUI_HIT_PALETTE,
+    CUI_HIT_UPDATE,
     CUI_HIT_VIEW
 } CuiHit;
 
@@ -61,6 +62,8 @@ void cui_set_hint(ChatUI *u, const char *hint);      // NULL restores the defaul
 void cui_set_busy(ChatUI *u, int busy);
 void cui_set_progress(ChatUI *u, long gen, double tps);
 void cui_set_ask(ChatUI *u, const char *question);   // NULL clears it
+// Newer release shown as a clickable badge next to the version; NULL clears it.
+void cui_set_update(ChatUI *u, const char *version);
 
 // Command palette / picker, shown above the input box. Rows are deliberately
 // short; `detail` is rendered under the list for the selected item.

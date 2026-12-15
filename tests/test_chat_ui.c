@@ -57,6 +57,11 @@ int main(void) {
     cui_usage(u, &blocks, &bytes);
     check(blocks == 0 && bytes == 0, "cui_clear drops the whole transcript");
 
+    // The update badge setter is safe headless and can be cleared again.
+    cui_set_update(u, "0.2.0");
+    cui_set_update(u, NULL);
+    check(1, "cui_set_update works without a terminal");
+
     cui_free(u);
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

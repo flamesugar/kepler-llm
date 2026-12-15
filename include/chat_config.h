@@ -31,6 +31,7 @@ typedef struct {
     int  keep_mb;         // prune when the session dir exceeds this (0 = off)
     int  keep_auto;       // prune at journal open, no preview
     int  mouse;           // click/wheel support at the prompt
+    int  update_check;    // check GitHub for a newer release on chat start
     char lang[8];         // en | ru: interface language
 
     // Voice input (--mic). The recogniser is external for now: kepler-asr

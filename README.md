@@ -316,6 +316,11 @@ llama.cpp: `/model llama://127.0.0.1:8080` (движки на типовых п�
 `~/.config/kepler/chat.conf` (системный слой — `/etc/kepler/chat.conf`).
 Изменить и сохранить: `/set temp 0.6`; открыть панель: `/settings`,
 кнопка `settings` внизу или `kepler chat --settings` без загрузки модели.
+Чат при старте проверяет новые релизы на GitHub; когда доступна новая
+версия, рядом с номером версии появляется кликабельный значок `↑ vX.Y.Z`.
+Клик по нему или команда `/update` обновляют установленную копию (с
+подтверждением), `/update check` только сообщает о версии, а
+`update_check off` / `KLLM_UPDATE_CHECK=0` отключают проверку.
 `Ctrl+P` открывает палитру команд с описаниями, `Shift+Tab` переключает
 режимы. Захват мыши по умолчанию выключен, поэтому текст выделяется и
 копируется обычным перетаскиванием; `Ctrl+O` включает и выключает его на
@@ -548,6 +553,8 @@ TTS/ASR, preview-зрение, полноэкранный чат, MCP-серве
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | раскладка LLM/ASR/TTS |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | бюджеты пула резидентов `serve` |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | путь `chat.conf` и каталог журналов сессий |
+| `KLLM_UPDATE_CHECK=0` | не проверять новые релизы GitHub при старте чата |
+| `KEPLER_UPDATE_URL=URL` | альтернативный адрес ленты релизов для проверки обновлений |
 | `KLLM_MCP_CONFIG=FILE` | путь к `mcp.conf` |
 | `KLLM_ENGINE_PORTS=8080,18081` | порты поиска удалённых серверов llama.cpp |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |

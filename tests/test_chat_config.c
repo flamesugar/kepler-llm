@@ -69,6 +69,7 @@ int main(void) {
     check(c.compact == 1 && c.compact_pct == 90, "defaults: auto-compact at 90% ctx");
     check(c.mcp == 1, "defaults: MCP master switch on (no servers by default)");
     check(!strcmp(c.lang, "en"), "defaults: interface language");
+    check(c.update_check == 1, "defaults: update check on");
     check(c.speak == 0 && c.speak_auto == 0 && c.speak_max == 0,
           "defaults: spoken replies are opt-in");
     check(c.dict_hold == -1,
@@ -173,6 +174,10 @@ int main(void) {
           "set: dictation pause for the save");
     check(chatc_set(&c, "dict_hold", "on") == 0 && c.dict_hold == 1,
           "set: dict_hold on for the save");
+    check(chatc_set(&c, "update_check", "off") == 0 && c.update_check == 0,
+          "set: update check off");
+    check(chatc_set(&c, "update_check", "on") == 0 && c.update_check == 1,
+          "set: update check on");
     check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
 
     snprintf(c.model, sizeof c.model, "%s/my model.gguf", dir);

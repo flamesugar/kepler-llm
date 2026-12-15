@@ -103,6 +103,7 @@ tests/test_chat
 tests/test_lineedit
 tests/test_agent_tools
 tests/test_chat_config
+tests/test_update_check
 tests/test_chat_ui
 tests/test_session_log
 tests/test_mcp

@@ -46,6 +46,7 @@ struct ChatUI {
     int w, h;
 
     char version[32];
+    char update[64];
     char model[128];
     char backend[16];
     char mode[16];
@@ -84,6 +85,7 @@ struct ChatUI {
     char pal_title[48];
 
     int set_x0, set_x1;
+    int upd_x0, upd_x1;
     int cur_row, cur_col;
     int show_cursor;
 
@@ -853,11 +855,27 @@ static void render_locked(ChatUI *u) {
     }
     if (u->set_x1 > w) u->set_x1 = w;
     {
-        char ver[48];
+        char ver[48], badge[80] = "";
         snprintf(ver, sizeof ver, "v%s", u->version[0] ? u->version : "0");
         int vc = text_cols(ver, strlen(ver));
-        int x = w - vc - 1;
-        if (x > 20) o_printf(&o, "\x1b[%d;%dH" C_DIM "%s" C_RESET C_BG1, row_bar, x + 1, ver);
+        int bc = 0;
+        if (u->update[0]) {
+            snprintf(badge, sizeof badge, "\xe2\x86\x91 v%s", u->update);
+            bc = text_cols(badge, strlen(badge));
+        }
+        int total = vc + (bc ? 2 + bc : 0);
+        int x = w - total - 1;
+        u->upd_x0 = u->upd_x1 = 0;
+        if (x > 20) {
+            o_printf(&o, "\x1b[%d;%dH" C_DIM "%s" C_RESET C_BG1, row_bar, x + 1, ver);
+            if (bc) {
+                int ux = x + vc + 2;
+                o_printf(&o, "\x1b[%d;%dH" C_BOLD C_GREEN "%s" C_RESET C_BG1,
+                         row_bar, ux + 1, badge);
+                u->upd_x0 = ux + 1;
+                u->upd_x1 = ux + bc;
+            }
+        }
     }
     o_puts(&o, C_RESET);
 
@@ -1074,6 +1092,15 @@ void cui_set_ask(ChatUI *u, const char *question) {
     pthread_mutex_unlock(&u->mtx);
 }
 
+void cui_set_update(ChatUI *u, const char *version) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    snprintf(u->update, sizeof u->update, "%s", version ? version : "");
+    if (!u->update[0]) u->upd_x0 = u->upd_x1 = 0;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
 void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel) {
     cui_set_menu(u, "Commands", cmds, n, sel);
 }
@@ -1227,12 +1254,14 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
     int pal_open = u->pal_open, pal_top = u->pal_top, pal_vis = u->pal_vis;
     int pal_off = u->pal_off, np = u->npcmd;
     int set0 = u->set_x0, set1 = u->set_x1;
+    int upd0 = u->upd_x0, upd1 = u->upd_x1;
     int in_x0 = u->in_x0;
     size_t in_start = u->in_start;
     pthread_mutex_unlock(&u->mtx);
 
     (void)w;
     if (y == h && x >= set0 && x <= set1) return CUI_HIT_SETTINGS;
+    if (y == h && upd0 > 0 && x >= upd0 && x <= upd1) return CUI_HIT_UPDATE;
     if (pal_open && y >= pal_top && y < pal_top + pal_vis) {
         int idx = pal_off + (y - pal_top);
         if (idx >= 0 && idx < np) {
