@@ -60,6 +60,17 @@ inline kl_device_info device_info(int index) {
     return d;
 }
 
+// Scheduler-facing capabilities (block limits, driver, bandwidth, feature
+// flags). See kl_device_caps() in kepler.h.
+inline kl_caps device_caps(int index) {
+    kl_caps c;
+    std::memset(&c, 0, sizeof c);
+    kl_error err;
+    kl_error_init(&err);
+    check(kl_device_caps(index, &c, &err), err, "device caps");
+    return c;
+}
+
 inline std::string version() {
     const char *v = kepler_version();
     return v ? v : "";
@@ -98,6 +109,11 @@ public:
     int n_ctx() const { return kl_model_n_ctx(m_); }
     int n_vocab() const { return kl_model_n_vocab(m_); }
     bool on_gpu() const { return kl_model_on_gpu(m_) != 0; }
+    // Bytes a session with these options will need (KV, GDN/conv state,
+    // scratch); 0 for an empty model.
+    size_t state_bytes(const kl_session_opts *opts = nullptr) const {
+        return m_ ? kl_model_state_bytes(m_, opts) : 0;
+    }
 
 private:
     kl_model *m_ = nullptr;
@@ -137,6 +153,14 @@ public:
     int pos() const { return kl_session_pos(s_); }
 
     void clear() { check(kl_session_reset(s_), kl_error{KL_OK, {}}, "reset"); }
+
+    // Stop the next/current kl_generate() after the current token. Safe from
+    // another thread or from inside the token callback; no-op when empty.
+    void cancel() { kl_session_cancel(s_); }
+
+    // Give up generate() (including time spent waiting for another session's
+    // turn on the device) after timeout_ms; 0 disables the deadline.
+    void set_timeout(int timeout_ms) { kl_session_set_timeout(s_, timeout_ms); }
 
     std::vector<int> encode(const std::string &text) const {
         int cap = (int)text.size() * 2 + 64;

@@ -619,6 +619,10 @@ kepler::Model model("model.gguf");
 kepler::Session s(model);
 auto ids = s.encode("The capital of France is");
 std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
+
+s.set_timeout(5000);        // 0 — без дедлайна
+s.cancel();                 // из другого потока/callback
+kl_caps caps = kepler::device_caps(0);
 ```
 
 `make test` запускает `tests/test_kepler_cpp` (без GPU и модели), а

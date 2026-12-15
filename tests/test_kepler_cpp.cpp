@@ -28,6 +28,7 @@ int main() {
     kepler::SampleParams greedy = kepler::sample_params(0.0f);
     ok(greedy.temp == 0.0f, "sample_params honours the temperature");
 
+    bool threw = false;
     // Device enumeration must not need a model or a context.
     ok(kepler::device_count() >= 0, "device_count does not fail");
 
@@ -37,13 +38,17 @@ int main() {
     ok(empty.n_layer() == 0 && empty.n_ctx() == 0 && empty.n_vocab() == 0,
        "empty Model reports zero sizes");
     ok(!empty.on_gpu(), "empty Model is not on GPU");
+    ok(empty.state_bytes() == 0, "empty Model reports zero state bytes");
 
     kepler::Session none;
     ok(!none, "default Session is empty");
     ok(none.n_ctx() == 0 && none.pos() == 0, "empty Session reports zero");
+    none.cancel();
+    none.set_timeout(25);
+    ok(true, "cancel/set_timeout on an empty Session are no-ops");
 
     // Opening a session on an empty model must throw, not crash.
-    bool threw = false;
+    threw = false;
     try {
         kepler::Session bad(empty);
     } catch (const kepler::Error &e) {

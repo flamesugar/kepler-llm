@@ -297,6 +297,10 @@ kepler::Model m("model.gguf");
 kepler::Session s(m);
 std::string out = s.generate(s.encode("The capital of France is"),
                              kepler::sample_params(0.0f), 16);
+s.set_timeout(5000);                 // 0 — без дедлайна
+s.cancel();                          // из другого потока или callback
+kl_caps caps = kepler::device_caps(0);
+size_t need = m.state_bytes();       // оценка памяти под сессию
 ```
 
 Приёмка — `make test` (`tests/test_kepler_cpp`, CPU-only) и CI на обоих
