@@ -232,8 +232,10 @@ static void test_rope(int n, int H, int D, float scale, int qscaled) {
 
 int main(void) {
     if (og_init()) {
-        fprintf(stderr, "og_init: %s\n", og_last_error());
-        return 1;
+        // The kernels here only exist on the device; on a machine without a
+        // usable card there is nothing to compare, same as test_onnx_exec.
+        printf("test_vision_gpu: skip (no GPU: %s)\n", og_last_error());
+        return 0;
     }
     srand(1234);
 

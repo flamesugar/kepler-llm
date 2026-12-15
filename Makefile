@@ -98,7 +98,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform-audio conform-onnx conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -591,6 +591,12 @@ conform-vision: tools/vision_probe
 conform-onnx: tools/onnx_run
 	$(PY) tools/conform_onnx.py
 
+# Everything that compares two backends or an external reference. Each part
+# skips when its model or reference library is absent; audio needs both the
+# TTS and the ASR model installed.
+conform: conform-vision conform-onnx conform-audio
+	@echo "conform: cross-backend checks passed"
+
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
 
@@ -616,6 +622,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_slot_pool
 	./tests/test_manifest
 	./tests/test_vision
+	./tests/test_vision_gpu
 	./tests/test_families
 	./tests/test_gemm_f32
 	KLLM_CPU_ISA=sse41 ./tests/test_gemm_f32
