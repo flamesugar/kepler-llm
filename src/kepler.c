@@ -7,6 +7,7 @@
 #include "kepler.h"
 #include "runtime.h"
 #include "gpu.h"
+#include "kl_queue.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@ int kepler_api_version(void) { return KEPLER_API_VERSION; }
 struct kl_model {
     RtModel *r;
     int      refs;
+    KlQueue *queue;   // one device: serialise kv_generate-driven forwards
 };
 
 struct kl_session {
@@ -214,6 +216,12 @@ static kl_status model_load_impl(const char *path, const kl_model_opts *opt,
     }
     kl_model *m = calloc(1, sizeof *m);
     if (!m) { rt_model_free(r); return fail(err, KL_ENOMEM, "out of memory"); }
+    m->queue = kl_queue_new();
+    if (!m->queue) {
+        rt_model_free(r);
+        free(m);
+        return fail(err, KL_ENOMEM, "out of memory");
+    }
     m->r = r;
     m->refs = 1;
     *out = m;
@@ -235,6 +243,7 @@ void kl_model_ref(kl_model *m) {
 static void model_release(kl_model *m) {
     if (!m || m->refs <= 0) return;
     if (--m->refs > 0) return;
+    kl_queue_free(m->queue);
     rt_model_free(m->r);
     free(m);
 }
@@ -298,7 +307,11 @@ kl_status kl_session_reset(kl_session *s) {
 }
 
 void kl_session_cancel(kl_session *s) {
-    if (s) atomic_store(&s->cancel, 1);
+    if (!s) return;
+    atomic_store(&s->cancel, 1);
+    // A cancelled session may be waiting in the device queue; wake it now
+    // instead of letting it sit until the next slice.
+    kl_queue_wake(s->m->queue);
 }
 
 void kl_session_set_timeout(kl_session *s, int timeout_ms) {
@@ -347,31 +360,47 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
     if (!s || !prompt || n <= 0) return KL_EINVAL;
     atomic_store(&s->cancel, 0);
     long long deadline = s->timeout_ms > 0 ? mono_ms() + s->timeout_ms : 0;
-    if (rt_prefill(s->rt, prompt, n) != 0) return KL_EINVAL;
+
+    // One device per model, one forward pass at a time. Sessions queue in
+    // arrival order; the wait honours the same cancellation flag and timeout
+    // as the token loop, so a busy device yields KL_ECANCELED/KL_ETIMEDOUT
+    // instead of blocking a caller forever.
+    KlQueueNode node;
+    int qrc = kl_queue_acquire(s->m->queue, &node, deadline, &s->cancel);
+    if (qrc == KLQ_CANCELED) return KL_ECANCELED;
+    if (qrc == KLQ_TIMEOUT)  return KL_ETIMEDOUT;
+    if (qrc != KLQ_OK)       return KL_EIO;
+
+    kl_status st = KL_OK;
+    if (rt_prefill(s->rt, prompt, n) != 0) { st = KL_EINVAL; goto done; }
 
     SampleParams def;
     if (!p) { sp_defaults(&def); p = &def; }
 
     for (;;) {
-        if (atomic_load(&s->cancel)) return KL_ECANCELED;
-        if (deadline && mono_ms() >= deadline) return KL_ETIMEDOUT;
+        if (atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
+        if (deadline && mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
         int id = rt_sample(s->rt, p);
-        if (id < 0) return KL_EIO;
+        if (id < 0) { st = KL_EIO; break; }
         const unsigned char *bytes = NULL;
         int len = rt_token_bytes(s->rt, id, &bytes);
         char *piece = NULL;
         if (len > 0 && bytes) {
             piece = malloc((size_t)len + 1);
-            if (!piece) return KL_ENOMEM;
+            if (!piece) { st = KL_ENOMEM; break; }
             memcpy(piece, bytes, (size_t)len);
             piece[len] = '\0';
         }
         int stop = rt_is_eog(s->rt, id);
         int rc = fn ? fn(ud, id, piece ? piece : "", stop) : 0;
         free(piece);
-        if (rc || stop) return KL_OK;
-        if (atomic_load(&s->cancel)) return KL_ECANCELED;
-        if (deadline && mono_ms() >= deadline) return KL_ETIMEDOUT;
-        if (rt_feed(s->rt, id) != 0) return KL_ECTX;
+        if (rc || stop) break;
+        if (atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
+        if (deadline && mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
+        if (rt_feed(s->rt, id) != 0) { st = KL_ECTX; break; }
     }
+
+done:
+    kl_queue_release(s->m->queue);
+    return st;
 }

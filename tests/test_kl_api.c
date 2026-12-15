@@ -7,6 +7,8 @@
 //   test_kl_api [model.gguf]
 #include "kepler.h"
 #include "gpu.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +28,33 @@ static int on_token_cancel(void *ud, int id, const char *piece, int stop) {
     c->n++;
     if (c->n == 1) kl_session_cancel(c->s);
     return 0;   // keep going: cancellation alone must stop the loop
+}
+
+// A generate() running on its own thread, so two sessions can be driven at
+// the same time (the API serialises them at the device queue).
+typedef struct {
+    kl_session        *s;
+    const int         *ids;
+    int                n;
+    const SampleParams *sp;
+    int                limit, seen;
+    _Atomic int       *started;
+    kl_status          rc;
+} GenJob;
+
+static int on_token_job(void *ud, int id, const char *piece, int stop) {
+    GenJob *j = ud;
+    (void)id; (void)stop;
+    if (!piece) return 1;
+    j->seen++;
+    if (j->started) atomic_store(j->started, 1);
+    return j->seen >= j->limit ? 1 : 0;
+}
+
+static void *gen_thread(void *arg) {
+    GenJob *j = arg;
+    j->rc = kl_generate(j->s, j->ids, j->n, j->sp, on_token_job, j);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -200,6 +229,54 @@ int main(int argc, char **argv) {
     gen = 0;
     if (kl_generate(b, ids, n, &sp, on_token, &gen) != KL_OK || gen == 0) {
         printf("  FAIL generate after cancel produced %d\n", gen); fails++;
+    }
+
+    // One device: a second session waits for the first generate to finish.
+    // A deadline while queued returns KL_ETIMEDOUT without touching its state.
+    kl_session_reset(a);
+    kl_session_reset(b);
+    _Atomic int started = 0;
+    GenJob longjob = { b, ids, n, &sp, 12, 0, &started, KL_EIO };
+    pthread_t lt;
+    pthread_create(&lt, NULL, gen_thread, &longjob);
+    for (int i = 0; i < 5000 && !atomic_load(&started); i++) usleep(1000);
+    if (!atomic_load(&started)) {
+        printf("  FAIL long generate never produced a token\n"); fails++;
+    }
+    kl_session_set_timeout(a, 60);
+    int apos = kl_session_pos(a);
+    kl_status qrc = kl_generate(a, ids, n, &sp, on_token, &gen);
+    kl_session_set_timeout(a, 0);
+    if (qrc != KL_ETIMEDOUT) {
+        printf("  FAIL queued generate rc=%d, expected ETIMEDOUT\n", (int)qrc); fails++;
+    }
+    if (kl_session_pos(a) != apos) {
+        printf("  FAIL timed-out waiter moved its session (pos %d -> %d)\n",
+               apos, kl_session_pos(a)); fails++;
+    }
+    pthread_join(lt, NULL);
+    if (longjob.rc != KL_OK || longjob.seen != 12) {
+        printf("  FAIL long generate rc=%d tokens=%d\n",
+               (int)longjob.rc, longjob.seen); fails++;
+    }
+
+    // Two sessions generating at once must both finish with their own state.
+    kl_session_reset(a);
+    kl_session_reset(b);
+    GenJob ja = { a, ids, n, &sp, 4, 0, NULL, KL_EIO };
+    GenJob jb = { b, ids, n, &sp, 4, 0, NULL, KL_EIO };
+    pthread_t ta, tb;
+    pthread_create(&ta, NULL, gen_thread, &ja);
+    pthread_create(&tb, NULL, gen_thread, &jb);
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    if (ja.rc != KL_OK || jb.rc != KL_OK || ja.seen != 4 || jb.seen != 4) {
+        printf("  FAIL concurrent rc=%d/%d tokens=%d/%d\n",
+               (int)ja.rc, (int)jb.rc, ja.seen, jb.seen); fails++;
+    }
+    if (kl_session_pos(a) != kl_session_pos(b)) {
+        printf("  FAIL concurrent positions %d/%d\n",
+               kl_session_pos(a), kl_session_pos(b)); fails++;
     }
 
     if (fails == 0) printf("  PASS vocab=%d sample=%d generated=%d\n", V, tok, gen);
