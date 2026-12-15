@@ -251,6 +251,12 @@ done:
     og_dev_free(b0, (size_t)pin * 4);
     og_dev_free(w2, (size_t)proj * pin * 4);
     og_dev_free(b2, (size_t)proj * 4);
+    // The tower is a one-shot burst of large scratch buffers; leaving them in
+    // the ONNX pool would hold ~60 MB away from the LLM for the whole session.
+    og_pool_trim();
+    if (getenv("KEPLER_VISION_PROF"))
+        fprintf(stderr, "[vision-gpu] vram after free %.1f MB\n",
+                og_dev_bytes() / 1048576.0);
     if (!ok) {
         free(res);
         return 1;

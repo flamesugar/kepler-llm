@@ -185,6 +185,18 @@ void og_print_stats(void) {
 #define POOL_CAP   (192u << 20)
 
 size_t og_dev_bytes(void) { return live_bytes + pool_bytes; }
+
+void og_pool_trim(void) {
+    while (pool) {
+        DBlk *b = pool;
+        pool = b->next;
+        pool_bytes -= b->cap;
+        st_free++;
+        gpu_mem_free(b->ptr);
+        free(b);
+    }
+    pool_bytes = 0;
+}
 void og_dev_peak_reset(void) { peak_bytes = live_bytes + pool_bytes; }
 size_t og_dev_peak_bytes(void) { return peak_bytes; }
 static void note_peak(void) {

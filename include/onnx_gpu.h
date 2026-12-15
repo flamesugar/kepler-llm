@@ -19,6 +19,10 @@ int  og_dev_alloc(size_t bytes, unsigned long long *out);
 void og_dev_free(unsigned long long p, size_t bytes);
 // Bytes currently held by the device allocator (live + pooled).
 size_t og_dev_bytes(void);
+// Drop every cached block back to the driver. Pipelines that allocate a large
+// one-shot scratch (the vision tower) call this so the cache does not keep the
+// memory away from the next stage.
+void og_pool_trim(void);
 void   og_dev_peak_reset(void);
 size_t og_dev_peak_bytes(void);
 int  og_upload(unsigned long long dst, const void *src, size_t n);
