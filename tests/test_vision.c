@@ -8,6 +8,7 @@
 // patch*merge, finite and repeatable embeddings, and a difference between two
 // different images (a constant encoder would otherwise look healthy).
 #include "vision.h"
+#include "vision_find.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -143,6 +144,46 @@ static void manifest_checks(void) {
     if (system(cmd)) { /* best effort */ }
 }
 
+// Projector metadata peek and compatibility-aware discovery need no model
+// weights: a manifest directory in an immediate subdirectory points at the
+// real mmproj when this test runs.
+static void find_checks(const char *mmproj, int dim) {
+    int pd = -1;
+    char err[256] = "";
+    check(vision_peek_dim(mmproj, &pd, err, sizeof err) == 0 && pd == dim,
+          "peek: mmproj projector width matches");
+    check(vision_peek_dim("/nonexistent/mmproj.gguf", &pd, err, sizeof err) == -1 &&
+          err[0], "peek: missing file fails with a reason");
+
+    char root[] = "/tmp/kepler-vision-find-XXXXXX";
+    if (!mkdtemp(root)) return;
+    char sub[512], mf[1100];
+    snprintf(sub, sizeof sub, "%s/vl", root);
+    mkdirs(sub);
+    snprintf(mf, sizeof mf, "%s/kepler.json", sub);
+    char body[1300];
+    snprintf(body, sizeof body,
+             "{\"kind\":\"vision\",\"family\":\"qwen3vl\",\"mmproj\":\"%s\"}\n",
+             mmproj);
+    write_file(mf, body);
+
+    char out[1024] = "", why[512] = "";
+    check(vision_find_for_model(root, dim, NULL, out, sizeof out, why, sizeof why) == 0 &&
+          !strcmp(out, sub), "find: compatible mmproj in subdirectory manifest");
+    check(vision_peek_dim(sub, &pd, err, sizeof err) == 0 && pd == dim,
+          "peek: directory manifest resolves the projector");
+    check(vision_find_for_model(root, dim + 1, NULL, out, sizeof out, why, sizeof why) == -1 &&
+          strstr(why, "no mmproj matching model embedding") &&
+          strstr(why, "output"), "find: mismatch names both widths");
+    check(vision_find_for_model(root, dim, "/explicit/proj.gguf", out, sizeof out,
+                                why, sizeof why) == 0 &&
+          !strcmp(out, "/explicit/proj.gguf"), "find: explicit path wins");
+
+    char cmd[600];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
+    if (system(cmd)) { /* best effort */ }
+}
+
 int main(void) {
     manifest_checks();
 
@@ -175,6 +216,7 @@ int main(void) {
     }
 
     int dim = vision_text_dim(v);
+    find_checks(mmproj, dim);
 
     // The same file reached through a model directory and kepler.json.
     {

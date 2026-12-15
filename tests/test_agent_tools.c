@@ -135,6 +135,73 @@ int main(void) {
     check(sum != NULL, "summary: allocates");
     free(sum);
 
+    // Desktop alias and ~ expansion follow the configured XDG desktop dir.
+    char home[] = "/tmp/kepler-agent-home-XXXXXX";
+    if (mkdtemp(home)) {
+        char cfgdir[512], desk[512], xdg[512], alias[512], tilde[512];
+        snprintf(cfgdir, sizeof cfgdir, "%s/.config", home);
+        mkdir(cfgdir, 0755);
+        snprintf(cfgdir, sizeof cfgdir, "%s/.config/user-dirs.dirs", home);
+        FILE *cf = fopen(cfgdir, "w");
+        if (cf) { fputs("XDG_DESKTOP_DIR=\"$HOME/MyDesk\"\n", cf); fclose(cf); }
+        snprintf(desk, sizeof desk, "%s/MyDesk", home);
+        mkdir(desk, 0755);
+        const char *old_home = getenv("HOME");
+        char *saved_home = old_home ? strdup(old_home) : NULL;
+        setenv("HOME", home, 1);
+        char dout[512] = "";
+        check(agent_desktop_dir(dout, sizeof dout) == 0 && !strcmp(dout, desk),
+              "desktop: reads XDG user-dirs.dirs");
+        snprintf(xdg, sizeof xdg, "%s", desk);
+        snprintf(alias, sizeof alias, "%s/alias.txt", xdg);
+        snprintf(args, sizeof args, "{\"path\":\"Desktop/alias.txt\",\"content\":\"hi\"}");
+        check(agent_tool_run("write_file", args, &res) == 0 && has(res, alias),
+              "write_file: Desktop alias resolves to XDG desktop");
+        free(res); res = NULL;
+        char ru_alias[512];
+        snprintf(ru_alias, sizeof ru_alias, "%s/ru.txt", xdg);
+        snprintf(args, sizeof args, "{\"path\":\"Рабочий стол/ru.txt\",\"content\":\"ok\"}");
+        check(agent_tool_run("write_file", args, &res) == 0 && has(res, ru_alias),
+              "write_file: Russian desktop alias resolves too");
+        free(res); res = NULL;
+        snprintf(tilde, sizeof tilde, "%s/tilde.txt", home);
+        snprintf(args, sizeof args, "{\"path\":\"~/tilde.txt\",\"content\":\"ok\"}");
+        check(agent_tool_run("write_file", args, &res) == 0 && has(res, tilde),
+              "write_file: ~/ expands to HOME");
+        free(res); res = NULL;
+        if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }
+        else unsetenv("HOME");
+        unlink(alias); unlink(ru_alias); unlink(tilde);
+        unlink(cfgdir);   // ~/.config/user-dirs.dirs
+        rmdir(desk);
+        snprintf(cfgdir, sizeof cfgdir, "%s/.config", home);
+        rmdir(cfgdir); rmdir(home);
+    }
+
+    // Shell redirection must not overwrite an existing screenshot/image.
+    char img[512];
+    snprintf(img, sizeof img, "%s/shot.png", dir);
+    f = fopen(img, "wb");
+    if (f) { fputs("PNGDATA", f); fclose(f); }
+    snprintf(args, sizeof args, "{\"command\":\"echo hi > %s\"}", img);
+    check(agent_tool_run("run_command", args, &res) == -1 &&
+          has(res, "refusing to overwrite"), "run_command: refuses image overwrite");
+    free(res); res = NULL;
+    char imgdata[32] = "";
+    f = fopen(img, "rb");
+    if (f) { size_t n = fread(imgdata, 1, sizeof imgdata - 1, f); imgdata[n] = 0; fclose(f); }
+    check(!strcmp(imgdata, "PNGDATA"), "run_command: image stayed intact");
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"content\":\"OVERWRITE\"}", img);
+    check(agent_tool_run("write_file", args, &res) == -1 &&
+          has(res, "refusing to overwrite existing image"),
+          "write_file: refuses image overwrite");
+    free(res); res = NULL;
+    imgdata[0] = 0;
+    f = fopen(img, "rb");
+    if (f) { size_t n = fread(imgdata, 1, sizeof imgdata - 1, f); imgdata[n] = 0; fclose(f); }
+    check(!strcmp(imgdata, "PNGDATA"), "write_file: image stayed intact");
+    unlink(img);
+
     unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(spaced); rmdir(dir);
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;

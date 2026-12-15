@@ -29,6 +29,11 @@ ToolGuardAction tool_guard_begin(ToolGuard *g, const char *name, const char *arg
 void tool_guard_finish(ToolGuard *g, const char *name, const char *args,
                        const char *result, int ok);
 
+// Record a call the user denied or that did not execute. Repeating the exact
+// call returns the denial again instead of prompting the user over and over.
+void tool_guard_block(ToolGuard *g, const char *name, const char *args,
+                      const char *result);
+
 // Forget every cached result after the workspace changed.
 void tool_guard_invalidate(ToolGuard *g);
 

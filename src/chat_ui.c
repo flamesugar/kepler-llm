@@ -108,6 +108,15 @@ struct ChatUI {
     int jump_x0, jump_x1;
     int shell_x0, shell_x1;
 
+    // Active shell commands (bottom bar and Shell panel list only these).
+    struct { int id; char *cmd; double t0; } shell[16];
+    int nshell, shell_next_id;
+
+    // Last rendered transcript rows as plain text, used by mouse selection.
+    char **vis_text;
+    int vis_n, view_w;
+    int sel_active, sel_r0, sel_c0, sel_r1, sel_c1;
+
     // Shell panel overlay.
     int panel_open, panel_tab, panel_sel;
     int panel_top, panel_vis;
@@ -634,6 +643,158 @@ static void draw_vline(Out *o, const VLine *l, int width) {
     o_puts(o, C_RESET);
 }
 
+// Plain (uncoloured) text of one rendered transcript line, truncated to the
+// transcript width. Used by mouse selection and by highlighted rows.
+static int line_prefix(const VLine *l, char *out, size_t cap) {
+    const char *p = "  ";
+    switch (l->st) {
+    case CUI_USER: p = "\xe2\x94\x83 "; break;
+    case CUI_ASSIST: p = l->first ? "\xe2\x97\x8f " : "  "; break;
+    case CUI_THINK: p = l->first ? "\xc2\xb7 " : "  "; break;
+    case CUI_TOOL: p = l->first ? "\xe2\x8f\xba " : "  "; break;
+    case CUI_CARD:
+        switch (l->kind) {
+        case 1: p = "\xe2\x95\xad\xe2\x94\x80 $ "; break;
+        case 2: p = "\xe2\x94\x82    "; break;
+        case 3: p = "\xe2\x94\x82 "; break;
+        case 4: p = "\xe2\x94\x82 "; break;
+        case 5: p = "\xe2\x95\xb0\xe2\x94\x80 "; break;
+        default: p = "  "; break;
+        }
+        break;
+    default: break;
+    }
+    snprintf(out, cap, "%s", p);
+    int cols = 0;
+    for (const unsigned char *q = (const unsigned char *)p; *q;) {
+        if (*q < 0x80) { q++; cols++; }
+        else if ((*q & 0xE0) == 0xC0) { q += 2; cols++; }
+        else if ((*q & 0xF0) == 0xE0) { q += 3; cols++; }
+        else if ((*q & 0xF8) == 0xF0) { q += 4; cols += 2; }
+        else { q++; cols++; }
+    }
+    return cols;
+}
+
+static char *vline_plain(const VLine *l, int width) {
+    char *out = malloc(4096);
+    if (!out) return NULL;
+    size_t n = 0;
+    int cols = line_prefix(l, out, 4096);
+    n = strlen(out);
+    size_t i = 0;
+    while (i < l->n && cols < width && n + 8 < 4096) {
+        unsigned cp;
+        size_t adv = u8_next(l->s + i, l->n - i, &cp);
+        if (!adv) break;
+        int w = cp_width(cp);
+        if (cols + w > width) break;
+        if (n + adv + 1 >= 4096) break;
+        memcpy(out + n, l->s + i, adv);
+        n += adv;
+        cols += w;
+        i += adv;
+    }
+    out[n] = 0;
+    return out;
+}
+
+static size_t byte_at_col(const char *s, int col) {
+    size_t i = 0;
+    int c = 0;
+    while (s[i]) {
+        unsigned cp;
+        size_t adv = u8_next(s + i, strlen(s + i), &cp);
+        if (!adv) break;
+        int w = cp_width(cp);
+        if (c >= col) return i;
+        if (c + w > col) return i;
+        c += w;
+        i += adv;
+    }
+    return i;
+}
+
+static size_t byte_after_col(const char *s, int col) {
+    size_t i = 0;
+    int c = 0;
+    while (s[i]) {
+        unsigned cp;
+        size_t adv = u8_next(s + i, strlen(s + i), &cp);
+        if (!adv) break;
+        int w = cp_width(cp);
+        if (c > col) break;
+        c += w;
+        i += adv;
+    }
+    return i;
+}
+
+static void vis_text_free(ChatUI *u) {
+    if (u->vis_text) {
+        for (int i = 0; i < u->vis_n; i++) free(u->vis_text[i]);
+        free(u->vis_text);
+    }
+    u->vis_text = NULL;
+    u->vis_n = 0;
+}
+
+static void sel_range(const ChatUI *u, int row, int *c0, int *c1, int *on) {
+    *on = 0;
+    if (!u->sel_active || u->vis_n <= 0 || row < 0 || row >= u->vis_n) return;
+    int r0 = u->sel_r0, r1 = u->sel_r1, a = u->sel_c0, b = u->sel_c1;
+    if (r0 > r1 || (r0 == r1 && a > b)) {
+        int t = r0; r0 = r1; r1 = t;
+        t = a; a = b; b = t;
+    }
+    if (row < r0 || row > r1) return;
+    int w = u->view_w > 0 ? u->view_w : 1;
+    if (r0 == r1) {
+        if (a < 0) a = 0;
+        if (b >= w) b = w - 1;
+        if (a > b) return;
+        *c0 = a; *c1 = b; *on = 1;
+    } else if (row == r0) {
+        if (a < 0) a = 0;
+        *c0 = a; *c1 = w - 1; *on = a <= *c1;
+    } else if (row == r1) {
+        if (b >= w) b = w - 1;
+        *c0 = 0; *c1 = b; *on = b >= 0;
+    } else {
+        *c0 = 0; *c1 = w - 1; *on = 1;
+    }
+}
+
+// Rewrite one row with the selected display columns in reverse video.
+static void draw_sel_row(Out *o, const char *s, int c0, int c1) {
+    o_puts(o, C_RESET);
+    int col = 0, rev = 0;
+    size_t i = 0, len = strlen(s);
+    while (i < len) {
+        unsigned cp;
+        size_t adv = u8_next(s + i, len - i, &cp);
+        if (!adv) break;
+        int w = cp_width(cp);
+        if (col > c1) break;
+        if (col >= c0 && col + w - 1 <= c1 && !rev) {
+            o_puts(o, C_REV);
+            rev = 1;
+        } else if (rev && (col < c0 || col > c1)) {
+            o_puts(o, C_RESET);
+            rev = 0;
+        }
+        if (col >= c0 && col <= c1) {
+            o_add(o, s + i, adv);
+        } else {
+            o_add(o, s + i, adv);
+        }
+        col += w;
+        i += adv;
+    }
+    if (rev) o_puts(o, C_RESET);
+    o_puts(o, C_RESET);
+}
+
 // ---- start screen ---------------------------------------------------------
 
 static const char *const g_logo[] = {
@@ -787,6 +948,18 @@ static void render_locked(ChatUI *u) {
     int start = vl.n - view_h - u->scroll;
     if (start < 0) start = 0;
 
+    vis_text_free(u);
+    u->view_w = vw;
+    u->vis_text = calloc((size_t)view_h, sizeof *u->vis_text);
+    if (u->vis_text) {
+        u->vis_n = view_h;
+        for (int i = 0; i < view_h; i++) {
+            int idx = start + i;
+            u->vis_text[i] = idx >= 0 && idx < vl.n
+                ? vline_plain(&vl.v[idx], vw) : strdup("");
+        }
+    }
+
     if (u->row_blk_cap < h) {
         int *p = realloc(u->row_blk, sizeof *p * (size_t)h);
         if (p) { u->row_blk = p; u->row_blk_cap = h; }
@@ -831,7 +1004,12 @@ static void render_locked(ChatUI *u) {
         int row = view_top + i;
         row_begin(&o, row);
         int idx = start + i;
-        if (idx >= 0 && idx < vl.n) draw_vline(&o, &vl.v[idx], vw);
+        int sc0 = 0, sc1 = 0, selected = 0;
+        sel_range(u, i, &sc0, &sc1, &selected);
+        if (selected && u->vis_text && i < u->vis_n && u->vis_text[i])
+            draw_sel_row(&o, u->vis_text[i], sc0, sc1);
+        else if (idx >= 0 && idx < vl.n)
+            draw_vline(&o, &vl.v[idx], vw);
     }
     if (u->nblk > 0 && u->max_scroll > 0 && w > 24) {
         int thumb = (int)((long)view_h * view_h / (vl.n > 0 ? vl.n : 1));
@@ -1008,9 +1186,7 @@ static void render_locked(ChatUI *u) {
     u->panel_vis = 0;
     for (int t = 0; t < 3; t++) u->panel_tab_x0[t] = u->panel_tab_x1[t] = 0;
     if (u->panel_open && !u->pal_open) {
-        int cards[CUI_MAX_BLOCKS], nc = 0;
-        for (int i = 0; i < u->nblk && nc < CUI_MAX_BLOCKS; i++)
-            if (u->blk[i].card) cards[nc++] = i;
+        int nc = u->nshell;
         int maxvis = view_h - 3;
         if (maxvis < 1) maxvis = 1;
         int vis = u->panel_tab == 1 && nc > 0
@@ -1056,9 +1232,6 @@ static void render_locked(ChatUI *u) {
                 int idx = off + i;
                 if (idx >= nc) break;
                 int row = top + 2 + i;
-                int blk = cards[idx];
-                if (u->panel_map) u->panel_map[row - 1] = blk;
-                Block *b = &u->blk[blk];
                 row_begin(&o, row);
                 if (idx == sel) {
                     o_puts(&o, C_SEL);
@@ -1068,18 +1241,22 @@ static void render_locked(ChatUI *u) {
                 } else {
                     o_puts(&o, "  ");
                 }
-                const char *stt = b->ok ? "\xe2\x9c\x93" : "\xe2\x9c\x97";
-                int avail = w - 8;
+                int avail = w - 10;
                 if (avail < 4) avail = 4;
                 o_puts(&o, idx == sel ? "\x1b[38;5;231m" : C_ACCENT);
-                o_puts(&o, "$ ");
+                o_puts(&o, "\xe2\x97\x8f ");
                 o_puts(&o, "\x1b[38;5;231m");
                 o_puts(&o, C_BOLD);
-                const char *cmd = b->head ? b->head : "";
+                const char *cmd = u->shell[idx].cmd ? u->shell[idx].cmd : "";
                 o_text(&o, cmd, strlen(cmd), avail);
-                o_printf(&o, "\x1b[%d;%dH" C_RESET, row, w - 1);
-                o_puts(&o, b->ok ? C_GREEN : C_RED);
-                o_puts(&o, stt);
+                char el[32];
+                double sec = (now_ms() - u->shell[idx].t0) / 1000.0;
+                snprintf(el, sizeof el, "%.1fs", sec < 0 ? 0 : sec);
+                int ec = text_cols(el, strlen(el));
+                if (w > ec + 4) {
+                    o_printf(&o, "\x1b[%d;%dH" C_DIM, row, w - ec);
+                    o_puts(&o, el);
+                }
                 o_puts(&o, C_RESET);
             }
         } else {
@@ -1092,7 +1269,7 @@ static void render_locked(ChatUI *u) {
             else if (u->panel_tab == 2)
                 msg = L(u, "No terminals yet", "Терминалов пока нет");
             else
-                msg = L(u, "No shell commands yet", "Команд пока нет");
+                msg = L(u, "No active shell commands", "Нет активных команд");
             o_text(&o, msg, strlen(msg), w - 4);
             o_puts(&o, C_RESET);
         }
@@ -1273,8 +1450,7 @@ static void render_locked(ChatUI *u) {
     u->shell_x0 = u->shell_x1 = 0;
     {
         char ver[48], badge[80] = "", mid[160] = "";
-        int ncards = 0;
-        for (int i = 0; i < u->nblk; i++) if (u->blk[i].card) ncards++;
+        int ncards = u->nshell;
         snprintf(ver, sizeof ver, "v%s", u->version[0] ? u->version : "0");
         int vc = text_cols(ver, strlen(ver));
         int bc = 0;
@@ -1283,8 +1459,8 @@ static void render_locked(ChatUI *u) {
             bc = text_cols(badge, strlen(badge));
         }
         if (ncards > 0)
-            snprintf(mid, sizeof mid, L(u, "\xe2\x86\x93 %d shell \xc2\xb7 ctrl+p commands",
-                                             "\xe2\x86\x93 %d shell \xc2\xb7 ctrl+p команды"),
+            snprintf(mid, sizeof mid, L(u, "\xe2\x97\x8f %d running \xc2\xb7 ctrl+p commands",
+                                             "\xe2\x97\x8f %d выполняется \xc2\xb7 ctrl+p команды"),
                      ncards);
         else
             snprintf(mid, sizeof mid, "%s", L(u, "ctrl+p commands", "ctrl+p команды"));
@@ -1374,6 +1550,8 @@ ChatUI *cui_new(void) {
 
 void cui_free(ChatUI *u) {
     if (!u) return;
+    vis_text_free(u);
+    for (int i = 0; i < u->nshell; i++) free(u->shell[i].cmd);
     if (u->on) cui_stop(u);
     for (int i = 0; i < u->nblk; i++) { free(u->blk[i].s); free(u->blk[i].head); }
     free(u->blk);
@@ -1621,6 +1799,7 @@ void cui_clear(ChatUI *u) {
     u->cur = -1;
     u->scroll = 0;
     u->panel_sel = -1;
+    u->sel_active = 0;
     u->title[0] = 0;
     render_locked(u);
     pthread_mutex_unlock(&u->mtx);
@@ -1645,7 +1824,7 @@ void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...) {
         // Only a new user turn snaps the viewport back to the tail; tool
         // notes, stats and errors keep whatever scroll position the reader
         // chose while the turn was running.
-        if (st == CUI_USER) u->scroll = 0;
+        if (st == CUI_USER) { u->scroll = 0; u->sel_active = 0; }
         if (st == CUI_USER && !u->title[0] && buf) {
             const char *p = buf;
             while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -1688,6 +1867,7 @@ void cui_break(ChatUI *u) {
 void cui_scroll(ChatUI *u, int lines) {
     if (!u) return;
     pthread_mutex_lock(&u->mtx);
+    u->sel_active = 0;
     u->scroll += lines;
     render_locked(u);
     pthread_mutex_unlock(&u->mtx);
@@ -1696,6 +1876,7 @@ void cui_scroll(ChatUI *u, int lines) {
 void cui_page(ChatUI *u, int dir) {
     if (!u) return;
     pthread_mutex_lock(&u->mtx);
+    u->sel_active = 0;
     int page = u->view_h > 2 ? u->view_h - 2 : 1;
     u->scroll += dir < 0 ? page : -page;
     render_locked(u);
@@ -1705,23 +1886,10 @@ void cui_page(ChatUI *u, int dir) {
 void cui_jump_latest(ChatUI *u) {
     if (!u) return;
     pthread_mutex_lock(&u->mtx);
+    u->sel_active = 0;
     u->scroll = 0;
     render_locked(u);
     pthread_mutex_unlock(&u->mtx);
-}
-
-static int card_count_locked(const ChatUI *u) {
-    int n = 0;
-    for (int i = 0; i < u->nblk; i++) if (u->blk[i].card) n++;
-    return n;
-}
-
-static int card_nth_locked(const ChatUI *u, int nth) {
-    for (int i = 0; i < u->nblk; i++) {
-        if (!u->blk[i].card) continue;
-        if (nth-- == 0) return i;
-    }
-    return -1;
 }
 
 void cui_command_card(ChatUI *u, const char *command, const char *output, int ok) {
@@ -1756,6 +1924,162 @@ void cui_toggle_card(ChatUI *u, int blk) {
         render_locked(u);
     }
     pthread_mutex_unlock(&u->mtx);
+}
+
+int cui_shell_begin(ChatUI *u, const char *command) {
+    if (!u || !command) return 0;
+    pthread_mutex_lock(&u->mtx);
+    if (u->nshell >= (int)(sizeof u->shell / sizeof u->shell[0])) {
+        pthread_mutex_unlock(&u->mtx);
+        return 0;
+    }
+    int id = ++u->shell_next_id;
+    if (id <= 0) id = u->shell_next_id = 1;
+    int i = u->nshell;
+    u->shell[i].id = id;
+    u->shell[i].cmd = strdup(command);
+    if (!u->shell[i].cmd) {
+        pthread_mutex_unlock(&u->mtx);
+        return 0;
+    }
+    for (char *p = u->shell[i].cmd; *p; p++)
+        if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    u->shell[i].t0 = now_ms();
+    u->nshell++;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+    return id;
+}
+
+void cui_shell_end(ChatUI *u, int id) {
+    if (!u || id <= 0) return;
+    pthread_mutex_lock(&u->mtx);
+    for (int i = 0; i < u->nshell; i++) {
+        if (u->shell[i].id != id) continue;
+        free(u->shell[i].cmd);
+        for (int j = i + 1; j < u->nshell; j++)
+            u->shell[j - 1] = u->shell[j];
+        u->nshell--;
+        if (u->panel_sel >= u->nshell) u->panel_sel = u->nshell - 1;
+        break;
+    }
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+int cui_shell_count(ChatUI *u) {
+    if (!u) return 0;
+    pthread_mutex_lock(&u->mtx);
+    int n = u->nshell;
+    pthread_mutex_unlock(&u->mtx);
+    return n;
+}
+
+static int sel_clamp_row(const ChatUI *u, int y, int *row) {
+    if (!u || u->vis_n <= 0) return 0;
+    int top = u->view_top, h = u->vis_n;
+    if (y < top) y = top;
+    if (y >= top + h) y = top + h - 1;
+    *row = y - top;
+    return 1;
+}
+
+static int sel_clamp_col(const ChatUI *u, int x) {
+    int w = u->view_w > 0 ? u->view_w : 1;
+    int c = x - 1;
+    if (c < 0) c = 0;
+    if (c >= w) c = w - 1;
+    return c;
+}
+
+void cui_select_begin(ChatUI *u, int x, int y) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    int row;
+    if (!sel_clamp_row(u, y, &row)) {
+        pthread_mutex_unlock(&u->mtx);
+        return;
+    }
+    u->sel_active = 1;
+    u->sel_r0 = u->sel_r1 = row;
+    u->sel_c0 = u->sel_c1 = sel_clamp_col(u, x);
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_select_update(ChatUI *u, int x, int y) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    if (!u->sel_active) {
+        pthread_mutex_unlock(&u->mtx);
+        return;
+    }
+    int row;
+    if (sel_clamp_row(u, y, &row)) {
+        u->sel_r1 = row;
+        u->sel_c1 = sel_clamp_col(u, x);
+        render_locked(u);
+    }
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_select_end(ChatUI *u, int x, int y) {
+    cui_select_update(u, x, y);
+}
+
+void cui_select_clear(ChatUI *u) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    if (u->sel_active) {
+        u->sel_active = 0;
+        render_locked(u);
+    }
+    pthread_mutex_unlock(&u->mtx);
+}
+
+char *cui_selection_text(ChatUI *u, size_t *len) {
+    if (len) *len = 0;
+    if (!u) return NULL;
+    pthread_mutex_lock(&u->mtx);
+    if (!u->sel_active || u->vis_n <= 0 || !u->vis_text) {
+        pthread_mutex_unlock(&u->mtx);
+        return NULL;
+    }
+    int r0 = u->sel_r0, r1 = u->sel_r1, a = u->sel_c0, b = u->sel_c1;
+    if (r0 > r1 || (r0 == r1 && a > b)) {
+        int t = r0; r0 = r1; r1 = t;
+        t = a; a = b; b = t;
+    }
+    if (r0 < 0) r0 = 0;
+    if (r1 >= u->vis_n) r1 = u->vis_n - 1;
+    size_t cap = 256, n = 0;
+    char *out = malloc(cap);
+    if (!out) {
+        pthread_mutex_unlock(&u->mtx);
+        return NULL;
+    }
+    out[0] = 0;
+    for (int r = r0; r <= r1; r++) {
+        const char *s = u->vis_text[r] ? u->vis_text[r] : "";
+        int c0 = r == r0 ? a : 0;
+        int c1 = r == r1 ? b : u->view_w;
+        size_t i0 = byte_at_col(s, c0);
+        size_t i1 = byte_after_col(s, c1);
+        while (i1 > i0 && (s[i1 - 1] == ' ' || s[i1 - 1] == '\t')) i1--;
+        size_t seg = i1 > i0 ? i1 - i0 : 0;
+        if (n + seg + 2 > cap) {
+            while (n + seg + 2 > cap) cap *= 2;
+            char *p = realloc(out, cap);
+            if (!p) { free(out); pthread_mutex_unlock(&u->mtx); return NULL; }
+            out = p;
+        }
+        if (r > r0) out[n++] = '\n';
+        if (seg) { memcpy(out + n, s + i0, seg); n += seg; }
+    }
+    out[n] = 0;
+    pthread_mutex_unlock(&u->mtx);
+    if (len) *len = n;
+    return out;
 }
 
 int cui_panel_on(const ChatUI *u) { return u && u->panel_open; }
@@ -1803,7 +2127,7 @@ int cui_panel_key(ChatUI *u, int key) {
     case CUI_PK_UP:
     case CUI_PK_DOWN:
         if (u->panel_tab == 1) {
-            int nc = card_count_locked(u);
+            int nc = u->nshell;
             if (nc > 0) {
                 int sel = u->panel_sel < 0 ? nc - 1 : u->panel_sel;
                 sel += key == CUI_PK_UP ? -1 : 1;
@@ -1815,16 +2139,8 @@ int cui_panel_key(ChatUI *u, int key) {
         break;
     case CUI_PK_ENTER:
         if (u->panel_tab == 1) {
-            int nc = card_count_locked(u);
-            if (nc > 0) {
-                int sel = u->panel_sel < 0 ? nc - 1 : u->panel_sel;
-                if (sel < 0) sel = 0;
-                if (sel >= nc) sel = nc - 1;
-                int blk = card_nth_locked(u, sel);
-                if (blk >= 0) u->blk[blk].expanded = !u->blk[blk].expanded;
-                u->panel_open = 0;
-                u->scroll = 0;
-            }
+            u->panel_open = 0;
+            u->scroll = 0;
         }
         break;
     default:
@@ -1899,6 +2215,7 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
         tab1[t] = u->panel_tab_x1[t];
     }
     int view_top = u->view_top, view_h = u->view_h;
+    int view_w = u->view_w;
     int panel_blk = -1;
     if (panel_open && u->panel_map && y >= 1 && y <= h)
         panel_blk = u->panel_map[y - 1];
@@ -1928,8 +2245,9 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
         if (item) *item = panel_blk;
         return CUI_HIT_PANEL_ROW;
     }
-    if (!panel_open && !pal_open && y >= view_top && y < view_top + view_h &&
-        card_block && row_blk >= 0) {
+    int in_view = y >= view_top && y < view_top + view_h &&
+                  x >= 1 && x <= view_w;
+    if (!panel_open && !pal_open && in_view && card_block && row_blk >= 0) {
         if (item) *item = row_blk;
         return CUI_HIT_CARD;
     }
@@ -1947,5 +2265,8 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
         }
         return CUI_HIT_INPUT;
     }
-    return CUI_HIT_VIEW;
+    // Only the transcript viewport is selectable/toggleable by mouse; clicks
+    // on the sidebar, panel chrome or blank rows are ignored.
+    if (!panel_open && !pal_open && in_view) return CUI_HIT_VIEW;
+    return CUI_HIT_NONE;
 }

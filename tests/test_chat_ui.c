@@ -84,6 +84,28 @@ int main(void) {
     check(!cui_panel_on(u) && !cui_panel_key(u, CUI_PK_ESC),
           "panel closes and ignores keys while closed");
 
+    // Active shell tracking: begin/end changes the count and panel keys stay
+    // safe; historical command cards are not counted as active commands.
+    check(cui_shell_count(u) == 0, "shell: starts with no active commands");
+    int sid = cui_shell_begin(u, "sleep 2");
+    check(sid > 0 && cui_shell_count(u) == 1, "shell: begin adds an active command");
+    cui_panel_toggle(u, 1);
+    check(cui_panel_key(u, CUI_PK_DOWN) && cui_panel_key(u, CUI_PK_ENTER),
+          "shell: panel handles an active command");
+    cui_shell_end(u, sid);
+    check(cui_shell_count(u) == 0, "shell: end removes the active command");
+    cui_panel_toggle(u, -1);
+
+    // Selection APIs are safe headless and return no text without a viewport.
+    cui_select_begin(u, 5, 3);
+    cui_select_update(u, 12, 4);
+    cui_select_end(u, 12, 4);
+    size_t slen = 99;
+    char *stxt = cui_selection_text(u, &slen);
+    check(stxt == NULL && slen == 0, "selection: headless has no transcript text");
+    free(stxt);
+    cui_select_clear(u);
+
     cui_free(u);
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

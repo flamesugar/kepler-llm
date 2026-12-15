@@ -67,6 +67,8 @@ MCP_OBJ := src/mcp.o
 SESSIONLOG_OBJ := src/session_log.o
 # GitHub release check and self-update; frontend-only.
 UPDATE_OBJ := src/update_check.o
+# Vision projector discovery/compatibility for local chat models; frontend-only.
+VISIONFIND_OBJ := src/vision_find.o
 
 # ---- libkepler (stage 0) -----------------------------------------------
 # A shared/static library around the current Runtime. PIC objects are built
@@ -309,7 +311,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c tools/chat_voice.c tools/chat_voice_preview.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) src/tool_guard.o src/remote.o src/ngram.o src/audio_capture.o src/audio_output.o
+tools/chat: tools/chat.c tools/chat_voice.c tools/chat_voice_preview.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o src/remote.o src/ngram.o src/audio_capture.o src/audio_output.o
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -342,7 +344,7 @@ tests/test_slot_pool: tests/test_slot_pool.c src/slot_pool.o
 tests/test_manifest: tests/test_manifest.c src/manifest.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_vision: tests/test_vision.c src/vision.o src/vision_gpu.o src/onnx_gpu.o src/onnx.o src/gpu.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
+tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision_gpu.o src/onnx_gpu.o src/onnx.o src/gpu.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_vision_gpu: tests/test_vision_gpu.c src/onnx_gpu.o src/onnx.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
@@ -817,6 +819,6 @@ uninstall:
 
 clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) tests/test_kepler_cpp kernels/*.ptx
-	rm -f $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ)
+	rm -f $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

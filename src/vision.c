@@ -139,6 +139,43 @@ static const char *vision_mmproj_path(const char *path, char *out, size_t cap) {
     return out;
 }
 
+int vision_peek_dim(const char *mmproj_path, int *dim, char *err, size_t errcap) {
+    if (dim) *dim = 0;
+    char resolved[1024];
+    g_err[0] = 0;
+    const char *rp = vision_mmproj_path(mmproj_path, resolved, sizeof resolved);
+    if (!rp) {
+        if (err) snprintf(err, errcap, "%s", g_err[0] ? g_err : "cannot resolve mmproj");
+        return -1;
+    }
+    GgufFile g;
+    if (gguf_open(&g, rp)) {
+        if (err) snprintf(err, errcap, "cannot open %s: %s", rp, gguf_error(&g));
+        return -1;
+    }
+    const char *arch = gguf_str(&g, "general.architecture");
+    if (!arch || strcmp(arch, "clip")) {
+        if (err) snprintf(err, errcap, "%s: not a clip mmproj", rp);
+        gguf_close(&g);
+        return -1;
+    }
+    const char *pt = gguf_str(&g, "clip.projector_type");
+    if (!pt || strcmp(pt, "qwen3vl_merger")) {
+        if (err) snprintf(err, errcap, "%s: unsupported projector %s", rp, pt ? pt : "?");
+        gguf_close(&g);
+        return -1;
+    }
+    uint32_t proj = 0;
+    if (gguf_u32(&g, "clip.vision.projection_dim", &proj) || proj == 0) {
+        if (err) snprintf(err, errcap, "%s: missing clip.vision.projection_dim", rp);
+        gguf_close(&g);
+        return -1;
+    }
+    gguf_close(&g);
+    if (dim) *dim = (int)proj;
+    return 0;
+}
+
 // The two patch kernels are always used as their sum; folding them once keeps
 // the embedding GEMM to a single matrix.
 int vision_patch_fuse(VisionEngine *v) {

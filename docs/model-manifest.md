@@ -39,8 +39,10 @@ TTS возвращает найденный каталог, поэтому гр�
 (`graph` или `model.onnx` → `model_zero.onnx`). ASR сначала смотрит
 `~/.local/share/kepler/asr`, затем исторический кэш Hugging Face. Vision
 ищет `~/.local/share/kepler/vision` по `mmproj` из манифеста (по умолчанию
-`mmproj.gguf`) и подставляется в `chat`, если рядом с текстовой моделью нет
-`mmproj*.gguf`; `KEPLER_VISION_MMPROJ` задаёт путь или каталог явно. Явный
+`mmproj.gguf`) и подставляется в `chat`, если рядом с текстовой моделью (или
+в её непосредственных подкаталогах) нет совместимого `mmproj*.gguf`:
+ширина проектора должна совпадать с `embedding_length` модели.
+`KEPLER_VISION_MMPROJ` задаёт путь или каталог явно. Явный
 аргумент, `KEPLER_TTS_ONNX`/`KEPLER_ASR_ONNX`/`KEPLER_VISION_MMPROJ` и
 `KEPLER_*_MANIFEST` всегда имеют приоритет. Умолчания всех трёх пайплайнов
 (переменные, имена файлов, исторические каталоги) собраны в одной таблице

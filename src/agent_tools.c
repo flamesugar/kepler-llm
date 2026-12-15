@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -29,6 +30,107 @@
 #define WRITE_MAX_BYTES (1024 * 1024)
 #define RUN_MAX_BYTES   (64 * 1024)
 #define RUN_TIMEOUT_MS  30000
+
+// Resolve ~/Desktop (the configured XDG desktop, not necessarily ~/Desktop)
+// and expose it to the prompt so the model does not invent a path.
+int agent_desktop_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    out[0] = 0;
+    const char *home = getenv("HOME");
+    if (!home || !*home) return -1;
+    char cfg[PATH_MAX];
+    if (snprintf(cfg, sizeof cfg, "%s/.config/user-dirs.dirs", home) < (int)sizeof cfg) {
+        FILE *f = fopen(cfg, "r");
+        if (f) {
+            char line[1024];
+            while (fgets(line, sizeof line, f)) {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                if (strncmp(p, "XDG_DESKTOP_DIR=", 16) != 0) continue;
+                p += 16;
+                while (*p == ' ' || *p == '\t') p++;
+                size_t n = strlen(p);
+                while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r' ||
+                                 p[n - 1] == ' ' || p[n - 1] == '\t')) p[--n] = 0;
+                if (n >= 2 && p[0] == '"' && p[n - 1] == '"') { p[n - 1] = 0; p++; }
+                else if (n >= 2 && p[0] == '\'' && p[n - 1] == '\'') { p[n - 1] = 0; p++; }
+                char val[PATH_MAX];
+                if (!strncmp(p, "$HOME", 5)) {
+                    if (snprintf(val, sizeof val, "%s%s", home, p + 5) >= (int)sizeof val)
+                        continue;
+                } else if (p[0] == '/') {
+                    snprintf(val, sizeof val, "%s", p);
+                } else continue;
+                if (val[0]) {
+                    snprintf(out, cap, "%s", val);
+                    fclose(f);
+                    return 0;
+                }
+            }
+            fclose(f);
+        }
+    }
+    const char *cands[2];
+    char a[PATH_MAX], b[PATH_MAX];
+    snprintf(a, sizeof a, "%s/Desktop", home);
+    snprintf(b, sizeof b, "%s/Рабочий стол", home);
+    cands[0] = a; cands[1] = b;
+    for (int i = 0; i < 2; i++) {
+        struct stat st;
+        if (stat(cands[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(out, cap, "%s", cands[i]);
+            return 0;
+        }
+    }
+    snprintf(out, cap, "%s/Desktop", home);
+    return 0;
+}
+
+// Expand tool paths: ~/... and the desktop aliases (Desktop/..., Рабочий
+// стол/... and ~/Desktop/...) resolve to real directories.
+static int expand_tool_path(const char *in, char *out, size_t cap) {
+    if (!in) in = "";
+    const char *home = getenv("HOME");
+    char desk[PATH_MAX];
+    int have_desk = agent_desktop_dir(desk, sizeof desk) == 0;
+    if (home && home[0] && !strcmp(in, "~")) {
+        if (snprintf(out, cap, "%s", home) >= (int)cap) return -1;
+        return 0;
+    }
+    if (home && home[0] && !strncmp(in, "~/", 2)) {
+        const char *rest = in + 2;
+        if (have_desk && (!strncmp(rest, "Desktop", 7) &&
+                          (rest[7] == 0 || rest[7] == '/'))) {
+            if (snprintf(out, cap, "%s%s", desk, rest + 7) >= (int)cap) return -1;
+            return 0;
+        }
+        {
+            static const char ru_desk[] = "Рабочий стол";
+            size_t rl = sizeof ru_desk - 1;
+            if (have_desk && !strncmp(rest, ru_desk, rl) &&
+                (rest[rl] == 0 || rest[rl] == '/')) {
+                if (snprintf(out, cap, "%s%s", desk, rest + rl) >= (int)cap) return -1;
+                return 0;
+            }
+        }
+        if (snprintf(out, cap, "%s/%s", home, rest) >= (int)cap) return -1;
+        return 0;
+    }
+    if (have_desk) {
+        const char *rest = NULL;
+        if (!strncasecmp(in, "Desktop", 7) && (in[7] == 0 || in[7] == '/'))
+            rest = in + 7;
+        else if (!strncmp(in, "Рабочий стол", strlen("Рабочий стол")) &&
+                 (in[strlen("Рабочий стол")] == 0 || in[strlen("Рабочий стол")] == '/'))
+            rest = in + strlen("Рабочий стол");
+        if (rest) {
+            if (snprintf(out, cap, "%s%s", desk, rest) >= (int)cap) return -1;
+            return 0;
+        }
+    }
+    if (snprintf(out, cap, "%s", in) >= (int)cap) return -1;
+    return 0;
+}
 
 static char *fmt_alloc(const char *fmt, ...) {
     va_list ap, aq;
@@ -47,14 +149,14 @@ static char *fmt_alloc(const char *fmt, ...) {
 
 static const ChatTool g_agent[] = {
     { "read_file",
-      "Read a UTF-8 text file. Returns numbered lines; large files are truncated.",
+      "Read a UTF-8 text file. Returns numbered lines; large files are truncated. Path may start with ~ or Desktop/.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
       "\"offset\":{\"type\":\"integer\",\"description\":\"First line to return (1-based).\"},"
       "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of lines.\"}},"
       "\"required\":[\"path\"]}" },
     { "list_dir",
-      "List a directory. Entries are sorted; a trailing slash marks a subdirectory.",
+      "List a directory. Entries are sorted; a trailing slash marks a subdirectory. Path may start with ~ or Desktop/.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"Directory path (default: current directory).\"}},"
       "\"required\":[]}" },
@@ -65,13 +167,13 @@ static const ChatTool g_agent[] = {
       "\"path\":{\"type\":\"string\",\"description\":\"Image file to look at.\"}},"
       "\"required\":[\"path\"]}" },
     { "write_file",
-      "Write a UTF-8 file, replacing its contents. Creates the file if needed.",
+      "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
       "\"content\":{\"type\":\"string\",\"description\":\"Complete new file contents.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
     { "run_command",
-      "Run a shell command with /bin/sh -c and return its output and exit code.",
+      "Run a shell command with /bin/sh -c and return its output and exit code. Use write_file rather than echo/cat redirection to create files.",
       "{\"type\":\"object\",\"properties\":{"
       "\"command\":{\"type\":\"string\",\"description\":\"Command line to execute.\"}},"
       "\"required\":[\"command\"]}" },
@@ -277,9 +379,13 @@ static int buf_add(Buf *b, const char *s, size_t n) {
 static int buf_s(Buf *b, const char *s) { return buf_add(b, s, strlen(s)); }
 
 static int tool_read_file(const char *args, char **out) {
-    char path[1024];
-    if (agent_arg_str(args, "path", path, sizeof path) || !path[0]) {
+    char path[PATH_MAX], raw[PATH_MAX];
+    if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
         *out = strdup("ERROR: read_file needs a non-empty \"path\".");
+        return -1;
+    }
+    if (expand_tool_path(raw, path, sizeof path) != 0) {
+        *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }
     int off = agent_arg_int(args, "offset", 1);
@@ -344,9 +450,13 @@ static int name_cmp(const void *a, const void *b) {
 }
 
 static int tool_list_dir(const char *args, char **out) {
-    char path[1024] = ".";
-    agent_arg_str(args, "path", path, sizeof path);
-    if (!path[0]) snprintf(path, sizeof path, ".");
+    char raw[PATH_MAX] = ".", path[PATH_MAX];
+    agent_arg_str(args, "path", raw, sizeof raw);
+    if (!raw[0]) snprintf(raw, sizeof raw, ".");
+    if (expand_tool_path(raw, path, sizeof path) != 0) {
+        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        return -1;
+    }
 
     DIR *d = opendir(path);
     if (!d) {
@@ -399,11 +509,26 @@ static int tool_list_dir(const char *args, char **out) {
 
 // ---- write_file ------------------------------------------------------------
 
+static int has_image_ext(const char *p);
+
 static int tool_write_file(const char *args, char **out) {
-    char path[1024];
-    if (agent_arg_str(args, "path", path, sizeof path) || !path[0]) {
+    char raw[PATH_MAX], path[PATH_MAX];
+    if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
         *out = strdup("ERROR: write_file needs a non-empty \"path\".");
         return -1;
+    }
+    if (expand_tool_path(raw, path, sizeof path) != 0) {
+        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        return -1;
+    }
+    {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
+            *out = fmt_alloc("ERROR: refusing to overwrite existing image %s; "
+                             "choose a new path (for example a .txt file on the "
+                             "Desktop) unless the user explicitly asked to edit it.", path);
+            return -1;
+        }
     }
     char *content = agent_arg_dup(args, "content");
     if (!content) {
@@ -523,6 +648,50 @@ static char *quote_cd_paths(const char *cmd) {
     return out;
 }
 
+static int has_image_ext(const char *p) {
+    const char *dot = strrchr(p, '.');
+    if (!dot) return 0;
+    return !strcasecmp(dot, ".png") || !strcasecmp(dot, ".jpg") ||
+           !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".webp") ||
+           !strcasecmp(dot, ".bmp") || !strcasecmp(dot, ".gif");
+}
+
+// A common small-model mistake is `echo hi > screenshot.png`, overwriting the
+// picture the user just asked about. Refuse a shell redirection onto an
+// existing image; write_file to a new path is the intended route.
+static int refuse_image_overwrite(const char *cmd, char **out) {
+    if (!cmd) return 0;
+    for (const char *p = cmd; *p; p++) {
+        if (*p != '>') continue;
+        if (p > cmd && p[-1] == '>') continue;
+        const char *q = p + 1;
+        if (*q == '>') q++;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '&') continue;
+        char raw[PATH_MAX];
+        size_t n = 0;
+        if (*q == '"' || *q == '\'') {
+            char quote = *q++;
+            while (*q && *q != quote && n + 1 < sizeof raw) raw[n++] = *q++;
+        } else {
+            while (*q && !strchr(" \t\r\n;|&<>", *q) && n + 1 < sizeof raw)
+                raw[n++] = *q++;
+        }
+        raw[n] = 0;
+        if (!raw[0]) continue;
+        char path[PATH_MAX];
+        if (expand_tool_path(raw, path, sizeof path) != 0) continue;
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
+            *out = fmt_alloc("ERROR: refusing to overwrite existing image %s with "
+                             "shell redirection; use write_file with a new path "
+                             "(for example a .txt file on the Desktop).", path);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int tool_run_command(const char *args, char **out) {
     char *cmd = agent_arg_dup(args, "command");
     if (!cmd || !cmd[0]) {
@@ -530,6 +699,7 @@ static int tool_run_command(const char *args, char **out) {
         *out = strdup("ERROR: run_command needs a non-empty \"command\".");
         return -1;
     }
+    if (refuse_image_overwrite(cmd, out)) { free(cmd); return -1; }
     char *fixed = quote_cd_paths(cmd);
     if (fixed) { free(cmd); cmd = fixed; }
     int pfd[2];
@@ -631,9 +801,13 @@ static int tool_run_command(const char *args, char **out) {
 // Tools whose result is an image reference. The chat feed path turns the
 // RT_IMG marker into CLIP embeddings the model can actually see.
 static int tool_view_image(const char *args, char **out) {
-    char path[PATH_MAX];
-    if (agent_arg_str(args, "path", path, sizeof path) || !path[0]) {
+    char raw[PATH_MAX], path[PATH_MAX];
+    if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
         *out = strdup("ERROR: view_image needs a non-empty \"path\".");
+        return -1;
+    }
+    if (expand_tool_path(raw, path, sizeof path) != 0) {
+        *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }
     struct stat st;
@@ -841,9 +1015,13 @@ static int capture_desktop(const char *path) {
 }
 
 static int tool_screenshot(const char *args, char **out) {
-    char url[2048] = "", path[PATH_MAX] = "";
+    char url[2048] = "", raw[PATH_MAX] = "", path[PATH_MAX] = "";
     agent_arg_str(args, "url", url, sizeof url);
-    if (agent_arg_str(args, "path", path, sizeof path)) path[0] = 0;
+    if (agent_arg_str(args, "path", raw, sizeof raw)) raw[0] = 0;
+    if (raw[0] && expand_tool_path(raw, path, sizeof path) != 0) {
+        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        return -1;
+    }
     if (!path[0]) {
         const char *dir = getenv("XDG_RUNTIME_DIR");
         if (!dir || !*dir) dir = "/tmp";

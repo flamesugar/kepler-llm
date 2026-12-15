@@ -113,6 +113,22 @@ void cui_jump_latest(ChatUI *u);                     // scroll to the newest lin
 void cui_command_card(ChatUI *u, const char *command, const char *output, int ok);
 void cui_toggle_card(ChatUI *u, int blk);
 
+// Currently running shell commands. They appear in the bottom bar and in the
+// Shell panel only while active; finished commands become transcript cards.
+// Returns a non-zero id for cui_shell_end().
+int  cui_shell_begin(ChatUI *u, const char *command);
+void cui_shell_end(ChatUI *u, int id);
+int  cui_shell_count(ChatUI *u);
+
+// Mouse text selection over the transcript viewport. Coordinates are terminal
+// cells (1-based, same as SGR mouse reports). Drag updates the selection;
+// cui_selection_text returns a malloc'd copy (trimmed per row, newline-joined).
+void  cui_select_begin(ChatUI *u, int x, int y);
+void  cui_select_update(ChatUI *u, int x, int y);
+void  cui_select_end(ChatUI *u, int x, int y);
+void  cui_select_clear(ChatUI *u);
+char *cui_selection_text(ChatUI *u, size_t *len);
+
 // Bottom shell panel (tabs: Subagents / Shell / Terminals).
 int  cui_panel_on(const ChatUI *u);
 void cui_panel_toggle(ChatUI *u, int open);          // open < 0 => toggle

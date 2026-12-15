@@ -77,6 +77,18 @@ int main(void) {
                 &cached, &cached_ok, &note) == TOOL_GUARD_REUSE,
           "guard: identical write is reused");
 
+    // A denied call must replay the denial rather than prompt/execute again.
+    tool_guard_reset(g);
+    check(begin(g, "run_command", "{\"command\":\"rm x\"}", &cached, &cached_ok, &note)
+              == TOOL_GUARD_RUN, "guard: denied call begins as run");
+    tool_guard_block(g, "run_command", "{\"command\":\"rm x\"}",
+                     "ERROR: the user denied this tool call.");
+    check(begin(g, "run_command", "{\"command\":\"rm x\"}", &cached, &cached_ok, &note)
+              == TOOL_GUARD_REUSE && cached && strstr(cached, "denied") &&
+              !cached_ok && note && strstr(note, "denied"),
+          "guard: denied call is reused without re-running");
+    free(note); note = NULL;
+
     free(note);
     tool_guard_free(g);
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "all tool_guard checks passed",

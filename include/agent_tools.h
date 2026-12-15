@@ -19,6 +19,10 @@ typedef struct {
 AgentToolSet agent_tools(int plan);          // 1 = read-only subset
 int agent_tool_needs_approval(const char *name);
 
+// Resolve the user's desktop directory (XDG user-dirs.dirs, falling back to
+// ~/Desktop or ~/Рабочий стол). Returns 0 on success, -1 when HOME is unset.
+int agent_desktop_dir(char *out, size_t cap);
+
 // One-line call summary for the transcript, e.g. read_file(src/qfmt.c).
 // Caller frees. Never NULL when it matters (falls back to the tool name).
 char *agent_tool_summary(const char *name, const char *args);

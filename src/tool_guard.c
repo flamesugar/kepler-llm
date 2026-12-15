@@ -10,6 +10,7 @@ typedef struct {
     int   requests;   // times the model asked for this exact call
     int   runs;       // times it was actually executed
     int   ok;         // last execution succeeded
+    int   blocked;    // denied/refused: replay the result without prompting
 } Entry;
 
 struct ToolGuard { Entry *v; int n, cap; };
@@ -18,6 +19,10 @@ static const char NOTE_REUSE[] =
     "\n[agent guard: this exact call and arguments already ran; the result "
     "above is still current. Do not repeat it. Use that result, take a "
     "different step, or answer the user.]\n";
+
+static const char NOTE_DENIED[] =
+    "\n[agent guard: this exact call was denied or refused; do not repeat it. "
+    "Ask the user, use another tool, or answer with what you have.]\n";
 
 static const char NOTE_STOP[] =
     "\n[agent guard: the same tool call was repeated with no progress; this "
@@ -110,6 +115,12 @@ ToolGuardAction tool_guard_begin(ToolGuard *g, const char *name, const char *arg
     Entry *e = &g->v[i];
     e->requests++;
 
+    if (e->blocked) {
+        if (cached) *cached = e->res;
+        if (cached_ok) *cached_ok = 0;
+        if (e->requests >= 3) return answer(note, NOTE_STOP, TOOL_GUARD_STOP);
+        return answer(note, NOTE_DENIED, TOOL_GUARD_REUSE);
+    }
     if (e->ok) {
         if (cached) *cached = e->res;
         if (cached_ok) *cached_ok = 1;
@@ -151,6 +162,26 @@ void tool_guard_finish(ToolGuard *g, const char *name, const char *args,
             add(g, keep, result, 1, 1, 1);
             free(keep);
         }
+    }
+    free(sig);
+}
+
+void tool_guard_block(ToolGuard *g, const char *name, const char *args,
+                      const char *result) {
+    if (!g) return;
+    char *sig = mk_sig(name, args);
+    if (!sig) return;
+    int i = find(g, sig);
+    if (i < 0) {
+        if (add(g, sig, result, 0, 1, 0) < 0) { free(sig); return; }
+        i = find(g, sig);
+    }
+    if (i >= 0) {
+        Entry *e = &g->v[i];
+        e->blocked = 1;
+        e->ok = 0;
+        free(e->res);
+        e->res = strdup(result ? result : "");
     }
     free(sig);
 }

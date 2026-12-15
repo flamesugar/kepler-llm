@@ -228,8 +228,10 @@ It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
 Voice and vision are configured separately: TTS looks in
 `~/.local/share/kepler/tts/ru_vits` by default (fallback `mms_rus`), ASR uses
 GigaAM-v4 from the Hugging Face cache or `~/.local/share/kepler/asr`, and
-vision uses `mmproj*.gguf` next to the model or an installed model under
-`~/.local/share/kepler/vision` via `kepler.json`. Check discovered pipelines
+vision uses `mmproj*.gguf` next to the model (or in its immediate
+subdirectories) or an installed model under `~/.local/share/kepler/vision`
+via `kepler.json`; the projector must match the text model embedding width.
+Check discovered pipelines
 with `tools/model_info --scan ~/.local/share/kepler`; step-by-step notes are
 in [docs/kepler-cli.md](docs/kepler-cli.md) and
 [docs/model-manifest.md](docs/model-manifest.md).
@@ -285,8 +287,12 @@ kepler chat model.gguf --ctx auto
 give the model local tools: `agent` has `read_file`, `list_dir`, `write_file`
 and `run_command`, plus `view_image` and `screenshot` when a vision projector
 is available; `plan` is read-only (`read_file`, `list_dir`, `view_image`).
-Writes and commands ask `[y]es/[n]o/[a]lways` first (`--allow-tools` skips
-the questions for scripts). Switch with `--mode agent` or `/mode agent`; the
+Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n` denies,
+and `ф`/`a` always allows that tool for the session (both EN and RU layouts
+work; `--allow-tools` skips the questions for scripts). The `agent`/`plan`
+system prompt includes the current directory, home and the desktop directory
+from XDG `user-dirs.dirs`, and tools accept `~/...`, `Desktop/...` and
+`Рабочий стол/...` paths. Switch with `--mode agent` or `/mode agent`; the
 mode is shown in the status line. Switching modes mid-conversation keeps the
 context: history and the KV cache stay, and the next turn receives a short
 system note plus the current tool schemas.
@@ -312,8 +318,13 @@ in the input line (hold while speaking, release to stop); `--mic` and
 `--mic-file FILE.wav` do a one-shot voice turn. `Ctrl+T` or `/speak last`
 speaks the last answer, and `--speak-auto` speaks every reply. `--asr-list`
 shows recognisers and `--asr-auto-pull` allows downloading a missing model.
-Vision is enabled with `--image` (needs `--mmproj` or an installed vision
-model); `agent` also has `view_image` and `screenshot` tools.
+Vision is enabled with `--image`: `--mmproj` or `KEPLER_VISION_MMPROJ` wins
+when set, otherwise chat looks for a compatible `mmproj*.gguf` next to the
+model, in its immediate subdirectories and in the installed vision pipeline.
+The projector width is checked against the text model embedding; on a
+mismatch chat names a matching model for `/model` or asks for `--mmproj`
+instead of just saying "no mmproj". `agent` also has `view_image` and
+`screenshot` tools.
 
 Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
 layer: `/etc/kepler/chat.conf`). Change and save one value with
@@ -326,10 +337,12 @@ running `/update` updates the installed copy (with confirmation),
 `KLLM_UPDATE_CHECK=0` disables the check.
 `Ctrl+P` opens a command palette with descriptions and `Shift+Tab` cycles the
 modes. Mouse capture is on by default: the wheel and `PgUp`/`PgDn` scroll the
-transcript, while `Shift+drag` (or `/set mouse off`) is available for text
-selection. A right-hand session sidebar shows the chat title, context usage
-and MCP servers; command output expands on click, and `Ctrl+B` opens the
-`Subagents / Shell / Terminals` panel.
+transcript, while dragging over it selects and copies text (to the clipboard
+and via OSC 52; `/set mouse off` still disables capture). A right-hand session
+sidebar shows the chat title, context usage and MCP servers; command output
+expands on click, and `Ctrl+B` opens the `Subagents / Shell / Terminals`
+panel: the `Shell` tab and bottom bar list only currently running commands,
+while finished ones stay as cards in the transcript.
 
 The context compacts itself: when `compact_pct` percent of the window is used
 (90 by default), the chat folds older turns into a short digest, keeps the
@@ -437,7 +450,9 @@ same machine).
   `tools/asr_native` (in the source tree).
 - Vision: Qwen3.5-VL via a separate `mmproj*.gguf` (our own CLIP encoder,
   no llama.cpp; preview). `chat --image photo.png --mmproj mmproj.gguf -p
-  "what is this?"` (or `--image` with an installed vision model). The encoder
+  "what is this?"` (or `--image` with an installed vision model). `chat`
+  picks a `mmproj` whose output width matches the text model embedding and
+  suggests a matching model on a mismatch. The encoder
   chooses CPU or GPU from the patch grid (the card from 96 patch tokens;
   `KEPLER_VISION_GPU=1/0` forces the choice); patch embeddings replace
   `<|image_pad|>` with mrope row/column positions. In `agent` mode

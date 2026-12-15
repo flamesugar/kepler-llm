@@ -23,6 +23,11 @@ const char   *vision_error(void);
 // when neither exists. The returned pointer is owned by the library.
 const char   *vision_default_mmproj(void);
 
+// Read only the metadata of a mmproj file or vision model directory and return
+// its projector output width in *dim. Does not load any weights. Returns 0 on
+// success, -1 on error with a reason copied into err (when non-NULL).
+int vision_peek_dim(const char *mmproj_path, int *dim, char *err, size_t errcap);
+
 int vision_text_dim(const VisionEngine *v);      // projector output width
 long long vision_ram_mb(const VisionEngine *v);  // host weights in MB
 int vision_image_size(const VisionEngine *v);    // native square side (768)
