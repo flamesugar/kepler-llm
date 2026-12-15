@@ -158,7 +158,10 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
 }
 
 // Record one voice turn from the default microphone and transcribe it.
-char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
+// With a `stop_poll` callback a second Ctrl+G ends the capture immediately
+// (terminal input has no key-up event, so the REPL uses an explicit toggle).
+char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
+                           int (*stop_poll)(void *), void *ctx) {
     AudioCapture *cap = audio_capture_open(16000);
     const int ru = voice_ru(cfg);
     if (!cap) {
@@ -167,16 +170,25 @@ char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
         return NULL;
     }
     const char *src = getenv("KEPLER_AUDIO_SRC");
-    if (ru)
-        chat_log(src && *src ? "[voice: слушаю (%s)...]\n"
-                             : "[voice: слушаю...]\n", src ? src : "");
-    else
-        chat_log(src && *src ? "[voice: listening on %s...]\n"
-                             : "[voice: listening...]\n", src ? src : "");
+    const char *srcarg = src ? src : "";
+    const char *stop = stop_poll
+        ? (ru ? " (Ctrl+G — остановить)" : " (Ctrl+G to stop)") : "";
+    if (ru) {
+        if (src && *src)
+            chat_log("[voice: слушаю (%s)...%s]\n", srcarg, stop);
+        else
+            chat_log("[voice: слушаю...%s]\n", stop);
+    } else {
+        if (src && *src)
+            chat_log("[voice: listening on %s...%s]\n", srcarg, stop);
+        else
+            chat_log("[voice: listening...%s]\n", stop);
+    }
     AudioClip clip = {0};
     int hang = cfg && cfg->dict_silence > 0 ? cfg->dict_silence : 700;
     if (hang < 200) hang = 200;
-    int rc = audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
+    int rc = audio_record_until_silence_ex(cap, 16000, max_ms, hang, &clip,
+                                           stop_poll, ctx);
     audio_capture_close(cap);
     if (rc || clip.n == 0) {
         chat_log(ru ? "[voice: речь не обнаружена]\n"
@@ -198,6 +210,10 @@ char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
     char *text = chat_voice_transcribe(wav, cfg);
     unlink(wav);
     return text;
+}
+
+char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
+    return chat_voice_record_ex(max_ms, cfg, NULL, NULL);
 }
 
 // Print the model catalogue with local-cache state.

@@ -514,7 +514,8 @@ static void help(void) {
           "  /stats on|off    строка статистики\n"
           "  Shift+Tab — режимы; Ctrl+P — палитра команд.\n"
           "  Ctrl+O — захват мыши для выделения текста; PgUp/PgDn — прокрутка.\n"
-          "  Ctrl+G — голосовой ввод: распознать фразу и вставить в строку.\n"
+          "  Ctrl+G — голосовой ввод: начать запись, второе нажатие — стоп;\n"
+          "  распознанный текст вставляется в строку.\n"
           "  Enter — отправить; Ctrl+J, Shift+Enter или Alt+Enter — перенос строки;\n"
           "  многострочная вставка остаётся одним сообщением. Стрелки — история.\n");
         return;
@@ -552,7 +553,8 @@ static void help(void) {
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
       "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
-      "  Ctrl+G records a voice phrase and inserts the transcript.\n"
+      "  Ctrl+G starts recording, press it again to stop; the transcript is\n"
+      "  inserted into the input line.\n"
       "  Ctrl+T speaks the last answer; /speak [on|off|auto|stop] controls it.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
@@ -3166,6 +3168,19 @@ static void cycle_mode(Chat *c) {
     mode_switch(c, (c->mode + 1) % 3);
 }
 
+// Polled by the recorder while the microphone is live: a second Ctrl+G ends
+// the clip at once, without waiting for the VAD silence timeout. Other typed
+// bytes are put back for the line editor after recording finishes.
+static int voice_stop_poll(void *ctx) {
+    (void)ctx;
+    if (!g_raw_on) return 0;
+    unsigned char ch = 0;
+    int r = key_timeout(&ch, 0);
+    if (r == 1 && ch == 0x07) return 1;
+    if (r == 1 && g_in_i > 0) g_in_i--;
+    return g_intr != 0;
+}
+
 static char *read_message_tty(Chat *c, const char *prompt) {
     (void)prompt;
     LineEdit e;
@@ -3259,7 +3274,15 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             // A longer configured pause keeps the microphone open across
             // sentences; allow a correspondingly longer single turn.
             int max_ms = c->cfg.dict_silence > 700 ? 60000 : 15000;
-            char *spoken = chat_voice_record(max_ms, &c->cfg);
+            // The terminal reports key presses, not key releases. A second
+            // Ctrl+G is therefore the explicit stop; after it returns, the
+            // line is editable and Enter sends as usual.
+            if (ui_on())
+                cui_set_hint(g_cui, trc("Ctrl+G stop recording",
+                                        "Ctrl+G — остановить запись"));
+            char *spoken = chat_voice_record_ex(max_ms, &c->cfg,
+                                                voice_stop_poll, NULL);
+            if (ui_on()) cui_set_hint(g_cui, NULL);
             if (spoken) {
                 for (const char *p = spoken; *p; p++)
                     le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));

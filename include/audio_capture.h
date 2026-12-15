@@ -61,6 +61,14 @@ int audio_vad_bounds(const short *pcm, int n, int rate,
 int audio_record_until_silence(AudioCapture *cap, int rate, int max_ms,
                                int hang_ms, AudioClip *out);
 
+// Same, but stops early when `stop_poll` returns non-zero. The callback runs
+// between capture blocks (each at most a few hundred milliseconds), which is
+// how an interactive caller lets a second Ctrl+G end a recording without
+// waiting for the silence timeout. `stop_poll` may be NULL.
+int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
+                                  int hang_ms, AudioClip *out,
+                                  int (*stop_poll)(void *), void *ctx);
+
 void audio_clip_free(AudioClip *c);
 
 // Write 16-bit mono PCM as RIFF/WAVE. Returns 0 on success.

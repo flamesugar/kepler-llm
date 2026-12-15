@@ -15,6 +15,10 @@ int chat_log(const char *fmt, ...);
 // environment variables override it. Models are managed explicitly with
 // chat_voice_asr_list() / chat_voice_asr_pull().
 char *chat_voice_record(int max_ms, const ChatConfig *cfg);
+// Interactive variant: `stop_poll(ctx)` returning non-zero ends capture
+// before the silence timeout (second Ctrl+G in the REPL).
+char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
+                           int (*stop_poll)(void *), void *ctx);
 char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg);
 int chat_voice_asr_list(const ChatConfig *cfg);
 int chat_voice_asr_pull(const ChatConfig *cfg, const char *model);
