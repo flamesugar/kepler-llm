@@ -7,6 +7,7 @@
 #include "asr.h"
 #include "manifest.h"
 #include "families.h"
+#include "model_dir.h"
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "onnx_gpu.h"
@@ -269,16 +270,6 @@ static int has_value(const OnnxValue *v, int n, const char *name) {
     return 0;
 }
 
-// Derive a sibling path ("<dir>/<file>") from a model path.
-static void sibling(const char *model, const char *file, char *out, size_t cap) {
-    const char *slash = strrchr(model, '/');
-    if (!slash) { snprintf(out, cap, "%s", file); return; }
-    size_t d = (size_t)(slash - model) + 1;
-    if (d >= cap) d = cap - 1;
-    memcpy(out, model, d);
-    snprintf(out + d, cap - d, "%s", file);
-}
-
 // ---- features -------------------------------------------------------------
 
 // GigaAM-v4 log-mel, returned as [ASR_NMEL][T] (mel-major), malloc'd.
@@ -337,26 +328,14 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     memset(&mf, 0, sizeof mf);
     char mferr[256];
     char mpath2[512];
-    const char *mfp = getenv("KEPLER_ASR_MANIFEST");
-    if (!mfp || !*mfp) {
-        if (isdir) snprintf(mpath2, sizeof mpath2, "%s/kepler.json", m);
-        else sibling(m, "kepler.json", mpath2, sizeof mpath2);
-        mfp = mpath2;
-    }
+    const char *mfp = model_manifest_path(m, "KEPLER_ASR_MANIFEST",
+                                          mpath2, sizeof mpath2);
     if (manifest_load(&mf, mfp, mferr, sizeof mferr) < 0) {
         snprintf(err, cap, "%s", mferr);
         goto bad;
     }
-    const char *v_ = manifest_get(&mf, "kind");
-    if (v_ && *v_ && strcmp(v_, "asr")) {
-        snprintf(err, cap, "asr: %s: manifest kind '%s', expected 'asr'", mfp, v_);
-        goto bad;
-    }
-    v_ = manifest_get(&mf, "family");
-    if (v_ && *v_ && !kllm_family_find("asr", v_))
-        fprintf(stderr, "[asr] unknown family '%s'; tools/model_info --list "
-                        "shows the supported ones\n", v_);
-    v_ = manifest_get(&mf, "audio_input");
+    if (model_check_manifest(mfp, &mf, "asr", err, cap) < 0) goto bad;
+    const char *v_ = manifest_get(&mf, "audio_input");
     snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
     v_ = manifest_get(&mf, "length_input");
     snprintf(a->in_len, sizeof a->in_len, "%s", v_ && *v_ ? v_ : "feature_lengths");
@@ -366,22 +345,24 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
 
     if (isdir) {
         v_ = manifest_get(&mf, "graph");
-        snprintf(mpath, sizeof mpath, "%s/%s", m,
-                 v_ && *v_ ? v_ : "v4_ctc.int8.onnx");
+        model_side_path(m, v_ && *v_ ? v_ : "v4_ctc.int8.onnx",
+                        mpath, sizeof mpath);
         m = mpath;
     }
     char fpath[512];
     const char *v = vocab ? vocab : NULL;
     if (!v) v = manifest_get(&mf, "vocab");
     if (v && *v && !vocab) {
-        if (*v != '/') { sibling(m, v, fpath, sizeof fpath); v = fpath; }
+        model_side_path(m, v, fpath, sizeof fpath);
+        v = fpath;
     }
     if (!v || !*v) v = asr_default_vocab();
     char melpath[512];
     const char *melp = mel ? mel : NULL;
     if (!melp) melp = manifest_get(&mf, "mel");
     if (melp && *melp && !mel) {
-        if (*melp != '/') { sibling(m, melp, melpath, sizeof melpath); melp = melpath; }
+        model_side_path(m, melp, melpath, sizeof melpath);
+        melp = melpath;
     }
     if (!melp || !*melp) melp = asr_default_mel();
     if (!v) { snprintf(err, cap, "asr: no vocab (set KEPLER_ASR_VOCAB)"); goto bad; }

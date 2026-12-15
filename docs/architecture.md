@@ -148,4 +148,5 @@ CPU-ядрах и на CUDA-ядрах `src/onnx_gpu.c`. Операторы вы
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/manifest.c` | чтение `kepler.json`: рёбра графа и параметры пайплайна |
+| `src/model_dir.c` | общие правила: каталог/файл, путь манифеста, side-файлы, `kind` |
 | `src/families.c` | явный список семейств и их статусов (`supported`/`experimental`) |

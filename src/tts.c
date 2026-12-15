@@ -9,6 +9,7 @@
 #include "tts.h"
 #include "manifest.h"
 #include "families.h"
+#include "model_dir.h"
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "onnx_gpu.h"
@@ -620,16 +621,6 @@ static int has_value(const OnnxValue *v, int n, const char *name) {
     return 0;
 }
 
-// Derive a sibling path ("<dir>/<file>") from a model path.
-static void sibling(const char *model, const char *file, char *out, size_t cap) {
-    const char *slash = strrchr(model, '/');
-    if (!slash) { snprintf(out, cap, "%s", file); return; }
-    size_t d = (size_t)(slash - model) + 1;
-    if (d >= cap) d = cap - 1;
-    memcpy(out, model, d);
-    snprintf(out + d, cap - d, "%s", file);
-}
-
 // ---- streaming split ------------------------------------------------------
 
 // Operators whose output at a time step depends only on a bounded window of
@@ -758,34 +749,25 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
 
     // Read kepler.json before touching the graph: it can name the graph file
     // and says which pipeline the directory belongs to.
-    char mpath2[512], mferr[256];
-    const char *mfp = getenv("KEPLER_TTS_MANIFEST");
-    if (!mfp || !*mfp) {
-        if (isdir) snprintf(mpath2, sizeof mpath2, "%s/kepler.json", m);
-        else sibling(m, "kepler.json", mpath2, sizeof mpath2);
-        mfp = mpath2;
-    }
+    char mpath2[512], mferr[256], mpath3[512];
+    const char *mfp = model_manifest_path(m, "KEPLER_TTS_MANIFEST",
+                                          mpath2, sizeof mpath2);
     if (manifest_load(&mf, mfp, mferr, sizeof mferr) < 0) {
         snprintf(err, cap, "%s", mferr);
         goto bad;
     }
-    const char *kind = manifest_get(&mf, "kind");
-    if (kind && *kind && strcmp(kind, "tts")) {
-        snprintf(err, cap, "tts: %s: manifest kind '%s', expected 'tts'", mfp, kind);
-        goto bad;
-    }
-    const char *fam = manifest_get(&mf, "family");
-    if (fam && *fam && !kllm_family_find("tts", fam))
-        fprintf(stderr, "[tts] unknown family '%s'; tools/model_info --list "
-                        "shows the supported ones\n", fam);
+    if (model_check_manifest(mfp, &mf, "tts", err, cap) < 0) goto bad;
     if (isdir) {
         const char *graph = manifest_get(&mf, "graph");
         if (graph && *graph) {
-            snprintf(mpath, sizeof mpath, "%s/%s", m, graph);
+            model_side_path(m, graph, mpath, sizeof mpath);
         } else {
-            snprintf(mpath, sizeof mpath, "%s/model.onnx", m);
-            if (stat(mpath, &st) != 0)
-                snprintf(mpath, sizeof mpath, "%s/model_zero.onnx", m);
+            model_side_path(m, "model.onnx", mpath3, sizeof mpath3);
+            if (stat(mpath3, &st) == 0) {
+                snprintf(mpath, sizeof mpath, "%s", mpath3);
+            } else {
+                model_side_path(m, "model_zero.onnx", mpath, sizeof mpath);
+            }
         }
         m = mpath;
     }
@@ -794,10 +776,10 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     char vpath[512], cpath[512];
     const char *v = vocab;
     if (!v) v = getenv("KEPLER_TTS_VOCAB");
-    if (!v || !*v) { sibling(m, "vocab.json", vpath, sizeof vpath); v = vpath; }
+    if (!v || !*v) { model_side_path(m, "vocab.json", vpath, sizeof vpath); v = vpath; }
     const char *c = config;
     if (!c) c = getenv("KEPLER_TTS_CONFIG");
-    if (!c || !*c) { sibling(m, "config.json", cpath, sizeof cpath); c = cpath; }
+    if (!c || !*c) { model_side_path(m, "config.json", cpath, sizeof cpath); c = cpath; }
 
     t->model = onnx_load(m, err, cap);
     if (!t->model) goto bad;
