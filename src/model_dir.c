@@ -13,6 +13,11 @@ int model_is_dir(const char *path) {
     return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+int model_exists(const char *path) {
+    struct stat st;
+    return path && stat(path, &st) == 0;
+}
+
 // Copy the parent directory of `path` (with trailing slash) into out.
 static void dir_of(const char *path, char *out, size_t cap) {
     const char *slash = strrchr(path, '/');

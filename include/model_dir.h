@@ -13,6 +13,9 @@
 // 1 when path exists and is a directory.
 int model_is_dir(const char *path);
 
+// 1 when path exists (file or directory, following symlinks).
+int model_exists(const char *path);
+
 // Manifest path for a model file or directory: the env override when set,
 // otherwise DIR/kepler.json or the model file's sibling kepler.json. Never
 // returns NULL; writes into `out`.

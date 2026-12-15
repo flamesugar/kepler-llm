@@ -12,6 +12,7 @@
 #include "model_dir.h"
 #include "onnx.h"
 #include "onnx_exec.h"
+#include "pipeline.h"
 #include "onnx_gpu.h"
 #include "clocksub.h"
 #include "slots.h"
@@ -42,8 +43,7 @@ typedef struct {
 } TtsVocab;
 
 struct TtsEngine {
-    OnnxModel *model;
-    OnnxExec *exec;
+    OnnxPipeline pipe;
     TtsVocab vocab;
     int rate;
     int mms;                        // MMS normaliser (see vocab_is_mms)
@@ -62,7 +62,6 @@ struct TtsEngine {
     int split_cut;                  // first node of the suffix, or -1
     char *split_in[TTS_SPLIT_MAX];  // suffix boundary names
     int split_n;
-    size_t dev_base;                // ONNX device pool before this engine ran
     long long vram_peak_mb;         // measured high-water for slot accounting
 };
 
@@ -666,13 +665,13 @@ static int tts_produced_in_suffix(const OnnxModel *m, int cut, const char *name)
 
 static int tts_collect_split_inputs(TtsEngine *t, int cut) {
     t->split_n = 0;
-    for (int i = cut; i < t->model->n_nodes; i++) {
-        const OnnxNode *n = &t->model->nodes[i];
+    for (int i = cut; i < t->pipe.model->n_nodes; i++) {
+        const OnnxNode *n = &t->pipe.model->nodes[i];
         for (int j = 0; j < n->n_inputs; j++) {
             const char *in = n->inputs[j];
             if (!in || !*in) continue;
-            if (onnx_initializer(t->model, in)) continue;
-            if (tts_produced_in_suffix(t->model, cut, in)) continue;
+            if (onnx_initializer(t->pipe.model, in)) continue;
+            if (tts_produced_in_suffix(t->pipe.model, cut, in)) continue;
             int seen = 0;
             for (int k = 0; k < t->split_n; k++)
                 if (!strcmp(t->split_in[k], in)) { seen = 1; break; }
@@ -735,111 +734,73 @@ static double tts_now_ms(void) {
 TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
                     char *err, size_t cap) {
     double t_load0 = kllm_now_ms();
-    KeplerManifest mf;
-    memset(&mf, 0, sizeof mf);
     TtsEngine *t = calloc(1, sizeof *t);
     if (!t) { snprintf(err, cap, "tts: out of memory"); return NULL; }
     t->rate = TTS_RATE_DEFAULT;
 
-    char mpath[512];
     const char *m = model ? model : tts_default_model();
     if (!m) { snprintf(err, cap, "tts: no model (set KEPLER_TTS_ONNX)"); goto bad; }
-    struct stat st;
-    int isdir = stat(m, &st) == 0 && S_ISDIR(st.st_mode);
-    char mroot[512];
-    model_root_dir(m, mroot, sizeof mroot);
-
-    // Read kepler.json before touching the graph: it can name the graph file
-    // and says which pipeline the directory belongs to.
-    char mpath2[512], mferr[256], mpath3[512];
-    const char *mfp = model_manifest_path(m, "KEPLER_TTS_MANIFEST",
-                                          mpath2, sizeof mpath2);
-    if (manifest_load(&mf, mfp, mferr, sizeof mferr) < 0) {
-        snprintf(err, cap, "%s", mferr);
-        goto bad;
-    }
-    if (model_check_manifest(mfp, &mf, "tts", err, cap) < 0) goto bad;
-    if (isdir) {
-        const char *graph = manifest_get(&mf, "graph");
-        if (graph && *graph) {
-            model_side_path(mroot, graph, mpath, sizeof mpath);
-        } else {
-            model_side_path(mroot, "model.onnx", mpath3, sizeof mpath3);
-            if (stat(mpath3, &st) == 0) {
-                snprintf(mpath, sizeof mpath, "%s", mpath3);
-            } else {
-                model_side_path(mroot, "model_zero.onnx", mpath, sizeof mpath);
-            }
-        }
-        m = mpath;
-    }
-    if (stat(m, &st) != 0) { snprintf(err, cap, "tts: no model at %s", m); goto bad; }
+    // kepler.json names the graph file and says which pipeline the directory
+    // belongs to; the wrapper opens the manifest before touching the graph.
+    if (pipeline_resolve(&t->pipe, "tts", m, "KEPLER_TTS_MANIFEST",
+                         "model.onnx", "model_zero.onnx", err, cap)) goto bad;
+    m = t->pipe.graph;
 
     char vpath[512], cpath[512];
     const char *v = vocab;
     if (!v) v = getenv("KEPLER_TTS_VOCAB");
-    if (!v || !*v) { model_side_path(mroot, "vocab.json", vpath, sizeof vpath); v = vpath; }
+    if (!v || !*v) { model_side_path(t->pipe.root, "vocab.json", vpath, sizeof vpath); v = vpath; }
     const char *c = config;
     if (!c) c = getenv("KEPLER_TTS_CONFIG");
-    if (!c || !*c) { model_side_path(mroot, "config.json", cpath, sizeof cpath); c = cpath; }
+    if (!c || !*c) { model_side_path(t->pipe.root, "config.json", cpath, sizeof cpath); c = cpath; }
 
-    t->model = onnx_load(m, err, cap);
-    if (!t->model) goto bad;
-    t->exec = ox_create(t->model, err, cap);
-    if (!t->exec) goto bad;
-    // KEPLER_TTS_GPU=1 offloads the graph; =0 forces CPU; unset follows the
-    // executor default (KEPLER_ONNX_GPU).
-    if (ox_select_backend(t->exec, "KEPLER_TTS_GPU", "tts", err, cap)) goto bad;
-    ox_track_peak(t->exec, 1);
-    t->dev_base = og_dev_bytes();
+    if (pipeline_open(&t->pipe, "KEPLER_TTS_GPU", "tts", err, cap)) goto bad;
     if (vocab_load(v, &t->vocab, err, cap)) goto bad;
     t->mms = vocab_is_mms(&t->vocab);
-    if (stat(c, &st) == 0) t->rate = config_rate(c);
+    if (model_exists(c)) t->rate = config_rate(c);
 
     // kepler.json names the edges of the graph. Historical exports used
     // input_ids/attention_mask/sid, so those remain the defaults; a new
     // checkpoint only needs a manifest when it differs.
-    const char *v_ = manifest_get(&mf, "text_input");
+    const char *v_ = manifest_get(&t->pipe.mf, "text_input");
     snprintf(t->in_ids, sizeof t->in_ids, "%s", v_ && *v_ ? v_ : "input_ids");
-    v_ = manifest_get(&mf, "mask_input");
+    v_ = manifest_get(&t->pipe.mf, "mask_input");
     snprintf(t->in_mask, sizeof t->in_mask, "%s",
              v_ && *v_ ? v_ : "attention_mask");
-    v_ = manifest_get(&mf, "sid_input");
+    v_ = manifest_get(&t->pipe.mf, "sid_input");
     snprintf(t->in_sid, sizeof t->in_sid, "%s", v_ && *v_ ? v_ : "sid");
-    t->rate = manifest_int(&mf, "rate", t->rate);
-    v_ = manifest_get(&mf, "text_profile");
+    t->rate = manifest_int(&t->pipe.mf, "rate", t->rate);
+    v_ = manifest_get(&t->pipe.mf, "text_profile");
     if (v_ && !strcmp(v_, "mms")) t->mms = 1;
     else if (v_ && !strcmp(v_, "grapheme")) t->mms = 0;
 
-    if (!has_value(t->model->inputs, t->model->n_inputs, t->in_ids) ||
-        !has_value(t->model->inputs, t->model->n_inputs, t->in_mask)) {
+    if (!has_value(t->pipe.model->inputs, t->pipe.model->n_inputs, t->in_ids) ||
+        !has_value(t->pipe.model->inputs, t->pipe.model->n_inputs, t->in_mask)) {
         snprintf(err, cap, "tts: graph has no '%s'/'%s' inputs; this model "
                            "needs a kepler.json naming its edges",
                  t->in_ids, t->in_mask);
         goto bad;
     }
     // Multi-speaker grapheme exports (utrobinmv ru voices) take a speaker id.
-    t->has_sid = has_value(t->model->inputs, t->model->n_inputs, t->in_sid);
-    t->sid = manifest_int(&mf, "speaker", 0);
+    t->has_sid = has_value(t->pipe.model->inputs, t->pipe.model->n_inputs, t->in_sid);
+    t->sid = manifest_int(&t->pipe.mf, "speaker", 0);
     const char *sp = getenv("KEPLER_TTS_SPEAKER");
     if (sp && *sp) t->sid = strtol(sp, NULL, 10);
     // MMS exports call the waveform "waveform", the transformers.js-style
     // grapheme exports call it "output".
-    v_ = manifest_get(&mf, "audio_output");
-    if (v_ && *v_ && has_value(t->model->outputs, t->model->n_outputs, v_))
+    v_ = manifest_get(&t->pipe.mf, "audio_output");
+    if (v_ && *v_ && has_value(t->pipe.model->outputs, t->pipe.model->n_outputs, v_))
         snprintf(t->out_name, sizeof t->out_name, "%s", v_);
-    else if (has_value(t->model->outputs, t->model->n_outputs, "waveform"))
+    else if (has_value(t->pipe.model->outputs, t->pipe.model->n_outputs, "waveform"))
         snprintf(t->out_name, sizeof t->out_name, "waveform");
-    else if (has_value(t->model->outputs, t->model->n_outputs, "output"))
+    else if (has_value(t->pipe.model->outputs, t->pipe.model->n_outputs, "output"))
         snprintf(t->out_name, sizeof t->out_name, "output");
     else {
         snprintf(err, cap, "tts: graph has no waveform output; this model "
                            "needs a kepler.json naming its edges");
         goto bad;
     }
-    // The names are copied; the manifest itself is no longer needed.
-    manifest_free(&mf);
-    t->split_cut = tts_find_split(t->model);
+    t->split_cut = tts_find_split(t->pipe.model);
     if (t->split_cut > 0 && tts_collect_split_inputs(t, t->split_cut)) {
         for (int i = 0; i < t->split_n; i++) free(t->split_in[i]);
         t->split_n = 0;
@@ -847,14 +808,14 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     }
     if (getenv("TTS_TIMING") && t->split_cut > 0)
         fprintf(stderr, "[tts] stream split at node %d/%d, %d boundary value(s)\n",
-                t->split_cut, t->model->n_nodes, t->split_n);
+                t->split_cut, t->pipe.model->n_nodes, t->split_n);
     {
         Slot s;
         memset(&s, 0, sizeof s);
         snprintf(s.modality, sizeof s.modality, "tts");
         snprintf(s.file, sizeof s.file, "%s", m);
         snprintf(s.backend, sizeof s.backend, "%s",
-                 ox_backend_name(t->exec) ? "gpu" : "cpu");
+                 ox_backend_name(t->pipe.exec) ? "gpu" : "cpu");
         snprintf(s.caps, sizeof s.caps, "speech");
         s.weights_mb = slot_file_mb(m);
         s.ram_mb = s.weights_mb;
@@ -866,7 +827,6 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     }
     return t;
 bad:
-    manifest_free(&mf);
     tts_close(t);
     return NULL;
 }
@@ -876,21 +836,20 @@ void tts_close(TtsEngine *t) {
     slot_unregister(t->slot_id);
     for (int i = 0; i < t->split_n; i++) free(t->split_in[i]);
     vocab_free(&t->vocab);
-    ox_free(t->exec);
-    onnx_free(t->model);
+    pipeline_close(&t->pipe);
     free(t);
 }
 
 int tts_ready(const TtsEngine *t) {
-    return t && t->exec && t->vocab.n > 0;
+    return t && t->pipe.exec && t->vocab.n > 0;
 }
 
 long long tts_ram_mb(const TtsEngine *t) { return t ? t->ram_mb : 0; }
 
 long long tts_vram_mb(const TtsEngine *t) {
-    if (!t || !t->exec) return 0;
+    if (!t || !t->pipe.exec) return 0;
     long long mb = t->vram_peak_mb;
-    size_t bytes = ox_dev_bytes(t->exec);
+    size_t bytes = ox_dev_bytes(t->pipe.exec);
     long long live = (long long)((bytes + ((1ull << 20) - 1)) >> 20);
     return mb > live ? mb : live;
 }
@@ -901,9 +860,9 @@ int tts_rate(const TtsEngine *t) {
 
 static int tts_run_full(TtsEngine *t, TtsChunkFn cb, void *ctx,
                         int *stopped, char *err, size_t cap) {
-    ox_set_range(t->exec, 0, ox_node_count(t->exec));
-    if (ox_run(t->exec, err, cap)) return -1;
-    const OtTensor *w = ox_get(t->exec, t->out_name);
+    ox_set_range(t->pipe.exec, 0, ox_node_count(t->pipe.exec));
+    if (ox_run(t->pipe.exec, err, cap)) return -1;
+    const OtTensor *w = ox_get(t->pipe.exec, t->out_name);
     if (!w || w->dtype != ONNX_FLOAT || !w->nelem) {
         snprintf(err, cap, "tts: no waveform output");
         return -1;
@@ -944,15 +903,15 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
     int64_t sidv[1] = { (int64_t)t->sid };
     int64_t sid_dims[1] = { 1 };
     double t_bind0 = getenv("TTS_TIMING") ? tts_now_ms() : 0;
-    if (ox_set_input(t->exec, t->in_ids, ONNX_INT64, dims, 2, ids) ||
-        ox_set_input(t->exec, t->in_mask, ONNX_INT64, dims, 2, mask) ||
+    if (ox_set_input(t->pipe.exec, t->in_ids, ONNX_INT64, dims, 2, ids) ||
+        ox_set_input(t->pipe.exec, t->in_mask, ONNX_INT64, dims, 2, mask) ||
         (t->has_sid &&
-         ox_set_input(t->exec, t->in_sid, ONNX_INT64, sid_dims, 1, sidv))) {
+         ox_set_input(t->pipe.exec, t->in_sid, ONNX_INT64, sid_dims, 1, sidv))) {
         snprintf(err, cap, "tts: cannot bind graph inputs");
         goto done;
     }
     t_bind = getenv("TTS_TIMING") ? tts_now_ms() - t_bind0 : 0;
-    ox_reset_peak(t->exec);
+    ox_reset_peak(t->pipe.exec);
     og_dev_peak_reset();
 
     if (t->split_cut <= 0) {
@@ -965,20 +924,20 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
     // Pin the boundary values before the prefix run so they survive its
     // liveness sweep. The prefix (text encoder + flow) then runs once.
     for (int i = 0; i < t->split_n; i++)
-        if (ox_pin(t->exec, t->split_in[i])) {
+        if (ox_pin(t->pipe.exec, t->split_in[i])) {
             snprintf(err, cap, "tts: cannot pin streaming boundary");
             goto done;
         }
     stream_used = 1;
     double t0 = getenv("TTS_TIMING") ? tts_now_ms() : 0;
-    ox_set_range(t->exec, 0, t->split_cut);
-    if (ox_run(t->exec, err, cap)) goto done;
+    ox_set_range(t->pipe.exec, 0, t->split_cut);
+    if (ox_run(t->pipe.exec, err, cap)) goto done;
     t_prefix = getenv("TTS_TIMING") ? tts_now_ms() - t0 : 0;
 
     int tv[TTS_SPLIT_MAX], ntv = 0;
     int64_t T = 0;
     for (int i = 0; i < t->split_n; i++) {
-        const OtTensor *bt = ox_get(t->exec, t->split_in[i]);
+        const OtTensor *bt = ox_get(t->pipe.exec, t->split_in[i]);
         if (!bt) {
             snprintf(err, cap, "tts: missing streaming boundary '%s'",
                      t->split_in[i]);
@@ -1017,12 +976,12 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
     if (!ntv) {
         // A graph whose suffix has no time-varying edge is not a decoder we
         // can chunk. Fall back to one full run and stream its result.
-        for (int i = 0; i < t->split_n; i++) ox_unbind(t->exec, t->split_in[i]);
-        ox_unpin_all(t->exec);
-        if (ox_set_input(t->exec, t->in_ids, ONNX_INT64, dims, 2, ids) ||
-            ox_set_input(t->exec, t->in_mask, ONNX_INT64, dims, 2, mask) ||
+        for (int i = 0; i < t->split_n; i++) ox_unbind(t->pipe.exec, t->split_in[i]);
+        ox_unpin_all(t->pipe.exec);
+        if (ox_set_input(t->pipe.exec, t->in_ids, ONNX_INT64, dims, 2, ids) ||
+            ox_set_input(t->pipe.exec, t->in_mask, ONNX_INT64, dims, 2, mask) ||
             (t->has_sid &&
-             ox_set_input(t->exec, t->in_sid, ONNX_INT64, sid_dims, 1, sidv))) {
+             ox_set_input(t->pipe.exec, t->in_sid, ONNX_INT64, sid_dims, 1, sidv))) {
             snprintf(err, cap, "tts: cannot rebind graph inputs");
             goto done;
         }
@@ -1038,12 +997,12 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
     }
     // Drop the full-length boundary copies on the device; each chunk is fed
     // from the host copies below.
-    for (int i = 0; i < t->split_n; i++) ox_unbind(t->exec, t->split_in[i]);
+    for (int i = 0; i < t->split_n; i++) ox_unbind(t->pipe.exec, t->split_in[i]);
     for (int i = 0; i < t->split_n; i++) {
         int is_tv = 0;
         for (int k = 0; k < ntv; k++) if (tv[k] == i) is_tv = 1;
         if (is_tv) continue;
-        if (ox_set_input(t->exec, bd[i].name, bd[i].dtype, bd[i].dim,
+        if (ox_set_input(t->pipe.exec, bd[i].name, bd[i].dtype, bd[i].dim,
                          bd[i].ndim, bd[i].data)) {
             snprintf(err, cap, "tts: cannot bind streaming boundary");
             goto done;
@@ -1056,7 +1015,7 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
     if (overlap > chunk) overlap = chunk;
     if (first_chunk > chunk) first_chunk = chunk;
 
-    ox_set_range(t->exec, t->split_cut, ox_node_count(t->exec));
+    ox_set_range(t->pipe.exec, t->split_cut, ox_node_count(t->pipe.exec));
     size_t hop = 0;
     for (int64_t a = 0; a < T; ) {
         int cs = (a == 0 && T > chunk) ? first_chunk : chunk;
@@ -1081,7 +1040,7 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
             int64_t zdim[8];
             memcpy(zdim, bd[i].dim, sizeof zdim);
             zdim[bd[i].ndim - 1] = len;
-            int setrc = ox_set_input(t->exec, bd[i].name, bd[i].dtype, zdim,
+            int setrc = ox_set_input(t->pipe.exec, bd[i].name, bd[i].dtype, zdim,
                                      bd[i].ndim, packed);
             free(packed);
             if (setrc) {
@@ -1090,10 +1049,10 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
             }
         }
         double tc = getenv("TTS_TIMING") ? tts_now_ms() : 0;
-        if (ox_run(t->exec, err, cap)) goto done;
+        if (ox_run(t->pipe.exec, err, cap)) goto done;
         if (getenv("TTS_TIMING")) t_decode += tts_now_ms() - tc;
         chunks++;
-        const OtTensor *w = ox_get(t->exec, t->out_name);
+        const OtTensor *w = ox_get(t->pipe.exec, t->out_name);
         if (!w || w->dtype != ONNX_FLOAT || !w->nelem) {
             snprintf(err, cap, "tts: no waveform output");
             goto done;
@@ -1122,18 +1081,18 @@ int tts_synthesize_stream(TtsEngine *t, const char *text,
 done:
     for (int i = 0; i < t->split_n; i++) free(bd[i].data);
     if (stream_used) {
-        for (int i = 0; i < t->split_n; i++) ox_unbind(t->exec, t->split_in[i]);
-        ox_unbind(t->exec, t->out_name);
-        ox_unpin_all(t->exec);
-        ox_set_range(t->exec, 0, ox_node_count(t->exec));
+        for (int i = 0; i < t->split_n; i++) ox_unbind(t->pipe.exec, t->split_in[i]);
+        ox_unbind(t->pipe.exec, t->out_name);
+        ox_unpin_all(t->pipe.exec);
+        ox_set_range(t->pipe.exec, 0, ox_node_count(t->pipe.exec));
     }
     {
         // The executor reports live tensors; the backend pool keeps freed
         // blocks resident for reuse, so account for the reserved high-water
         // above what the shared ONNX pool held before this engine opened.
-        size_t live = ox_dev_peak(t->exec);
+        size_t live = ox_dev_peak(t->pipe.exec);
         size_t g = og_dev_peak_bytes();
-        size_t used = g > t->dev_base ? g - t->dev_base : 0;
+        size_t used = g > t->pipe.dev_base ? g - t->pipe.dev_base : 0;
         if (live > used) used = live;
         long long mb = (long long)((used + ((1ull << 20) - 1)) >> 20);
         if (mb > t->vram_peak_mb) t->vram_peak_mb = mb;
