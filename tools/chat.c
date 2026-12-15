@@ -514,7 +514,7 @@ static void help(void) {
           "  /stats on|off    строка статистики\n"
           "  Shift+Tab — режимы; Ctrl+P — палитра команд.\n"
           "  Ctrl+O — захват мыши для выделения текста; PgUp/PgDn — прокрутка.\n"
-          "  Ctrl+G — голосовой ввод: начать запись, второе нажатие — стоп;\n"
+          "  Ctrl+G — голосовой ввод: удерживайте и говорите, отпустите — стоп;\n"
           "  распознанный текст вставляется в строку.\n"
           "  Enter — отправить; Ctrl+J, Shift+Enter или Alt+Enter — перенос строки;\n"
           "  многострочная вставка остаётся одним сообщением. Стрелки — история.\n");
@@ -553,8 +553,8 @@ static void help(void) {
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
       "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
-      "  Ctrl+G starts recording, press it again to stop; the transcript is\n"
-      "  inserted into the input line.\n"
+      "  Ctrl+G is push-to-talk: hold it while speaking, release to stop; the\n"
+      "  transcript is inserted into the input line.\n"
       "  Ctrl+T speaks the last answer; /speak [on|off|auto|stop] controls it.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
@@ -3168,37 +3168,52 @@ static void cycle_mode(Chat *c) {
     mode_switch(c, (c->mode + 1) % 3);
 }
 
-// Terminal keys can bounce or repeat while held. Ignore a stop that arrives
-// immediately after start, and after a stop swallow the repeat tail until the
-// key has been quiet for a moment; otherwise one held Ctrl+G would start and
-// stop dictation in a loop.
-#define VOICE_KEY_DEBOUNCE_MS 150.0
-#define VOICE_KEY_TAIL_MS     400.0
-static double g_voice_start_ms;
-static int g_voice_key_stopped;
+// A terminal has no key-up event; a held key is reported as auto-repeat bytes.
+// Push-to-talk therefore keeps recording while Ctrl+G repeats arrive and ends
+// the turn after a quiet gap. Before the first repeat (initial repeat delay),
+// or for a quick tap, it stops after VOICE_KEY_INITIAL_MS. Once repeats are
+// seen the quiet gap follows the observed repeat cadence.
+#define VOICE_KEY_INITIAL_MS  1200.0
+#define VOICE_KEY_QUIET_MIN   200.0
+static double g_voice_last_key_ms;
+static double g_voice_repeat_gap_ms;
+static int g_voice_have_repeat;
 
-// Polled by the recorder while the microphone is live: a second Ctrl+G ends
-// the clip at once, without waiting for the VAD silence timeout. Only Ctrl+G
-// is consumed; any other typed-ahead bytes stay untouched for the line editor.
+// Polled by the recorder while the microphone is live. Only Ctrl+G bytes are
+// consumed; any other typed-ahead input stays untouched for the line editor.
 static int voice_stop_poll(void *ctx) {
     (void)ctx;
     if (!g_raw_on) return 0;
+    double now = now_ms();
     for (;;) {
         if (g_in_i >= g_in_n) {
             struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
             int pr = poll(&p, 1, 0);
-            if (pr <= 0 || !(p.revents & POLLIN)) return g_intr != 0;
+            if (pr <= 0 || !(p.revents & POLLIN)) break;
             g_in_i = g_in_n = 0;
             ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
-            if (n <= 0) return g_intr != 0;
+            if (n <= 0) break;
             g_in_n = (size_t)n;
         }
-        if (g_in[g_in_i] != 0x07) return g_intr != 0;
+        if (g_in[g_in_i] != 0x07) break;
         g_in_i++;
-        if (now_ms() - g_voice_start_ms < VOICE_KEY_DEBOUNCE_MS) continue;
-        g_voice_key_stopped = 1;
-        return 1;
+        double gap = now - g_voice_last_key_ms;
+        if (gap > 1.0) {
+            if (!g_voice_have_repeat || gap < g_voice_repeat_gap_ms) {
+                g_voice_repeat_gap_ms = gap;
+                g_voice_have_repeat = 1;
+            }
+        }
+        g_voice_last_key_ms = now;
     }
+    if (g_intr) return 1;
+    double quiet = g_voice_have_repeat
+        ? g_voice_repeat_gap_ms * 2.5 + 60.0
+        : VOICE_KEY_INITIAL_MS;
+    if (quiet < VOICE_KEY_QUIET_MIN) quiet = VOICE_KEY_QUIET_MIN;
+    if (quiet > 2000.0) quiet = 2000.0;
+    now = now_ms();
+    return now - g_voice_last_key_ms >= quiet;
 }
 
 static char *read_message_tty(Chat *c, const char *prompt) {
@@ -3291,27 +3306,25 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             continue;
         }
 
-        if (ch == 0x07) {                    // Ctrl+G: dictate into the line
+        if (ch == 0x07) {                    // Ctrl+G: hold-to-talk
             double t = now_ms();
-            if (t - last_ctrl_g < VOICE_KEY_TAIL_MS) {
-                last_ctrl_g = t;             // still-held key repeat: swallow
+            if (t - last_ctrl_g < VOICE_KEY_QUIET_MIN) {
+                last_ctrl_g = t;             // bounce after a stop: swallow
                 continue;
             }
             last_ctrl_g = t;
-            // A longer configured pause keeps the microphone open across
-            // sentences; allow a correspondingly longer single turn.
-            int max_ms = c->cfg.dict_silence > 700 ? 60000 : 15000;
-            // The terminal reports key presses, not key releases. A second
-            // Ctrl+G is therefore the explicit stop; after it returns, the
-            // line is editable and Enter sends as usual.
+            // Hold-to-talk records until the key is released (inferred from
+            // the end of terminal auto-repeat), with a generous ceiling.
+            int max_ms = 60000;
             if (ui_on())
-                cui_set_hint(g_cui, trc("Ctrl+G stop recording",
-                                        "Ctrl+G — остановить запись"));
-            g_voice_start_ms = t;
-            g_voice_key_stopped = 0;
+                cui_set_hint(g_cui, trc("release Ctrl+G to stop",
+                                        "отпустите Ctrl+G — стоп"));
+            g_voice_last_key_ms = t;
+            g_voice_repeat_gap_ms = 0.0;
+            g_voice_have_repeat = 0;
             char *spoken = chat_voice_record_ex(max_ms, &c->cfg,
                                                 voice_stop_poll, NULL);
-            if (g_voice_key_stopped) last_ctrl_g = now_ms();
+            last_ctrl_g = now_ms();
             if (ui_on()) cui_set_hint(g_cui, NULL);
             if (spoken) {
                 for (const char *p = spoken; *p; p++)

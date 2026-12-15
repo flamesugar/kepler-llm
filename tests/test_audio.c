@@ -11,6 +11,11 @@
 
 static int fails;
 
+static int ptt_stop_after_55_polls(void *ctx) {
+    int *n = ctx;
+    return ++*n > 55;
+}
+
 static void check(int ok, const char *what) {
     if (!ok) { printf("FAIL %s\n", what); fails++; }
     else     printf("ok   %s\n", what);
@@ -268,6 +273,65 @@ int main(void) {
         }
         setenv("PATH", oldpath, 1);
         unlink(aargs);
+    }
+
+    // Push-to-talk: a silence pause must not end the turn; stop_poll does.
+    // The fake backend emits 0.6 s of silence, then a tone: hold mode keeps
+    // recording past the silence and trims it from the returned clip.
+    char pttdir[] = "/tmp/test_audio_ptt_XXXXXX";
+    char *ptd = mkdtemp(pttdir);
+    check(ptd != NULL, "ptt: fake bin dir");
+    if (ptd) {
+        char spath[512];
+        snprintf(spath, sizeof spath, "%s/arecord", ptd);
+        FILE *sf = fopen(spath, "w");
+        check(sf != NULL, "ptt: fake arecord created");
+        if (sf) {
+            fprintf(sf,
+                "#!/usr/bin/python3\n"
+                "import math, sys, struct, time\n"
+                "rate = 16000\n"
+                "def emit(samples):\n"
+                "    sys.stdout.buffer.write(struct.pack('%%dh' %% len(samples), *samples))\n"
+                "    sys.stdout.buffer.flush()\n"
+                "emit([0] * int(rate * 0.6))\n"
+                "emit([int(9000 * math.sin(2 * math.pi * 440 * i / rate))\n"
+                "      for i in range(int(rate * 1.2))])\n"
+                "time.sleep(5)\n");
+            fclose(sf);
+            chmod(spath, 0755);
+        }
+        char oldpath2[4096];
+        snprintf(oldpath2, sizeof oldpath2, "%s", getenv("PATH") ? getenv("PATH") : "");
+        setenv("PATH", ptd, 1);
+        unsetenv("KEPLER_AUDIO_SRC");
+        AudioCapture *pcap = audio_capture_open(rate);
+        check(pcap != NULL, "ptt: capture opens");
+        if (pcap) {
+            AudioClip clip = {0};
+            int polls = 0;
+            int rc = audio_record_push_to_talk(pcap, rate, 5000, &clip,
+                                               ptt_stop_after_55_polls, &polls);
+            check(rc == 0, "ptt: record succeeds");
+            check(polls >= 55, "ptt: stop_poll was polled");
+            check(clip.n > 7000, "ptt: silence pause did not end the turn");
+            int peak = 0;
+            for (int i = 0; i < clip.n; i++) {
+                int v = clip.pcm[i] < 0 ? -clip.pcm[i] : clip.pcm[i];
+                if (v > peak) peak = v;
+            }
+            check(peak > 5000, "ptt: clip contains the speech tone");
+            int lead = clip.n < 200 ? clip.n : 200;
+            int lead_peak = 0;
+            for (int i = 0; i < lead; i++) {
+                int v = clip.pcm[i] < 0 ? -clip.pcm[i] : clip.pcm[i];
+                if (v > lead_peak) lead_peak = v;
+            }
+            check(lead_peak > 3000, "ptt: leading silence was trimmed");
+            audio_clip_free(&clip);
+            audio_capture_close(pcap);
+        }
+        setenv("PATH", oldpath2, 1);
     }
 
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);

@@ -62,12 +62,18 @@ int audio_record_until_silence(AudioCapture *cap, int rate, int max_ms,
                                int hang_ms, AudioClip *out);
 
 // Same, but stops early when `stop_poll` returns non-zero. The callback runs
-// between capture blocks (each at most a few hundred milliseconds), which is
-// how an interactive caller lets a second Ctrl+G end a recording without
-// waiting for the silence timeout. `stop_poll` may be NULL.
+// between capture blocks (each at most a few hundred milliseconds). `stop_poll`
+// may be NULL.
 int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
                                   int hang_ms, AudioClip *out,
                                   int (*stop_poll)(void *), void *ctx);
+
+// Hold-to-talk capture: record until `stop_poll` returns non-zero or `max_ms`
+// elapses; silence pauses do not end the turn. VAD still trims leading and
+// trailing silence when the clip is finished.
+int audio_record_push_to_talk(AudioCapture *cap, int rate, int max_ms,
+                              AudioClip *out,
+                              int (*stop_poll)(void *), void *ctx);
 
 void audio_clip_free(AudioClip *c);
 

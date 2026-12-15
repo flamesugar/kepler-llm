@@ -285,9 +285,9 @@ int audio_vad_bounds(const short *pcm, int n, int rate,
     return (*end - *start) >= min_n;
 }
 
-int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
-                                  int hang_ms, AudioClip *out,
-                                  int (*stop_poll)(void *), void *ctx) {
+static int record_capture(AudioCapture *cap, int rate, int max_ms,
+                          int hang_ms, AudioClip *out,
+                          int (*stop_poll)(void *), void *ctx, int hold) {
     if (!cap || !out) return -1;
     out->pcm = NULL;
     out->n = 0;
@@ -321,7 +321,7 @@ int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
                 silence_ms = 0;
                 spoke_ms = r * 1000 / rate;
             }
-        } else {
+        } else if (!hold) {
             if (is_speech) { silence_ms = 0; spoke_ms += r * 1000 / rate; }
             else {
                 silence_ms += r * 1000 / rate;
@@ -346,6 +346,18 @@ int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
     }
     free(buf);
     return 0;
+}
+
+int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
+                                  int hang_ms, AudioClip *out,
+                                  int (*stop_poll)(void *), void *ctx) {
+    return record_capture(cap, rate, max_ms, hang_ms, out, stop_poll, ctx, 0);
+}
+
+int audio_record_push_to_talk(AudioCapture *cap, int rate, int max_ms,
+                              AudioClip *out,
+                              int (*stop_poll)(void *), void *ctx) {
+    return record_capture(cap, rate, max_ms, 0, out, stop_poll, ctx, 1);
 }
 
 int audio_record_until_silence(AudioCapture *cap, int rate, int max_ms,

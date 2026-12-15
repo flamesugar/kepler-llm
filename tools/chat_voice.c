@@ -158,8 +158,8 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
 }
 
 // Record one voice turn from the default microphone and transcribe it.
-// With a `stop_poll` callback a second Ctrl+G ends the capture immediately
-// (terminal input has no key-up event, so the REPL uses an explicit toggle).
+// With a `stop_poll` callback the REPL holds the turn open for as long as the
+// push-to-talk key is held (or the stop poll says the key was released).
 char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
                            int (*stop_poll)(void *), void *ctx) {
     AudioCapture *cap = audio_capture_open(16000);
@@ -172,7 +172,7 @@ char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
     const char *src = getenv("KEPLER_AUDIO_SRC");
     const char *srcarg = src ? src : "";
     const char *stop = stop_poll
-        ? (ru ? " (Ctrl+G — остановить)" : " (Ctrl+G to stop)") : "";
+        ? (ru ? " (отпустите Ctrl+G — стоп)" : " (release Ctrl+G to stop)") : "";
     if (ru) {
         if (src && *src)
             chat_log("[voice: слушаю (%s)...%s]\n", srcarg, stop);
@@ -187,8 +187,9 @@ char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
     AudioClip clip = {0};
     int hang = cfg && cfg->dict_silence > 0 ? cfg->dict_silence : 700;
     if (hang < 200) hang = 200;
-    int rc = audio_record_until_silence_ex(cap, 16000, max_ms, hang, &clip,
-                                           stop_poll, ctx);
+    int rc = stop_poll
+        ? audio_record_push_to_talk(cap, 16000, max_ms, &clip, stop_poll, ctx)
+        : audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
     audio_capture_close(cap);
     if (rc || clip.n == 0) {
         chat_log(ru ? "[voice: речь не обнаружена]\n"
