@@ -49,6 +49,10 @@ def main() -> int:
             n = len(ids) if ids else args.frames
             if "mask" in inp.name:
                 a = np.ones((1, n), dtype=np.int64)
+            elif len(inp.shape) == 1:
+                # A per-run selector like the speaker id, not a token stream.
+                d = inp.shape[0] if isinstance(inp.shape[0], int) else 1
+                a = np.zeros((d,), dtype=np.int64)
             else:
                 a = np.array([ids], dtype=np.int64) if ids else np.zeros((1, n), np.int64)
             feeds[inp.name] = a
@@ -104,6 +108,29 @@ def main() -> int:
     outs = sess.run(names, feeds)
     for name, arr in zip(names, outs):
         manifest["nodes"].append(save(name, arr))
+
+    # RandomNormalLike/RandomUniformLike draw from the runtime's own RNG, so
+    # their tensors (and everything computed from them) can never match a
+    # second run bit for bit. Mark the affected tensors so the native
+    # comparison skips them instead of reporting a cascade of noise.
+    consumers = {}
+    for node in proto.graph.node:
+        for i in node.input:
+            if i:
+                consumers.setdefault(i, []).append(node)
+    unstable = set()
+    stack = [o for node in proto.graph.node
+             if node.op_type.startswith("Random") for o in node.output]
+    while stack:
+        name = stack.pop()
+        if name in unstable:
+            continue
+        unstable.add(name)
+        for node in consumers.get(name, []):
+            stack.extend(node.output)
+    for n in manifest["nodes"]:
+        if n["name"] in unstable:
+            n["unstable"] = True
 
     with open(os.path.join(args.outdir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)

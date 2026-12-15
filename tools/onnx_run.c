@@ -42,6 +42,7 @@ typedef struct {
     char dtype[32];
     int64_t dims[8];
     int ndim;
+    int unstable;      // depends on Random*; the reference cannot be matched
 } Rec;
 
 typedef struct {
@@ -70,6 +71,11 @@ static int read_str(const char *obj, const char *key, char *out, size_t cap) {
     }
     out[n] = 0;
     return 0;
+}
+
+static int read_bool(const char *obj, const char *key) {
+    const char *p = find_key(obj, key);
+    return p && !strncmp(p, "true", 4);
 }
 
 static int read_shape(const char *obj, int64_t *dims, int *nd) {
@@ -117,6 +123,7 @@ static Recs parse_array(const char *json, const char *key) {
             !read_str(obj, "file", rec.file, sizeof rec.file) &&
             !read_str(obj, "dtype", rec.dtype, sizeof rec.dtype) &&
             !read_shape(obj, rec.dims, &rec.ndim)) {
+            rec.unstable = read_bool(obj, "unstable");
             Rec *nv = realloc(r.v, (size_t)(r.n + 1) * sizeof *nv);
             if (nv) { r.v = nv; r.v[r.n++] = rec; }
         }
@@ -189,8 +196,10 @@ static double now_s(void) {
 int main(int argc, char **argv) {
     const char *model = NULL, *dump = NULL;
     int timing = 0;
+    double tol = 1e-4;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--time")) timing = 1;
+        else if (!strcmp(argv[i], "--tol") && i + 1 < argc) tol = atof(argv[++i]);
         else if (argv[i][0] == '-') {
             fprintf(stderr, "onnx_run: unknown option %s\n", argv[i]);
             return 2;
@@ -198,7 +207,8 @@ int main(int argc, char **argv) {
         else dump = argv[i];
     }
     if (!model || (!dump && !timing)) {
-        fprintf(stderr, "usage: onnx_run MODEL.onnx DUMPDIR | MODEL.onnx --time\n");
+        fprintf(stderr, "usage: onnx_run MODEL.onnx DUMPDIR [--tol X] | "
+                        "MODEL.onnx --time\n");
         return 2;
     }
 
@@ -335,11 +345,12 @@ int main(int argc, char **argv) {
                 free(ref);
             }
         }
-        int shown = 0, valshown = 0, compared = 0;
+        int shown = 0, valshown = 0, compared = 0, skipped = 0;
         const char *fl = getenv("OX_FAILS");
         int flimit = fl ? atoi(fl) : 8;
         for (int i = 0; i < nodes.n; i++) {
             Rec *r = &nodes.v[i];
+            if (r->unstable) { skipped++; continue; }
             void *ref = load_bin(dump, r->file, rec_bytes(r));
             if (!ref) {
                 if (shown++ < flimit) printf("FAIL %s: missing reference\n", r->name);
@@ -349,14 +360,14 @@ int main(int argc, char **argv) {
             const OtTensor *t = ox_get(x, r->name);
             double d = diff_tensor(t, r, ref);
             compared++;
-            if (!(d < 1e-4) && dtype_code(r->dtype) == ONNX_FLOAT && t &&
+            if (!(d < tol) && dtype_code(r->dtype) == ONNX_FLOAT && t &&
                 t->ndim == r->ndim) {
                 int same = 1;
                 for (int q = 0; q < r->ndim; q++) if (t->dim[q] != r->dims[q]) same = 0;
                 if (same && valshown++ < 6)
                     printf("VAL %s diff %.3g\n", r->name, d);
             }
-            if (!(d < 1e-4)) {
+            if (!(d < tol)) {
                 if (shown++ < flimit) {
                     printf("FAIL %s: diff %.3g (%s vs %s) our=[",
                            r->name, d, t ? onnx_dtype_name(t->dtype) : "absent", r->dtype);
@@ -369,7 +380,8 @@ int main(int argc, char **argv) {
             }
             free(ref);
         }
-        printf("compared %d tensors, %.3f s\n", compared, t2 - t1);
+        printf("compared %d tensors (%d random-dependent skipped), %.3f s\n",
+               compared, skipped, t2 - t1);
         if (!fails) printf("ok   all tensors match onnxruntime\n");
     } else {
         printf("create %.3f s, run %.3f s, tensors %zu\n", t1 - t0, t2 - t1, ox_tensor_count(x));

@@ -98,7 +98,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform-audio conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform-audio conform-onnx conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -587,6 +587,9 @@ conform-audio: tools/tts_native tools/asr_native
 
 conform-vision: tools/vision_probe
 	$(PY) tools/conform_vision.py
+
+conform-onnx: tools/onnx_run
+	$(PY) tools/conform_onnx.py
 
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
