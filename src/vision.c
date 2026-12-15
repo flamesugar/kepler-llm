@@ -681,7 +681,9 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
 
     // Opt-in GPU tower. The CPU keeps the patch embedding and the reference
     // path; a device failure falls back here without touching x.
-    if (getenv("KEPLER_VISION_GPU")) {
+    // KEPLER_VISION_GPU=0 forces the CPU path, matching the audio switches.
+    const char *gpu_env = getenv("KEPLER_VISION_GPU");
+    if (gpu_env && strcmp(gpu_env, "0") != 0) {
         float *gres = NULL;
         int gnt = 0;
         if (vision_encode_gpu(v, x, n, rows, cols, &gres, &gnt) == 0 && gres) {
