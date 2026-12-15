@@ -62,6 +62,28 @@ int main(void) {
     cui_set_update(u, NULL);
     check(1, "cui_set_update works without a terminal");
 
+    // Sidebar/panel setters and the command-card/panel APIs are safe without
+    // a terminal; the panel state machine still tracks open/tabs/selection.
+    CuiMcp srv[2] = { { "loople-docs", 1 }, { "postgres", 0 } };
+    cui_set_title(u, "Test chat");
+    cui_set_context_used(u, 1234);
+    cui_set_mcp(u, srv, 2);
+    cui_set_mcp(u, NULL, 0);
+    cui_command_card(u, "ls -la", "a\nb\nc\nd\ne\nf\ng\nh\n", 1);
+    cui_command_card(u, "false", "boom\n", 0);
+    int cb = 0;
+    size_t bb = 0;
+    cui_usage(u, &cb, &bb);
+    check(cb == 2 && bb > 0, "cui_command_card adds cards to the transcript");
+
+    check(!cui_panel_on(u), "panel starts closed");
+    cui_panel_toggle(u, -1);
+    check(cui_panel_on(u) && cui_panel_key(u, CUI_PK_TAB) &&
+          cui_panel_key(u, CUI_PK_BACKTAB), "panel toggles and switches tabs");
+    cui_panel_toggle(u, -1);
+    check(!cui_panel_on(u) && !cui_panel_key(u, CUI_PK_ESC),
+          "panel closes and ignores keys while closed");
+
     cui_free(u);
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

@@ -113,7 +113,6 @@ int chat_log(const char *fmt, ...) {
 // sets g_intr (the same path as Ctrl-C); other keys are left for the line
 // editor and arrow/mouse sequences are dropped. Defined after read_key.
 static double g_esc_armed_ms;
-static int gen_esc_poll(void);
 
 typedef struct {
     Runtime *rt;
@@ -180,6 +179,8 @@ typedef struct {
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
+
+static int gen_esc_poll(Chat *c);
 
 // Model identity and context size come from either the local runtime or the
 // remote engine. Keeping the two behind helpers avoids a second code path for
@@ -255,6 +256,20 @@ static void mouse_set(int on);
 
 // ---- MCP servers -----------------------------------------------------------
 
+// Mirror the MCP server list into the sidebar. Called whenever the set is
+// opened, reloaded or closed.
+static void ui_sync_mcp(Chat *c) {
+    if (!ui_on()) return;
+    CuiMcp arr[CUI_MAX_MCP];
+    int n = c->mcp ? mcp_server_count(c->mcp) : 0;
+    if (n > CUI_MAX_MCP) n = CUI_MAX_MCP;
+    for (int i = 0; i < n; i++) {
+        arr[i].name = mcp_server_name(c->mcp, i);
+        arr[i].ok = mcp_server_ok(c->mcp, i);
+    }
+    cui_set_mcp(g_cui, arr, n);
+}
+
 // Open the configured servers once, on demand. Nothing starts when the file
 // is missing or the feature is off, so a default session pays nothing.
 static void mcp_start(Chat *c) {
@@ -273,12 +288,14 @@ static void mcp_sync(Chat *c) {
         mcp_start(c);
     }
     mode_bind(c);
+    ui_sync_mcp(c);
 }
 
 static void mcp_reload(Chat *c) {
     if (c->mcp) { mcp_close(c->mcp); c->mcp = NULL; }
     if (c->cfg.mcp) mcp_start(c);
     mode_bind(c);
+    ui_sync_mcp(c);
 }
 
 static void mcp_status(Chat *c) {
@@ -516,8 +533,8 @@ static void help(void) {
           "  /mode chat|agent|plan  сменить режим (контекст сохраняется)\n"
           "  /reset /clear    очистить диалог (настройки остаются)\n"
           "  /stats on|off    строка статистики\n"
-          "  Shift+Tab — режимы; Ctrl+P — палитра команд.\n"
-          "  Ctrl+O — захват мыши для выделения текста; PgUp/PgDn — прокрутка.\n"
+          "  Shift+Tab — режимы; Ctrl+P — палитра команд; Ctrl+B — панель shell.\n"
+          "  Мышь и PgUp/PgDn листают историю; Shift+drag — выделение текста.\n"
           "  Ctrl+G — голосовой ввод: удерживайте и говорите, отпустите — стоп;\n"
           "  текст появляется в строке по ходу речи и уточняется после стопа.\n"
           "  Enter — отправить; Ctrl+J, Shift+Enter или Alt+Enter — перенос строки;\n"
@@ -557,7 +574,7 @@ static void help(void) {
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
-      "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
+      "  Mouse wheel and PgUp/PgDn scroll the transcript; Shift+drag selects text.\n"
       "  Ctrl+G is push-to-talk: hold it while speaking, release to stop; the\n"
       "  transcript appears live in the input line and is refined on release.\n"
       "  Ctrl+T speaks the last answer; /speak [on|off|auto|stop] controls it.\n"
@@ -651,6 +668,7 @@ static void ctx_clear(Chat *c) {
     c->compactions = 0;
     c->force_compact = 0;
     if (c->gen_flags && c->gen_cap > 0) memset(c->gen_flags, 0, (size_t)c->gen_cap);
+    if (ui_on()) cui_set_context_used(g_cui, chat_pos(c));
 }
 
 static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb) {
@@ -659,6 +677,7 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
     c->tot_ms += pms + gms;
     c->tot_dec_ms += gms;
     c->turns++;
+    if (ui_on()) cui_set_context_used(g_cui, chat_pos(c));
     if (!c->stats_on) return;
 
     size_t per = c->rem ? 0 : rt_kv_bytes_per_token(c->rt);
@@ -1033,7 +1052,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     int tok;
     g_esc_armed_ms = 0;
     while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
-        if (g_intr || gen_esc_poll()) break;
+        if (g_intr || gen_esc_poll(c)) break;
         // --greedy only lowers the temperature to 0, so the repetition penalty
         // (the model's 1.05) still applies. A raw argmax on the logits and a
         // --repeat-penalty 1.0 remain available for pure-greedy experiments.
@@ -1048,6 +1067,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
         if (ui_on() && first >= 0) {
             double now = now_ms();
             if (now - last_foot >= 120) {
+                cui_set_context_used(g_cui, chat_pos(c));
                 ui_footer_update(gen, gen > 0 ? 1000.0 * gen / (now - t0) : 0.0);
                 last_foot = now;
             }
@@ -1073,7 +1093,8 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
 }
 
 static int remote_sink(void *ud, const char *piece, size_t n) {
-    if (gen_esc_poll()) return 1;          // stop the stream on double Esc
+    Out *o = ud;
+    if (gen_esc_poll(o->c)) return 1;      // stop the stream on double Esc
     out_piece(ud, piece, (int)n);
     return 0;
 }
@@ -1124,7 +1145,10 @@ static int generate_remote(Chat *c, const char *pre, int stream, int hold_markup
     if (ggm <= 0) ggm = wall;
     *ptok = pt; *pms = ppm; *gtok = gt; *gms = ggm; *ttfb = tf;
     *asst = out_finish(&o, shown);
-    if (ui_on()) ui_footer_update(gt, ggm > 0 ? 1000.0 * gt / ggm : 0.0);
+    if (ui_on()) {
+        cui_set_context_used(g_cui, chat_pos(c));
+        ui_footer_update(gt, ggm > 0 ? 1000.0 * gt / ggm : 0.0);
+    }
     return 0;
 }
 
@@ -3345,6 +3369,18 @@ static char *read_message_tty(Chat *c, const char *prompt) {
                 open_settings(c);
             } else if (hit == CUI_HIT_UPDATE) {
                 update_command(c, 0, 1);
+            } else if (hit == CUI_HIT_CARD) {
+                if (item >= 0) cui_toggle_card(g_cui, item);
+            } else if (hit == CUI_HIT_JUMP) {
+                cui_jump_latest(g_cui);
+            } else if (hit == CUI_HIT_SHELL) {
+                cui_panel_toggle(g_cui, -1);
+            } else if (hit == CUI_HIT_PANEL_TAB) {
+                cui_panel_tab(g_cui, item);
+            } else if (hit == CUI_HIT_PANEL_ROW) {
+                if (item >= 0) cui_toggle_card(g_cui, item);
+                cui_panel_toggle(g_cui, 0);
+                cui_jump_latest(g_cui);
             } else if (hit == CUI_HIT_PALETTE) {
                 char *cmd = NULL;
                 psel = item;
@@ -3361,6 +3397,30 @@ static char *read_message_tty(Chat *c, const char *prompt) {
                 e.pos = pos_for_visual(e.buf ? e.buf : "", e.len, vc);
             }
             if (ui_on()) cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+            continue;
+        }
+        if (r == 1 && ch == 0x02) {          // Ctrl+B: shell/commands panel
+            if (ui_on()) cui_panel_toggle(g_cui, -1);
+            continue;
+        }
+        if (ui_on() && cui_panel_on(g_cui) && r == 1) {
+            if (ch == '\t') { cui_panel_key(g_cui, CUI_PK_TAB); continue; }
+            if (ch == '\r' || ch == '\n') { cui_panel_key(g_cui, CUI_PK_ENTER); continue; }
+            if (ch == 0x1b) {
+                unsigned char k2 = 0, k3 = 0;
+                if (key_timeout(&k2, 25) == 1 && k2 == '[' &&
+                    key_timeout(&k3, 25) == 1) {
+                    if (k3 == 'A') { cui_panel_key(g_cui, CUI_PK_UP); continue; }
+                    if (k3 == 'B') { cui_panel_key(g_cui, CUI_PK_DOWN); continue; }
+                    if (k3 == 'C') { cui_panel_key(g_cui, CUI_PK_TAB); continue; }
+                    if (k3 == 'D') { cui_panel_key(g_cui, CUI_PK_BACKTAB); continue; }
+                }
+                cui_panel_key(g_cui, CUI_PK_ESC);
+                continue;
+            }
+        }
+        if (ui_on() && cui_panel_on(g_cui) && r == KEY_SHIFT_TAB) {
+            cui_panel_key(g_cui, CUI_PK_BACKTAB);
             continue;
         }
         if (r == KEY_SHIFT_TAB) {
@@ -3400,15 +3460,9 @@ static char *read_message_tty(Chat *c, const char *prompt) {
         }
         if (r <= 0) { le_free(&e); return NULL; }
 
-        if (ch == 0x0f) {                    // Ctrl+O: mouse capture on/off
+        if (ch == 0x0f) {                    // Ctrl+O: toggle mouse capture silently
             c->cfg.mouse = !c->cfg.mouse;
             mouse_set(c->cfg.mouse);
-            if (c->cfg.mouse)
-                chat_log("[mouse on: wheel scrolls, click moves the cursor; "
-                       "Shift+drag selects text]\n");
-            else
-                chat_log("[mouse off: drag selects text; Ctrl+O turns it back on; "
-                       "/set mouse off keeps this]\n");
             continue;
         }
 
@@ -3783,13 +3837,37 @@ static int key_timeout(unsigned char *c, int ms) {
     return read_key(c);
 }
 
-static int gen_esc_poll(void) {
+static int gen_esc_poll(Chat *c) {
     if (!g_raw_on) return 0;
     for (;;) {
         unsigned char ch = 0;
         int r = key_timeout(&ch, 0);
         if (r <= 0) break;
-        if (r != 1) continue;              // decoded arrow/mouse key: drop it
+        if (r == KEY_MOUSE || r == KEY_PGUP || r == KEY_PGDN) {
+            // Scrolling stays live while tokens stream: wheel/PgUp update the
+            // transcript viewport without cancelling the answer.
+            if (ui_on()) {
+                if (r == KEY_PGUP) {
+                    cui_page(g_cui, -1);
+                    history_after_scroll(c, -1);
+                } else if (r == KEY_PGDN) {
+                    cui_page(g_cui, +1);
+                    history_after_scroll(c, +1);
+                } else if (g_mouse_b & 64) {
+                    int dir = (g_mouse_b & 3) == 0 ? -1 : 1;
+                    cui_scroll(g_cui, dir * 3);
+                    history_after_scroll(c, dir);
+                } else {
+                    int item = -1;
+                    CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y,
+                                         g_mouse_b, g_mouse_release, &item);
+                    if (hit == CUI_HIT_CARD && item >= 0)
+                        cui_toggle_card(g_cui, item);
+                }
+            }
+            continue;
+        }
+        if (r != 1) continue;              // decoded arrow key: drop it
         if (ch != 0x1b) {
             // Typed-ahead text belongs to the next prompt; put it back.
             if (g_in_i > 0) g_in_i--;
@@ -4238,9 +4316,6 @@ static void run_turn(Chat *c, const char *line) {
         // Agent replies stream too, but hold back tool-call markup so a call
         // turns into a card instead of leaking <tool_call> into the terminal.
         int hold_markup = c->mode != MODE_CHAT && !c->raw;
-        // Release the mouse while tokens stream: the terminal's own wheel
-        // scrollback keeps working and no reports pile up in the input buffer.
-        mouse_set(0);
         int grc = c->rem
             ? generate_remote(c, pre, 1, hold_markup, &asst, &shown,
                               &pt, &pms, &gt, &gms, &tf)
@@ -4305,8 +4380,10 @@ static void run_turn(Chat *c, const char *line) {
         int loop_stop = 0;
         for (int i = 0; i < tc.n; i++) {
             const char *name = tc.v[i].name ? tc.v[i].name : "";
+            int is_cmd = !strcmp(name, "run_command");
+            int as_card = is_cmd && ui_on();
             char *sum = agent_tool_summary(name, tc.v[i].args);
-            ui_tool_line("%s", sum ? sum : name);
+            if (!as_card) ui_tool_line("%s", sum ? sum : name);
             int ti = tool_index(c, name);
             char *res = NULL;
             int ok = 0;
@@ -4320,7 +4397,7 @@ static void run_turn(Chat *c, const char *line) {
                 loop_stop = 1;
                 res = gnote ? gnote : strdup("ERROR: repeated tool call");
                 gnote = NULL;
-                ui_tool_line("\xe2\x9c\x97 repeated call; stopping the turn");
+                if (!as_card) ui_tool_line("\xe2\x9c\x97 repeated call; stopping the turn");
             } else if (ga == TOOL_GUARD_REUSE) {
                 size_t rn = cached ? strlen(cached) : 0;
                 size_t nn = gnote ? strlen(gnote) : 0;
@@ -4331,7 +4408,7 @@ static void run_turn(Chat *c, const char *line) {
                     res[rn + nn] = 0;
                 }
                 ok = cached_ok;
-                ui_tool_line("\xe2\x86\xbb cached result");
+                if (!as_card) ui_tool_line("\xe2\x86\xbb cached result");
             } else if (ti < 0) {
                 // A mode that did not offer the tool must not run it.
                 size_t need = strlen(name) + 64;
@@ -4351,10 +4428,13 @@ static void run_turn(Chat *c, const char *line) {
                 tool_guard_finish(c->guard, name, tc.v[i].args ? tc.v[i].args : "",
                                   res, ok);
             free(gnote);
-            if (ga == TOOL_GUARD_RUN || ga == TOOL_GUARD_REUSE) {
+            if (as_card) {
+                char *cmdarg = agent_arg_dup(tc.v[i].args, "command");
+                cui_command_card(g_cui, cmdarg ? cmdarg : "", res ? res : "", ok);
+                free(cmdarg);
+            } else if (ga == TOOL_GUARD_RUN || ga == TOOL_GUARD_REUSE) {
                 if (ok) {
-                    if (ga == TOOL_GUARD_REUSE) ui_tool_line("\xe2\x9c\x93 ok");
-                    else ui_tool_line("\xe2\x9c\x93 ok");
+                    ui_tool_line("\xe2\x9c\x93 ok");
                 } else {
                     char one[160];
                     size_t n = 0;
@@ -4460,6 +4540,9 @@ static void repl(Chat *c) {
             tty = 0;
         } else {
             cui_set_lang(g_cui, c->cfg.lang);
+            cui_set_mcp(g_cui, NULL, 0);
+            ui_sync_mcp(c);
+            cui_set_context_used(g_cui, chat_pos(c));
             install_sigwinch();
             if (c->cfg.update_check)
                 update_check_start(&c->upd, KEPLER_VERSION, update_found_cb, c);
@@ -4596,8 +4679,24 @@ static int find_mmproj(const char *model, char *out, size_t cap) {
 // Load the CLIP engine once and verify it matches the runtime vocabulary and
 // embedding width. The image is encoded later, at feed time, so the same engine
 // serves --image, view_image and screenshot.
+static int is_engine_path(const char *model) {
+    return model && (!strncmp(model, "llama://", 8) ||
+                     !strncmp(model, "http://", 7) ||
+                     !strncmp(model, "https://", 8));
+}
+
 static int vision_init(Chat *c) {
     if (c->vis) return 0;
+    if (!c->mmproj[0]) {
+        const char *env = getenv("KEPLER_VISION_MMPROJ");
+        if (env && *env) {
+            snprintf(c->mmproj, sizeof c->mmproj, "%s", env);
+        } else if (!is_engine_path(c->model) &&
+                   find_mmproj(c->model, c->mmproj, sizeof c->mmproj) != 0) {
+            const char *def = vision_default_mmproj();
+            if (def) snprintf(c->mmproj, sizeof c->mmproj, "%s", def);
+        }
+    }
     if (!c->mmproj[0]) {
         chat_log("[vision: no mmproj; pass --mmproj FILE or set KEPLER_VISION_MMPROJ]\n");
         return -1;
@@ -4843,8 +4942,11 @@ int main(int argc, char **argv) {
         // the model. Image pads use per-patch mrope positions, which the GPU
         // rope kernels do not implement yet, so a vision-capable model keeps
         // the session on the CPU path. KLLM_VISION=0 opts out.
+        const char *menv = getenv("KEPLER_VISION_MMPROJ");
         if (mmproj_path) {
             snprintf(c.mmproj, sizeof c.mmproj, "%s", mmproj_path);
+        } else if (menv && *menv) {
+            snprintf(c.mmproj, sizeof c.mmproj, "%s", menv);
         } else if (find_mmproj(model, c.mmproj, sizeof c.mmproj) != 0) {
             const char *def = vision_default_mmproj();
             if (def) snprintf(c.mmproj, sizeof c.mmproj, "%s", def);

@@ -20,6 +20,7 @@ typedef enum {
     CUI_ASSIST,
     CUI_THINK,
     CUI_TOOL,
+    CUI_CARD,
     CUI_NOTE,
     CUI_STATS,
     CUI_ERROR
@@ -32,14 +33,35 @@ typedef struct {
     const char *desc_ru;     // optional Russian row hint
 } CuiCmd;
 
+#define CUI_MAX_MCP 16
+typedef struct {
+    const char *name;
+    int ok;
+} CuiMcp;
+
 typedef enum {
     CUI_HIT_NONE = 0,
     CUI_HIT_INPUT,
     CUI_HIT_SETTINGS,
     CUI_HIT_PALETTE,
     CUI_HIT_UPDATE,
+    CUI_HIT_CARD,
+    CUI_HIT_JUMP,
+    CUI_HIT_SHELL,
+    CUI_HIT_PANEL_TAB,
+    CUI_HIT_PANEL_ROW,
     CUI_HIT_VIEW
 } CuiHit;
+
+// Shell/commands panel keys for cui_panel_key().
+typedef enum {
+    CUI_PK_ESC = 0,
+    CUI_PK_TAB,
+    CUI_PK_BACKTAB,
+    CUI_PK_UP,
+    CUI_PK_DOWN,
+    CUI_PK_ENTER
+} CuiPanelKey;
 
 ChatUI *cui_new(void);
 void cui_free(ChatUI *u);
@@ -64,6 +86,11 @@ void cui_set_progress(ChatUI *u, long gen, double tps);
 void cui_set_ask(ChatUI *u, const char *question);   // NULL clears it
 // Newer release shown as a clickable badge next to the version; NULL clears it.
 void cui_set_update(ChatUI *u, const char *version);
+// Right sidebar (shown on wide terminals): conversation title, context use
+// and MCP server statuses. NULL/0 clears or hides the corresponding part.
+void cui_set_title(ChatUI *u, const char *title);
+void cui_set_context_used(ChatUI *u, int used);
+void cui_set_mcp(ChatUI *u, const CuiMcp *servers, int n);
 
 // Command palette / picker, shown above the input box. Rows are deliberately
 // short; `detail` is rendered under the list for the selected item.
@@ -79,6 +106,18 @@ void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n);
 void cui_break(ChatUI *u);                           // next append starts a block
 void cui_scroll(ChatUI *u, int lines);
 void cui_page(ChatUI *u, int dir);                   // -1 older, +1 newer
+void cui_jump_latest(ChatUI *u);                     // scroll to the newest line
+
+// Expandable shell-command card: `$ command` header, output body, status
+// footer. Click the card (or activate it from the shell panel) to expand.
+void cui_command_card(ChatUI *u, const char *command, const char *output, int ok);
+void cui_toggle_card(ChatUI *u, int blk);
+
+// Bottom shell panel (tabs: Subagents / Shell / Terminals).
+int  cui_panel_on(const ChatUI *u);
+void cui_panel_toggle(ChatUI *u, int open);          // open < 0 => toggle
+void cui_panel_tab(ChatUI *u, int tab);
+int  cui_panel_key(ChatUI *u, int key);              // 1 when consumed
 int  cui_at_top(ChatUI *u);                          // scrolled to the oldest line
 int  cui_at_bottom(ChatUI *u);                       // at the newest line
 

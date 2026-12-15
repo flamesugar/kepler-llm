@@ -61,9 +61,10 @@ void chatc_defaults(ChatConfig *c) {
     c->keep_mb = 102400;
     c->keep_auto = 0;
     c->stats = 1;
-    // Native text selection is more important than click/wheel for most
-    // terminals; Ctrl+O turns mouse capture on for this session.
-    c->mouse = 0;
+    // Mouse capture is on by default: wheel scrolls the transcript and a
+    // click focuses the input. Shift+drag still selects text in most
+    // terminals; /set mouse off (or Ctrl+O) disables capture when needed.
+    c->mouse = 1;
     c->update_check = 1;
     snprintf(c->lang, sizeof c->lang, "en");
     snprintf(c->asr_model, sizeof c->asr_model, "gigaam-v4-e2e-ctc");
@@ -237,7 +238,7 @@ int chatc_set(ChatConfig *c, const char *key, const char *val) {
 
 // ---- files ----------------------------------------------------------------
 
-static int load_file(ChatConfig *c, const char *path, int skip_mouse) {
+static int load_file(ChatConfig *c, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return 1;
     char *line = NULL;
@@ -260,11 +261,6 @@ static int load_file(ChatConfig *c, const char *path, int skip_mouse) {
         while (*val == ' ' || *val == '\t') val++;
         if (*val == '=') val++;
         val = trim(val);
-        // Configs written before mouse capture defaulted to off carry the
-        // old "mouse on" value; forcing capture there would break native
-        // drag-selection for anyone who keeps an old chat.conf. Migrate the
-        // user file once (new saves carry the v2 header and keep mouse on).
-        if (skip_mouse && !strcmp(key, "mouse")) continue;
         set_kv(c, key, val);       // unknown keys are ignored on load
     }
     free(line);
@@ -276,27 +272,13 @@ int chatc_load(ChatConfig *c) {
     return chatc_load_from(c, NULL);
 }
 
-// Pre-v2 user files start with the old header and defaulted mouse capture on.
-static int legacy_user_config(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    char line[160] = {0};
-    char *ok = fgets(line, sizeof line, f);
-    fclose(f);
-    return ok && !strncmp(line, "# kepler chat settings", 22) &&
-           !strstr(line, "v2");
-}
-
 int chatc_load_from(ChatConfig *c, const ChatConfig *base) {
     if (!c) return -1;
     if (base) *c = *base;
     else chatc_defaults(c);
     char path[1024];
-    if (chatc_sys_path(path, sizeof path) == 0) load_file(c, path, 0);
-    if (chatc_user_path(path, sizeof path) == 0) {
-        int legacy = legacy_user_config(path);
-        load_file(c, path, legacy);
-    }
+    if (chatc_sys_path(path, sizeof path) == 0) load_file(c, path);
+    if (chatc_user_path(path, sizeof path) == 0) load_file(c, path);
     return 0;
 }
 

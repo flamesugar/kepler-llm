@@ -325,9 +325,11 @@ running `/update` updates the installed copy (with confirmation),
 `/update check` only reports the version, and `update_check off` /
 `KLLM_UPDATE_CHECK=0` disables the check.
 `Ctrl+P` opens a command palette with descriptions and `Shift+Tab` cycles the
-modes. Mouse capture is off by default, so text selects and copies with a
-normal drag; `Ctrl+O` toggles capture for the session, and `PgUp`/`PgDn`
-scroll the transcript.
+modes. Mouse capture is on by default: the wheel and `PgUp`/`PgDn` scroll the
+transcript, while `Shift+drag` (or `/set mouse off`) is available for text
+selection. A right-hand session sidebar shows the chat title, context usage
+and MCP servers; command output expands on click, and `Ctrl+B` opens the
+`Subagents / Shell / Terminals` panel.
 
 The context compacts itself: when `compact_pct` percent of the window is used
 (90 by default), the chat folds older turns into a short digest, keeps the

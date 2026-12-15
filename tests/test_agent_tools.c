@@ -104,6 +104,22 @@ int main(void) {
           has(res, "ok") && has(res, "exit: 0"), "run_command: success");
     free(res); res = NULL;
 
+    // A model emits `cd /path/with spaces && ...` without quotes; the shell
+    // must still enter the directory instead of splitting the path.
+    char spaced[512];
+    snprintf(spaced, sizeof spaced, "%s/my dir", dir);
+    mkdir(spaced, 0755);
+    snprintf(args, sizeof args,
+             "{\"command\":\"cd %s && pwd\"}", spaced);
+    check(agent_tool_run("run_command", args, &res) == 0 &&
+          has(res, spaced), "run_command: quotes a cd path with spaces");
+    free(res); res = NULL;
+    snprintf(args, sizeof args,
+             "{\"command\":\"cd \\\"%s\\\" && pwd\"}", spaced);
+    check(agent_tool_run("run_command", args, &res) == 0 &&
+          has(res, spaced), "run_command: keeps an already quoted cd path");
+    free(res); res = NULL;
+
     volatile sig_atomic_t flag = 1;
     agent_tools_set_interrupt(&flag);
     check(agent_tool_run("run_command", "{\"command\":\"sleep 5\"}", &res) == -1 &&
@@ -119,7 +135,7 @@ int main(void) {
     check(sum != NULL, "summary: allocates");
     free(sum);
 
-    unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(dir);
+    unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(spaced); rmdir(dir);
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;
 }

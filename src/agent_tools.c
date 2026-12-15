@@ -447,6 +447,82 @@ void agent_tools_set_interrupt(volatile sig_atomic_t *flag) {
     g_intr_flag = flag;
 }
 
+// Models frequently write `cd /home/user/My Pictures && ...` without quoting
+// the path, and /bin/sh then splits it into separate arguments. Rewrite a
+// bare `cd` argument when the whole unquoted path up to the next control
+// operator is an existing directory containing whitespace.
+static char *quote_cd_paths(const char *cmd) {
+    if (!cmd || (!strchr(cmd, ' ') && !strchr(cmd, '\t'))) return NULL;
+    size_t len = strlen(cmd), cap = len + 64, n = 0;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    int changed = 0;
+    size_t copied = 0, q = 0;
+    while (q < len) {
+        int at_start = (q == 0 || cmd[q - 1] == '\n' || cmd[q - 1] == ';' ||
+                        cmd[q - 1] == '|' ||
+                        (q >= 2 && cmd[q - 1] == '&' && cmd[q - 2] == '&'));
+        if (at_start) {
+            size_t cd = q;
+            while (cd < len && (cmd[cd] == ' ' || cmd[cd] == '\t')) cd++;
+            if (cd + 2 <= len && cmd[cd] == 'c' && cmd[cd + 1] == 'd' &&
+                (cd + 2 == len || cmd[cd + 2] == ' ' || cmd[cd + 2] == '\t')) {
+                size_t arg = cd + 2;
+                while (arg < len && (cmd[arg] == ' ' || cmd[arg] == '\t')) arg++;
+                if (arg < len && cmd[arg] != '\'' && cmd[arg] != '"' &&
+                    cmd[arg] != '-' && cmd[arg] != '\n' && cmd[arg] != ';') {
+                    size_t end = arg;
+                    while (end < len && cmd[end] != '\n' && cmd[end] != ';' &&
+                           cmd[end] != '|' &&
+                           !(cmd[end] == '&' && end + 1 < len && cmd[end + 1] == '&'))
+                        end++;
+                    size_t trim = end;
+                    while (trim > arg && (cmd[trim - 1] == ' ' || cmd[trim - 1] == '\t'))
+                        trim--;
+                    size_t pl = trim - arg;
+                    if (pl > 0 && pl < 4096 &&
+                        (memchr(cmd + arg, ' ', pl) || memchr(cmd + arg, '\t', pl))) {
+                        char path[4096];
+                        memcpy(path, cmd + arg, pl);
+                        path[pl] = 0;
+                        struct stat st;
+                        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                            while (n + (arg - copied) + pl + 8 >= cap) {
+                                cap *= 2;
+                                char *np = realloc(out, cap);
+                                if (!np) { free(out); return NULL; }
+                                out = np;
+                            }
+                            memcpy(out + n, cmd + copied, arg - copied);
+                            n += arg - copied;
+                            out[n++] = '\'';
+                            memcpy(out + n, cmd + arg, pl);
+                            n += pl;
+                            out[n++] = '\'';
+                            copied = trim;
+                            q = trim;
+                            changed = 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        q++;
+    }
+    if (!changed) { free(out); return NULL; }
+    while (n + (len - copied) + 1 >= cap) {
+        cap *= 2;
+        char *np = realloc(out, cap);
+        if (!np) { free(out); return NULL; }
+        out = np;
+    }
+    memcpy(out + n, cmd + copied, len - copied);
+    n += len - copied;
+    out[n] = 0;
+    return out;
+}
+
 static int tool_run_command(const char *args, char **out) {
     char *cmd = agent_arg_dup(args, "command");
     if (!cmd || !cmd[0]) {
@@ -454,6 +530,8 @@ static int tool_run_command(const char *args, char **out) {
         *out = strdup("ERROR: run_command needs a non-empty \"command\".");
         return -1;
     }
+    char *fixed = quote_cd_paths(cmd);
+    if (fixed) { free(cmd); cmd = fixed; }
     int pfd[2];
     if (pipe(pfd)) {
         free(cmd);

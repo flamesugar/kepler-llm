@@ -62,8 +62,8 @@ int main(void) {
 
     ChatConfig c;
     chatc_defaults(&c);
-    check(!strcmp(c.mode, "chat") && c.mouse == 0 && c.stats == 1 && c.max_steps == 0,
-          "defaults: chat, mouse off, stats on, no step ceiling");
+    check(!strcmp(c.mode, "chat") && c.mouse == 1 && c.stats == 1 && c.max_steps == 0,
+          "defaults: chat, mouse on, stats on, no step ceiling");
     check(c.top_k == 40 && c.temp > 0.6f && c.temp < 0.8f, "defaults: sampling");
     check(c.n_predict == 1024, "defaults: max new tokens");
     check(c.compact == 1 && c.compact_pct == 90, "defaults: auto-compact at 90% ctx");
@@ -203,13 +203,13 @@ int main(void) {
     check(strstr(slurp(user), "settings v2") != NULL,
           "save: file carries the v2 header");
 
-    // An old user config (pre-v2 header) with the former default mouse on
-    // is migrated to mouse off once so drag-selection keeps working.
+    // An old user config with mouse on keeps its explicit value now that
+    // mouse capture is the default again.
     put(user, "# kepler chat settings — written by /settings and /set\n"
               "mode chat\nmouse on\nlang ru\n");
     chatc_load(&d);
-    check(d.mouse == 0 && !strcmp(d.lang, "ru"),
-          "load: legacy mouse on is migrated to off");
+    check(d.mouse == 1 && !strcmp(d.lang, "ru"),
+          "load: legacy mouse on is kept");
     // A hand-written file without the old header keeps its explicit choice.
     put(user, "mouse on\n");
     chatc_load(&d);
