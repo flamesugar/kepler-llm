@@ -349,7 +349,7 @@ tests/test_gemm_f32: tests/test_gemm_f32.c src/gemm_f32.o src/par.o
 tests/test_model_dir: tests/test_model_dir.c src/model_dir.o src/manifest.o src/families.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/model_info: tools/model_info.c src/manifest.o src/families.o
+tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_speak: tests/test_speak.c tools/chat_speak.c src/chat_config.o src/speech_text.o src/slots.o src/tts.o src/manifest.o src/families.o src/model_dir.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o
