@@ -99,10 +99,13 @@ def main() -> int:
             if o and o not in seen:
                 seen.add(o)
                 names.append(o)
-    names = [n for n in names if n not in feeds and n not in
-             {o.name for o in proto.graph.output}]
+    # Do not exclude the graph's own outputs: they are the tensors that
+    # actually matter, and leaving them out compared only internal nodes.
+    names = [n for n in names if n not in feeds]
+    declared = {o.name for o in proto.graph.output}
     for n in names:
-        proto.graph.output.append(onnx.ValueInfoProto(name=n))
+        if n not in declared:
+            proto.graph.output.append(onnx.ValueInfoProto(name=n))
     model_bytes = proto.SerializeToString()
     sess = ort.InferenceSession(model_bytes, so, providers=["CPUExecutionProvider"])
     outs = sess.run(names, feeds)
