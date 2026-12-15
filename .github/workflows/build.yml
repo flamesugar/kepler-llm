@@ -18,13 +18,7 @@ jobs:
         run: make python-test
       - name: CPU unit tests
         run: |
-          ./tests/test_sampler
-          ./tests/test_jsongram
-          ./tests/test_think
-          make tests/test_kepler_cpp
-          ./tests/test_kl_err
-          ./tests/test_kepler_cpp
-          ./tests/test_ngram
+          make test-fast
           make pull-test
       - name: Memory check (CPU-only)
         run: |
@@ -58,11 +52,5 @@ jobs:
         run: make lib && make smoke
       - name: CPU unit tests
         run: |
-          ./tests/test_sampler
-          ./tests/test_jsongram
-          ./tests/test_think
-          make tests/test_kepler_cpp
-          ./tests/test_kl_err
-          ./tests/test_kepler_cpp
-          ./tests/test_ngram
+          make test-fast ARCHFLAGS="-msse2"
           make pull-test

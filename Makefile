@@ -619,6 +619,29 @@ conform: conform-vision conform-onnx conform-ops conform-audio
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
 
+# Fast, model-free unit tests: no GGUF, no reference library, and a card is
+# used only when present (GPU-specific tests live in `make test`). This is the
+# per-step and CI gate; `make test` adds the real-model correctness suite.
+FAST_TESTS := tests/test_isa tests/test_untied tests/test_jsongram \
+              tests/test_think tests/test_chat tests/test_lineedit \
+              tests/test_agent_tools tests/test_chat_config tests/test_slots \
+              tests/test_slot_pool tests/test_manifest tests/test_families \
+              tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir \
+              tests/test_pipeline tests/test_pipelines tests/test_chat_ui \
+              tests/test_session_log tests/test_mcp tests/test_jstr \
+              tests/test_tool_guard tests/test_ngram tests/test_audio \
+              tests/test_front tests/test_onnx tests/test_onnx_exec \
+              tests/test_tts tests/test_speak tests/test_sampler \
+              tests/test_vision tests/test_kl_err tests/test_kepler_cpp
+
+test-fast: all tests/test_kepler_cpp
+	@for t in $(FAST_TESTS); do \
+	    echo "== $$t"; ./$$t || exit 1; \
+	done
+	@KLLM_CPU_ISA=sse41 ./tests/test_gemm_f32
+	@KLLM_CPU_ISA=sse41 ./tests/test_backend_ops
+	@echo "test-fast: all checks passed"
+
 # The C++ wrapper test needs a C++17 compiler, so it is not part of the
 # default build: `make`/`make install` must work with a C compiler alone.
 test: all tests/test_kepler_cpp tests/test_config

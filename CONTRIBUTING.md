@@ -20,7 +20,8 @@ Please open an issue before a large change so the design is agreed first.
 ```sh
 make -j"$(nproc)"      # generate PTX + build all binaries
 make lint              # JIT-assemble every PTX kernel
-make test              # correctness tests (needs a compatible GGUF)
+make test-fast         # model-free unit tests; GPU only when present
+make test              # full correctness tests (needs a compatible GGUF)
 make dist              # self-contained tarball
 ```
 
