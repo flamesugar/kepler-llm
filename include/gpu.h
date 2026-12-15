@@ -22,6 +22,14 @@ int  gpu_device_name(char *out, int cap);
 // Compute capability as major*10+minor (e.g. 30, 86) and SM count. Falls back
 // to the build-time KLLM_SM when the driver does not expose attributes.
 int  gpu_device_caps(int *sm, int *n_sm);
+// Driver version number reported by cuDriverGetVersion (0 when unknown).
+int  gpu_driver_version(void);
+// Autotune cache path: $KLLM_AUTOTUNE_FILE, else
+// ${XDG_CACHE_HOME:-~/.cache}/kepler/autotune-<gpu>-<driver>-<sm>.json.
+// The pure variant formats a path for an explicit device tuple.
+int  gpu_autotune_path(char *out, size_t cap);
+int  gpu_autotune_cache_path(char *out, size_t cap, const char *gpu,
+                             int driver, int sm);
 // CUDA device index this process drives (KLLM_DEVICE, default 0), or -1
 // when no device can be opened.
 int  gpu_device_index(void);
@@ -57,7 +65,10 @@ int  gpu_set_launch_fmt(qfmt_t f, int R, int W);
 int  gpu_gemv_cfg(GpuTensor *g, int R, int W,
                   unsigned long long xdev, unsigned long long ydev);
 int  gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W);
-int  gpu_apply_launch_plan(void);   // include/launch_plan.h -> shape rules
+int  gpu_apply_launch_plan(void);   // include/launch_plan.h + autotune cache -> shape rules
+// Parse one autotune JSON cache and apply its rules. Returns applied count,
+// -1 when the file is unreadable/malformed or belongs to another sm/driver.
+int  gpu_load_launch_cache(const char *path, int sm, int driver);
 void gpu_clear_shapes(void);
 // Launch config a shape would use, or NULL for the per-format default.
 const char *gpu_shape_cfg(qfmt_t f, int M, int K, int *R, int *W);

@@ -540,7 +540,9 @@ TTS/ASR, preview-зрение, полноэкранный чат, MCP-серве
 |---|---|
 | `KLLM_CFG="Q6_K=2:4,Q4_K=4:4"` | launch-конфиг по формату (R:W) |
 | `KLLM_CFG_SHAPE=off` | не применять таблицу по форме тензора |
-| `KLLM_LAUNCH_PLAN=on` | применить Kepler-таблицу (sm_30) на другой карте |
+| `KLLM_LAUNCH_PLAN=on\|off` | применить Kepler-таблицу (sm_30) на другой карте / отключить встроенную таблицу |
+| `KLLM_AUTOTUNE=off` | не загружать кэш автоподбора launch-конфига |
+| `KLLM_AUTOTUNE_FILE=FILE` | явный файл кэша autotune вместо `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json` |
 | `KLLM_UNROLL=2` | глубина unroll по k при генерации PTX |
 | `KLLM_QMOD=lu` | кэш-модификатор загрузки весов (`.lu`/`cg`/`cs`) |
 | `KLLM_NOGRAPH=1` | выключить CUDA-граф |

@@ -538,7 +538,9 @@ its own port and model.
 |---|---|
 | `KLLM_CFG="Q6_K=2:4,Q4_K=4:4"` | per-format launch config (R:W) |
 | `KLLM_CFG_SHAPE=off` | ignore the per-shape launch table |
-| `KLLM_LAUNCH_PLAN=on` | use the Kepler (sm_30) launch table on another card |
+| `KLLM_LAUNCH_PLAN=on\|off` | use the Kepler (sm_30) launch table on another card / disable the built-in table |
+| `KLLM_AUTOTUNE=off` | do not load the autotuned launch-config cache |
+| `KLLM_AUTOTUNE_FILE=FILE` | explicit autotune cache file instead of `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json` |
 | `KLLM_UNROLL=2` | k-unroll depth for generated PTX |
 | `KLLM_QMOD=lu` | weight load cache modifier (`.lu`/`cg`/`cs`) |
 | `KLLM_NOGRAPH=1` | disable the CUDA graph |

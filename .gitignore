@@ -97,6 +97,7 @@ tests/test_gdn
 tests/test_kl_api
 tools/fuzz_json
 tests/test_kl_err
+tests/test_launch
 tests/test_sampler
 tests/test_repack_band
 tests/test_chat
