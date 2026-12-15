@@ -11,14 +11,14 @@
 #include <time.h>
 #include "clocksub.h"
 
-typedef int CUresult; typedef int CUdevice;
-// Opaque driver handles. The typedefs above used to be void*, which let a
-// CUmodule be passed where a CUfunction was expected; distinct struct tags
-// make those mix-ups a compiler error without pulling in the CUDA headers.
-typedef struct CUctx_st *CUcontext;
-typedef struct CUmod_st *CUmodule;
-typedef struct CUfunc_st *CUfunction;
-typedef unsigned long long CUdeviceptr;
+// CUDA driver types and the GpuDriver table live in gpu_driver.h. Distinct
+// struct tags for CUmodule/CUfunction make a module/function mix-up a compile
+// error without pulling in the CUDA headers.
+#include "gpu_driver.h"
+
+// Every driver call goes through this table (filled by load_driver() below).
+// Tests can pass a fake GpuDriver to gpu_caps_from_driver() without libcuda.
+static GpuDriver g_drv;
 
 static void *culib;
 static char errbuf[256];
@@ -27,26 +27,6 @@ static void *csym(const char *n) {
     if (!p) { snprintf(errbuf, sizeof errbuf, "missing symbol %s", n); return NULL; }
     return p;
 }
-static CUresult (*cuInit)(unsigned);
-static CUresult (*cuDeviceGet)(CUdevice*, int);
-static CUresult (*cuCtxCreate)(CUcontext*, unsigned, CUdevice);
-static CUresult (*cuCtxSetCurrent)(CUcontext);
-static CUresult (*cuModuleLoadData)(CUmodule*, const void*);
-static CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
-static CUresult (*cuMemAlloc)(CUdeviceptr*, size_t);
-static CUresult (*cuMemFree)(CUdeviceptr);
-static CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);
-static CUresult (*cuMemcpyDtoH)(void*, CUdeviceptr, size_t);
-static CUresult (*cuMemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
-static CUresult (*cuLaunchKernel)(CUfunction, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);
-static CUresult (*cuCtxSynchronize)(void);
-static int (*cuFuncGetAttribute)(int*, int, CUfunction);
-static CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice);
-static CUresult (*cuMemGetInfo)(size_t*, size_t*);
-static CUresult (*cuDeviceGetName)(char*, int, CUdevice);
-static CUresult (*cuDeviceGetCount)(int*);
-static CUresult (*cuDeviceTotalMem)(size_t*, CUdevice);
-static CUresult (*cuDriverGetVersion)(int*);
 static CUdevice g_dev;
 static CUcontext g_ctx;                 // the process context, created once
 static int g_dev_index;                 // index chosen by KLLM_DEVICE
@@ -54,55 +34,32 @@ static int g_inited;
 static int g_driver_loaded;
 
 // ---- optional stream / graph support (CUDA 11+) -------------------------
-typedef struct CUstream_st *CUstream;
-typedef struct CUgraph_st *CUgraph;
-typedef struct CUgraphexec_st *CUgraphExec;
-static CUstream (*cuStreamCreate)(CUstream*, unsigned);
-static CUresult (*cuStreamDestroy)(CUstream);
-static CUresult (*cuStreamSynchronize)(CUstream);
-static CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
-static CUresult (*cuMemAllocHost)(void **, size_t);
-static CUresult (*cuMemFreeHost)(void *);
-static CUresult (*cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
-static CUresult (*cuStreamBeginCapture)(CUstream, int);
-static CUresult (*cuStreamEndCapture)(CUstream, CUgraph*);
-static CUresult (*cuGraphInstantiate)(CUgraphExec*, CUgraph, void*, void*, size_t);
-static CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec*, CUgraph, unsigned long long);
-static CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
-static CUresult (*cuGraphExecDestroy)(CUgraphExec);
-static CUresult (*cuGraphDestroy)(CUgraph);
-static CUresult (*cuEventCreate)(void**, unsigned);
-static CUresult (*cuEventRecord)(void*, CUstream);
-static CUresult (*cuEventSynchronize)(void*);
-static CUresult (*cuEventElapsedTime)(float*, void*, void*);
-static CUresult (*cuEventDestroy)(void*);
-
 static CUstream g_stream;                  // NULL until graph mode is enabled
 
 int gpu_use_stream(void) {
     if (g_stream) return 0;
-    if (!cuStreamCreate) { snprintf(errbuf, sizeof errbuf, "no cuStreamCreate"); return -1; }
-    if (cuStreamCreate(&g_stream, 0)) { snprintf(errbuf, sizeof errbuf, "cuStreamCreate failed"); return -1; }
+    if (!g_drv.cuStreamCreate) { snprintf(errbuf, sizeof errbuf, "no cuStreamCreate"); return -1; }
+    if (g_drv.cuStreamCreate(&g_stream, 0)) { snprintf(errbuf, sizeof errbuf, "cuStreamCreate failed"); return -1; }
     return 0;
 }
 int gpu_capture_begin(GpuGraphSet *s, int slot) {
     if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS) return -1;
     if (gpu_use_stream()) return -1;
-    if (!cuStreamBeginCapture) { snprintf(errbuf, sizeof errbuf, "no cuStreamBeginCapture"); return -1; }
-    CUresult r = cuStreamBeginCapture(g_stream, 1 /* GLOBAL */);
+    if (!g_drv.cuStreamBeginCapture) { snprintf(errbuf, sizeof errbuf, "no cuStreamBeginCapture"); return -1; }
+    CUresult r = g_drv.cuStreamBeginCapture(g_stream, 1 /* GLOBAL */);
     if (r) { snprintf(errbuf, sizeof errbuf, "beginCapture(%d)", r); return -1; }
     return 0;
 }
 int gpu_capture_end(GpuGraphSet *s, int slot) {
     if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS) return -1;
     CUgraph g = NULL;
-    CUresult r = cuStreamEndCapture(g_stream, &g);
+    CUresult r = g_drv.cuStreamEndCapture(g_stream, &g);
     if (r) { snprintf(errbuf, sizeof errbuf, "endCapture(%d)", r); return -1; }
     s->graph[slot] = g;
-    if (cuGraphInstantiateWithFlags)
-        r = cuGraphInstantiateWithFlags((CUgraphExec *)&s->exec[slot], g, 0);
-    else if (cuGraphInstantiate)
-        r = cuGraphInstantiate((CUgraphExec *)&s->exec[slot], g, NULL, NULL, 0);
+    if (g_drv.cuGraphInstantiateWithFlags)
+        r = g_drv.cuGraphInstantiateWithFlags((CUgraphExec *)&s->exec[slot], g, 0);
+    else if (g_drv.cuGraphInstantiate)
+        r = g_drv.cuGraphInstantiate((CUgraphExec *)&s->exec[slot], g, NULL, NULL, 0);
     else { snprintf(errbuf, sizeof errbuf, "no graph instantiate"); return -1; }
     if (r) { snprintf(errbuf, sizeof errbuf, "instantiate(%d)", r); return -1; }
     if (getenv("KLLM_GRAPH_DEBUG"))
@@ -111,7 +68,7 @@ int gpu_capture_end(GpuGraphSet *s, int slot) {
 }
 int gpu_graph_launch(GpuGraphSet *s, int slot) {
     if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS || !s->exec[slot]) return -1;
-    CUresult r = cuGraphLaunch((CUgraphExec)s->exec[slot], g_stream);
+    CUresult r = g_drv.cuGraphLaunch((CUgraphExec)s->exec[slot], g_stream);
     if (r) { snprintf(errbuf, sizeof errbuf, "graphLaunch(%d)", r); return -1; }
     return 0;
 }
@@ -121,30 +78,30 @@ int gpu_graph_active(const GpuGraphSet *s, int slot) {
 void gpu_graph_free(GpuGraphSet *s) {
     if (!s) return;
     for (int i = 0; i < GPU_GRAPH_SLOTS; i++) {
-        if (s->exec[i] && cuGraphExecDestroy) cuGraphExecDestroy((CUgraphExec)s->exec[i]);
-        if (s->graph[i] && cuGraphDestroy) cuGraphDestroy((CUgraph)s->graph[i]);
+        if (s->exec[i] && g_drv.cuGraphExecDestroy) g_drv.cuGraphExecDestroy((CUgraphExec)s->exec[i]);
+        if (s->graph[i] && g_drv.cuGraphDestroy) g_drv.cuGraphDestroy((CUgraph)s->graph[i]);
         s->exec[i] = NULL; s->graph[i] = NULL;
     }
 }
 int gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n) {
-    CUresult r = cuMemcpyHtoDAsync ? cuMemcpyHtoDAsync(dst, src, n, g_stream)
-                                   : cuMemcpyHtoD(dst, src, n);
+    CUresult r = g_drv.cuMemcpyHtoDAsync ? g_drv.cuMemcpyHtoDAsync(dst, src, n, g_stream)
+                                   : g_drv.cuMemcpyHtoD(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n) {
-    CUresult r = cuMemcpyDtoHAsync ? cuMemcpyDtoHAsync(dst, src, n, g_stream)
-                                   : cuMemcpyDtoH(dst, src, n);
+    CUresult r = g_drv.cuMemcpyDtoHAsync ? g_drv.cuMemcpyDtoHAsync(dst, src, n, g_stream)
+                                   : g_drv.cuMemcpyDtoH(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2H_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_stream_sync(void) {
-    if (cuStreamSynchronize && g_stream) {
-        CUresult r = cuStreamSynchronize(g_stream);
+    if (g_drv.cuStreamSynchronize && g_stream) {
+        CUresult r = g_drv.cuStreamSynchronize(g_stream);
         if (r) { snprintf(errbuf, sizeof errbuf, "streamSync(%d)", r); return -1; }
         return 0;
     }
-    cuCtxSynchronize();
+    g_drv.cuCtxSynchronize();
     return 0;
 }
 
@@ -346,24 +303,56 @@ static int load_driver(void) {
     g_driver_loaded = 1;
     culib = dlopen("libcuda.so.1", RTLD_NOW);
     if (!culib) { snprintf(errbuf, sizeof errbuf, "%s", dlerror()); return -1; }
-    #define G(v) v = csym(#v)
-    G(cuInit); G(cuDeviceGet); G(cuCtxCreate);
-    cuCtxCreate = csym("cuCtxCreate_v2");
-    cuCtxSetCurrent = dlsym(culib, "cuCtxSetCurrent");
-    G(cuModuleLoadData); G(cuModuleGetFunction);
-    cuMemAlloc = csym("cuMemAlloc_v2"); cuMemFree = csym("cuMemFree_v2");
-    cuMemcpyHtoD = csym("cuMemcpyHtoD_v2"); cuMemcpyDtoH = csym("cuMemcpyDtoH_v2");
-    cuMemcpyDtoD = csym("cuMemcpyDtoD_v2");
-    G(cuLaunchKernel); G(cuCtxSynchronize); G(cuFuncGetAttribute);
-    cuMemGetInfo = csym("cuMemGetInfo_v2");
-    cuDeviceGetName = csym("cuDeviceGetName");
-    cuDeviceGetCount = dlsym(culib, "cuDeviceGetCount");
-    cuDeviceTotalMem = dlsym(culib, "cuDeviceTotalMem_v2");
-    cuDeviceGetAttribute = dlsym(culib, "cuDeviceGetAttribute");
-    cuDriverGetVersion = dlsym(culib, "cuDriverGetVersion");
-    #undef G
-    if (!cuInit || !cuDeviceGet || !cuCtxCreate || !cuModuleLoadData || !cuModuleGetFunction ||
-        !cuMemAlloc || !cuMemcpyHtoD || !cuMemcpyDtoH || !cuLaunchKernel || !cuCtxSynchronize)
+    GpuDriver *d = &g_drv;
+    #define GS(f, s) d->f = csym(s)
+    GS(cuInit, "cuInit");
+    GS(cuDeviceGet, "cuDeviceGet");
+    GS(cuCtxCreate, "cuCtxCreate_v2");
+    GS(cuCtxSetCurrent, "cuCtxSetCurrent");
+    GS(cuModuleLoadData, "cuModuleLoadData");
+    GS(cuModuleGetFunction, "cuModuleGetFunction");
+    GS(cuMemAlloc, "cuMemAlloc_v2");
+    GS(cuMemFree, "cuMemFree_v2");
+    GS(cuMemcpyHtoD, "cuMemcpyHtoD_v2");
+    GS(cuMemcpyDtoH, "cuMemcpyDtoH_v2");
+    GS(cuMemcpyDtoD, "cuMemcpyDtoD_v2");
+    GS(cuLaunchKernel, "cuLaunchKernel");
+    GS(cuCtxSynchronize, "cuCtxSynchronize");
+    GS(cuFuncGetAttribute, "cuFuncGetAttribute");
+    GS(cuMemGetInfo, "cuMemGetInfo_v2");
+    GS(cuDeviceGetName, "cuDeviceGetName");
+    GS(cuDeviceGetCount, "cuDeviceGetCount");
+    GS(cuDeviceTotalMem, "cuDeviceTotalMem_v2");
+    GS(cuDeviceGetAttribute, "cuDeviceGetAttribute");
+    GS(cuDriverGetVersion, "cuDriverGetVersion");
+    // Optional stream/graph/event entry points (CUDA 11+).
+    d->cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
+    if (!d->cuStreamCreate) d->cuStreamCreate = dlsym(culib, "cuStreamCreate");
+    d->cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
+    d->cuStreamSynchronize = dlsym(culib, "cuStreamSynchronize");
+    d->cuMemcpyHtoDAsync = dlsym(culib, "cuMemcpyHtoDAsync_v2");
+    d->cuMemcpyDtoHAsync = dlsym(culib, "cuMemcpyDtoHAsync_v2");
+    d->cuMemAllocHost = dlsym(culib, "cuMemAllocHost_v2");
+    if (!d->cuMemAllocHost) d->cuMemAllocHost = dlsym(culib, "cuMemAllocHost");
+    d->cuMemFreeHost = dlsym(culib, "cuMemFreeHost");
+    d->cuStreamBeginCapture = dlsym(culib, "cuStreamBeginCapture");
+    d->cuStreamEndCapture = dlsym(culib, "cuStreamEndCapture");
+    d->cuGraphInstantiate = dlsym(culib, "cuGraphInstantiate");
+    d->cuGraphInstantiateWithFlags = dlsym(culib, "cuGraphInstantiateWithFlags");
+    d->cuGraphLaunch = dlsym(culib, "cuGraphLaunch");
+    d->cuGraphExecDestroy = dlsym(culib, "cuGraphExecDestroy");
+    d->cuGraphDestroy = dlsym(culib, "cuGraphDestroy");
+    d->cuEventCreate = dlsym(culib, "cuEventCreate");
+    d->cuEventRecord = dlsym(culib, "cuEventRecord");
+    d->cuEventSynchronize = dlsym(culib, "cuEventSynchronize");
+    d->cuEventElapsedTime = dlsym(culib, "cuEventElapsedTime");
+    d->cuEventDestroy = dlsym(culib, "cuEventDestroy");
+    d->cuModuleLoadDataEx = dlsym(culib, "cuModuleLoadDataEx");
+    #undef GS
+    if (!d->cuInit || !d->cuDeviceGet || !d->cuCtxCreate ||
+        !d->cuModuleLoadData || !d->cuModuleGetFunction ||
+        !d->cuMemAlloc || !d->cuMemcpyHtoD || !d->cuMemcpyDtoH ||
+        !d->cuLaunchKernel || !d->cuCtxSynchronize)
         return -1;
     return 0;
 }
@@ -371,30 +360,9 @@ static int load_driver(void) {
 int gpu_init(void) {
     if (g_inited) return 0;
     if (load_driver()) return -1;
-    // Optional: graph capture. Older drivers may not expose it.
-    cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
-    if (!cuStreamCreate) cuStreamCreate = dlsym(culib, "cuStreamCreate");
-    cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
-    cuStreamSynchronize = dlsym(culib, "cuStreamSynchronize");
-    cuMemcpyHtoDAsync = dlsym(culib, "cuMemcpyHtoDAsync_v2");
-    cuMemcpyDtoHAsync = dlsym(culib, "cuMemcpyDtoHAsync_v2");
-    cuMemAllocHost = dlsym(culib, "cuMemAllocHost_v2");
-    if (!cuMemAllocHost) cuMemAllocHost = dlsym(culib, "cuMemAllocHost");
-    cuMemFreeHost = dlsym(culib, "cuMemFreeHost");
-    cuStreamBeginCapture = dlsym(culib, "cuStreamBeginCapture");
-    cuStreamEndCapture = dlsym(culib, "cuStreamEndCapture");
-    cuGraphInstantiate = dlsym(culib, "cuGraphInstantiate");
-    cuGraphInstantiateWithFlags = dlsym(culib, "cuGraphInstantiateWithFlags");
-    cuGraphLaunch = dlsym(culib, "cuGraphLaunch");
-    cuGraphExecDestroy = dlsym(culib, "cuGraphExecDestroy");
-    cuGraphDestroy = dlsym(culib, "cuGraphDestroy");
-    cuEventCreate = dlsym(culib, "cuEventCreate");
-    cuEventRecord = dlsym(culib, "cuEventRecord");
-    cuEventSynchronize = dlsym(culib, "cuEventSynchronize");
-    cuEventElapsedTime = dlsym(culib, "cuEventElapsedTime");
-    cuEventDestroy = dlsym(culib, "cuEventDestroy");
+    // Optional stream/graph/event entry points are loaded by load_driver().
     CUdevice dev; CUcontext ctx;
-    CUresult rc = cuInit(0);
+    CUresult rc = g_drv.cuInit(0);
     if (rc) {
         if (rc == 802)   // CUDA_ERROR_SYSTEM_NOT_YET_INITIALIZED
             snprintf(errbuf, sizeof errbuf,
@@ -410,12 +378,12 @@ int gpu_init(void) {
     const char *denv = getenv("KLLM_DEVICE");
     int devi = denv && *denv ? atoi(denv) : 0;
     if (devi < 0) devi = 0;
-    if (cuDeviceGet(&dev, devi)) {
+    if (g_drv.cuDeviceGet(&dev, devi)) {
         snprintf(errbuf, sizeof errbuf,
                  "no CUDA device %d (set KLLM_DEVICE to a valid index)", devi);
         return -1;
     }
-    if (cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
+    if (g_drv.cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
     g_dev_index = devi;
     g_dev = dev;
     g_ctx = ctx;
@@ -430,14 +398,14 @@ int gpu_init(void) {
 // context. Returns 0 when bound, -1 when no context exists yet -- in that
 // case the caller may become the owner by calling gpu_init() itself.
 int gpu_bind_thread(void) {
-    if (!g_inited || !g_ctx || !cuCtxSetCurrent) return -1;
-    return cuCtxSetCurrent(g_ctx) ? -1 : 0;
+    if (!g_inited || !g_ctx || !g_drv.cuCtxSetCurrent) return -1;
+    return g_drv.cuCtxSetCurrent(g_ctx) ? -1 : 0;
 }
 
 int gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b) {
     if (gpu_init()) return -1;
     size_t fr = 0, tot = 0;
-    if (!cuMemGetInfo || cuMemGetInfo(&fr, &tot)) return -1;
+    if (!g_drv.cuMemGetInfo || g_drv.cuMemGetInfo(&fr, &tot)) return -1;
     if (free_b) *free_b = fr;
     if (total_b) *total_b = tot;
     return 0;
@@ -445,19 +413,19 @@ int gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b) {
 
 int gpu_device_name(char *out, int cap) {
     if (gpu_init()) return -1;
-    if (!cuDeviceGetName || !out || cap <= 0) return -1;
-    return cuDeviceGetName(out, cap, g_dev) ? -1 : 0;
+    if (!g_drv.cuDeviceGetName || !out || cap <= 0) return -1;
+    return g_drv.cuDeviceGetName(out, cap, g_dev) ? -1 : 0;
 }
 
 int gpu_device_caps(int *sm, int *n_sm) {
     if (gpu_init()) return -1;
     int major = 0, minor = 0, nm = 0;
-    if (cuDeviceGetAttribute) {
+    if (g_drv.cuDeviceGetAttribute) {
         // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR and
         // MULTIPROCESSOR_COUNT; the numeric ids are stable in the driver ABI.
-        cuDeviceGetAttribute(&major, 75, g_dev);
-        cuDeviceGetAttribute(&minor, 76, g_dev);
-        cuDeviceGetAttribute(&nm, 16, g_dev);
+        g_drv.cuDeviceGetAttribute(&major, 75, g_dev);
+        g_drv.cuDeviceGetAttribute(&minor, 76, g_dev);
+        g_drv.cuDeviceGetAttribute(&nm, 16, g_dev);
     }
     // Without attributes, keep the build-time SM as a best guess.
     if (major == 0) {
@@ -474,7 +442,7 @@ int gpu_device_caps(int *sm, int *n_sm) {
 int gpu_driver_version(void) {
     if (load_driver()) return 0;
     int v = 0;
-    if (cuDriverGetVersion) cuDriverGetVersion(&v);
+    if (g_drv.cuDriverGetVersion) g_drv.cuDriverGetVersion(&v);
     return v;
 }
 
@@ -533,9 +501,9 @@ int gpu_device_index(void) { return gpu_init() ? -1 : g_dev_index; }
 // Number of CUDA devices the driver reports (0 when libcuda is missing).
 int gpu_device_count(void) {
     if (load_driver()) return 0;
-    if (cuInit(0)) return 0;
+    if (g_drv.cuInit(0)) return 0;
     int n = 0;
-    if (!cuDeviceGetCount || cuDeviceGetCount(&n)) return 0;
+    if (!g_drv.cuDeviceGetCount || g_drv.cuDeviceGetCount(&n)) return 0;
     return n;
 }
 
@@ -546,32 +514,99 @@ int gpu_device_count(void) {
 int gpu_query_device(int index, char *name, int cap, int *sm, int *n_sm,
                      unsigned long long *total_b) {
     if (load_driver()) return -1;
-    CUresult rc = cuInit(0);
+    CUresult rc = g_drv.cuInit(0);
     if (rc) { snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc); return -1; }
     int count = 0;
-    if (cuDeviceGetCount && cuDeviceGetCount(&count) == 0 &&
+    if (g_drv.cuDeviceGetCount && g_drv.cuDeviceGetCount(&count) == 0 &&
         (index < 0 || index >= count)) {
         snprintf(errbuf, sizeof errbuf, "no CUDA device %d (%d present)", index, count);
         return -1;
     }
     CUdevice dev;
-    if (cuDeviceGet(&dev, index)) {
+    if (g_drv.cuDeviceGet(&dev, index)) {
         snprintf(errbuf, sizeof errbuf, "no CUDA device %d", index);
         return -1;
     }
-    if (name && cap > 0 && cuDeviceGetName) cuDeviceGetName(name, cap, dev);
+    if (name && cap > 0 && g_drv.cuDeviceGetName) g_drv.cuDeviceGetName(name, cap, dev);
     int major = 0, minor = 0, nm = 0;
-    if (cuDeviceGetAttribute) {
-        cuDeviceGetAttribute(&major, 75, dev);
-        cuDeviceGetAttribute(&minor, 76, dev);
-        cuDeviceGetAttribute(&nm, 16, dev);
+    if (g_drv.cuDeviceGetAttribute) {
+        g_drv.cuDeviceGetAttribute(&major, 75, dev);
+        g_drv.cuDeviceGetAttribute(&minor, 76, dev);
+        g_drv.cuDeviceGetAttribute(&nm, 16, dev);
     }
     if (sm) *sm = major * 10 + minor;
     if (n_sm) *n_sm = nm;
-    if (total_b && cuDeviceTotalMem) {
+    if (total_b && g_drv.cuDeviceTotalMem) {
         size_t t = 0;
-        if (!cuDeviceTotalMem(&t, dev)) *total_b = t;
+        if (!g_drv.cuDeviceTotalMem(&t, dev)) *total_b = t;
     }
+    return 0;
+}
+
+int gpu_caps_from_driver(const GpuDriver *d, int index, int ctx_live,
+                         GpuCaps *out, char *err, size_t errcap) {
+    #define CAPS_ERR(...) do { \
+        if (err && errcap) snprintf(err, errcap, __VA_ARGS__); \
+        return -1; \
+    } while (0)
+    if (err && errcap) err[0] = '\0';
+    if (!d) CAPS_ERR("no driver table");
+    if (!out) CAPS_ERR("out is required");
+    memset(out, 0, sizeof *out);
+    if (!d->cuInit) CAPS_ERR("cuInit is missing");
+    CUresult rc = d->cuInit(0);
+    if (rc) CAPS_ERR("cuInit failed: %d", (int)rc);
+    int count = 0;
+    if (d->cuDeviceGetCount && d->cuDeviceGetCount(&count) == 0 &&
+        (index < 0 || index >= count))
+        CAPS_ERR("no CUDA device %d (%d present)", index, count);
+    CUdevice dev;
+    if (!d->cuDeviceGet || d->cuDeviceGet(&dev, index))
+        CAPS_ERR("no CUDA device %d", index);
+    out->index = index;
+    if (d->cuDeviceGetName) d->cuDeviceGetName(out->name, sizeof out->name, dev);
+    int major = 0, minor = 0, nm = 0, v = 0;
+    if (d->cuDeviceGetAttribute) {
+        d->cuDeviceGetAttribute(&major, 75, dev);
+        d->cuDeviceGetAttribute(&minor, 76, dev);
+        d->cuDeviceGetAttribute(&nm, 16, dev);
+        out->sm = major * 10 + minor;
+        if (!d->cuDeviceGetAttribute(&v, 1, dev)) out->max_threads = v;
+        if (!d->cuDeviceGetAttribute(&v, 8, dev)) out->shared_mem = v;
+        if (!d->cuDeviceGetAttribute(&v, 41, dev)) out->unified_addr = v != 0;
+    }
+    out->n_sm = nm;
+    if (out->sm >= 53) out->has_fp16 = 1;
+    if (out->sm >= 61) out->has_dp4a = 1;
+    if (d->cuDriverGetVersion && !d->cuDriverGetVersion(&v))
+        out->driver_version = v;
+    out->has_graph = d->cuStreamBeginCapture && d->cuStreamEndCapture &&
+                     d->cuGraphLaunch &&
+                     (d->cuGraphInstantiateWithFlags || d->cuGraphInstantiate);
+    if (d->cuDeviceTotalMem) {
+        size_t t = 0;
+        if (!d->cuDeviceTotalMem(&t, dev)) out->vram_total = t;
+    }
+    // Free memory is only meaningful on the context this process owns;
+    // querying it must not create a hidden second context.
+    if (ctx_live && d->cuMemGetInfo) {
+        size_t fr = 0, tot = 0;
+        if (!d->cuMemGetInfo(&fr, &tot)) {
+            out->vram_free = fr;
+            if (!out->vram_total) out->vram_total = tot;
+        }
+    }
+    // Estimated bandwidth: memory clock (kHz) * bus width (bits) / 8 * 2
+    // (double data rate). Zero when the driver does not expose the clocks.
+    if (out->sm >= 30 && d->cuDeviceGetAttribute) {
+        int clock_khz = 0, bus_bits = 0;
+        d->cuDeviceGetAttribute(&clock_khz, 13, dev);
+        d->cuDeviceGetAttribute(&bus_bits, 37, dev);
+        if (clock_khz > 0 && bus_bits > 0)
+            out->bandwidth = (unsigned long long)clock_khz * 1000ULL *
+                             (unsigned long long)bus_bits / 8ULL * 2ULL;
+    }
+    #undef CAPS_ERR
     return 0;
 }
 
@@ -579,64 +614,14 @@ int gpu_query_caps(int index, GpuCaps *out) {
     if (!out) return -1;
     memset(out, 0, sizeof *out);
     if (load_driver()) return -1;
-    CUresult rc = cuInit(0);
-    if (rc) { snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc); return -1; }
-    int count = 0;
-    if (cuDeviceGetCount && cuDeviceGetCount(&count) == 0 &&
-        (index < 0 || index >= count)) {
-        snprintf(errbuf, sizeof errbuf, "no CUDA device %d (%d present)", index, count);
-        return -1;
-    }
-    CUdevice dev;
-    if (cuDeviceGet(&dev, index)) {
-        snprintf(errbuf, sizeof errbuf, "no CUDA device %d", index);
-        return -1;
-    }
-    out->index = index;
-    if (cuDeviceGetName) cuDeviceGetName(out->name, sizeof out->name, dev);
-    int major = 0, minor = 0, nm = 0, v = 0;
-    if (cuDeviceGetAttribute) {
-        cuDeviceGetAttribute(&major, 75, dev);
-        cuDeviceGetAttribute(&minor, 76, dev);
-        cuDeviceGetAttribute(&nm, 16, dev);
-        out->sm = major * 10 + minor;
-        if (!cuDeviceGetAttribute(&v, 1, dev)) out->max_threads = v;
-        if (!cuDeviceGetAttribute(&v, 8, dev)) out->shared_mem = v;
-        if (!cuDeviceGetAttribute(&v, 41, dev)) out->unified_addr = v != 0;
-    }
-    out->n_sm = nm;
-    if (out->sm >= 53) out->has_fp16 = 1;
-    if (out->sm >= 61) out->has_dp4a = 1;
-    out->driver_version = gpu_driver_version();
-    out->has_graph = gpu_graph_supported();
-    if (cuDeviceTotalMem) {
-        size_t t = 0;
-        if (!cuDeviceTotalMem(&t, dev)) out->vram_total = t;
-    }
-    // Free memory and a useful bandwidth estimate are only meaningful on the
-    // context this process owns. Querying them must not turn a stateless caps
-    // call into a hidden second context, so use the already-open one.
-    if (out->sm >= 30 && cuDeviceGetAttribute) {
-        int clock_khz = 0, bus_bits = 0;
-        cuDeviceGetAttribute(&clock_khz, 13, dev);
-        cuDeviceGetAttribute(&bus_bits, 37, dev);
-        if (clock_khz > 0 && bus_bits > 0)
-            out->bandwidth = (unsigned long long)clock_khz * 1000ULL *
-                             (unsigned long long)bus_bits / 8ULL * 2ULL;
-    }
-    if (g_inited && index == g_dev_index) {
-        size_t fr = 0, tot = 0;
-        if (cuMemGetInfo && !cuMemGetInfo(&fr, &tot)) {
-            out->vram_free = fr;
-            if (!out->vram_total) out->vram_total = tot;
-        }
-    }
-    return 0;
+    return gpu_caps_from_driver(&g_drv, index,
+                                g_inited && index == g_dev_index,
+                                out, errbuf, sizeof errbuf);
 }
 
 int gpu_graph_supported(void) {
-    return cuStreamBeginCapture && cuStreamEndCapture && cuGraphLaunch &&
-           (cuGraphInstantiateWithFlags || cuGraphInstantiate);
+    return g_drv.cuStreamBeginCapture && g_drv.cuStreamEndCapture && g_drv.cuGraphLaunch &&
+           (g_drv.cuGraphInstantiateWithFlags || g_drv.cuGraphInstantiate);
 }
 
 static CUfunction get_fn(qfmt_t f) {
@@ -652,13 +637,13 @@ static CUfunction get_fn(qfmt_t f) {
     if (fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); return NULL; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
-    CUresult r = cuModuleLoadData(&mod, ptx);
+    CUresult r = g_drv.cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s) = %d", path, r); return NULL; }
-    if (cuModuleGetFunction(&fn[f], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
-    if (cuFuncGetAttribute) {
+    if (g_drv.cuModuleGetFunction(&fn[f], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
+    if (g_drv.cuFuncGetAttribute) {
         int nregs = 0, smem = 0;
-        cuFuncGetAttribute(&smem, 1, fn[f]); cuFuncGetAttribute(&nregs, 4, fn[f]);
+        g_drv.cuFuncGetAttribute(&smem, 1, fn[f]); g_drv.cuFuncGetAttribute(&nregs, 4, fn[f]);
         fprintf(stderr, "[gpu] %-6s regs=%d smem=%d (R=%d W=%d)\n", qf_name(f), nregs, smem, g_R[f], g_W[f]);
     }
     fn_ok[f] = 1;
@@ -699,15 +684,15 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     if (fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); return NULL; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
-    CUresult r = cuModuleLoadData(&mod, ptx);
+    CUresult r = g_drv.cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s) = %d", path, r); return NULL; }
-    if (cuModuleGetFunction(&fnb[f][bi], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
+    if (g_drv.cuModuleGetFunction(&fnb[f][bi], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
     g_Rb[f][bi] = rr; g_Wb[f][bi] = ww;
-    if (cuFuncGetAttribute) {
+    if (g_drv.cuFuncGetAttribute) {
         int nregs = 0, smem = 0, lmem = 0;
-        cuFuncGetAttribute(&smem, 1, fnb[f][bi]); cuFuncGetAttribute(&nregs, 4, fnb[f][bi]);
-        cuFuncGetAttribute(&lmem, 3, fnb[f][bi]);
+        g_drv.cuFuncGetAttribute(&smem, 1, fnb[f][bi]); g_drv.cuFuncGetAttribute(&nregs, 4, fnb[f][bi]);
+        g_drv.cuFuncGetAttribute(&lmem, 3, fnb[f][bi]);
         fprintf(stderr, "[gpu] %-6s B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n", qf_name(f), B, nregs, smem, lmem, rr, ww);
     }
     fnb_ok[f][bi] = 1;
@@ -721,7 +706,7 @@ static int launch_b(GpuTensor *g, unsigned long long xdev, unsigned long long yd
     int rb = g_Rb[g->fmt][B - 2], wb = g_Wb[g->fmt][B - 2];
     unsigned span = (unsigned)(wb * rb);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(wb * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = g_drv.cuLaunchKernel(f, grid, 1, 1, (unsigned)(wb * 32), 1, 1, 0, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel b%d (%d)", B, r); return -1; }
     return 0;
 }
@@ -750,10 +735,10 @@ static CUfunction get_tile(qfmt_t f) {
     if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); fnt_bad[f] = 1; return NULL; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
-    CUresult r = cuModuleLoadData(&mod, ptx);
+    CUresult r = g_drv.cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { fnt_bad[f] = 1; return NULL; }
-    if (cuModuleGetFunction(&fnt[f], mod, "gemv")) { fnt_bad[f] = 1; return NULL; }
+    if (g_drv.cuModuleGetFunction(&fnt[f], mod, "gemv")) { fnt_bad[f] = 1; return NULL; }
     fnt_ok[f] = 1;
     return fnt[f];
 }
@@ -765,7 +750,7 @@ static int launch_tile(GpuTensor *g, unsigned long long xdev, unsigned long long
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned grid = (unsigned)((g->M + 63) / 64);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g_stream, args, NULL);
+    CUresult r = g_drv.cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel tile (%d)", r); return -1; }
     return 0;
 }
@@ -805,30 +790,30 @@ int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long yde
 // Bench a batched launch. x is B*K, y is B*M, both device-side and untimed.
 double gpu_bench_b(GpuTensor *g, int B, int iters) {
     CUdeviceptr xb = 0, yb = 0;
-    if (cuMemAlloc(&xb, (size_t)g->K * 4 * B)) return -1;
-    if (cuMemAlloc(&yb, (size_t)g->M * 4 * B)) { cuMemFree(xb); return -1; }
+    if (g_drv.cuMemAlloc(&xb, (size_t)g->K * 4 * B)) return -1;
+    if (g_drv.cuMemAlloc(&yb, (size_t)g->M * 4 * B)) { g_drv.cuMemFree(xb); return -1; }
     float *hx = malloc((size_t)g->K * 4 * B);
     for (int i = 0; i < g->K * B; i++) hx[i] = (float)(i % 17) * 0.01f;
-    cuMemcpyHtoD(xb, hx, (size_t)g->K * 4 * B);
+    g_drv.cuMemcpyHtoD(xb, hx, (size_t)g->K * 4 * B);
     free(hx);
     int tile = (B == 64 && get_tile(g->fmt) != NULL);
-    for (int i = 0; i < 10; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { cuMemFree(xb); cuMemFree(yb); return -1; }
-    cuCtxSynchronize();
+    for (int i = 0; i < 10; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { g_drv.cuMemFree(xb); g_drv.cuMemFree(yb); return -1; }
+    g_drv.cuCtxSynchronize();
     double best = 1e30;
     for (int round = 0; round < 3; round++) {
         double t0 = now_ms();
-        for (int i = 0; i < iters; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { cuMemFree(xb); cuMemFree(yb); return -1; }
-        cuCtxSynchronize();
+        for (int i = 0; i < iters; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { g_drv.cuMemFree(xb); g_drv.cuMemFree(yb); return -1; }
+        g_drv.cuCtxSynchronize();
         double ms = kllm_dt_ms(t0) / iters;
         if (ms < best) best = ms;
     }
-    cuMemFree(xb); cuMemFree(yb);
+    g_drv.cuMemFree(xb); g_drv.cuMemFree(yb);
     return best;
 }
 
 int gpu_alloc_xy(int kmax, int mmax) {
-    if (cuMemAlloc(&g_x, (size_t)kmax * 4)) return -1;
-    if (cuMemAlloc(&g_y, (size_t)mmax * 4)) return -1;
+    if (g_drv.cuMemAlloc(&g_x, (size_t)kmax * 4)) return -1;
+    if (g_drv.cuMemAlloc(&g_y, (size_t)mmax * 4)) return -1;
     return 0;
 }
 
@@ -845,9 +830,9 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
             return -1;
         }
         size_t qb = (size_t)t->Mp * t->K * 4;
-        CUresult r = cuMemAlloc(&g->q, qb);
+        CUresult r = g_drv.cuMemAlloc(&g->q, qb);
         if (r) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc f32 quants (%d)", r); return -1; }
-        if ((r = cuMemcpyHtoD(g->q, t->f32_il ? t->f32_il : t->f32, qb))) {
+        if ((r = g_drv.cuMemcpyHtoD(g->q, t->f32_il ? t->f32_il : t->f32, qb))) {
             snprintf(errbuf, sizeof errbuf, "H2D f32 quants (%d)", r); return -1;
         }
         g->s = g->mn = 0;
@@ -877,27 +862,27 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
         if (!sm) { snprintf(errbuf, sizeof errbuf, "oom packing scales"); return -1; }
         for (size_t i = 0; i < n; i++)
             sm[i] = (uint32_t)sc_src[i] | ((uint32_t)mn_src[i] << 16);
-        if ((r = cuMemAlloc(&g->s, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "cuMemAlloc sm (%d)", r); return -1; }
-        if ((r = cuMemcpyHtoD(g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
+        if ((r = g_drv.cuMemAlloc(&g->s, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "cuMemAlloc sm (%d)", r); return -1; }
+        if ((r = g_drv.cuMemcpyHtoD(g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
         free(sm);
         g->mn = g->s;
     } else {
-        if ((r = cuMemAlloc(&g->s, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
-        if ((r = cuMemcpyHtoD(g->s, sc_src, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "H2D scales (%d)", r); return -1; }
+        if ((r = g_drv.cuMemAlloc(&g->s, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
+        if ((r = g_drv.cuMemcpyHtoD(g->s, sc_src, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "H2D scales (%d)", r); return -1; }
         g->mn = g->s;
     }
     size_t qb = (t->fmt == QF_Q4 || t->fmt == QF_Q4K) ? (size_t)t->Mp * nb * 16 : (size_t)t->Mp * t->K;
-    if ((r = cuMemAlloc(&g->q, qb))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc quants (%d)", r); return -1; }
-    if ((r = cuMemcpyHtoD(g->q, q_src, qb))) { snprintf(errbuf, sizeof errbuf, "H2D quants (%d)", r); return -1; }
+    if ((r = g_drv.cuMemAlloc(&g->q, qb))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc quants (%d)", r); return -1; }
+    if ((r = g_drv.cuMemcpyHtoD(g->q, q_src, qb))) { snprintf(errbuf, sizeof errbuf, "H2D quants (%d)", r); return -1; }
     g->ready = 1;
     return 0;
 }
 
 void gpu_free_tensor(GpuTensor *g) {
     if (!g->ready) return;
-    if (g->s) cuMemFree(g->s);
-    if (g->mn && g->mn != g->s) cuMemFree(g->mn);
-    if (g->q) cuMemFree(g->q);
+    if (g->s) g_drv.cuMemFree(g->s);
+    if (g->mn && g->mn != g->s) g_drv.cuMemFree(g->mn);
+    if (g->q) g_drv.cuMemFree(g->q);
     memset(g, 0, sizeof *g);
 }
 
@@ -907,7 +892,7 @@ static int launch_nosync(GpuTensor *g) {
     void *args[] = { &g->s, &g->mn, &g->q, &g_x, &g_y, &g->M, &g->K };
     unsigned span = (unsigned)(g_W[g->fmt] * g_R[g->fmt]);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(g_W[g->fmt] * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = g_drv.cuLaunchKernel(f, grid, 1, 1, (unsigned)(g_W[g->fmt] * 32), 1, 1, 0, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel (%d)", r); return -1; }
     return 0;
 }
@@ -915,16 +900,16 @@ static int launch_nosync(GpuTensor *g) {
 static int launch(GpuTensor *g) {
     if (launch_nosync(g)) return -1;
     CUresult r;
-    if ((r = cuCtxSynchronize())) { snprintf(errbuf, sizeof errbuf, "launch sync (%d)", r); return -1; }
+    if ((r = g_drv.cuCtxSynchronize())) { snprintf(errbuf, sizeof errbuf, "launch sync (%d)", r); return -1; }
     return 0;
 }
 
 void gpu_gemv_sync(GpuTensor *g, const float *x, float *y) {
     CUresult r;
     errbuf[0] = 0;
-    if ((r = cuMemcpyHtoD(g_x, x, (size_t)g->K * 4))) { snprintf(errbuf, sizeof errbuf, "H2D x (%d)", r); return; }
+    if ((r = g_drv.cuMemcpyHtoD(g_x, x, (size_t)g->K * 4))) { snprintf(errbuf, sizeof errbuf, "H2D x (%d)", r); return; }
     if (launch(g)) return;
-    if ((r = cuMemcpyDtoH(y, g_y, (size_t)g->Mlog * 4))) { snprintf(errbuf, sizeof errbuf, "D2H y (%d)", r); return; }
+    if ((r = g_drv.cuMemcpyDtoH(y, g_y, (size_t)g->Mlog * 4))) { snprintf(errbuf, sizeof errbuf, "D2H y (%d)", r); return; }
 }
 
 // Load "<base>_R<R>W<W>.ptx" and return its `gemv` entry, or NULL.
@@ -956,7 +941,7 @@ static int launch_cfg(qfmt_t f, int R, int W, GpuTensor *g,
     unsigned span = (unsigned)(W * R);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
-    CUresult r = cuLaunchKernel(fnc, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = g_drv.cuLaunchKernel(fnc, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel cfg R%dW%d (%d)", R, W, (int)r); return -1; }
     return 0;
 }
@@ -983,7 +968,7 @@ int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev)
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned span = (unsigned)(W * R);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = g_drv.cuLaunchKernel(f, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel dev (%d)", r); return -1; }
     return 0;
 }
@@ -1252,14 +1237,14 @@ int gpu_apply_launch_plan(void) {
 double gpu_bench_async(GpuTensor *g, int iters) {
     static float *sx = NULL;
     if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
+    g_drv.cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
     for (int i = 0; i < 20; i++) if (launch_nosync(g)) return -1;
-    cuCtxSynchronize();
+    g_drv.cuCtxSynchronize();
     double best = 1e30;
     for (int round = 0; round < 3; round++) {
         double t0 = now_ms();
         for (int i = 0; i < iters; i++) if (launch_nosync(g)) return -1;
-        cuCtxSynchronize();
+        g_drv.cuCtxSynchronize();
         double ms = kllm_dt_ms(t0) / iters;
         if (ms < best) best = ms;
     }
@@ -1269,14 +1254,14 @@ double gpu_bench_async(GpuTensor *g, int iters) {
 double gpu_bench(GpuTensor *g, int iters) {
     static float *sx = NULL;
     if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
+    g_drv.cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
     for (int i = 0; i < 10; i++) if (launch(g)) return -1;
-    cuCtxSynchronize();
+    g_drv.cuCtxSynchronize();
     double best = 1e30;
     for (int round = 0; round < 3; round++) {          // clocks drift; keep the best round
         double t0 = now_ms();
         for (int i = 0; i < iters; i++) if (launch(g)) return -1;
-        cuCtxSynchronize();
+        g_drv.cuCtxSynchronize();
         double t1 = now_ms();
         double ms = (t1 - t0) / iters;
         if (ms < best) best = ms;
@@ -1292,10 +1277,10 @@ int gpu_load_module(const char *path, const char *entry, void **fnout) {
     if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); snprintf(errbuf, sizeof errbuf, "read %s", path); return -1; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
-    CUresult r = cuModuleLoadData(&mod, ptx);
+    CUresult r = g_drv.cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s)=%d", path, r); return -1; }
-    r = cuModuleGetFunction((CUfunction*)fnout, mod, entry);
+    r = g_drv.cuModuleGetFunction((CUfunction*)fnout, mod, entry);
     if (r) { snprintf(errbuf, sizeof errbuf, "no %s in %s (%d)", entry, path, r); return -1; }
     return 0;
 }
@@ -1310,20 +1295,20 @@ int gpu_load_module_multi(const char *path, const char *const *names, void **fns
     if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); snprintf(errbuf, sizeof errbuf, "read %s", path); return -1; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
-    CUresult r = cuModuleLoadData(&mod, ptx);
+    CUresult r = g_drv.cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s)=%d", path, r); return -1; }
     int info = getenv("KLLM_GPU_INFO") != NULL;
     for (int i = 0; i < n; i++) {
-        r = cuModuleGetFunction((CUfunction*)fns[i], mod, names[i]);
+        r = g_drv.cuModuleGetFunction((CUfunction*)fns[i], mod, names[i]);
         if (r) { snprintf(errbuf, sizeof errbuf, "no %s in %s (%d)", names[i], path, r); return -1; }
-        if (info && cuFuncGetAttribute) {
+        if (info && g_drv.cuFuncGetAttribute) {
             // regs/thread decides occupancy; 0 means "spills to local memory".
             int regs = 0, smem = 0, lmem = 0, thr = 0;
-            cuFuncGetAttribute(&regs, 4, (CUfunction)*(void**)fns[i]);
-            cuFuncGetAttribute(&smem, 1, (CUfunction)*(void**)fns[i]);
-            cuFuncGetAttribute(&lmem, 3, (CUfunction)*(void**)fns[i]);
-            cuFuncGetAttribute(&thr, 0, (CUfunction)*(void**)fns[i]);
+            g_drv.cuFuncGetAttribute(&regs, 4, (CUfunction)*(void**)fns[i]);
+            g_drv.cuFuncGetAttribute(&smem, 1, (CUfunction)*(void**)fns[i]);
+            g_drv.cuFuncGetAttribute(&lmem, 3, (CUfunction)*(void**)fns[i]);
+            g_drv.cuFuncGetAttribute(&thr, 0, (CUfunction)*(void**)fns[i]);
             fprintf(stderr, "[kinfo] %-16s regs=%-3d smem=%-6d lmem=%-4d maxthr=%d\n",
                     names[i], regs, smem, lmem, thr);
         }
@@ -1332,10 +1317,10 @@ int gpu_load_module_multi(const char *path, const char *const *names, void **fns
 }
 
 int gpu_mem_alloc(size_t bytes, unsigned long long *out) {
-    CUresult r = cuMemAlloc((CUdeviceptr*)out, bytes);
+    CUresult r = g_drv.cuMemAlloc((CUdeviceptr*)out, bytes);
     if (r) {
         size_t fr = 0, tot = 0;
-        if (cuMemGetInfo) cuMemGetInfo(&fr, &tot);
+        if (g_drv.cuMemGetInfo) g_drv.cuMemGetInfo(&fr, &tot);
         if (fr || tot)
             snprintf(errbuf, sizeof errbuf,
                      "cuMemAlloc(%zu MB)=%d: %zu MB free of %zu MB; "
@@ -1347,76 +1332,76 @@ int gpu_mem_alloc(size_t bytes, unsigned long long *out) {
     }
     return 0;
 }
-void gpu_mem_free(unsigned long long p) { if (p) cuMemFree(p); }
+void gpu_mem_free(unsigned long long p) { if (p) g_drv.cuMemFree(p); }
 // Page-locked host memory for copy staging. Pinning lets the driver DMA
 // straight out of it instead of bouncing through its own staging buffer.
 int gpu_host_alloc(size_t bytes, void **out) {
-    if (!cuMemAllocHost) return -1;
-    CUresult r = cuMemAllocHost(out, bytes);
+    if (!g_drv.cuMemAllocHost) return -1;
+    CUresult r = g_drv.cuMemAllocHost(out, bytes);
     if (r) { snprintf(errbuf, sizeof errbuf, "MemAllocHost(%zu)=%d", bytes, (int)r); return -1; }
     return 0;
 }
 void gpu_host_free(void *p) {
-    if (p && cuMemFreeHost) cuMemFreeHost(p);
+    if (p && g_drv.cuMemFreeHost) g_drv.cuMemFreeHost(p);
 }
 
 int gpu_mem_h2d(unsigned long long dst, const void *src, size_t n) {
-    CUresult r = cuMemcpyHtoD(dst, src, n);
+    CUresult r = g_drv.cuMemcpyHtoD(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_mem_d2h(void *dst, unsigned long long src, size_t n) {
-    CUresult r = cuMemcpyDtoH(dst, src, n);
+    CUresult r = g_drv.cuMemcpyDtoH(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2H(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_kernel_launch(void *fn, unsigned gx, unsigned gy, unsigned gz,
                       unsigned bx, unsigned by, unsigned bz,
                       unsigned smem, void **args) {
-    CUresult r = cuLaunchKernel((CUfunction)fn, gx,gy,gz, bx,by,bz, smem, g_stream, args, NULL);
+    CUresult r = g_drv.cuLaunchKernel((CUfunction)fn, gx,gy,gz, bx,by,bz, smem, g_stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel(%d)", r); return -1; }
     // Debug aid: make every launch synchronous so a kernel fault is reported
     // at the launch that caused it instead of the next memcpy.
     if (getenv("KLLM_SYNC_LAUNCH")) {
-        r = cuCtxSynchronize();
+        r = g_drv.cuCtxSynchronize();
         if (r) { snprintf(errbuf, sizeof errbuf, "sync after launch(%d)", (int)r); return -1; }
     }
     return 0;
 }
 void gpu_ctx_sync(void) {
-    CUresult r = cuCtxSynchronize();
+    CUresult r = g_drv.cuCtxSynchronize();
     if (r) snprintf(errbuf, sizeof errbuf, "sync(%d)", (int)r);
 }
 
 int gpu_event_create(void **ev) {
-    if (!cuEventCreate) { snprintf(errbuf, sizeof errbuf, "no cuEventCreate"); return -1; }
-    CUresult r = cuEventCreate(ev, 0);
+    if (!g_drv.cuEventCreate) { snprintf(errbuf, sizeof errbuf, "no cuEventCreate"); return -1; }
+    CUresult r = g_drv.cuEventCreate(ev, 0);
     if (r) { snprintf(errbuf, sizeof errbuf, "eventCreate(%d)", (int)r); return -1; }
     return 0;
 }
 void gpu_event_destroy(void *ev) {
-    if (ev && cuEventDestroy) cuEventDestroy(ev);
+    if (ev && g_drv.cuEventDestroy) g_drv.cuEventDestroy(ev);
 }
 int gpu_event_record(void *ev) {
-    if (!cuEventRecord) return -1;
-    CUresult r = cuEventRecord(ev, g_stream);
+    if (!g_drv.cuEventRecord) return -1;
+    CUresult r = g_drv.cuEventRecord(ev, g_stream);
     if (r) { snprintf(errbuf, sizeof errbuf, "eventRecord(%d)", (int)r); return -1; }
     return 0;
 }
 int gpu_event_sync(void *ev) {
-    if (!cuEventSynchronize) return -1;
-    CUresult r = cuEventSynchronize(ev);
+    if (!g_drv.cuEventSynchronize) return -1;
+    CUresult r = g_drv.cuEventSynchronize(ev);
     if (r) { snprintf(errbuf, sizeof errbuf, "eventSync(%d)", (int)r); return -1; }
     return 0;
 }
 double gpu_event_ms(void *a, void *b) {
     float ms = -1.0f;
-    if (!cuEventElapsedTime || cuEventElapsedTime(&ms, a, b)) return -1.0;
+    if (!g_drv.cuEventElapsedTime || g_drv.cuEventElapsedTime(&ms, a, b)) return -1.0;
     return (double)ms;
 }
 
 int gpu_mem_copy(unsigned long long dst, unsigned long long src, size_t n) {
-    CUresult r = cuMemcpyDtoD(dst, src, n);
+    CUresult r = g_drv.cuMemcpyDtoD(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2D(%zu)=%d", n, r); return -1; }
     return 0;
 }
@@ -1433,15 +1418,14 @@ int gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, cha
     if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); snprintf(err, errlen, "read failed"); return -1; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
-    static CUresult (*cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, int*, void**);
-    if (!cuModuleLoadDataEx) cuModuleLoadDataEx = (void*)dlsym(culib, "cuModuleLoadDataEx");
+    if (!g_drv.cuModuleLoadDataEx) g_drv.cuModuleLoadDataEx = (void*)dlsym(culib, "cuModuleLoadDataEx");
     CUresult r;
-    if (cuModuleLoadDataEx) {
+    if (g_drv.cuModuleLoadDataEx) {
         int opts[2] = { 5, 6 };              /* ERROR_LOG_BUFFER, ERROR_LOG_BUFFER_SIZE */
         void *vals[2] = { jitlog, (void*)(size_t)sizeof jitlog };
-        r = cuModuleLoadDataEx(&mod, ptx, 2, opts, vals);
+        r = g_drv.cuModuleLoadDataEx(&mod, ptx, 2, opts, vals);
     } else {
-        r = cuModuleLoadData(&mod, ptx);
+        r = g_drv.cuModuleLoadData(&mod, ptx);
     }
     free(ptx);
     if (r) {
@@ -1449,8 +1433,8 @@ int gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, cha
         return -1;
     }
     CUfunction f;
-    r = cuModuleGetFunction(&f, mod, entry);
+    r = g_drv.cuModuleGetFunction(&f, mod, entry);
     if (r) { snprintf(err, errlen, "no %s entry (%d)", entry, r); return -1; }
-    if (cuFuncGetAttribute) { cuFuncGetAttribute(smem, 1, f); cuFuncGetAttribute(regs, 4, f); }
+    if (g_drv.cuFuncGetAttribute) { g_drv.cuFuncGetAttribute(smem, 1, f); g_drv.cuFuncGetAttribute(regs, 4, f); }
     return 0;
 }

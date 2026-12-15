@@ -50,6 +50,11 @@ typedef struct {
     char name[128];
 } GpuCaps;
 int  gpu_query_caps(int index, GpuCaps *out);
+// Same computation over an explicit driver table (see gpu_driver.h): used by
+// gpu_query_caps() with the real libcuda and by tests with a fake driver.
+struct GpuDriver;
+int  gpu_caps_from_driver(const struct GpuDriver *d, int index, int ctx_live,
+                          GpuCaps *out, char *err, size_t errcap);
 // 1 when the driver exports the stream-capture / graph entry points.
 int  gpu_graph_supported(void);
 int  gpu_upload(GpuTensor *g, const QTensor *t);
