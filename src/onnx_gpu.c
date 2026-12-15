@@ -19,7 +19,8 @@ static void *fn_rowsum, *fn_colsum;
 static void *fn_mm_f32, *fn_mm_f32_t[4];  // rows: 4, 5, 6, 8
 static void *fn_mm_f32_w5;              // warp-shared B tile
 static void *fn_ew[4];
-static void *fn_un[10];
+static void *fn_un[11];
+static void *fn_layernorm;
 static void *fn_cast_i32_f32, *fn_cast_u8_f32, *fn_cast_i8_f32;
 static void *fn_cast_bool_f32, *fn_cast_i64_f32;
 static void *fn_cast_f32_i32, *fn_cast_f32_u8, *fn_cast_f32_i8;
@@ -48,7 +49,7 @@ int og_init(void) {
         "mm_f32_t6", "mm_f32_t8", "mm_f32_w5",
         "ew_add", "ew_sub", "ew_mul", "ew_div",
         "u_sqrt", "u_recip", "u_sigmoid", "u_isnan",
-        "u_tanh", "u_exp", "u_neg", "u_ceil", "u_relu", "u_leaky",
+        "u_tanh", "u_exp", "u_neg", "u_ceil", "u_relu", "u_leaky", "u_erf",
         "cast_i32_f32", "cast_u8_f32", "cast_i8_f32", "cast_bool_f32",
         "cast_i64_f32", "cast_f32_i32", "cast_f32_u8", "cast_f32_i8",
         "cast_f32_bool", "cast_f32_i64", "cast_u8_i32", "cast_i32_u8",
@@ -56,7 +57,7 @@ int og_init(void) {
         "dq_scan", "dq_finish", "dq_quant",
         "tr_1", "tr_2", "tr_4", "tr_8", "conv1d", "convt1d", "conv_col", "bias_col",
         "softmax_last", "logsoftmax_last", "gather", "where_f32", "reduce_last",
-        "reduce_axis",
+        "reduce_axis", "layernorm",
         "scopy_1", "scopy_2", "scopy_4", "scopy_8",
     };
     static void *ptrs[] = {
@@ -69,7 +70,7 @@ int og_init(void) {
         &fn_ew[0], &fn_ew[1], &fn_ew[2], &fn_ew[3],
         &fn_un[0], &fn_un[1], &fn_un[2], &fn_un[3],
         &fn_un[4], &fn_un[5], &fn_un[6], &fn_un[7], &fn_un[8],
-        &fn_un[9],
+        &fn_un[9], &fn_un[10],
         &fn_cast_i32_f32, &fn_cast_u8_f32, &fn_cast_i8_f32, &fn_cast_bool_f32,
         &fn_cast_i64_f32, &fn_cast_f32_i32, &fn_cast_f32_u8, &fn_cast_f32_i8,
         &fn_cast_f32_bool, &fn_cast_f32_i64, &fn_cast_u8_i32, &fn_cast_i32_u8,
@@ -78,7 +79,7 @@ int og_init(void) {
         &fn_tr[0], &fn_tr[1], &fn_tr[2], &fn_tr[3], &fn_conv1d, &fn_convt1d,
         &fn_conv_col, &fn_bias_col,
         &fn_softmax, &fn_logsoftmax, &fn_gather, &fn_where, &fn_reduce,
-        &fn_reduce_axis,
+        &fn_reduce_axis, &fn_layernorm,
         &fn_scopy[0], &fn_scopy[1], &fn_scopy[2], &fn_scopy[3],
     };
     char path[512];
@@ -518,7 +519,7 @@ int og_ew(int kind, unsigned long long o, unsigned long long a,
 
 int og_unary(int kind, unsigned long long o, unsigned long long a, int n,
              float alpha) {
-    if (kind < 0 || kind > 9) return -1;
+    if (kind < 0 || kind > 10) return -1;
     unsigned gx = (unsigned)((n + 255) / 256);
     void *args[] = { &o, &a, &n, &alpha };
     return gpu_kernel_launch(fn_un[kind], gx, 1, 1, 256, 1, 1, 0, args);
@@ -683,6 +684,16 @@ int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
     void *args[] = { &o, &a, &rows, &cols };
     return gpu_kernel_launch(log_softmax ? fn_logsoftmax : fn_softmax,
                              (unsigned)rows, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_layernorm(unsigned long long o, unsigned long long a,
+                 unsigned long long gamma, unsigned long long beta,
+                 int rows, int cols, float eps, int has_gamma, int has_beta) {
+    if (rows < 0 || cols <= 0) return -1;
+    unsigned gx = (unsigned)((rows + 255) / 256);
+    unsigned flags = (unsigned)((has_gamma ? 1u : 0u) | (has_beta ? 2u : 0u));
+    void *args[] = { &o, &a, &gamma, &beta, &rows, &cols, &eps, &flags };
+    return gpu_kernel_launch(fn_layernorm, gx, 1, 1, 256, 1, 1, 0, args);
 }
 
 int og_gather(unsigned long long o, unsigned long long a,

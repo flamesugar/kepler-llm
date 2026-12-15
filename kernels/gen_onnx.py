@@ -1219,6 +1219,114 @@ def reduce_last():
 reduce_last()
 
 
+def layernorm():
+    """LayerNormalization over the last axis. One thread per row: three passes
+    (mean, variance, scale+shift) so the row is never staged in registers."""
+    e(".visible .entry layernorm(")
+    e("    .param .u64 o_ptr,")
+    e("    .param .u64 a_ptr,")
+    e("    .param .u64 g_ptr,")
+    e("    .param .u64 b_ptr,")
+    e("    .param .u32 rows,")
+    e("    .param .u32 cols,")
+    e("    .param .f32 eps,")
+    e("    .param .u32 flags")           # bit0 gamma, bit1 beta
+    e(")")
+    e("{")
+    hdr_regs(ints=24, i64=16, f32=20, preds=8)
+    e("    mov.u32 %r0, %ctaid.x;")
+    e("    shl.b32 %r0, %r0, 8;")
+    e("    mov.u32 %r1, %tid.x;")
+    e("    add.u32 %r1, %r0, %r1;")
+    e("    ld.param.u32 %r2, [rows];")
+    e("    setp.ge.u32 %p0, %r1, %r2;")
+    e("    @%p0 ret;")
+    e("    ld.param.u32 %r3, [cols];")
+    e("    mul.lo.u32 %r4, %r1, %r3;")
+    e("    cvt.u64.u32 %rd0, %r4;")
+    e("    shl.b64 %rd0, %rd0, 2;")
+    e("    ld.param.u64 %rd1, [a_ptr];")
+    e("    add.u64 %rd1, %rd1, %rd0;")
+    e("    ld.param.u64 %rd2, [o_ptr];")
+    e("    add.u64 %rd2, %rd2, %rd0;")
+    # pass 1: mean
+    e("    mov.u32 %r6, 0;")
+    e("    mov.f32 %f0, 0f00000000;")
+    e("    mov.u64 %rd5, %rd1;")
+    e("LNSUM:")
+    e("    setp.ge.u32 %p1, %r6, %r3;")
+    e("    @%p1 bra LNSUMD;")
+    e("    ld.global.f32 %f2, [%rd5];")
+    e("    add.f32 %f0, %f0, %f2;")
+    e("    add.u64 %rd5, %rd5, 4;")
+    e("    add.u32 %r6, %r6, 1;")
+    e("    bra LNSUM;")
+    e("LNSUMD:")
+    e("    cvt.rn.f32.u32 %f4, %r3;")
+    e("    div.rn.f32 %f4, %f0, %f4;")
+    # pass 2: variance
+    e("    mov.u32 %r6, 0;")
+    e("    mov.f32 %f1, 0f00000000;")
+    e("    mov.u64 %rd5, %rd1;")
+    e("LNVAR:")
+    e("    setp.ge.u32 %p1, %r6, %r3;")
+    e("    @%p1 bra LNVARD;")
+    e("    ld.global.f32 %f2, [%rd5];")
+    e("    sub.f32 %f3, %f2, %f4;")
+    e("    fma.rn.f32 %f1, %f3, %f3, %f1;")
+    e("    add.u64 %rd5, %rd5, 4;")
+    e("    add.u32 %r6, %r6, 1;")
+    e("    bra LNVAR;")
+    e("LNVARD:")
+    e("    cvt.rn.f32.u32 %f5, %r3;")
+    e("    div.rn.f32 %f1, %f1, %f5;")
+    e("    ld.param.f32 %f6, [eps];")
+    e("    add.f32 %f1, %f1, %f6;")
+    e("    sqrt.rn.f32 %f1, %f1;")
+    e("    mov.f32 %f5, 0f3F800000;")
+    e("    div.rn.f32 %f1, %f5, %f1;")     # inverse std
+    # optional scale/shift
+    e("    ld.param.u32 %r7, [flags];")
+    e("    and.b32 %r8, %r7, 1;")
+    e("    setp.ne.u32 %p5, %r8, 0;")
+    e("    and.b32 %r9, %r7, 2;")
+    e("    setp.ne.u32 %p6, %r9, 0;")
+    e("    mov.u64 %rd7, 0;")
+    e("    ld.param.u64 %rd7, [g_ptr];")
+    e("    mov.u64 %rd8, 0;")
+    e("    ld.param.u64 %rd8, [b_ptr];")
+    # pass 3: normalise
+    e("    mov.u32 %r6, 0;")
+    e("    mov.u64 %rd5, %rd1;")
+    e("    mov.u64 %rd6, %rd2;")
+    e("LNOUT:")
+    e("    setp.ge.u32 %p1, %r6, %r3;")
+    e("    @%p1 bra LNOUTD;")
+    e("    ld.global.f32 %f2, [%rd5];")
+    e("    sub.f32 %f2, %f2, %f4;")
+    e("    mul.f32 %f2, %f2, %f1;")
+    e("    mov.f32 %f6, 0f3F800000;")
+    e("    @%p5 ld.global.f32 %f6, [%rd7];")
+    e("    @%p5 add.u64 %rd7, %rd7, 4;")
+    e("    mul.f32 %f2, %f2, %f6;")
+    e("    mov.f32 %f7, 0f00000000;")
+    e("    @%p6 ld.global.f32 %f7, [%rd8];")
+    e("    @%p6 add.u64 %rd8, %rd8, 4;")
+    e("    add.f32 %f2, %f2, %f7;")
+    e("    st.global.f32 [%rd6], %f2;")
+    e("    add.u64 %rd5, %rd5, 4;")
+    e("    add.u64 %rd6, %rd6, 4;")
+    e("    add.u32 %r6, %r6, 1;")
+    e("    bra LNOUT;")
+    e("LNOUTD:")
+    e("    ret;")
+    e("}")
+    e("")
+
+
+layernorm()
+
+
 def reduce_axis():
     """ReduceSum/Mean/Min/Max over an axis that is not the last one.
 
@@ -1463,6 +1571,33 @@ unary_f32("u_leaky", [
     "setp.lt.f32 %p1, %f0, 0f00000000;",
     "mul.f32 %f1, %f0, %f1;",
     "selp.f32 %f0, %f1, %f0, %p1;",
+])
+# erf via Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7), which is what every
+# GELU decomposition in the ONNX graphs needs. Six f32 registers are enough:
+# %f0 x, %f1 t, %f2 poly, %f3 exp, %f4 sign, %f5 |x|.
+unary_f32("u_erf", [
+    "mov.f32 %f4, 0f3F800000;",
+    "setp.lt.f32 %p1, %f0, 0f00000000;",
+    "@%p1 neg.f32 %f4, %f4;",
+    "abs.f32 %f5, %f0;",
+    "mul.f32 %f1, %f5, 0f3EA7BA05;",       # p
+    "add.f32 %f1, %f1, 0f3F800000;",
+    "mov.f32 %f2, 0f3F800000;",
+    "div.rn.f32 %f1, %f2, %f1;",           # t = 1/(1+p|x|)
+    "mov.f32 %f2, 0f3F87DC22;",            # a5
+    "fma.rn.f32 %f2, %f2, %f1, 0fBFBA00E3;",  # + a4
+    "fma.rn.f32 %f2, %f2, %f1, 0f3FB5F0E3;",  # + a3
+    "fma.rn.f32 %f2, %f2, %f1, 0fBE91A98E;",  # + a2
+    "fma.rn.f32 %f2, %f2, %f1, 0f3E827906;",  # + a1
+    "mul.f32 %f2, %f2, %f1;",
+    "mul.f32 %f3, %f5, %f5;",
+    "neg.f32 %f3, %f3;",
+    "mul.f32 %f3, %f3, 0f3FB8AA3B;",       # log2(e)
+    "ex2.approx.f32 %f3, %f3;",
+    "mul.f32 %f2, %f2, %f3;",
+    "mov.f32 %f3, 0f3F800000;",
+    "sub.f32 %f2, %f3, %f2;",
+    "mul.f32 %f0, %f2, %f4;",
 ])
 
 
@@ -2369,4 +2504,4 @@ softmax(True)
 
 open(OUT, "w").write("\n".join(L) + "\n")
 print(f"onnx.ptx: sm={SM} entries=mm_i8(4), mm_i8v(2), mm_i8bz(1), mm_i8fs(3), mm_i8fs82, mm_i8fs161, rowsum, colsum, mm_f32, ew(4), where, reduce, scopy(4), unary(10), cast(12), gather, "
-      f"dynquant(3), transpose(4), conv1d, convt1d, softmax(2)")
+      f"dynquant(3), transpose(4), conv1d, convt1d, softmax(2), layernorm")

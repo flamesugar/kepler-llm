@@ -123,6 +123,11 @@ int og_convt1d(unsigned long long o, unsigned long long a,
                int K, int group, int stride, int dil, int pad);
 int og_softmax(int log_softmax, unsigned long long o, unsigned long long a,
                int rows, int cols);
+// LayerNormalization over the trailing `cols` elements of each of `rows` rows.
+// gamma/beta are applied only when the corresponding flag bit is set.
+int og_layernorm(unsigned long long o, unsigned long long a,
+                 unsigned long long gamma, unsigned long long beta,
+                 int rows, int cols, float eps, int has_gamma, int has_beta);
 // Gather along one axis; indices are 1-D or scalar, int32 or int64.
 int og_gather(unsigned long long o, unsigned long long a,
               unsigned long long idx, int outer, int axis_dim, int inner,

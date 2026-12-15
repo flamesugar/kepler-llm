@@ -50,6 +50,11 @@ static int fld_bytes(Buf *b, uint32_t f, const void *p, size_t n) {
 }
 static int fld_str(Buf *b, uint32_t f, const char *s) { return fld_bytes(b, f, s, strlen(s)); }
 static int fld_msg(Buf *b, uint32_t f, const Buf *m) { return fld_bytes(b, f, m->p, m->n); }
+static int fld_float(Buf *b, uint32_t f, float v) {
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    return tag(b, f, 5) || put(b, &u, 4);
+}
 
 // ---- tensor / value_info builders ----------------------------------------
 
@@ -133,6 +138,24 @@ static Buf node_ins(const char *op, const char *const *in, int nin, const char *
     return n;
 }
 
+// LayerNormalization with a float epsilon attribute and optional scale/bias.
+static Buf node_ln(const char *in, const char *g, const char *b,
+                   const char *out, float eps) {
+    Buf n = {0}, a = {0};
+    fld_str(&n, 1, in);
+    if (g) fld_str(&n, 1, g);
+    if (b) fld_str(&n, 1, b);
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, "LayerNormalization");
+    fld_str(&a, 1, "epsilon");
+    fld_float(&a, 2, eps);
+    fld_varint(&a, 20, 1);                 // AttributeType.FLOAT
+    fld_msg(&n, 5, &a);
+    free(a.p);
+    return n;
+}
+
 // A node with one ints attribute (axes as in older opsets).
 static Buf node_ints_attr(const char *op, const char *in, const char *out,
                           const char *an, const int64_t *vals, int nv) {
@@ -201,6 +224,11 @@ static int64_t ew_start[2] = { 0, 1 };
 static int64_t ew_end[2] = { 2, 3 };
 static int64_t ew_axes[2] = { 0, 1 };
 static int32_t ew_cast_to = ONNX_INT32;
+// Erf/LayerNorm fixture: signed erf inputs so the odd-symmetry path is
+// visible, and a scale/bias that is neither all ones nor symmetric.
+static float erf_in[6] = { -3.0f, -1.0f, -0.5f, 0.5f, 1.0f, 3.0f };
+static const float ln_g[3] = { 1.5f, 0.5f, -2.0f };
+static const float ln_b[3] = { 0.1f, -0.2f, 0.3f };
 
 static void mi_fill(void) {
     for (int i = 0; i < MI_M; i++)
@@ -225,6 +253,7 @@ static Buf build_model(void) {
     Shape spb = {{1}, 1}, spc = {{2}, 1}, spo = {{2}, 1};
     Shape sew = {{2, 3}, 2}, sews = {{2, 1}, 2}, sewtr = {{3, 2}, 2};
     Shape sewcat = {{4, 3}, 2}, sewsl = {{2, 2}, 2};
+    Shape svec3 = {{3}, 1};
     float w[4] = { 1.0f, 10.0f, 100.0f, 1000.0f };
     int64_t shape_r[2] = { 2, 4 };
     int32_t cum_axis = -1;
@@ -246,6 +275,8 @@ static Buf build_model(void) {
     Buf ewe_t = tensor_proto("ewe", ONNX_INT64, &spc, ew_end, sizeof ew_end);
     Buf ewa_t = tensor_proto("ewa", ONNX_INT64, &spc, ew_axes, sizeof ew_axes);
     Buf ewc_t = tensor_proto("ewc", ONNX_INT32, &spb, &ew_cast_to, sizeof ew_cast_to);
+    Buf ln_g_t = tensor_proto("ln_g", ONNX_FLOAT, &svec3, ln_g, sizeof ln_g);
+    Buf ln_b_t = tensor_proto("ln_b", ONNX_FLOAT, &svec3, ln_b, sizeof ln_b);
     Buf in_a = value_info("a", ONNX_FLOAT, &sa);
     Buf in_b = value_info("b", ONNX_FLOAT, &sa);
     Buf in_mia = value_info("mia", ONNX_UINT8, &sa2);
@@ -280,6 +311,9 @@ static Buf build_model(void) {
     Buf o_cast = value_info("e_cast", ONNX_INT32, &sc);
     Buf o_gath = value_info("e_gath", ONNX_FLOAT, &sc);
     Buf o_slice = value_info("e_slice", ONNX_FLOAT, &sewsl);
+    Buf in_erf = value_info("erfin", ONNX_FLOAT, &sc);
+    Buf o_erf = value_info("e_erf", ONNX_FLOAT, &sc);
+    Buf o_ln = value_info("e_ln", ONNX_FLOAT, &sc);
     (void)sew; (void)ewc_t;
 
     Buf n_concat = node_int_attr("Concat", "a", "b", "c", "axis", -1);
@@ -326,6 +360,9 @@ static Buf build_model(void) {
     Buf n_cast = node_int_attr("Cast", "cum", NULL, "e_cast", "to", ONNX_INT32);
     Buf n_gath = node_ins("Gather", b_gath, 2, "e_gath");
     Buf n_slice = node_ins("Slice", b_slice, 4, "e_slice");
+    const char *u_erf[1] = { "erfin" };
+    Buf n_erf = node_ins("Erf", u_erf, 1, "e_erf");
+    Buf n_ln = node_ln("cum", "ln_g", "ln_b", "e_ln", 1e-5f);
 
     Buf graph = {0}, model = {0}, opset = {0};
     fld_msg(&graph, 1, &n_concat);
@@ -356,6 +393,8 @@ static Buf build_model(void) {
     fld_msg(&graph, 1, &n_cast);
     fld_msg(&graph, 1, &n_gath);
     fld_msg(&graph, 1, &n_slice);
+    fld_msg(&graph, 1, &n_erf);
+    fld_msg(&graph, 1, &n_ln);
     fld_msg(&graph, 5, &shape_t);
     fld_msg(&graph, 5, &w_t);
     fld_msg(&graph, 5, &miw_t);
@@ -372,6 +411,8 @@ static Buf build_model(void) {
     fld_msg(&graph, 5, &ews_t);
     fld_msg(&graph, 5, &ewe_t);
     fld_msg(&graph, 5, &ewa_t);
+    fld_msg(&graph, 5, &ln_g_t);
+    fld_msg(&graph, 5, &ln_b_t);
     fld_msg(&graph, 11, &in_a);
     fld_msg(&graph, 11, &in_b);
     fld_msg(&graph, 11, &in_mia);
@@ -380,6 +421,7 @@ static Buf build_model(void) {
     fld_msg(&graph, 11, &in_cv);
     fld_msg(&graph, 11, &in_rm);
     fld_msg(&graph, 11, &in_pb);
+    fld_msg(&graph, 11, &in_erf);
     fld_msg(&graph, 12, &out_m);
     fld_msg(&graph, 12, &out_mi);
     fld_msg(&graph, 12, &out_empty);
@@ -406,6 +448,8 @@ static Buf build_model(void) {
     fld_msg(&graph, 12, &o_cast);
     fld_msg(&graph, 12, &o_gath);
     fld_msg(&graph, 12, &o_slice);
+    fld_msg(&graph, 12, &o_erf);
+    fld_msg(&graph, 12, &o_ln);
 
     fld_varint(&model, 1, 8);
     fld_msg(&model, 7, &graph);
@@ -420,6 +464,9 @@ static Buf build_model(void) {
     free(pwe_t.p); free(n_rm.p); free(n_pb.p);
     free(in_rm.p); free(out_rm.p); free(in_pb.p); free(out_pb.p);
     free(n_tr.p); free(n_cum.p);
+    free(ln_g_t.p); free(ln_b_t.p);
+    free(in_erf.p); free(o_erf.p); free(o_ln.p);
+    free(n_erf.p); free(n_ln.p);
     free(graph.p); free(opset.p);
     return model;
 }
@@ -505,6 +552,7 @@ int main(void) {
     check(ox_set_input(x, "rm", ONNX_FLOAT, drm, 3, rm_a) == 0, "exec: reduce input");
     int64_t dpb[1] = { 2 };
     check(ox_set_input(x, "pwb", ONNX_INT64, dpb, 1, pw_b) == 0, "exec: pow input");
+    check(ox_set_input(x, "erfin", ONNX_FLOAT, dc, 2, erf_in) == 0, "exec: erf input");
     float cv_ref[48];
     for (int m = 0; m < 3; m++)
         for (int l = 0; l < 16; l++) {
@@ -551,7 +599,7 @@ int main(void) {
 
     // A graph can be cut into stages: run only the prefix, keep an internal
     // edge across the liveness sweep, then read it without running the tail.
-    check(ox_node_count(x) == 28, "exec: node count");
+    check(ox_node_count(x) == 30, "exec: node count");
     check(ox_pin(x, "r") == 0, "exec: pin internal value");
     ox_set_range(x, 0, 2);
     check(ox_run(x, err, sizeof err) == 0, "exec: range run");
@@ -709,6 +757,35 @@ int main(void) {
         float w_slice[4] = { 2, 3, 20, 30 };
         check(t && t->nelem == 4 && close_enough(t->data, w_slice, 4),
               "exec: slice values");
+
+        // Erf compares the device polynomial (A&S 7.1.26) against libm erff;
+        // LayerNorm is computed here from the definition, including the
+        // scale/bias that the kernel applies in its third pass.
+        t = ox_get(x, "e_erf");
+        float w_erf[6];
+        for (int i = 0; i < 6; i++) w_erf[i] = erff(erf_in[i]);
+        check(t && t->nelem == 6 && close_enough(t->data, w_erf, 6),
+              "exec: erf values");
+
+        t = ox_get(x, "e_ln");
+        float w_ln[6];
+        for (int r = 0; r < 2; r++) {
+            const float *row = cum + r * 3;
+            double mean = 0;
+            for (int c = 0; c < 3; c++) mean += row[c];
+            mean /= 3.0;
+            double var = 0;
+            for (int c = 0; c < 3; c++) {
+                double d = row[c] - mean;
+                var += d * d;
+            }
+            var /= 3.0;
+            double inv = 1.0 / sqrt(var + 1e-5);
+            for (int c = 0; c < 3; c++)
+                w_ln[r * 3 + c] = (float)((row[c] - mean) * inv * ln_g[c] + ln_b[c]);
+        }
+        check(t && t->nelem == 6 && close_enough(t->data, w_ln, 6),
+              "exec: layernorm values");
     }
 
     const OtTensor *mi = ox_get(x, "mi");
@@ -753,7 +830,7 @@ int main(void) {
         "m", "mi", "empty_t", "cum_out", "cvout", "rmout", "pwout",
         "e_add", "e_sub", "e_mul", "e_div", "e_neg", "e_relu", "e_sig",
         "e_tanh", "e_sqrt", "e_exp", "e_soft", "e_rsum", "e_rmax", "e_tr",
-        "e_cat", "e_where", "e_cast", "e_gath", "e_slice",
+        "e_cat", "e_where", "e_cast", "e_gath", "e_slice", "e_erf", "e_ln",
     };
     enum { NOUT = (int)(sizeof out_names / sizeof out_names[0]) };
     Snap before[NOUT];

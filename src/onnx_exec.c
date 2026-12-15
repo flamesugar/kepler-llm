@@ -3519,6 +3519,47 @@ static int gp_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
 }
 
+// LayerNormalization over the trailing axis block. The kernel normalises a
+// contiguous `cols` run per row and applies gamma/beta elementwise, so only
+// the common shapes stay on the card: gamma/beta either absent or one value
+// per column. A scalar gamma would need a broadcast form and runs on the CPU.
+static int gp_layernorm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    OtTensor *a = map_find(x, n->inputs[0])->t;
+    if (a->dtype != ONNX_FLOAT || a->ndim < 1) return 0;
+    int64_t axis = -1;
+    attr_i(n, "axis", &axis);
+    if (axis < 0) axis += a->ndim;
+    if (axis < 0 || axis >= a->ndim) return 0;
+    size_t outer = 1, cols = 1;
+    for (int i = 0; i < (int)axis; i++) outer *= (size_t)a->dim[i];
+    for (int i = (int)axis; i < a->ndim; i++) cols *= (size_t)a->dim[i];
+    if (!outer || !cols || outer > 0x7fffffff || cols > 0x7fffffff) return 0;
+    double eps = 1e-5;
+    const OnnxAttr *ea = onnx_attr(n, "epsilon");
+    if (ea) eps = ea->f;
+    OtTensor *g = n->n_inputs > 1 && n->inputs[1][0]
+                  ? map_find(x, n->inputs[1])->t : NULL;
+    OtTensor *b = n->n_inputs > 2 && n->inputs[2][0]
+                  ? map_find(x, n->inputs[2])->t : NULL;
+    if (g && (g->dtype != ONNX_FLOAT || g->nelem != cols)) return 0;
+    if (b && (b->dtype != ONNX_FLOAT || b->nelem != cols)) return 0;
+    if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload input");
+    if (g && ot_dev(x, g)) return fail(err, cap, "gpu: cannot upload scale");
+    if (b && ot_dev(x, b)) return fail(err, cap, "gpu: cannot upload bias");
+    OtTensor *o = ot_new_dev(ONNX_FLOAT, a->ndim, a->dim);
+    if (!o) return fail(err, cap, "gpu: out of memory");
+    if (og_layernorm(o->dv->ptr, a->dv->ptr,
+                     g ? g->dv->ptr : 0, b ? b->dv->ptr : 0,
+                     (int)outer, (int)cols, (float)eps, g != NULL, b != NULL)) {
+        if (getenv("OX_GPU_DEBUG"))
+            fprintf(stderr, "[gp_layernorm] rows=%zu cols=%zu err=%s\n",
+                    outer, cols, og_last_error());
+        ot_release(o);
+        return fail(err, cap, "gpu layernorm launch: %s", og_last_error());
+    }
+    return gp_put(x, n->outputs[0], o, err, cap) ? -1 : 1;
+}
+
 static int gp_softmax(OnnxExec *x, const OnnxNode *n, int islog,
                       char *err, size_t cap) {
     OtTensor *a = map_find(x, n->inputs[0])->t;
@@ -3680,7 +3721,7 @@ static const OxKindOp gpu_ew_ops[] = {
 static const OxKindOp gpu_un_ops[] = {
     { "Sqrt", 0 }, { "Reciprocal", 1 }, { "Sigmoid", 2 }, { "IsNaN", 3 },
     { "Tanh", 4 }, { "Exp", 5 }, { "Neg", 6 }, { "Ceil", 7 },
-    { "Relu", 8 }, { "LeakyRelu", 9 },
+    { "Relu", 8 }, { "LeakyRelu", 9 }, { "Erf", 10 },
 };
 static const OxKindOp gpu_reduce_ops[] = {
     { "ReduceMean", 0 }, { "ReduceSum", 1 }, { "ReduceMin", 2 },
@@ -3694,6 +3735,7 @@ static const OxSimpleOp gpu_simple_ops[] = {
     { "Slice", gp_slice }, { "Split", gp_split }, { "Concat", gp_concat },
     { "Pad", gp_pad }, { "Cast", gp_cast },
     { "ConvTranspose", gp_convt }, { "Conv", gp_conv },
+    { "LayerNormalization", gp_layernorm },
     { "MatMul", gp_matmul }, { "MatMulInteger", gp_matmulinteger },
     { "DynamicQuantizeLinear", gp_dynquant },
     { "Transpose", gp_transpose }, { "Gather", gp_gather },
