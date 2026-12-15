@@ -679,11 +679,18 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
                 }
     dump_stage("inp_pos_emb", x, n, C);
 
-    // Opt-in GPU tower. The CPU keeps the patch embedding and the reference
-    // path; a device failure falls back here without touching x.
-    // KEPLER_VISION_GPU=0 forces the CPU path, matching the audio switches.
+    // GPU tower. The CPU keeps the patch embedding and is the reference path;
+    // a device failure falls back here without touching x.
+    //
+    // KEPLER_VISION_GPU=1 forces the card, =0 forces the CPU, and unset lets
+    // the encoder choose. Uploading the weights is a fixed cost while the CPU
+    // scales with the patch grid, so the two cross over: on the GT 740M 48
+    // patch tokens (12 output tokens) are a wash and 96 (24 output) are
+    // already ~2x on the card. The threshold is that measured crossing with
+    // margin; `make conform-vision` is the check.
     const char *gpu_env = getenv("KEPLER_VISION_GPU");
-    if (gpu_env && strcmp(gpu_env, "0") != 0) {
+    int use_gpu = gpu_env ? strcmp(gpu_env, "0") != 0 : n >= 96;
+    if (use_gpu) {
         float *gres = NULL;
         int gnt = 0;
         if (vision_encode_gpu(v, x, n, rows, cols, &gres, &gnt) == 0 && gres) {

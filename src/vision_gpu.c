@@ -1,7 +1,8 @@
 // vision_gpu.c — Qwen3.5-VL CLIP vision tower on the GPU.
 //
-// Opt-in path (KEPLER_VISION_GPU=1): after the CPU patch embedding the 12 ViT
-// blocks, the post-LayerNorm and the 2x2-merge projector run on the card.
+// Path selected by vision.c (KEPLER_VISION_GPU, or the token-count heuristic
+// when unset): after the CPU patch embedding the 12 ViT blocks, the
+// post-LayerNorm and the 2x2-merge projector run on the card.
 // Weights are uploaded per layer and freed again, so the peak device footprint
 // is one block's weights (~28 MB) plus activations and the attention scores,
 // not the whole tower. Every launch goes through onnx_gpu.c: the operators
