@@ -10,6 +10,7 @@
 #include "qfmt.h"
 #include "par.h"
 #include "gemm_f32.h"
+#include "backend_ops.h"
 #include "manifest.h"
 #include "families.h"
 #include "model_dir.h"
@@ -506,21 +507,12 @@ static void dump_stage(const char *name, const float *x, int n, int dim) {
     fclose(f);
 }
 
-static void layernorm(float *x, const float *w, const float *b, int n, float eps) {    double sum = 0.0;
-    for (int i = 0; i < n; i++) sum += x[i];
-    float mean = (float)(sum / n);
-    float var = 0.0f;
-    for (int i = 0; i < n; i++) { float d = x[i] - mean; var += d * d; }
-    var /= (float)n;
-    float scale = 1.0f / sqrtf(var + eps);
-    for (int i = 0; i < n; i++) x[i] = (x[i] - mean) * scale * w[i] + b[i];
-}
-
-static float gelu(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
-}
-
-typedef struct { int n, H, D; const float *qkv; float *out; } AttnJob;
+typedef struct {
+    int n, H, D;
+    const float *qkv;
+    float *out;
+    const BackendOps *ops;
+} AttnJob;
 
 #define ATTN_QB 64
 
@@ -546,12 +538,7 @@ static void attn_worker(void *arg, int h) {
         }
         for (int r = 0; r < qb; r++) {
             float *s = scores + (size_t)r * n;
-            float mx = s[0];
-            for (int k = 1; k < n; k++) if (s[k] > mx) mx = s[k];
-            float sum = 0.0f;
-            for (int k = 0; k < n; k++) { s[k] = expf(s[k] - mx); sum += s[k]; }
-            float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-            for (int k = 0; k < n; k++) s[k] *= inv;
+            a->ops->softmax_f32(s, s, 1, n);
             float *o = acc + (size_t)r * D;
             memset(o, 0, (size_t)D * sizeof *o);
             for (int k = 0; k < n; k++) {
@@ -600,6 +587,8 @@ static void apply_vision_rope(float *qkv, int n, int H, int D, const int *rows, 
 
 int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
                   float **out, int *n_tokens) {
+    const BackendOps *bo = backend_ops_find("cpu");
+    if (!bo) { set_err("backend ops unavailable", "cpu"); return -1; }
     const int C = v->C, F = v->F, H = v->H, D = v->D, P = v->patch;
     const int Wp = tw / P, Hp = th / P;
     if (Wp < 2 || Hp < 2 || (Wp & 1) || (Hp & 1)) {
@@ -727,7 +716,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         float *h = malloc((size_t)n * C * sizeof *h);
         if (!h) break;
         memcpy(h, x, (size_t)n * C * sizeof *h);
-        for (int t = 0; t < n; t++) layernorm(h + (size_t)t * C, l->ln1_w, l->ln1_b, C, v->eps);
+        bo->layernorm_f32(h, h, l->ln1_w, l->ln1_b, n, C, v->eps);
         if (il == 0) dump_stage("ln1-0", h, n, C);
         gemm_f32_nt(l->qkv_w, 3 * C, C, h, n, qkv, l->qkv_b);
         free(h);
@@ -742,23 +731,23 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
                 free(qq);
             }
         }
-        AttnJob aj = { n, H, D, qkv, att };
+        AttnJob aj = { n, H, D, qkv, att, bo };
         par_run(H, attn_worker, &aj);
         // attention output projection
         gemm_f32_nt(l->out_w, C, C, att, n, qkv, l->out_b);
         if (il == 0) dump_stage("attn_out-0", qkv, n, C);
-        for (size_t i = 0; i < (size_t)n * C; i++) x[i] += qkv[i];
+        bo->add(x, x, qkv, (size_t)n * C);
         // ln2 + FFN
         float *h2 = malloc((size_t)n * C * sizeof *h2);
         if (!h2) break;
         memcpy(h2, x, (size_t)n * C * sizeof *h2);
-        for (int t = 0; t < n; t++) layernorm(h2 + (size_t)t * C, l->ln2_w, l->ln2_b, C, v->eps);
+        bo->layernorm_f32(h2, h2, l->ln2_w, l->ln2_b, n, C, v->eps);
         gemm_f32_nt(l->up_w, F, C, h2, n, ff, l->up_b);
         free(h2);
-        for (size_t i = 0; i < (size_t)n * F; i++) ff[i] = gelu(ff[i]);
+        bo->gelu(ff, ff, (size_t)n * F);
         gemm_f32_nt(l->down_w, C, F, ff, n, qkv, l->down_b);
         if (il == 0) dump_stage("ffn_out-0", qkv, n, C);
-        for (size_t i = 0; i < (size_t)n * C; i++) x[i] += qkv[i];
+        bo->add(x, x, qkv, (size_t)n * C);
         if (il == 0 || il == 1 || il == v->L - 1) {
             char nm[32];
             snprintf(nm, sizeof nm, "layer_out-%d", il);
@@ -767,7 +756,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
     }
 
     // post layernorm
-    for (int t = 0; t < n; t++) layernorm(x + (size_t)t * C, v->post_w, v->post_b, C, v->eps);
+    bo->layernorm_f32(x, x, v->post_w, v->post_b, n, C, v->eps);
 
     // merge 2x2 blocks into 4*C vectors and project
     const int pin = v->proj_in;
@@ -782,7 +771,7 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
     }
     memcpy(merged, x, (size_t)n * C * sizeof *merged);   // block-grouped already
     gemm_f32_nt(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
-    for (size_t i = 0; i < (size_t)nt * pin; i++) proj[i] = gelu(proj[i]);
+    bo->gelu(proj, proj, (size_t)nt * pin);
     gemm_f32_nt(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
     dump_stage("node_387", res, nt, v->proj);
 

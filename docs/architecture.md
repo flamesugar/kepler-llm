@@ -190,6 +190,21 @@ GEMM по пикселям, и пересылать их на карту дор�
 прогоняет один узор обоими бэкендами на 12/48/192 токенах и сверяет
 эмбеддинги (`rel L2` ≤ 1e-3, факт 3.5e-6…2.6e-5); без mmproj — skip.
 
+## Общие операции
+
+`src/backend_ops.c` — реестр именованных f32-операций (`layer_norm`, `gelu`,
+`softmax`, `add`). У каждой записи два набора реализаций: host-функции
+(общий CPU-эталон) и CUDA-запускалки общих ядер `onnx.ptx`. Запись
+выбирается по имени (`backend_ops_find("cpu"|"cuda")`); неизвестное имя —
+NULL, а не тихий fallback. Пока сохранены два host-режима точности, чтобы
+переезд адаптеров не менял биты: `layer_norm_f64`/`softmax_f64` (двойное
+накопление моментов, путь ONNX CPU) и `layer_norm_f32`/`softmax_f32`
+(одиночное, эталон vision). Vision CPU/GPU и ONNX-исполнитель (CPU и GPU)
+уже берут эти операции из таблицы; `gelu` и `add` общие для vision.
+Следующие шаги — matmul/attention/rope/conv и GEMV LLM, без изменения fast
+path. `tests/test_backend_ops` проверяет полноту таблицы, совпадение бит
+in-place и out-of-place и семантику осей softmax.
+
 ## Файлы
 
 | файл | роль |
@@ -211,6 +226,7 @@ GEMM по пикселям, и пересылать их на карту дор�
 | `src/onnx.c`, `src/onnx_exec.c` | парсер ONNX и backend-neutral исполнитель графа |
 | `src/onnx_gpu.c` | CUDA-ядра операторов ONNX |
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
+| `src/backend_ops.c` | реестр именованных f32-операций: CPU-эталоны и CUDA-запускалки общих ядер (`layer_norm`, `gelu`, `softmax`, `add`) |
 | `src/vision_gpu.c` | башня CLIP и проектор на карте (авто с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/pipeline.c` | общая обёртка ONNX-пайплайна: `kepler.json`, граф, исполнитель, выбор бэкенда |

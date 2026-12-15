@@ -6,6 +6,7 @@
 // GigaAM/T-one/Whisper-family audio graphs use, and it grows with tests that
 // compare each tensor against onnxruntime (tools/onnx_run).
 #include "onnx_exec.h"
+#include "backend_ops.h"
 #include "gemm_f32.h"
 #include "onnx_gpu.h"
 #include "par.h"
@@ -1889,32 +1890,16 @@ static int exec_softmax(OnnxExec *x, const OnnxNode *n, int kind,
     for (int i = (int)axis + 1; i < a->ndim; i++) inner *= (size_t)a->dim[i];
     OtTensor *o = ot_new(a->dtype, a->ndim, a->dim);
     if (!o) return fail(err, cap, "out of memory");
-    float *buf = malloc(dim * sizeof *buf);
-    if (!buf) { ot_release(o); return fail(err, cap, "out of memory"); }
-    for (size_t r = 0; r < outer; r++) {
-        for (size_t j = 0; j < inner; j++) {
-            size_t base = r * dim * inner + j;
-            float mx = -INFINITY;
-            for (size_t i = 0; i < dim; i++) {
-                float v = fp(a)[base + i * inner];
-                if (v > mx) mx = v;
-            }
-            double sum = 0;
-            for (size_t i = 0; i < dim; i++) {
-                double e = exp((double)fp(a)[base + i * inner] - mx);
-                buf[i] = (float)e;
-                sum += e;
-            }
-            for (size_t i = 0; i < dim; i++) {
-                if (kind == SM_SOFTMAX)
-                    fw(o)[base + i * inner] = (float)(buf[i] / sum);
-                else
-                    fw(o)[base + i * inner] =
-                        (float)((double)fp(a)[base + i * inner] - mx - log(sum));
-            }
-        }
+    const BackendOps *bo = backend_ops_find("cpu");
+    if (!bo) {
+        ot_release(o);
+        return fail(err, cap, "backend ops 'cpu' unavailable");
     }
-    free(buf);
+    if (bo->softmax_f64(fw(o), fp(a), outer, dim, inner,
+                        kind == SM_LOGSOFTMAX) != 0) {
+        ot_release(o);
+        return fail(err, cap, "out of memory");
+    }
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -2451,22 +2436,17 @@ static int exec_layer_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap
     for (int i = (int)axis; i < a->ndim; i++) D *= (size_t)a->dim[i];
     OtTensor *o = ot_new(ONNX_FLOAT, a->ndim, a->dim);
     if (!o) return fail(err, cap, "out of memory");
-    for (size_t r = 0; r < outer; r++) {
-        const float *x = fp(a) + r * D;
-        double mean = 0;
-        for (size_t i = 0; i < D; i++) mean += x[i];
-        mean /= (double)D;
-        double var = 0;
-        for (size_t i = 0; i < D; i++) { double d = x[i] - mean; var += d * d; }
-        var /= (double)D;
-        double inv = 1.0 / sqrt(var + eps);
-        float *y = fw(o) + r * D;
-        for (size_t i = 0; i < D; i++) {
-            double v = (x[i] - mean) * inv;
-            if (g) v *= g->nelem == 1 ? fp(g)[0] : fp(g)[i % g->nelem];
-            if (b) v += b->nelem == 1 ? fp(b)[0] : fp(b)[i % b->nelem];
-            y[i] = (float)v;
-        }
+    const BackendOps *bo = backend_ops_find("cpu");
+    if (!bo) {
+        ot_release(o);
+        return fail(err, cap, "backend ops 'cpu' unavailable");
+    }
+    if (outer > 0x7fffffff || D > 0x7fffffff ||
+        bo->layernorm_f64(fw(o), fp(a), g ? fp(g) : NULL, b ? fp(b) : NULL,
+                          (int)outer, (int)D, eps,
+                          g ? g->nelem : 0, b ? b->nelem : 0) != 0) {
+        ot_release(o);
+        return fail(err, cap, "layernorm: invalid shape or out of memory");
     }
     if (map_put(x, n->outputs[0], o)) { ot_release(o); return fail(err, cap, "out of memory"); }
     return 0;
@@ -3641,6 +3621,8 @@ static int gp_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 // the common shapes stay on the card: gamma/beta either absent or one value
 // per column. A scalar gamma would need a broadcast form and runs on the CPU.
 static int gp_layernorm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const BackendOps *bo = backend_ops_find("cuda");
+    if (!bo || !bo->is_device) return 0;
     OtTensor *a = map_find(x, n->inputs[0])->t;
     if (a->dtype != ONNX_FLOAT || a->ndim < 1) return 0;
     int64_t axis = -1;
@@ -3665,9 +3647,9 @@ static int gp_layernorm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (b && ot_dev(x, b)) return fail(err, cap, "gpu: cannot upload bias");
     OtTensor *o = ot_new_dev(ONNX_FLOAT, a->ndim, a->dim);
     if (!o) return fail(err, cap, "gpu: out of memory");
-    if (og_layernorm(o->dv->ptr, a->dv->ptr,
-                     g ? g->dv->ptr : 0, b ? b->dv->ptr : 0,
-                     (int)outer, (int)cols, (float)eps, g != NULL, b != NULL)) {
+    if (bo->layernorm_dev(o->dv->ptr, a->dv->ptr,
+                          g ? g->dv->ptr : 0, b ? b->dv->ptr : 0,
+                          (int)outer, (int)cols, (float)eps, g != NULL, b != NULL)) {
         if (getenv("OX_GPU_DEBUG"))
             fprintf(stderr, "[gp_layernorm] rows=%zu cols=%zu err=%s\n",
                     outer, cols, og_last_error());
@@ -3679,6 +3661,8 @@ static int gp_layernorm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 
 static int gp_softmax(OnnxExec *x, const OnnxNode *n, int islog,
                       char *err, size_t cap) {
+    const BackendOps *bo = backend_ops_find("cuda");
+    if (!bo || !bo->is_device) return 0;
     OtTensor *a = map_find(x, n->inputs[0])->t;
     if (a->dtype != ONNX_FLOAT || a->ndim < 1) return 0;
     int64_t axis = -1;
@@ -3692,7 +3676,7 @@ static int gp_softmax(OnnxExec *x, const OnnxNode *n, int islog,
     if (ot_dev(x, a)) return fail(err, cap, "gpu: cannot upload input");
     OtTensor *o = ot_new_dev(ONNX_FLOAT, a->ndim, a->dim);
     if (!o) return fail(err, cap, "gpu: out of memory");
-    if (og_softmax(islog, o->dv->ptr, a->dv->ptr, rows, cols)) {
+    if (bo->softmax_dev(islog, o->dv->ptr, a->dv->ptr, rows, cols)) {
         if (getenv("OX_GPU_DEBUG"))
             fprintf(stderr, "[gp_softmax] rows=%d cols=%d ndim=%d err=%s\n",
                     rows, cols, a->ndim, og_last_error());

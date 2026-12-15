@@ -1,0 +1,217 @@
+// backend_ops.c — see backend_ops.h.
+//
+// The CPU implementations below are the reference bodies moved verbatim from
+// the callers (ONNX executor and vision tower), including their summation
+// order and precision. That is deliberate: wiring an adapter to the shared
+// table must not change a single output bit. The sharing is in the names and
+// the backend record; numeric cleanup, if ever wanted, is a separate,
+// measured change with its own conformance run.
+#include "backend_ops.h"
+
+#include "onnx_gpu.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---- CPU reference implementations ----------------------------------------
+
+// LayerNormalization as the ONNX CPU executor computes it: double moments,
+// optional scale/bias broadcast as scalar or repeated vector.
+static int cpu_layernorm_f64(float *y, const float *x,
+                             const float *g, const float *b,
+                             int rows, int cols, double eps,
+                             size_t g_n, size_t b_n) {
+    if (!y || !x || rows < 0 || cols <= 0) return -1;
+    if (g && g_n == 0) return -1;
+    if (b && b_n == 0) return -1;
+    const size_t D = (size_t)cols;
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * D;
+        float *yr = y + (size_t)r * D;
+        double mean = 0;
+        for (size_t i = 0; i < D; i++) mean += xr[i];
+        mean /= (double)D;
+        double var = 0;
+        for (size_t i = 0; i < D; i++) {
+            double d = xr[i] - mean;
+            var += d * d;
+        }
+        var /= (double)D;
+        double inv = 1.0 / sqrt(var + eps);
+        for (size_t i = 0; i < D; i++) {
+            double v = (xr[i] - mean) * inv;
+            if (g) v *= g_n == 1 ? g[0] : g[i % g_n];
+            if (b) v += b_n == 1 ? b[0] : b[i % b_n];
+            yr[i] = (float)v;
+        }
+    }
+    return 0;
+}
+
+// Vision tower LayerNorm: single-precision variance and scale. In-place safe.
+static int cpu_layernorm_f32(float *y, const float *x,
+                             const float *g, const float *b,
+                             int rows, int cols, float eps) {
+    if (!y || !x || !g || !b || rows < 0 || cols <= 0) return -1;
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * (size_t)cols;
+        float *yr = y + (size_t)r * (size_t)cols;
+        double sum = 0.0;
+        for (int i = 0; i < cols; i++) sum += xr[i];
+        float mean = (float)(sum / cols);
+        float var = 0.0f;
+        for (int i = 0; i < cols; i++) {
+            float d = xr[i] - mean;
+            var += d * d;
+        }
+        var /= (float)cols;
+        float scale = 1.0f / sqrtf(var + eps);
+        for (int i = 0; i < cols; i++)
+            yr[i] = (xr[i] - mean) * scale * g[i] + b[i];
+    }
+    return 0;
+}
+
+// Exact GELU, the definition the vision tower and its GPU kernel share.
+static int cpu_gelu(float *y, const float *x, size_t n) {
+    if (!y || !x) return -1;
+    for (size_t i = 0; i < n; i++) {
+        float v = x[i];
+        y[i] = 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
+    }
+    return 0;
+}
+
+// ONNX Softmax/LogSoftmax along any single axis: [outer, dim, inner],
+// double accumulation, stable max subtraction. In-place safe.
+static int cpu_softmax_f64(float *y, const float *x,
+                           size_t outer, size_t dim, size_t inner, int islog) {
+    if (!y || !x) return -1;
+    if (outer == 0 || dim == 0 || inner == 0) return 0;
+    float *buf = malloc(dim * sizeof *buf);
+    if (!buf) return -1;
+    for (size_t r = 0; r < outer; r++) {
+        for (size_t j = 0; j < inner; j++) {
+            size_t base = r * dim * inner + j;
+            float mx = -INFINITY;
+            for (size_t i = 0; i < dim; i++) {
+                float v = x[base + i * inner];
+                if (v > mx) mx = v;
+            }
+            double sum = 0;
+            for (size_t i = 0; i < dim; i++) {
+                double e = exp((double)x[base + i * inner] - mx);
+                buf[i] = (float)e;
+                sum += e;
+            }
+            for (size_t i = 0; i < dim; i++) {
+                if (!islog)
+                    y[base + i * inner] = (float)(buf[i] / sum);
+                else
+                    y[base + i * inner] =
+                        (float)((double)x[base + i * inner] - mx - log(sum));
+            }
+        }
+    }
+    free(buf);
+    return 0;
+}
+
+// Vision attention softmax over contiguous rows: float max, expf and sum.
+// In-place safe.
+static int cpu_softmax_f32(float *y, const float *x, int rows, int cols) {
+    if (!y || !x || rows < 0 || cols <= 0) return -1;
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * (size_t)cols;
+        float *yr = y + (size_t)r * (size_t)cols;
+        float mx = xr[0];
+        for (int k = 1; k < cols; k++) if (xr[k] > mx) mx = xr[k];
+        float sum = 0.0f;
+        for (int k = 0; k < cols; k++) {
+            float e = expf(xr[k] - mx);
+            yr[k] = e;
+            sum += e;
+        }
+        float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (int k = 0; k < cols; k++) yr[k] *= inv;
+    }
+    return 0;
+}
+
+// Elementwise sum. In-place safe.
+static int cpu_add(float *y, const float *a, const float *b, size_t n) {
+    if (!y || !a || !b) return -1;
+    for (size_t i = 0; i < n; i++) y[i] = a[i] + b[i];
+    return 0;
+}
+
+// ---- Device launchers (onnx_gpu.c kernels) ---------------------------------
+
+static int dev_layernorm(unsigned long long o, unsigned long long a,
+                         unsigned long long g, unsigned long long b,
+                         int rows, int cols, float eps,
+                         int has_gamma, int has_beta) {
+    return og_layernorm(o, a, g, b, rows, cols, eps, has_gamma, has_beta);
+}
+
+static int dev_softmax(int log_softmax, unsigned long long o,
+                       unsigned long long a, int rows, int cols) {
+    return og_softmax(log_softmax, o, a, rows, cols);
+}
+
+static int dev_gelu(unsigned long long o, unsigned long long a, int n) {
+    return og_vision_gelu(o, a, n);
+}
+
+static int dev_add(unsigned long long o, unsigned long long a,
+                   unsigned long long b, int n) {
+    return og_vision_add(o, a, b, n);
+}
+
+// ---- Registry --------------------------------------------------------------
+
+static const BackendOps backends[] = {
+    {
+        .name = "cpu",
+        .is_device = 0,
+        .layernorm_f64 = cpu_layernorm_f64,
+        .layernorm_f32 = cpu_layernorm_f32,
+        .gelu = cpu_gelu,
+        .softmax_f64 = cpu_softmax_f64,
+        .softmax_f32 = cpu_softmax_f32,
+        .add = cpu_add,
+    },
+    {
+        .name = "cuda",
+        .is_device = 1,
+        // Host callers still get the generic implementations; device callers
+        // use the launchers below.
+        .layernorm_f64 = cpu_layernorm_f64,
+        .layernorm_f32 = cpu_layernorm_f32,
+        .gelu = cpu_gelu,
+        .softmax_f64 = cpu_softmax_f64,
+        .softmax_f32 = cpu_softmax_f32,
+        .add = cpu_add,
+        .layernorm_dev = dev_layernorm,
+        .softmax_dev = dev_softmax,
+        .gelu_dev = dev_gelu,
+        .add_dev = dev_add,
+    },
+};
+
+int backend_ops_count(void) {
+    return (int)(sizeof backends / sizeof backends[0]);
+}
+
+const BackendOps *backend_ops_at(int i) {
+    if (i < 0 || i >= backend_ops_count()) return NULL;
+    return &backends[i];
+}
+
+const BackendOps *backend_ops_find(const char *name) {
+    if (!name || !*name) return NULL;
+    for (int i = 0; i < backend_ops_count(); i++)
+        if (!strcmp(backends[i].name, name)) return &backends[i];
+    return NULL;
+}

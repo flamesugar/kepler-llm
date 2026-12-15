@@ -19,6 +19,7 @@
 // If anything on the device fails, the function returns 1 and vision.c stays
 // on the CPU path; it never produces a partially-GPU result.
 #include "vision_internal.h"
+#include "backend_ops.h"
 #include "onnx_gpu.h"
 
 #include <math.h>
@@ -82,6 +83,8 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
         v->merge != 2)
         return 1;
     if (og_init()) return 1;
+    const BackendOps *bo = backend_ops_find("cuda");
+    if (!bo || !bo->is_device) return 1;
 
     int ok = 1;
     unsigned long long dx = 0, dh = 0, dqkv = 0, datt = 0, dff = 0;
@@ -160,7 +163,7 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
         tup += vnow() - tu;
 
         // h = ln1(x); qkv = Wqkv h^T (attention stays interleaved)
-        TRY(og_layernorm(dh, dx, wp[0], wp[1], n, C, v->eps, 1, 1) ||
+        TRY(bo->layernorm_dev(dh, dx, wp[0], wp[1], n, C, v->eps, 1, 1) ||
             og_mm_f32(dqkv, dh, wp[2], n, C, Wq, 1, 0, 0, 0));
         TRY(og_vision_qkv_rope(dqkv, wp[3], dcos, dsin, H, D, n * Wq,
                              1.0f / sqrtf((float)D)));
@@ -174,7 +177,7 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
             unsigned long long o = dscore + (unsigned long long)h * n * n * 4;
             TRY(og_mm_f32_nt(o, q, k, n, D, n, Wq, Wq, n));
         }
-        TRY(og_softmax(0, dscore, dscore, H * n, n));
+        TRY(bo->softmax_dev(0, dscore, dscore, H * n, n));
         for (int h = 0; h < H; h++) {
             unsigned long long p = dscore + (unsigned long long)h * n * n * 4;
             unsigned long long vv = dqkv + (unsigned long long)(2 * C + h * D) * 4;
@@ -185,14 +188,14 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
         // residual + FFN
         TRY(og_mm_f32(dh, datt, wp[4], n, C, C, 1, 0, 0, 0) ||
             og_vision_bias(dh, dh, wp[5], C, n * C));
-        TRY(og_vision_add(dx, dx, dh, n * C) ||
-            og_layernorm(dh, dx, wp[6], wp[7], n, C, v->eps, 1, 1) ||
+        TRY(bo->add_dev(dx, dx, dh, n * C) ||
+            bo->layernorm_dev(dh, dx, wp[6], wp[7], n, C, v->eps, 1, 1) ||
             og_mm_f32(dff, dh, wp[8], n, C, F, 1, 0, 0, 0) ||
             og_vision_bias(dff, dff, wp[9], F, n * F) ||
-            og_vision_gelu(dff, dff, n * F) ||
+            bo->gelu_dev(dff, dff, n * F) ||
             og_mm_f32(dqkv, dff, wp[10], n, F, C, 1, 0, 0, 0) ||
             og_vision_bias(dqkv, dqkv, wp[11], C, n * C));
-        TRY(og_vision_add(dx, dx, dqkv, n * C));
+        TRY(bo->add_dev(dx, dx, dqkv, n * C));
 
         for (int i = 0; i < nw; i++) { og_dev_free(wp[i], wn[i] * 4); wp[i] = 0; }
     }
@@ -206,10 +209,10 @@ int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
             upt(&w2, v->mm2_w, proj, pin, &tscratch, &tcap) ||
             upf(&b2, v->mm2_b, proj));
         tup += vnow() - tu;
-        TRY(og_layernorm(dh, dx, wpost, bpost, n, C, v->eps, 1, 1) ||
+        TRY(bo->layernorm_dev(dh, dx, wpost, bpost, n, C, v->eps, 1, 1) ||
             og_mm_f32(dproj, dh, w0, nt, pin, pin, 1, 0, 0, 0) ||
             og_vision_bias(dproj, dproj, b0, pin, nt * pin) ||
-            og_vision_gelu(dproj, dproj, nt * pin) ||
+            bo->gelu_dev(dproj, dproj, nt * pin) ||
             og_mm_f32(dres, dproj, w2, nt, pin, proj, 1, 0, 0, 0) ||
             og_vision_bias(dres, dres, b2, proj, nt * proj));
         og_dev_free(wpost, (size_t)C * 4); wpost = 0;
