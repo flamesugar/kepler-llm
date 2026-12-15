@@ -153,7 +153,8 @@ Ivy Bridge выигрыша нет).
 ```c
 typedef enum {
     KL_OK = 0, KL_EINVAL, KL_ENOENT, KL_ENOMEM,
-    KL_EGPU, KL_EIO, KL_ECTX, KL_EUNSUPPORTED
+    KL_EGPU, KL_EIO, KL_ECTX, KL_EUNSUPPORTED,
+    KL_ECANCELED, KL_ETIMEDOUT
 } kl_status;
 
 typedef struct {
@@ -168,6 +169,19 @@ int       kl_device_count(void);
 // (по умолчанию 0). vram_free/has_graphs заполняются только для неё;
 // несуществующий индекс — KL_ENOENT. Один процесс по-прежнему ведёт одну
 // карту, но может сообщить о всех.
+
+typedef struct {
+    int index, sm, n_sm;
+    int has_graph, has_fp16, has_dp4a, unified_addr;
+    int max_threads, shared_mem, driver_version;
+    unsigned long long vram_total, vram_free, bandwidth;
+    char name[128];
+} kl_caps;
+kl_status kl_device_caps(int index, kl_caps *out, kl_error *err);
+// То же, что kl_device_query(), плюс поля для планировщика: лимиты блока,
+// версия драйвера, оценка ПСП (clock × bus × 2) и флаги fp16/dp4a/unified
+// addressing. Чего драйвер не отдаёт — 0; отсутствие CUDA — KL_EGPU,
+// несуществующий индекс — KL_ENOENT.
 
 typedef struct { size_t struct_size; int use_gpu, n_gpu_layers, n_ctx; } kl_model_opts;
 typedef struct { size_t struct_size; int n_ctx, n_threads, kv_k, kv_v; } kl_session_opts;
@@ -328,8 +342,10 @@ per-token scratch; `free_weights()`/`free_state()` освобождают их
 
 Сделано: `kl_device_count`/`kl_device_query` перечисляют все карты из
 `cuDeviceGetAttribute`/`cuDeviceGetTotalMem` без создания контекста;
-свободная VRAM и графы — для активной; планировщик и выбор сплита
-получают снимок устройства и не знают про «2 ГБ».
+свободная VRAM и графы — для активной. Добавлен `kl_device_caps`/`kl_caps`
+(лимиты блока, драйвер, оценка ПСП, fp16/dp4a/unified addressing) и
+Python-обёртка `device_caps()`; планировщик и выбор сплита получают
+снимок устройства и не знают про «2 ГБ».
 
 Осталось: вынести CUDA-вызовы из `gpu.c` в `kl_backend` (vtable);
 CPU-бэкенд за тем же интерфейсом (сейчас `forward_cpu.c` вызывается

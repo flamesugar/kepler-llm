@@ -575,6 +575,65 @@ int gpu_query_device(int index, char *name, int cap, int *sm, int *n_sm,
     return 0;
 }
 
+int gpu_query_caps(int index, GpuCaps *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (load_driver()) return -1;
+    CUresult rc = cuInit(0);
+    if (rc) { snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc); return -1; }
+    int count = 0;
+    if (cuDeviceGetCount && cuDeviceGetCount(&count) == 0 &&
+        (index < 0 || index >= count)) {
+        snprintf(errbuf, sizeof errbuf, "no CUDA device %d (%d present)", index, count);
+        return -1;
+    }
+    CUdevice dev;
+    if (cuDeviceGet(&dev, index)) {
+        snprintf(errbuf, sizeof errbuf, "no CUDA device %d", index);
+        return -1;
+    }
+    out->index = index;
+    if (cuDeviceGetName) cuDeviceGetName(out->name, sizeof out->name, dev);
+    int major = 0, minor = 0, nm = 0, v = 0;
+    if (cuDeviceGetAttribute) {
+        cuDeviceGetAttribute(&major, 75, dev);
+        cuDeviceGetAttribute(&minor, 76, dev);
+        cuDeviceGetAttribute(&nm, 16, dev);
+        out->sm = major * 10 + minor;
+        if (!cuDeviceGetAttribute(&v, 1, dev)) out->max_threads = v;
+        if (!cuDeviceGetAttribute(&v, 8, dev)) out->shared_mem = v;
+        if (!cuDeviceGetAttribute(&v, 41, dev)) out->unified_addr = v != 0;
+    }
+    out->n_sm = nm;
+    if (out->sm >= 53) out->has_fp16 = 1;
+    if (out->sm >= 61) out->has_dp4a = 1;
+    out->driver_version = gpu_driver_version();
+    out->has_graph = gpu_graph_supported();
+    if (cuDeviceTotalMem) {
+        size_t t = 0;
+        if (!cuDeviceTotalMem(&t, dev)) out->vram_total = t;
+    }
+    // Free memory and a useful bandwidth estimate are only meaningful on the
+    // context this process owns. Querying them must not turn a stateless caps
+    // call into a hidden second context, so use the already-open one.
+    if (out->sm >= 30 && cuDeviceGetAttribute) {
+        int clock_khz = 0, bus_bits = 0;
+        cuDeviceGetAttribute(&clock_khz, 13, dev);
+        cuDeviceGetAttribute(&bus_bits, 37, dev);
+        if (clock_khz > 0 && bus_bits > 0)
+            out->bandwidth = (unsigned long long)clock_khz * 1000ULL *
+                             (unsigned long long)bus_bits / 8ULL * 2ULL;
+    }
+    if (g_inited && index == g_dev_index) {
+        size_t fr = 0, tot = 0;
+        if (cuMemGetInfo && !cuMemGetInfo(&fr, &tot)) {
+            out->vram_free = fr;
+            if (!out->vram_total) out->vram_total = tot;
+        }
+    }
+    return 0;
+}
+
 int gpu_graph_supported(void) {
     return cuStreamBeginCapture && cuStreamEndCapture && cuGraphLaunch &&
            (cuGraphInstantiateWithFlags || cuGraphInstantiate);

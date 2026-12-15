@@ -83,6 +83,28 @@ int main(int argc, char **argv) {
     if (kl_device_query(ndev, &di, &err) != KL_ENOENT)
         { printf("  FAIL device %d should not exist\n", ndev); fails++; }
 
+    // kl_caps adds the scheduler-facing fields without touching the old
+    // kl_device_info layout.
+    kl_caps caps;
+    for (int i = 0; i < ndev; i++) {
+        if (kl_device_caps(i, &caps, &err) != KL_OK) {
+            printf("  FAIL caps %d: %s\n", i, err.msg); fails++; continue;
+        }
+        if (!caps.name[0] || caps.index != i || caps.sm <= 0 ||
+            caps.n_sm <= 0 || caps.max_threads <= 0 ||
+            caps.driver_version <= 0 || caps.vram_total == 0) {
+            printf("  FAIL caps %d: name=%s sm=%d nsm=%d thr=%d drv=%d vram=%llu\n",
+                   i, caps.name, caps.sm, caps.n_sm, caps.max_threads,
+                   caps.driver_version, caps.vram_total);
+            fails++;
+        }
+        if (i == active && caps.vram_free > caps.vram_total) {
+            printf("  FAIL caps %d: free > total\n", i); fails++;
+        }
+    }
+    if (kl_device_caps(ndev, &caps, &err) != KL_ENOENT)
+        { printf("  FAIL caps %d should not exist\n", ndev); fails++; }
+
     kl_session_opts so;
     kl_session_opts_default(&so);
     so.n_ctx = 256;         // model was loaded with 512: smaller per session

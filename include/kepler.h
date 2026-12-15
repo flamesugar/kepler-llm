@@ -73,6 +73,19 @@ kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
 // Number of CUDA devices the driver reports (0 when libcuda is missing).
 int       kl_device_count(void);
 
+// Everything a scheduler needs without hard-coding a chip. All fields are
+// zero when the driver does not expose them; has_fp16/has_dp4a are inferred
+// from the compute capability, bandwidth is an estimate in bytes/second.
+typedef struct {
+    int index, sm, n_sm;
+    int has_graph, has_fp16, has_dp4a, unified_addr;
+    int max_threads, shared_mem, driver_version;
+    unsigned long long vram_total, vram_free, bandwidth;
+    char name[128];
+} kl_caps;
+
+kl_status kl_device_caps(int index, kl_caps *out, kl_error *err);
+
 typedef struct {
     size_t struct_size; // sizeof(kl_session_opts); 0 also means "this version"
     int n_ctx;          // 0 = model context; a smaller value gives the session

@@ -39,6 +39,17 @@ int  gpu_device_index(void);
 int  gpu_device_count(void);
 int  gpu_query_device(int index, char *name, int cap, int *sm, int *n_sm,
                       unsigned long long *total_b);
+// Richer stateless capability report for any installed card. Bandwidth is
+// estimated from the memory clock and bus width (0 when unavailable); free
+// VRAM and graph support are meaningful for the active card.
+typedef struct {
+    int index, sm, n_sm;
+    int has_graph, has_fp16, has_dp4a, unified_addr;
+    int max_threads, shared_mem, driver_version;
+    unsigned long long vram_total, vram_free, bandwidth;
+    char name[128];
+} GpuCaps;
+int  gpu_query_caps(int index, GpuCaps *out);
 // 1 when the driver exports the stream-capture / graph entry points.
 int  gpu_graph_supported(void);
 int  gpu_upload(GpuTensor *g, const QTensor *t);

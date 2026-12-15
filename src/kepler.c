@@ -147,6 +147,33 @@ kl_status kl_device_query(int index, kl_device_info *out, kl_error *err) {
     return ok(err);
 }
 
+kl_status kl_device_caps(int index, kl_caps *out, kl_error *err) {
+    if (!out) return fail(err, KL_EINVAL, "out is required");
+    memset(out, 0, sizeof *out);
+    if (index < 0) return fail(err, KL_EINVAL, "device index must be >= 0");
+    if (!gpu_device_count())
+        return fail(err, KL_EGPU, "no CUDA device: %s",
+                    gpu_last_error()[0] ? gpu_last_error() : "libcuda not found");
+    GpuCaps c;
+    if (gpu_query_caps(index, &c))
+        return fail(err, KL_ENOENT, "%s", gpu_last_error());
+    out->index = c.index;
+    out->sm = c.sm;
+    out->n_sm = c.n_sm;
+    out->has_graph = c.has_graph;
+    out->has_fp16 = c.has_fp16;
+    out->has_dp4a = c.has_dp4a;
+    out->unified_addr = c.unified_addr;
+    out->max_threads = c.max_threads;
+    out->shared_mem = c.shared_mem;
+    out->driver_version = c.driver_version;
+    out->vram_total = c.vram_total;
+    out->vram_free = c.vram_free;
+    out->bandwidth = c.bandwidth;
+    snprintf(out->name, sizeof out->name, "%s", c.name);
+    return ok(err);
+}
+
 // ---- model ----------------------------------------------------------------
 
 // The engine still takes use_gpu/n_gpu_layers through environment variables,

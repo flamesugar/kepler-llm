@@ -30,6 +30,10 @@ def main() -> int:
     print(f"devices: {n}")
     for i in range(n):
         print(f"  {kepler.device_info(i)!r}")
+        caps = kepler.device_caps(i)
+        print(f"  {caps!r}")
+        fails += check(caps.sm > 0 and caps.n_sm > 0 and caps.max_threads > 0,
+                       f"device {i} caps")
     fails += check(n >= 0, "device count is not negative")
 
     try:

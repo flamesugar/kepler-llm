@@ -30,7 +30,12 @@ int main(void) {
     kl_device_info di;
     ok(kl_device_query(-1, &di, &err) == KL_EINVAL, "negative device index is EINVAL");
     ok(kl_device_query(0, NULL, &err) == KL_EINVAL, "NULL device out is EINVAL");
+    kl_caps caps;
+    ok(kl_device_caps(-1, &caps, &err) == KL_EINVAL, "caps: negative index is EINVAL");
+    ok(kl_device_caps(0, NULL, &err) == KL_EINVAL, "caps: NULL out is EINVAL");
     ok(kl_device_count() >= 0, "device count is never negative");
+    if (kl_device_count() == 0)
+        ok(kl_device_caps(0, &caps, &err) == KL_EGPU, "caps: no GPU is EGPU");
 
     // NULL handles must be safe to release.
     kl_model_unref(NULL);

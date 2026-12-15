@@ -18,9 +18,9 @@ import os
 from typing import List, Optional, Sequence
 
 __all__ = [
-    "KeplError", "Error", "Model", "Session", "DeviceInfo", "SampleParams",
-    "device_count", "device_info", "version", "api_version", "load_library",
-    "sample_params",
+    "KeplError", "Error", "Model", "Session", "DeviceInfo", "DeviceCaps",
+    "SampleParams", "device_count", "device_info", "device_caps", "version",
+    "api_version", "load_library", "sample_params",
 ]
 
 KL_OK = 0
@@ -57,6 +57,54 @@ class _KlDeviceInfo(ctypes.Structure):
         ("vram_total", ctypes.c_ulonglong),
         ("vram_free", ctypes.c_ulonglong),
     ]
+
+
+class _KlCaps(ctypes.Structure):
+    _fields_ = [
+        ("index", ctypes.c_int),
+        ("sm", ctypes.c_int),
+        ("n_sm", ctypes.c_int),
+        ("has_graph", ctypes.c_int),
+        ("has_fp16", ctypes.c_int),
+        ("has_dp4a", ctypes.c_int),
+        ("unified_addr", ctypes.c_int),
+        ("max_threads", ctypes.c_int),
+        ("shared_mem", ctypes.c_int),
+        ("driver_version", ctypes.c_int),
+        ("vram_total", ctypes.c_ulonglong),
+        ("vram_free", ctypes.c_ulonglong),
+        ("bandwidth", ctypes.c_ulonglong),
+        ("name", ctypes.c_char * 128),
+    ]
+
+
+class DeviceCaps:
+    """Scheduler-facing capabilities from kl_device_caps()."""
+
+    def __init__(self, raw: _KlCaps):
+        self.index = raw.index
+        self.name = raw.name.decode(errors="replace")
+        self.sm = raw.sm
+        self.n_sm = raw.n_sm
+        self.has_graph = bool(raw.has_graph)
+        self.has_fp16 = bool(raw.has_fp16)
+        self.has_dp4a = bool(raw.has_dp4a)
+        self.unified_addr = bool(raw.unified_addr)
+        self.max_threads = raw.max_threads
+        self.shared_mem = raw.shared_mem
+        self.driver_version = raw.driver_version
+        self.vram_total = raw.vram_total
+        self.vram_free = raw.vram_free
+        self.bandwidth = raw.bandwidth
+
+    @property
+    def bandwidth_gbs(self) -> float:
+        return self.bandwidth / 1e9
+
+    def __repr__(self) -> str:
+        return (f"DeviceCaps(index={self.index}, name={self.name!r}, sm={self.sm}, "
+                f"n_sm={self.n_sm}, vram={self.vram_total >> 20}MB, "
+                f"bandwidth={self.bandwidth_gbs:.0f}GB/s)")
 
 
 class DeviceInfo:
@@ -162,6 +210,9 @@ def load_library(path: Optional[str] = None) -> ctypes.CDLL:
     lib.kl_device_query.argtypes = [ctypes.c_int, ctypes.POINTER(_KlDeviceInfo),
                                    ctypes.POINTER(_KlError)]
     lib.kl_device_query.restype = ctypes.c_int
+    lib.kl_device_caps.argtypes = [ctypes.c_int, ctypes.POINTER(_KlCaps),
+                                   ctypes.POINTER(_KlError)]
+    lib.kl_device_caps.restype = ctypes.c_int
 
     lib.kl_model_opts_default.argtypes = [ctypes.POINTER(_KlModelOpts)]
     lib.kl_session_opts_default.argtypes = [ctypes.POINTER(_KlSessionOpts)]
@@ -237,6 +288,15 @@ def device_info(index: int = 0) -> DeviceInfo:
     _check(lib, lib.kl_device_query(index, ctypes.byref(raw), ctypes.byref(err)),
            err, f"device {index}")
     return DeviceInfo(raw)
+
+
+def device_caps(index: int = 0) -> DeviceCaps:
+    lib = load_library()
+    err = _KlError()
+    raw = _KlCaps()
+    _check(lib, lib.kl_device_caps(index, ctypes.byref(raw), ctypes.byref(err)),
+           err, f"device caps {index}")
+    return DeviceCaps(raw)
 
 
 class Model:
