@@ -59,6 +59,11 @@ const char *model_manifest_path(const char *path, const char *env_name,
     return out;
 }
 
+void model_root_dir(const char *path, char *out, size_t cap) {
+    if (model_is_dir(path)) { snprintf(out, cap, "%s", path); return; }
+    dir_of(path, out, cap);
+}
+
 const char *model_side_path(const char *model, const char *name,
                             char *out, size_t cap) {
     if (!name) { out[0] = 0; return out; }

@@ -320,6 +320,8 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     if (!m) { snprintf(err, cap, "asr: no model (set KEPLER_ASR_ONNX)"); goto bad; }
     struct stat st;
     int isdir = stat(m, &st) == 0 && S_ISDIR(st.st_mode);
+    char mroot[512];
+    model_root_dir(m, mroot, sizeof mroot);
 
     // A model directory or the model's directory may carry a flat kepler.json
     // that names the graph file, the graph edges and the side files. Without
@@ -345,7 +347,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
 
     if (isdir) {
         v_ = manifest_get(&mf, "graph");
-        model_side_path(m, v_ && *v_ ? v_ : "v4_ctc.int8.onnx",
+        model_side_path(mroot, v_ && *v_ ? v_ : "v4_ctc.int8.onnx",
                         mpath, sizeof mpath);
         m = mpath;
     }
@@ -353,7 +355,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     const char *v = vocab ? vocab : NULL;
     if (!v) v = manifest_get(&mf, "vocab");
     if (v && *v && !vocab) {
-        model_side_path(m, v, fpath, sizeof fpath);
+        model_side_path(mroot, v, fpath, sizeof fpath);
         v = fpath;
     }
     if (!v || !*v) v = asr_default_vocab();
@@ -361,7 +363,7 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     const char *melp = mel ? mel : NULL;
     if (!melp) melp = manifest_get(&mf, "mel");
     if (melp && *melp && !mel) {
-        model_side_path(m, melp, melpath, sizeof melpath);
+        model_side_path(mroot, melp, melpath, sizeof melpath);
         melp = melpath;
     }
     if (!melp || !*melp) melp = asr_default_mel();

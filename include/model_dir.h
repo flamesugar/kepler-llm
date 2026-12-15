@@ -19,6 +19,10 @@ int model_is_dir(const char *path);
 const char *model_manifest_path(const char *path, const char *env_name,
                                 char *out, size_t cap);
 
+// Directory that side files are resolved against: the model directory
+// itself, or the parent directory of a model file. Writes into `out`.
+void model_root_dir(const char *path, char *out, size_t cap);
+
 // Path of a file named by a manifest. An absolute name is copied as-is; a
 // relative name is joined with the model's directory (or, for a model file,
 // its parent directory; no slash means the current directory). Never returns

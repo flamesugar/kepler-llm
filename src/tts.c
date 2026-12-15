@@ -746,6 +746,8 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     if (!m) { snprintf(err, cap, "tts: no model (set KEPLER_TTS_ONNX)"); goto bad; }
     struct stat st;
     int isdir = stat(m, &st) == 0 && S_ISDIR(st.st_mode);
+    char mroot[512];
+    model_root_dir(m, mroot, sizeof mroot);
 
     // Read kepler.json before touching the graph: it can name the graph file
     // and says which pipeline the directory belongs to.
@@ -760,13 +762,13 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     if (isdir) {
         const char *graph = manifest_get(&mf, "graph");
         if (graph && *graph) {
-            model_side_path(m, graph, mpath, sizeof mpath);
+            model_side_path(mroot, graph, mpath, sizeof mpath);
         } else {
-            model_side_path(m, "model.onnx", mpath3, sizeof mpath3);
+            model_side_path(mroot, "model.onnx", mpath3, sizeof mpath3);
             if (stat(mpath3, &st) == 0) {
                 snprintf(mpath, sizeof mpath, "%s", mpath3);
             } else {
-                model_side_path(m, "model_zero.onnx", mpath, sizeof mpath);
+                model_side_path(mroot, "model_zero.onnx", mpath, sizeof mpath);
             }
         }
         m = mpath;
@@ -776,10 +778,10 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     char vpath[512], cpath[512];
     const char *v = vocab;
     if (!v) v = getenv("KEPLER_TTS_VOCAB");
-    if (!v || !*v) { model_side_path(m, "vocab.json", vpath, sizeof vpath); v = vpath; }
+    if (!v || !*v) { model_side_path(mroot, "vocab.json", vpath, sizeof vpath); v = vpath; }
     const char *c = config;
     if (!c) c = getenv("KEPLER_TTS_CONFIG");
-    if (!c || !*c) { model_side_path(m, "config.json", cpath, sizeof cpath); c = cpath; }
+    if (!c || !*c) { model_side_path(mroot, "config.json", cpath, sizeof cpath); c = cpath; }
 
     t->model = onnx_load(m, err, cap);
     if (!t->model) goto bad;

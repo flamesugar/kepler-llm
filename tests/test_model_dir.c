@@ -52,6 +52,13 @@ int main(void) {
     check(!strcmp(out, "/tmp/custom.json"), "env override wins");
     unsetenv("KLLM_TEST_MANIFEST");
 
+    model_root_dir(root, out, sizeof out);
+    check(!strcmp(out, root), "a directory is its own root");
+    model_root_dir(p, out, sizeof out);
+    check(!strcmp(out, root), "a file's root is its parent");
+    model_root_dir("m.onnx", out, sizeof out);
+    check(!strcmp(out, "."), "a bare file's root is the cwd");
+
     model_side_path(root, "vocab.json", out, sizeof out);
     snprintf(out2, sizeof out2, "%s/vocab.json", root);
     check(!strcmp(out, out2), "side file in a model directory");
