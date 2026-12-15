@@ -120,12 +120,36 @@ static void json_esc(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
+static int wait_readable(int fd, long long deadline) {
+    for (;;) {
+        long long left = deadline - (long long)now_ms();
+        if (left <= 0) return 0;
+        struct pollfd p = { fd, POLLIN, 0 };
+        int wait = left > 1000 ? 1000 : (int)left;
+        int pr = poll(&p, 1, wait);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (g_done) return -1;
+                continue;
+            }
+            return -1;
+        }
+        if (pr == 0) {
+            if (g_done) return -1;
+            continue;
+        }
+        if (p.revents & POLLNVAL) return -1;
+        if (p.revents & (POLLIN | POLLHUP | POLLERR)) return 1;
+    }
+}
+
 static int read_header(int fd, char *buf, int cap) {
     int n = 0;
-    time_t deadline = time(NULL) + 30;   // total: a dribbling client cannot pin us
+    long long deadline = (long long)now_ms() + 30 * 1000;
     while (n < cap - 1) {
-        if (time(NULL) > deadline) return -1;
-        ssize_t r = read(fd, buf + n, 1);
+        if (wait_readable(fd, deadline) <= 0) return -1;
+        ssize_t r;
+        do { r = read(fd, buf + n, 1); } while (r < 0 && errno == EINTR && !g_done);
         if (r <= 0) return -1;
         n++;
         if (n >= 4 && !memcmp(buf + n - 4, "\r\n\r\n", 4)) { buf[n] = 0; return n; }
@@ -180,11 +204,16 @@ static int read_body(int fd, char **out, size_t *outlen, long len) {
     char *b = malloc((size_t)len + 1);
     if (!b) return -1;
     size_t got = 0;
-    time_t deadline = time(NULL) + 120;
+    long long deadline = (long long)now_ms() + 120 * 1000;
     while (got < (size_t)len) {
-        if (time(NULL) > deadline) { free(b); return -1; }
+        if (wait_readable(fd, deadline) <= 0) { free(b); return -1; }
         ssize_t r = read(fd, b + got, (size_t)len - got);
-        if (r <= 0) { if (errno == EINTR) continue; free(b); return -1; }
+        if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            free(b);
+            return -1;
+        }
+        if (r == 0) { free(b); return -1; }
         got += (size_t)r;
     }
     b[len] = 0;

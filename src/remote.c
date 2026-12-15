@@ -589,14 +589,20 @@ static int body_read(Hr *h, char *buf, size_t cap) {
             if (h->left > 0) h->left -= (long long)take;
             return (int)take;
         }
-        if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
-        size_t want = cap;
-        if (h->left > 0 && (long long)want > h->left) want = (size_t)h->left;
-        ssize_t r = recv(h->fd, buf, want, 0);
-        if (r < 0) { if (errno == EINTR) return body_read(h, buf, cap); return -1; }
-        if (r == 0) { h->done = 1; return 0; }
-        if (h->left > 0) h->left -= r;
-        return (int)r;
+        for (;;) {
+            if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
+            size_t want = cap;
+            if (h->left > 0 && (long long)want > h->left) want = (size_t)h->left;
+            ssize_t r = recv(h->fd, buf, want, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return -1;
+            }
+            if (r == 0) { h->done = 1; return 0; }
+            if (h->left > 0) h->left -= r;
+            return (int)r;
+        }
     }
     // Chunked framing: size line, data, CRLF. The size line is read first;
     // the CRLF is consumed as exactly two bytes so a buffered "\r\n\r\n"
@@ -629,12 +635,19 @@ static int body_read(Hr *h, char *buf, size_t cap) {
         memmove(h->pend, h->pend + take, h->pend_n - take);
         h->pend_n -= take;
     } else {
-        if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
-        ssize_t r = recv(h->fd, buf, want, 0);
-        if (r < 0) { if (errno == EINTR) return body_read(h, buf, cap); return -1; }
-        if (r == 0) return -1;
-        h->last_ms = now_ms();
-        take = (size_t)r;
+        for (;;) {
+            if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
+            ssize_t r = recv(h->fd, buf, want, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return -1;
+            }
+            if (r == 0) return -1;
+            h->last_ms = now_ms();
+            take = (size_t)r;
+            break;
+        }
     }
     h->chunk_left -= (long long)take;
     if (h->chunk_left == 0) {

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -353,6 +354,68 @@ int main(void) {
             audio_capture_close(pcap);
         }
         setenv("PATH", oldpath2, 1);
+    }
+
+    // audio_capture_read: the timeout is a total deadline, not per read, and
+    // bytes already in the pipe are drained even when the backend closes.
+    char pdir2[] = "/tmp/test_audio_poll_XXXXXX";
+    char *pd2 = mkdtemp(pdir2);
+    check(pd2 != NULL, "poll: fake bin dir");
+    if (pd2) {
+        char spath[512];
+        snprintf(spath, sizeof spath, "%s/arecord", pd2);
+        FILE *sf = fopen(spath, "w");
+        if (sf) {
+            fprintf(sf,
+                "#!/usr/bin/python3\n"
+                "import struct, sys, time\n"
+                "for i in range(10):\n"
+                "    sys.stdout.buffer.write(struct.pack('100h', *([1000] * 100)))\n"
+                "    sys.stdout.buffer.flush()\n"
+                "    time.sleep(0.2)\n");
+            fclose(sf);
+            chmod(spath, 0755);
+            char oldpath3[4096];
+            snprintf(oldpath3, sizeof oldpath3, "%s", getenv("PATH") ? getenv("PATH") : "");
+            setenv("PATH", pd2, 1);
+            unsetenv("KEPLER_AUDIO_SRC");
+            AudioCapture *scap = audio_capture_open(rate);
+            check(scap != NULL, "poll: streaming capture opens");
+            if (scap) {
+                short sbuf[400];
+                struct timespec t0, t1;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                int sr = audio_capture_read(scap, sbuf, 400, 500);
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                double elapsed = (t1.tv_sec - t0.tv_sec) * 1000.0 +
+                                 (t1.tv_nsec - t0.tv_nsec) / 1e6;
+                check(sr > 0 && sr < 400, "poll: partial chunks are returned");
+                check(elapsed >= 350.0 && elapsed < 750.0,
+                      "poll: timeout is a single total deadline");
+                audio_capture_close(scap);
+            }
+
+            // Backend writes its whole chunk and exits before we read.
+            if ((sf = fopen(spath, "w")) != NULL) {
+                fprintf(sf,
+                    "#!/usr/bin/python3\n"
+                    "import struct, sys\n"
+                    "sys.stdout.buffer.write(struct.pack('200h', *([1000] * 200)))\n"
+                    "sys.stdout.buffer.flush()\n");
+                fclose(sf);
+                chmod(spath, 0755);
+                AudioCapture *qcap = audio_capture_open(rate);
+                check(qcap != NULL, "poll: closing capture opens");
+                if (qcap) {
+                    usleep(150 * 1000);   // let the child write and exit
+                    short qbuf[200];
+                    int qr = audio_capture_read(qcap, qbuf, 200, 500);
+                    check(qr == 200, "poll: buffered data survives child exit");
+                    audio_capture_close(qcap);
+                }
+            }
+            setenv("PATH", oldpath3, 1);
+        }
     }
 
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);

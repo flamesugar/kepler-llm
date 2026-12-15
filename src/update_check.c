@@ -117,6 +117,35 @@ int update_version_normalize(const char *in, char *out, size_t cap) {
 
 // ---- child processes ------------------------------------------------------
 
+static void capture_add(char *out, size_t cap, size_t *used,
+                         const char *buf, size_t n) {
+    if (!out || cap < 2 || *used >= cap - 1) return;
+    size_t take = n;
+    if (take > cap - 1 - *used) take = cap - 1 - *used;
+    memcpy(out + *used, buf, take);
+    *used += take;
+}
+
+// After the child has exited, whatever it wrote is already in the pipe. Drain
+// all of it (not just the first block) without waiting.
+static void capture_drain(int fd, char *out, size_t cap, size_t *used) {
+    for (;;) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        int pr = poll(&p, 1, 0);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) break;
+        if (!(p.revents & (POLLIN | POLLHUP | POLLERR))) break;
+        char buf[4096];
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n > 0) { capture_add(out, cap, used, buf, (size_t)n); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
 // Run argv with stdout+stderr captured. Returns child exit status (0 ok), or
 // 124 on timeout, 127 when the executable was not found, -1 on spawn error.
 static int run_capture(char *const argv[], int timeout_ms,
@@ -146,12 +175,13 @@ static int run_capture(char *const argv[], int timeout_ms,
 
     size_t used = 0;
     int fd = pfd[0];
-    int status = 0, done = 0, timed_out = 0;
+    int status = 0, done = 0, timed_out = 0, io_err = 0;
     long long deadline = now_ms() + timeout_ms;
     while (!done) {
         if (!done) {
             pid_t r = waitpid(pid, &status, WNOHANG);
             if (r == pid) done = 1;
+            else if (r < 0 && errno != EINTR) { io_err = 1; break; }
         }
         if (!done) {
             long long left = deadline - now_ms();
@@ -159,17 +189,21 @@ static int run_capture(char *const argv[], int timeout_ms,
             if (fd >= 0) {
                 struct pollfd p = { fd, POLLIN, 0 };
                 int pr = poll(&p, 1, (int)(left > 100 ? 100 : left));
-                if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    io_err = 1;
+                    break;
+                }
+                if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
                     char buf[4096];
                     ssize_t n = read(fd, buf, sizeof buf);
                     if (n > 0) {
-                        if (out && cap > 1 && used < cap - 1) {
-                            size_t take = (size_t)n;
-                            if (take > cap - 1 - used) take = cap - 1 - used;
-                            memcpy(out + used, buf, take);
-                            used += take;
-                        }
+                        capture_add(out, cap, &used, buf, (size_t)n);
                     } else if (n == 0) {
+                        close(fd);
+                        fd = -1;
+                    } else if (errno != EINTR && errno != EAGAIN &&
+                               errno != EWOULDBLOCK) {
                         close(fd);
                         fd = -1;
                     }
@@ -179,35 +213,18 @@ static int run_capture(char *const argv[], int timeout_ms,
                 nanosleep(&ts, NULL);
             }
         } else if (fd >= 0) {
-            // Drain whatever the child wrote before exiting.
-            char buf[4096];
-            struct pollfd p = { fd, POLLIN, 0 };
-            if (poll(&p, 1, 0) > 0) {
-                ssize_t n = read(fd, buf, sizeof buf);
-                if (n > 0) {
-                    if (out && cap > 1 && used < cap - 1) {
-                        size_t take = (size_t)n;
-                        if (take > cap - 1 - used) take = cap - 1 - used;
-                        memcpy(out + used, buf, take);
-                        used += take;
-                    }
-                } else if (n == 0) {
-                    close(fd);
-                    fd = -1;
-                }
-            } else {
-                close(fd);
-                fd = -1;
-            }
+            capture_drain(fd, out, cap, &used);
+            close(fd);
+            fd = -1;
         }
     }
-    if (timed_out) {
+    if (timed_out || io_err) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
         if (fd >= 0) close(fd);
         if (out && cap) out[used] = 0;
         if (outn) *outn = used;
-        return 124;
+        return timed_out ? 124 : -1;
     }
     if (fd >= 0) close(fd);
     if (out && cap) out[used] = 0;
@@ -473,61 +490,52 @@ int update_install(const char *version, char *err, size_t errcap) {
 
     char out[CAPTURE_MAX];
     size_t used = 0;
-    int status = 0, done = 0, timed_out = 0;
+    int status = 0, done = 0, timed_out = 0, io_err = 0;
     int fd = pfd[0];
     long long deadline = now_ms() + INSTALL_TIMEOUT_MS;
     while (!done) {
         if (!done) {
             pid_t r = waitpid(pid, &status, WNOHANG);
             if (r == pid) done = 1;
+            else if (r < 0 && errno != EINTR) { io_err = 1; break; }
         }
         if (!done) {
             long long left = deadline - now_ms();
             if (left <= 0) { timed_out = 1; break; }
             struct pollfd p = { fd, POLLIN, 0 };
             int pr = poll(&p, 1, (int)(left > 100 ? 100 : left));
-            if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                io_err = 1;
+                break;
+            }
+            if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
                 char buf[4096];
                 ssize_t n = read(fd, buf, sizeof buf);
                 if (n > 0) {
-                    if (used < sizeof out - 1) {
-                        size_t take = (size_t)n;
-                        if (take > sizeof out - 1 - used) take = sizeof out - 1 - used;
-                        memcpy(out + used, buf, take);
-                        used += take;
-                    }
+                    capture_add(out, sizeof out, &used, buf, (size_t)n);
                 } else if (n == 0) {
+                    close(fd);
+                    fd = -1;
+                } else if (errno != EINTR && errno != EAGAIN &&
+                           errno != EWOULDBLOCK) {
                     close(fd);
                     fd = -1;
                 }
             }
         } else if (fd >= 0) {
-            char buf[4096];
-            struct pollfd p = { fd, POLLIN, 0 };
-            if (poll(&p, 1, 0) > 0) {
-                ssize_t n = read(fd, buf, sizeof buf);
-                if (n > 0) {
-                    if (used < sizeof out - 1) {
-                        size_t take = (size_t)n;
-                        if (take > sizeof out - 1 - used) take = sizeof out - 1 - used;
-                        memcpy(out + used, buf, take);
-                        used += take;
-                    }
-                } else if (n == 0) {
-                    close(fd); fd = -1;
-                }
-            } else {
-                close(fd); fd = -1;
-            }
+            capture_drain(fd, out, sizeof out, &used);
+            close(fd);
+            fd = -1;
         }
     }
     if (fd >= 0) close(fd);
-    if (timed_out) {
+    if (timed_out || io_err) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
     }
     out[used] = 0;
-    int ok = !timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    int ok = !timed_out && !io_err && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     if (!ok && err && errcap) {
         char *last = out;
         for (char *p = out; *p; p++)
@@ -535,6 +543,7 @@ int update_install(const char *version, char *err, size_t errcap) {
         size_t l = strlen(last);
         while (l > 0 && (last[l - 1] == '\n' || last[l - 1] == '\r')) last[--l] = 0;
         snprintf(err, errcap, "%s", timed_out ? "installer timed out"
+                                              : io_err ? "installer I/O failed"
                                               : l ? last : "installer failed");
     }
     unlink(script);

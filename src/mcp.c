@@ -911,8 +911,8 @@ static int parse_http_url(Server *s, const char *url) {
 }
 
 static void srv_close(Server *s) {
-    if (s->in_fd > 0) close(s->in_fd);
-    if (s->out_fd > 0) close(s->out_fd);
+    if (s->in_fd >= 0) close(s->in_fd);
+    if (s->out_fd >= 0) close(s->out_fd);
     s->in_fd = s->out_fd = -1;
     if (s->pid > 0) {
         kill(-s->pid, SIGTERM);
@@ -925,9 +925,12 @@ static void srv_close(Server *s) {
 }
 
 static int srv_spawn(Server *s) {
-    int pin[2], pout[2];
+    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 };
     if (pipe(pin) || pipe(pout)) {
-        if (pin[0] > 0) { close(pin[0]); close(pin[1]); }
+        if (pin[0] >= 0) close(pin[0]);
+        if (pin[1] >= 0) close(pin[1]);
+        if (pout[0] >= 0) close(pout[0]);
+        if (pout[1] >= 0) close(pout[1]);
         return -1;
     }
     pid_t pid = fork();

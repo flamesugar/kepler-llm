@@ -61,7 +61,11 @@ int swrite(int fd, const char *s, size_t n) {
     size_t w = 0;
     while (w < n) {
         ssize_t r = write(fd, s + w, n - w);
-        if (r <= 0) return -1;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
         w += (size_t)r;
     }
     return 0;
@@ -319,13 +323,42 @@ static int env_seconds(const char *name, int def) {
     return n > 0 ? n : def;
 }
 
+static long long http_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Wait until fd is readable or the absolute deadline passes. Slices keep a
+// signal-interrupted accept loop responsive without changing the deadline.
+static int wait_readable(int fd, long long deadline) {
+    for (;;) {
+        long long left = deadline - http_now_ms();
+        if (left <= 0) return 0;
+        struct pollfd p = { fd, POLLIN, 0 };
+        int wait = left > 1000 ? 1000 : (int)left;
+        int pr = poll(&p, 1, wait);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) continue;
+        if (p.revents & POLLNVAL) return -1;
+        if (p.revents & (POLLIN | POLLHUP | POLLERR)) return 1;
+    }
+}
+
 int read_header(int fd, char *buf, size_t cap) {
     size_t n = 0;
-    time_t deadline = time(NULL) + env_seconds("KLLM_HEADER_TIMEOUT", 30);
+    long long deadline = http_now_ms() +
+        (long long)env_seconds("KLLM_HEADER_TIMEOUT", 30) * 1000;
     while (n + 3 < cap) {
-        if (time(NULL) > deadline) return -1;
+        int wr = wait_readable(fd, deadline);
+        if (wr <= 0) return -1;
         char c;
-        if (read(fd, &c, 1) <= 0) return -1;
+        ssize_t r;
+        do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR);
+        if (r <= 0) return -1;
         buf[n++] = c;
         if (n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0) { buf[n] = 0; return (int)n; }
     }
@@ -359,12 +392,18 @@ int read_body(int fd, char **buf, size_t *len, size_t cl) {
     char *b = malloc(cl + 1);          // always NUL-terminated for the JSON parsers
     if (!b) return -1;
     size_t got = 0;
-    time_t deadline = time(NULL) + env_seconds("KLLM_BODY_TIMEOUT", 120);
+    long long deadline = http_now_ms() +
+        (long long)env_seconds("KLLM_BODY_TIMEOUT", 120) * 1000;
     while (got < cl) {
-        if (time(NULL) > deadline) { free(b); return -1; }
+        int wr = wait_readable(fd, deadline);
+        if (wr <= 0) { free(b); return -1; }
         ssize_t r = read(fd, b + got, cl - got);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            free(b);
+            return -1;
+        }
+        if (r == 0) {
             free(b);
             return -1;                 // client hung up mid-body
         }

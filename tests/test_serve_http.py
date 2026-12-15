@@ -278,6 +278,21 @@ def main():
 
         # Slowloris: a header or body dribbled byte by byte must still hit the
         # total deadline (1 s header, 2 s body), not pin the accept loop.
+        # A silent connection (no bytes at all) must hit the same header
+        # deadline; before this used to sit in a blocking read for 30 s.
+        t0 = time.time()
+        silent = socket.create_connection(("127.0.0.1", port), timeout=10)
+        silent.settimeout(5.0)
+        try:
+            got = silent.recv(4096)
+        except OSError:
+            got = b"timeout"
+        finally:
+            silent.close()
+        took = time.time() - t0
+        check(got == b"" and took < 2.5,
+              f"silent client is dropped at header timeout (took {took:.2f} s)")
+
         took = dribble(port, b"GET /api/version HTTP/1.1\r\nX-Pad: ", b"a", 4.0)
         check(took is not None and took < 3.0,
               f"slow header is dropped (took {took})")

@@ -78,8 +78,11 @@ int main(void) {
     snprintf(bin, sizeof bin, "%s/bin", dir);
     mkdir(bin, 0755);
     snprintf(curl, sizeof curl, "%s/curl", bin);
+    // Write more than one pipe buffer and exit at once: the parent must drain
+    // everything after the child is gone, not just the first 4 KB block.
     put_exe(curl,
         "#!/bin/sh\n"
+        "head -c 100000 /dev/zero | tr '\\0' ' '\n"
         "printf '%s\\n' '<feed><entry><link href=\"https://github.com/x/y/releases/tag/v0.2.0\"/></entry></feed>'\n");
     char oldpath[2048];
     snprintf(oldpath, sizeof oldpath, "%s", getenv("PATH") ? getenv("PATH") : "");
