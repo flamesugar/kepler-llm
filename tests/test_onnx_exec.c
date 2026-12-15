@@ -196,7 +196,7 @@ static int64_t pw_e[1] = { 2 };
 static float ew_two[6] = { 2, 2, 2, 2, 2, 2 };
 static float ew_tiny[6] = { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f };
 static uint8_t ew_mask[6] = { 1, 0, 1, 0, 1, 0 };
-static int64_t ew_idx[2] = { 0, 2 };
+static int64_t ew_idx[2] = { 1, 0 };
 static int64_t ew_start[2] = { 0, 1 };
 static int64_t ew_end[2] = { 2, 3 };
 static int64_t ew_axes[2] = { 0, 1 };
@@ -241,7 +241,7 @@ static Buf build_model(void) {
     Buf ew2_t = tensor_proto("ew2", ONNX_FLOAT, &sc, ew_two, sizeof ew_two);
     Buf ewt_t = tensor_proto("ewt", ONNX_FLOAT, &sc, ew_tiny, sizeof ew_tiny);
     Buf ewm_t = tensor_proto("ewm", ONNX_BOOL, &sc, ew_mask, sizeof ew_mask);
-    Buf ewi_t = tensor_proto("ewi", ONNX_INT64, &spb, ew_idx, sizeof ew_idx);
+    Buf ewi_t = tensor_proto("ewi", ONNX_INT64, &spc, ew_idx, sizeof ew_idx);
     Buf ews_t = tensor_proto("ews", ONNX_INT64, &spc, ew_start, sizeof ew_start);
     Buf ewe_t = tensor_proto("ewe", ONNX_INT64, &spc, ew_end, sizeof ew_end);
     Buf ewa_t = tensor_proto("ewa", ONNX_INT64, &spc, ew_axes, sizeof ew_axes);
@@ -604,6 +604,111 @@ int main(void) {
         const int64_t *got = pwo->data;
         check(pwo->nelem == 2 && got[0] == 9 && got[1] == 16,
               "exec: integer pow values");
+    }
+
+    // The elementwise/shape block is not only compared across backends: each
+    // result is checked against a value computed here, so an axis mistake that
+    // both the CPU and the GPU share still fails.
+    {
+        static const float cum[6] = { 1, 2, 3, 10, 20, 30 };
+        const OtTensor *t;
+
+        t = ox_get(x, "e_add");
+        float w_add[6] = { 2, 4, 6, 20, 40, 60 };
+        check(t && t->nelem == 6 && close_enough(t->data, w_add, 6),
+              "exec: add values");
+
+        t = ox_get(x, "e_sub");
+        float w_sub[6] = { -1, 0, 1, 8, 18, 28 };
+        check(t && close_enough(t->data, w_sub, 6), "exec: sub values");
+
+        t = ox_get(x, "e_mul");
+        check(t && close_enough(t->data, w_add, 6), "exec: mul values");
+
+        t = ox_get(x, "e_div");
+        float w_div[6] = { 0.5f, 1, 1.5f, 5, 10, 15 };
+        check(t && close_enough(t->data, w_div, 6), "exec: div values");
+
+        t = ox_get(x, "e_neg");
+        float w_neg[6];
+        for (int i = 0; i < 6; i++) w_neg[i] = -cum[i];
+        check(t && close_enough(t->data, w_neg, 6), "exec: neg values");
+
+        t = ox_get(x, "e_relu");
+        check(t && close_enough(t->data, cum, 6), "exec: relu values");
+
+        t = ox_get(x, "e_sqrt");
+        float w_sqrt[6];
+        for (int i = 0; i < 6; i++) w_sqrt[i] = sqrtf(cum[i]);
+        check(t && close_enough(t->data, w_sqrt, 6), "exec: sqrt values");
+
+        t = ox_get(x, "e_exp");
+        float w_exp[6] = { expf(0.1f), expf(0.2f), expf(0.3f),
+                           expf(0.4f), expf(0.5f), expf(0.6f) };
+        check(t && close_enough(t->data, w_exp, 6), "exec: exp values");
+
+        t = ox_get(x, "e_sig");
+        float w_sig[6], w_tanh[6];
+        for (int i = 0; i < 6; i++) {
+            w_sig[i] = 1.0f / (1.0f + expf(-cum[i]));
+            w_tanh[i] = tanhf(cum[i]);
+        }
+        check(t && close_enough(t->data, w_sig, 6), "exec: sigmoid values");
+        t = ox_get(x, "e_tanh");
+        check(t && close_enough(t->data, w_tanh, 6), "exec: tanh values");
+
+        // Softmax over the last axis, one row at a time.
+        t = ox_get(x, "e_soft");
+        float w_soft[6];
+        for (int r = 0; r < 2; r++) {
+            double sum = 0;
+            for (int c = 0; c < 3; c++) {
+                w_soft[r * 3 + c] = expf(cum[r * 3 + c]);
+                sum += w_soft[r * 3 + c];
+            }
+            for (int c = 0; c < 3; c++) w_soft[r * 3 + c] /= (float)sum;
+        }
+        check(t && close_enough(t->data, w_soft, 6), "exec: softmax values");
+
+        t = ox_get(x, "e_rsum");
+        float w_rsum[2] = { 6, 60 };
+        check(t && t->nelem == 2 && close_enough(t->data, w_rsum, 2),
+              "exec: reduce sum values");
+        t = ox_get(x, "e_rmax");
+        float w_rmax[2] = { 3, 30 };
+        check(t && t->nelem == 2 && close_enough(t->data, w_rmax, 2),
+              "exec: reduce max values");
+
+        t = ox_get(x, "e_tr");
+        float w_tr[6] = { 1, 10, 2, 20, 3, 30 };
+        check(t && close_enough(t->data, w_tr, 6), "exec: transpose values");
+
+        t = ox_get(x, "e_cat");
+        check(t && close_enough(t->data, cum, 6) &&
+              close_enough((const float *)t->data + 6, cum, 6),
+              "exec: concat values");
+
+        t = ox_get(x, "e_where");
+        float w_where[6] = { 1, -2, 3, -10, 20, -30 };
+        check(t && close_enough(t->data, w_where, 6), "exec: where values");
+
+        t = ox_get(x, "e_cast");
+        check(t && t->dtype == ONNX_INT32, "exec: cast dtype");
+        if (t) {
+            const int32_t *vc = t->data;
+            check(t->nelem == 6 && vc[0] == 1 && vc[3] == 10 && vc[5] == 30,
+                  "exec: cast values");
+        }
+
+        t = ox_get(x, "e_gath");
+        float w_gath[6] = { 10, 20, 30, 1, 2, 3 };
+        check(t && t->nelem == 6 && close_enough(t->data, w_gath, 6),
+              "exec: gather values");
+
+        t = ox_get(x, "e_slice");
+        float w_slice[4] = { 2, 3, 20, 30 };
+        check(t && t->nelem == 4 && close_enough(t->data, w_slice, 4),
+              "exec: slice values");
     }
 
     const OtTensor *mi = ox_get(x, "mi");
