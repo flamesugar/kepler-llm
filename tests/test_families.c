@@ -27,6 +27,7 @@ int main(void) {
         check(f && f->kind && *f->kind, "kind is set");
         check(f && f->name && *f->name, "name is set");
         check(f && f->note && *f->note, "note is set");
+        check(f && f->run && *f->run, "runner hint is set");
         check(f && f->status &&
               (!strcmp(f->status, "supported") ||
                !strcmp(f->status, "experimental")),

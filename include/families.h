@@ -15,6 +15,7 @@ typedef struct {
     const char *name;    // "qwen35", "vits", "gigaam", "qwen3vl"
     const char *status;  // "supported" or "experimental"
     const char *note;    // one line: graph family, layout, caveat
+    const char *run;     // how to run a model of this family, one line
 } KllmFamily;
 
 int kllm_family_count(void);

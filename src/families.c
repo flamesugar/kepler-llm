@@ -11,13 +11,17 @@
 
 static const KllmFamily families[] = {
     { "llm", "qwen35", "supported",
-      "Qwen3.5 hybrid: gated delta net + attention, 0.8B/2B/4B" },
+      "Qwen3.5 hybrid: gated delta net + attention, 0.8B/2B/4B",
+      "chat MODEL.gguf, or kepler run MODEL.gguf" },
     { "tts", "vits", "supported",
-      "VITS: MMS-TTS-RUS and ru_vits grapheme exports" },
+      "VITS: MMS-TTS-RUS and ru_vits grapheme exports",
+      "tools/tts_native DIR \"text\"" },
     { "asr", "gigaam", "supported",
-      "GigaAM-v4 CTC with its 64-mel frontend" },
+      "GigaAM-v4 CTC with its 64-mel frontend",
+      "tools/asr_native --model DIR FILE.wav" },
     { "vision", "qwen3vl", "supported",
-      "CLIP tower + qwen3vl_merger projector (CPU path)" },
+      "CLIP tower + qwen3vl_merger projector (CPU path)",
+      "vision_probe DIR out.bin W H pattern; chat --mmproj DIR" },
 };
 
 int kllm_family_count(void) {

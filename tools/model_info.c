@@ -20,10 +20,12 @@
 #include <sys/stat.h>
 
 static void list_families(void) {
-    printf("%-8s %-12s %-13s %s\n", "kind", "family", "status", "note");
+    printf("%-8s %-12s %-13s %-34s %s\n", "kind", "family", "status",
+           "run", "note");
     for (int i = 0; i < kllm_family_count(); i++) {
         const KllmFamily *f = kllm_family_at(i);
-        printf("%-8s %-12s %-13s %s\n", f->kind, f->name, f->status, f->note);
+        printf("%-8s %-12s %-13s %-34s %s\n", f->kind, f->name, f->status,
+               f->run, f->note);
     }
 }
 
@@ -79,9 +81,12 @@ static int inspect(const char *arg, int verbose) {
         printf("manifest %s\n", mpath);
         printf("  kind     %s\n", kind && *kind ? kind : "(not set)");
         printf("  family   %s\n", fam && *fam ? fam : "(not set)");
-        if (f) printf("  status   %s: %s\n", f->status, f->note);
-        else if (kind && *kind && fam && *fam)
+        if (f) {
+            printf("  status   %s: %s\n", f->status, f->note);
+            printf("  run      %s\n", f->run);
+        } else if (kind && *kind && fam && *fam) {
             printf("  status   unknown family (see --list)\n");
+        }
     }
 
     char dir[1024];
