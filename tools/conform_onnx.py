@@ -6,12 +6,14 @@ be wrong in the same way. This is the external reference: onnx_dump.py runs
 the graph under onnxruntime and records every node output, then onnx_run
 executes the same graph with our interpreter and compares tensor by tensor.
 
-    conform_onnx.py [MODEL ...] [--ids 1,2,3,4] [--tol 1e-3]
+    conform_onnx.py [MODEL ...] [--ids 1,2,3,4] [--frames N] [--tol 1e-3]
 
-Without arguments it checks the TTS graphs found under
-~/.local/share/kepler/*/*/model.onnx. ONNX Runtime is a test-only dependency:
-without it the script reports a skip. Tensors that depend on Random* nodes
-are skipped by the dump, since no two RNGs produce the same samples.
+MODEL can be any graph the executor supports: a TTS checkpoint, or an ASR
+graph with --frames for its feature length. Without arguments it checks the
+TTS graphs found under ~/.local/share/kepler/*/*/model.onnx. ONNX Runtime is
+a test-only dependency: without it the script reports a skip. Tensors that
+depend on Random* nodes are skipped by the dump, since no two RNGs produce
+the same samples.
 """
 import argparse
 import glob
@@ -52,6 +54,8 @@ def main():
     ap.add_argument("model", nargs="*")
     ap.add_argument("--ids", default="1,2,3,4,5,6",
                     help="token ids for int64 input_ids (TTS graphs)")
+    ap.add_argument("--frames", type=int, default=200,
+                    help="feature frames for graphs with a time axis")
     ap.add_argument("--tol", type=float, default=1e-3,
                     help="relative/absolute tolerance per tensor")
     a = ap.parse_args()
@@ -73,7 +77,7 @@ def main():
         print("onnx %s" % model)
         with tempfile.TemporaryDirectory(prefix="kepler-conform-onnx-") as d:
             p = subprocess.run([sys.executable, DUMP, model, d,
-                                "--ids", a.ids],
+                                "--ids", a.ids, "--frames", str(a.frames)],
                                cwd=ROOT, capture_output=True, text=True)
             if p.returncode != 0:
                 sys.stderr.write(p.stdout + p.stderr)
