@@ -98,7 +98,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform-audio test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -574,6 +574,12 @@ perf-vision-gate: tools/vision_probe
 	$(PY) tools/perf_vision.py --out $(PERF_VISION_CUR)
 	$(PY) tools/perf_vision.py --baseline $(PERF_VISION_BASE) \
 		--current $(PERF_VISION_CUR)
+
+# Whole-pipeline CPU/GPU conformance, not per-operator: the same voice is
+# synthesised on both backends (the CPU run is slow) and the same wave is
+# recognised by both. Opt-in because of the CPU synthesis time.
+conform-audio: tools/tts_native tools/asr_native
+	$(PY) tools/conform_audio.py
 
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
