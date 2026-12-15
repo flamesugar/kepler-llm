@@ -719,14 +719,20 @@ dist: all
 install: all lib
 	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels
 	mkdir -p $(LIBDIR)/include $(LIBDIR)/lib/pkgconfig
-	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize tools/bench $(LIBDIR)/bin/
+	@for b in kepler chat serve engine tokenize bench; do \
+	    cp "tools/$$b" "$(LIBDIR)/bin/.$$b.new" && \
+	    mv -f "$(LIBDIR)/bin/.$$b.new" "$(LIBDIR)/bin/$$b" || exit 1; \
+	done
 	cp kernels/*.ptx $(LIBDIR)/kernels/
 	@for d in kernels/sm_*; do \
 	    test -d "$$d" || continue; \
 	    mkdir -p "$(LIBDIR)/$$d"; cp "$$d"/*.ptx "$(LIBDIR)/$$d/"; \
 	done
 	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h $(LIBDIR)/include/
-	cp $(LIB_SO) $(LIB_A) $(LIBDIR)/lib/
+	@for f in $(notdir $(LIB_SO)) $(notdir $(LIB_A)); do \
+	    cp "lib/$$f" "$(LIBDIR)/lib/.$$f.new" && \
+	    mv -f "$(LIBDIR)/lib/.$$f.new" "$(LIBDIR)/lib/$$f" || exit 1; \
+	done
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
 	cp README.md README.en.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
