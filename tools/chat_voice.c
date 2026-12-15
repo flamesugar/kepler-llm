@@ -15,6 +15,12 @@
 #include <string.h>
 #include <unistd.h>
 
+// Status lines follow the configured interface language, like the rest of
+// chat's chrome. Commands and environment variables stay English.
+static int voice_ru(const ChatConfig *cfg) {
+    return cfg && (!strcmp(cfg->lang, "ru") || !strcmp(cfg->lang, "russian"));
+}
+
 // Is `name` an executable on PATH? Used to pick up `kepler-asr` without
 // requiring the user to export KEPLER_ASR_CMD on every run.
 static int on_path(const char *name) {
@@ -88,6 +94,8 @@ static char *asr_run(const char *cmd, const char *suffix) {
 
 // Transcribe an existing WAV through the configured recogniser.
 char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
+    const int ru = voice_ru(cfg);
+    chat_log("[voice: %s...]\n", ru ? "распознаю" : "recognizing");
     // The native engine is the working path when its assets are present and the
     // user has not pinned an explicit external command. KEPLER_ASR_NATIVE=0
     // forces the bridge, =1 forces native even if discovery fails loudly.
@@ -106,27 +114,38 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
         if (!native_tried) {
             native_tried = 1;
             char err[512] = {0};
-            chat_log("[voice: opening native ASR (own kernels, slow CPU baseline)...]\n");
+            chat_log("[voice: %s]\n", ru
+                     ? "открываю нативный ASR (свои ядра, медленный CPU-эталон)..."
+                     : "opening native ASR (own kernels, slow CPU baseline)...");
             native = asr_open(NULL, NULL, NULL, err, sizeof err);
-            if (!native) chat_log("[voice: native ASR unavailable: %s]\n", err);
+            if (!native)
+                chat_log(ru ? "[voice: нативный ASR недоступен: %s]\n"
+                            : "[voice: native ASR unavailable: %s]\n", err);
         }
         if (native) {
             char err[512] = {0};
             char *text = asr_transcribe_wav(native, wav, err, sizeof err);
             if (text) {
                 if (*text) chat_log("[voice: %s]\n", text);
-                else { chat_log("[voice: (empty transcript)]\n"); free(text); text = NULL; }
+                else {
+                    chat_log(ru ? "[voice: (пустая расшифровка)]\n"
+                                : "[voice: (empty transcript)]\n");
+                    free(text); text = NULL;
+                }
                 return text;
             }
-            chat_log("[voice: native ASR error: %s]\n", err);
+            chat_log(ru ? "[voice: ошибка нативного ASR: %s]\n"
+                        : "[voice: native ASR error: %s]\n", err);
             // Fall through to the bridge if one exists.
         }
     }
 
     const char *cmd = asr_cmd(cfg);
     if (!cmd) {
-        chat_log("[voice: no recogniser; install kepler-asr, set asr_cmd in "
-                 "chat.conf, or export KEPLER_ASR_CMD (native ASR is the next step)]\n");
+        chat_log(ru ? "[voice: нет распознавателя; установите kepler-asr, "
+                      "задайте asr_cmd в chat.conf или KEPLER_ASR_CMD]\n"
+                    : "[voice: no recogniser; install kepler-asr, set asr_cmd in "
+                      "chat.conf, or export KEPLER_ASR_CMD]\n");
         return NULL;
     }
     asr_env(cfg);
@@ -141,20 +160,27 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
 // Record one voice turn from the default microphone and transcribe it.
 char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
     AudioCapture *cap = audio_capture_open(16000);
+    const int ru = voice_ru(cfg);
     if (!cap) {
-        chat_log("[voice: cannot open microphone: %s]\n", audio_error());
+        chat_log(ru ? "[voice: не удалось открыть микрофон: %s]\n"
+                    : "[voice: cannot open microphone: %s]\n", audio_error());
         return NULL;
     }
     const char *src = getenv("KEPLER_AUDIO_SRC");
-    chat_log("[voice: listening%s%s...]\n", src && *src ? " on " : "",
-             src && *src ? src : "");
+    if (ru)
+        chat_log(src && *src ? "[voice: слушаю (%s)...]\n"
+                             : "[voice: слушаю...]\n", src ? src : "");
+    else
+        chat_log(src && *src ? "[voice: listening on %s...]\n"
+                             : "[voice: listening...]\n", src ? src : "");
     AudioClip clip = {0};
     int hang = cfg && cfg->dict_silence > 0 ? cfg->dict_silence : 700;
     if (hang < 200) hang = 200;
     int rc = audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
     audio_capture_close(cap);
     if (rc || clip.n == 0) {
-        chat_log("[voice: no speech detected]\n");
+        chat_log(ru ? "[voice: речь не обнаружена]\n"
+                    : "[voice: no speech detected]\n");
         audio_clip_free(&clip);
         return NULL;
     }
@@ -163,7 +189,8 @@ char *chat_voice_record(int max_ms, const ChatConfig *cfg) {
     char wav[PATH_MAX];
     snprintf(wav, sizeof wav, "%s/kepler-voice-%d.wav", dir, (int)getpid());
     if (audio_write_wav(wav, clip.pcm, clip.n, 16000)) {
-        chat_log("[voice: %s]\n", audio_error());
+        chat_log(ru ? "[voice: не удалось сохранить запись: %s]\n"
+                    : "[voice: cannot save recording: %s]\n", audio_error());
         audio_clip_free(&clip);
         return NULL;
     }
@@ -193,7 +220,10 @@ int chat_voice_asr_list(const ChatConfig *cfg) {
     const char *cmd = asr_cmd(cfg);
     if (!cmd) {
         if (native && asr_default_model()) return 0;
-        chat_log("[voice: no recogniser; install kepler-asr or set asr_cmd]\n");
+        chat_log(voice_ru(cfg) ? "[voice: нет распознавателя; установите "
+                                 "kepler-asr или задайте asr_cmd]\n"
+                               : "[voice: no recogniser; install kepler-asr "
+                                 "or set asr_cmd]\n");
         return 1;
     }
     asr_env(cfg);
@@ -208,7 +238,10 @@ int chat_voice_asr_list(const ChatConfig *cfg) {
 int chat_voice_asr_pull(const ChatConfig *cfg, const char *model) {
     const char *cmd = asr_cmd(cfg);
     if (!cmd) {
-        chat_log("[voice: no recogniser; install kepler-asr or set asr_cmd]\n");
+        chat_log(voice_ru(cfg) ? "[voice: нет распознавателя; установите "
+                                 "kepler-asr или задайте asr_cmd]\n"
+                               : "[voice: no recogniser; install kepler-asr "
+                                 "or set asr_cmd]\n");
         return 1;
     }
     char arg[256];
