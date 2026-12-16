@@ -299,6 +299,12 @@ tests/test_kl_cpu: tests/test_kl_cpu.c src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
 tests/test_sessions_cli: tests/test_sessions_cli.c $(SESSIONS_OBJ) $(SESSIONLOG_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_chat_oneshot: tests/test_chat_oneshot.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
+
+tests/chk_chat_oneshot: tests/test_chat_oneshot
+	tests/test_chat_oneshot
+
 tests/test_offload: tests/test_offload.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -331,7 +337,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c tools/chat_voice.c tools/chat_voice_preview.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o src/remote.o src/ngram.o src/audio_capture.o src/audio_output.o
+tools/chat: tools/chat.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o src/remote.o src/ngram.o src/audio_capture.o src/audio_output.o
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -662,7 +668,7 @@ FAST_TESTS := tests/test_isa tests/test_untied tests/test_jsongram \
               tests/test_tool_guard tests/test_ngram tests/test_audio \
               tests/test_front tests/test_onnx tests/test_onnx_exec \
               tests/test_tts tests/test_speak tests/test_sampler \
-              tests/test_vision tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_backend tests/test_sessions_cli tests/test_kepler_cpp
+              tests/test_vision tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_backend tests/test_sessions_cli tests/test_chat_oneshot tests/test_kepler_cpp
 
 test-fast: all tests/test_kepler_cpp
 	@for t in $(FAST_TESTS); do \

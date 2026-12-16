@@ -1,0 +1,102 @@
+// test_chat_oneshot.c — one-shot --format json / --quiet / stdin-as-context
+// against the real chat binary: skips model tests if KLLM_TEST_MODEL is unset.
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int fails;
+static void ok(int cond, const char *what) {
+    printf("%-58s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) fails++;
+}
+
+#pragma GCC diagnostic ignored "-Wunused-result"
+static char *run(const char *cmd, int *rc) {
+    char tmp[] = "/tmp/k1s-XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return NULL;
+    close(fd);
+    char full[1200];
+    snprintf(full, sizeof full, "%s >%s 2>/dev/null", cmd, tmp);
+    int r = system(full);
+    *rc = WIFEXITED(r) ? WEXITSTATUS(r) : -1;
+    FILE *f = fopen(tmp, "r");
+    char *buf = NULL;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        buf = malloc((size_t)n + 1);
+        if (buf && n > 0) fread(buf, 1, (size_t)n, f);
+        if (buf) buf[n > 0 ? n : 0] = 0;
+        fclose(f);
+    }
+    unlink(tmp);
+    return buf;
+}
+
+int main(void) {
+    const char *chat = getenv("KLLM_CHAT_BIN");
+    if (!chat) chat = "./tools/chat";
+    const char *model = getenv("KLLM_TEST_MODEL");
+
+    // Argument validation needs no model at all: these exit before loading.
+    int rc = 0;
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --mic --format json", chat);
+    char *out = run(cmd, &rc);
+    ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
+       strstr(out, "\"error\":\"--format json works only"), "bad flags still emit a JSON error");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --format bogus", chat);
+    out = run(cmd, &rc);
+    ok(rc != 0, "unknown --format name is rejected");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --format json", chat);
+    out = run(cmd, &rc);
+    ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
+       strstr(out, "\"error\":"), "a model-load failure is reported inside the JSON document");
+    free(out);
+
+    if (!model || !*model) {
+        printf("test_chat_oneshot: no KLLM_TEST_MODEL, skipped model checks (%d failures)\n", fails);
+        return fails ? 1 : 0;
+    }
+
+    snprintf(cmd, sizeof cmd, "%s -m %s -p 'Reply with one word: ok' -n 4 --format json "
+             "2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); "
+             "assert d[\"type\"]==\"response\" and d[\"exit_code\"]==0 and d[\"gtok\"]>0 and "
+             "isinstance(d[\"answer\"],str); print(\"ok\")'", chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "ok"), "valid JSON document on stdout");
+
+    snprintf(cmd, sizeof cmd, "printf 'CONTEXT potato\\\\n' | %s -m %s -p 'What word is in the file?' "
+             "-n 16 --quiet 2>/dev/null", chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "potato"), "piped stdin is context for -p; -q prints only the answer");
+    free(out);
+
+    // --file: missing path fails before generation and inside the JSON document.
+    snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --file /tmp/no-such-kllm-file --format json", chat);
+    out = run(cmd, &rc);
+    ok(rc != 0 && out && strstr(out, "\"exit_code\":1") && strstr(out, "\"--file: cannot open"),
+       "--file error is reported inside the JSON document");
+    free(out);
+
+    FILE *tf = fopen("/tmp/kllm-oneshot-context.txt", "w");
+    if (tf) { fputs("The secret word is pineapple.\n", tf); fclose(tf); }
+    snprintf(cmd, sizeof cmd, "%s -m %s -p 'What is the secret word in the file?' "
+             "--file /tmp/kllm-oneshot-context.txt -n 16 -q 2>/dev/null", chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "pineapple"),
+       "--file context reaches the model; -q prints only the answer");
+    free(out);
+    unlink("/tmp/kllm-oneshot-context.txt");
+
+    printf("\ntest_chat_oneshot: passed (%d failures)\n", fails);
+    return fails ? 1 : 0;
+}

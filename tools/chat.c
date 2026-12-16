@@ -8,6 +8,7 @@
 #include "agent_tools.h"
 #include "chat_config.h"
 #include "chat_ui.h"
+#include "oneshot.h"
 #include "lineedit.h"
 #include "mcp.h"
 #include "ngram.h"
@@ -92,21 +93,22 @@ static void ui_stream(CuiStyle st, const char *s, size_t n);
 // instead of redefining standard printf: the macro was easy to miss when
 // reading the file and would silently change any future call here.
 int chat_log(const char *fmt, ...) {
-    va_list ap, ap2;
+    va_list ap;
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
+    int n = (oneshot_quiet_on() || oneshot_json_on())
+                ? oneshot_vnote(fmt, ap) : vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
+    if (n < 0) return n;
     char stack[1024];
-    char *buf = n >= 0 && (size_t)n + 1 <= sizeof stack ? stack : NULL;
-    if (!buf && n >= 0) buf = malloc((size_t)n + 1);
-    if (buf) vsnprintf(buf, (size_t)n + 1, fmt, ap2);
-    va_end(ap2);
-    if (buf) {
-        if (ui_on()) cui_note(g_cui, CUI_NOTE, "%s", buf);
-        else fputs(buf, stdout);
-        if (buf != stack) free(buf);
-    }
+    char *buf = (size_t)n + 1 <= sizeof stack ? stack : malloc((size_t)n + 1);
+    if (!buf) return n;
+    va_start(ap, fmt);
+    vsnprintf(buf, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    if (ui_on()) cui_note(g_cui, CUI_NOTE, "%s", buf);
+    else if (oneshot_quiet_on() || oneshot_json_on()) oneshot_note(buf, (size_t)n);
+    else fputs(buf, stdout);
+    if (buf != stack) free(buf);
     return n;
 }
 
@@ -682,6 +684,10 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
     c->tot_dec_ms += gms;
     c->turns++;
     if (ui_on()) cui_set_context_used(g_cui, chat_pos(c));
+    if (oneshot_json_on()) {
+        oneshot_stats(ptok, gtok, pms, gms, ttfb);
+        return;                  // the JSON document carries the counters
+    }
     if (!c->stats_on) return;
 
     size_t per = c->rem ? 0 : rt_kv_bytes_per_token(c->rt);
@@ -2151,6 +2157,7 @@ static void ui_footer_update(long gen, double tps) {
 
 static void ui_write_out(const char *s, size_t n) {
     if (ui_on()) cui_append(g_cui, CUI_ASSIST, s, n);
+    else if (oneshot_quiet_on() || oneshot_json_on()) oneshot_answer_add(s, n);
     else { fwrite(s, 1, n, stdout); fflush(stdout); }
 }
 
@@ -2158,8 +2165,10 @@ static void ui_stream(CuiStyle st, const char *s, size_t n) {
     if (ui_on()) {
         cui_append(g_cui, st, s, n);
     } else if (st == CUI_THINK) {
-        fwrite(s, 1, n, stderr);
-        fflush(stderr);
+        if (oneshot_quiet_on()) oneshot_note(s, n);
+        else { fwrite(s, 1, n, stderr); fflush(stderr); }
+    } else if (oneshot_quiet_on() || oneshot_json_on()) {
+        oneshot_answer_add(s, n);
     } else {
         fwrite(s, 1, n, stdout);
         fflush(stdout);
@@ -4959,6 +4968,8 @@ int main(int argc, char **argv) {
     if (!model && kc.model[0]) model = kc.model;
     const char *prompt = NULL, *sys = NULL;
     const char *image_path = NULL, *mmproj_path = NULL, *mic_file = NULL;
+    int want_json = 0, want_quiet = 0;
+    const char *attach_files[32]; int n_attach = 0;   // --file PATH (repeatable)
     const char *asr_pull = NULL, *place_arg = NULL;
     int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0, asr_list = 0;
 
@@ -5006,6 +5017,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-p") || !strcmp(a, "--prompt"))    { prompt = v; i++; }
         else if (!strcmp(a, "--sys"))                           { sys = v; i++; }
         else if (!strcmp(a, "--raw"))                           { c.raw = 1; }
+        else if (!strcmp(a, "--format") || !strcmp(a, "-f")) {
+            if (!strcmp(v, "json") || !strcmp(v, "ndjson")) want_json = 1;
+            else if (!strcmp(v, "default") || !strcmp(v, "text")) want_json = 0;
+            else { fprintf(stderr, "chat: --format must be default or json\n"); return 1; }
+            i++;
+        }
+        else if (!strcmp(a, "--json"))                           { want_json = 1; }
+        else if (!strcmp(a, "--quiet") || !strcmp(a, "-q"))      { want_quiet = 1; }
         else if (!strcmp(a, "--think"))                         { c.think = 1; }
         else if (!strcmp(a, "--greedy"))                        { c.greedy = 1; c.sp.temp = 0.0f; }
         else if (!strcmp(a, "--raw-greedy"))                    { c.raw_greedy = 1; }
@@ -5031,6 +5050,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--image"))                         { image_path = v; i++; }
+        else if (!strcmp(a, "--file") && n_attach < (int)(sizeof attach_files / sizeof attach_files[0]))
+                                                                { attach_files[n_attach++] = v; i++; }
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
         else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }
@@ -5125,6 +5146,25 @@ int main(int argc, char **argv) {
         snprintf(c.cfg.model, sizeof c.cfg.model, "%s", picked);
         chatc_save(&c.cfg);            // remember the choice for the next start
     }
+    // Only a model picker and the settings panel can run before this point;
+    // from here on --format json must catch every error (model load, mmproj,
+    // context, --mic) inside its document instead of only on stderr.
+    oneshot_reset();
+    oneshot_set_mode(want_json, want_quiet || want_json);
+    if (want_json && mic_on) {
+        const char *emsg = "--format json works only with a text prompt (no --mic)";
+        fprintf(stderr, "chat: %s\n", emsg);
+        oneshot_error_set(emsg);
+        return oneshot_emit(1);
+    }
+    {
+        char ferr[600];
+        if (n_attach > 0 && oneshot_check_files(attach_files, n_attach, ferr, sizeof ferr)) {
+            fprintf(stderr, "chat: %s\n", ferr);
+            if (oneshot_json_on()) { oneshot_error_set(ferr); return oneshot_emit(1); }
+            return 1;
+        }
+    }
     int is_engine = !strncmp(model, "llama://", 8) ||
                     !strncmp(model, "http://", 7) ||
                     !strncmp(model, "https://", 8);
@@ -5162,8 +5202,14 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!c.mmproj[0]) {
-            fprintf(stderr, "chat: --image: %s\n",
-                    vision_why[0] ? vision_why : "no compatible mmproj found");
+            const char *why = vision_why[0] ? vision_why : "no compatible mmproj found";
+            fprintf(stderr, "chat: --image: %s\n", why);
+            if (oneshot_json_on()) {
+                char buf[600];
+                snprintf(buf, sizeof buf, "--image: %s", why);
+                oneshot_error_set(buf);
+                return oneshot_emit(1);
+            }
             return 1;
         }
     }
@@ -5180,7 +5226,15 @@ int main(int argc, char **argv) {
         c.cmode = CHAT_MODE_QWEN;        // remote prompts are ChatML
     } else {
         c.rt = rt_new(model, ctx);
-        if (!c.rt) { fprintf(stderr, "failed to load model\n"); return 1; }
+        if (!c.rt) {
+            if (oneshot_json_on()) {
+                const char *le = rt_last_error();
+                oneshot_error_set(le && *le ? le : "failed to load model");
+                return oneshot_emit(1);
+            }
+            fprintf(stderr, "failed to load model\n");
+            return 1;
+        }
         c.ctx = ctx;
         // Detect the model's own dialect once, exactly like serve does.
         c.cmode = CHAT_MODE_GENERIC;
@@ -5211,6 +5265,11 @@ int main(int argc, char **argv) {
 
     int interactive = mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))));
     int exit_code = 0;
+    if (interactive && (want_json || want_quiet)) {
+        fprintf(stderr, "chat: --format/--quiet work only with a one-shot prompt (-p or piped stdin)\n");
+        return 1;
+    }
+    if (interactive && !mic_on) oneshot_reset();   // the REPL has its own UI and output
 
     if (mic_on && image_path) {
         fprintf(stderr, "chat: --mic and --image cannot be combined\n");
@@ -5221,7 +5280,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "chat: --image works with one-shot prompts (-p or piped stdin)\n");
             return 1;
         }
-        if (vision_init(&c)) return 1;
+        if (vision_init(&c)) {
+            if (oneshot_json_on()) {
+                oneshot_error_set(c.last_err[0] ? c.last_err : "vision: failed to initialize");
+                return oneshot_emit(1);
+            }
+            return 1;
+        }
         c.snap_off = 1;          // image positions are not part of a snapshot
     }
 
@@ -5260,6 +5325,26 @@ int main(int argc, char **argv) {
         } else {
             text = prompt ? strdup(prompt) : read_all_stdin();
             if (!text) return 1;
+            // Anything piped on stdin while -p is given is extra context:
+            // a file, a diff, a log. Keep the question last.
+            if (prompt && !isatty(fileno(stdin))) {
+                char *extra = read_all_stdin();
+                char *merged = oneshot_prepend(extra, text);
+                if (merged) { free(text); text = merged; }
+                free(extra);
+            }
+        }
+        if (n_attach > 0) {
+            char ferr[600] = "";
+            char *merged = oneshot_attach(text, attach_files, n_attach, ferr, sizeof ferr);
+            if (!merged) {
+                fprintf(stderr, "chat: %s\n", ferr);
+                if (oneshot_json_on()) { oneshot_error_set(ferr); exit_code = oneshot_emit(1); }
+                free(text);
+                return oneshot_json_on() ? exit_code : 1;
+            }
+            free(text);
+            text = merged;
         }
         if (image_path) {
             size_t cap = strlen(RT_IMG_OPEN) + strlen(image_path) +
@@ -5271,23 +5356,32 @@ int main(int argc, char **argv) {
             text = marked;
         }
         char *pre = make_turn_prompt(&c, text, 1);
-        if (!pre) { fprintf(stderr, "prompt too long\n"); return 1; }
+        if (!pre) {
+            if (oneshot_json_on()) { oneshot_error_set("prompt too long"); exit_code = oneshot_emit(1); free(text); goto done; }
+            fprintf(stderr, "prompt too long\n"); free(text); return 1;
+        }
         int pt = 0, gt = 0; double pms = 0, gms = 0, ttfb = -1;
         char *asst = NULL;
         size_t shown = 0;
+        int want_media = oneshot_json_on() || oneshot_quiet_on();
         int grc = c.rem
-            ? generate_remote(&c, pre, 1, 0, &asst, &shown,
+            ? generate_remote(&c, pre, !want_media, 0, &asst, &shown,
                               &pt, &pms, &gt, &gms, &ttfb)
-            : generate(&c, pre, 1, 1, 0, &asst, &shown,
+            : generate(&c, pre, !want_media, !want_media, 0, &asst, &shown,
                        &pt, &pms, &gt, &gms, &ttfb);
+        if (oneshot_json_on() && !grc) oneshot_answer_set(asst ? asst : "");
         if (grc) {
             int used = chat_pos(&c), cap = chat_ctx(&c);
+            char emsg[256];
             if (c.last_err[0])
-                fprintf(stderr, "generation failed: %s\n", c.last_err);
+                snprintf(emsg, sizeof emsg, "generation failed: %s", c.last_err);
             else if (cap > 0 && used >= cap * 9 / 10)
-                fprintf(stderr, "generation failed: context full (%d/%d)\n", used, cap);
+                snprintf(emsg, sizeof emsg,
+                         "generation failed: context full (%d/%d)", used, cap);
             else
-                fprintf(stderr, "generation failed\n");
+                snprintf(emsg, sizeof emsg, "generation failed");
+            if (oneshot_json_on()) oneshot_error_set(emsg);
+            else fprintf(stderr, "%s\n", emsg);
             exit_code = 1;
         } else {
             chat_log("\n");
@@ -5297,11 +5391,20 @@ int main(int argc, char **argv) {
                 chat_speak_wait();   // one shot: the audio must outlive main
             }
         }
+        if (oneshot_json_on()) exit_code = oneshot_emit(exit_code);
+        else if (oneshot_quiet_on()) {
+            // --quiet: notes already went to stderr through chat_log(); the
+            // streamed answer was captured above, and only the answer is stdout.
+            if (!exit_code && asst && *asst) { fputs(asst, stdout); fputc('\n', stdout); }
+            fflush(stdout);
+        }
         free(asst); free(pre); free(text);
     } else {
+        oneshot_reset();          // the REPL has its own UI and never JSON-captures
         repl(&c);
     }
 
+done:
     chat_speak_shutdown();
     ngram_report(&c);
     history_close(&c);
@@ -5316,5 +5419,6 @@ int main(int argc, char **argv) {
     tool_guard_free(c.guard);
     remote_close(c.rem);
     rt_free(c.rt);
+    oneshot_reset();
     return exit_code;
 }

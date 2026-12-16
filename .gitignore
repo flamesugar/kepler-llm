@@ -103,6 +103,7 @@ tests/test_gpu_driver
 tests/test_kl_cpu
 tests/test_backend
 tests/test_sessions_cli
+tests/test_chat_oneshot
 tests/test_sampler
 tests/test_repack_band
 tests/test_chat

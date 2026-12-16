@@ -485,7 +485,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 - `kepler chat`: режимы chat/agent/plan, выбор модели, история, настройки,
   MCP-инструменты, автосжатие контекста, журнал/`/resume` и удалённый
   llama.cpp; сохранённые сессии доступны из CLI (`kepler sessions
-  list|export|delete`, `--json`);
+  list|export|delete`, `--json`), а одноразовый запрос — в JSON
+  (`kepler chat -p ... --format json --file ...`);
 - нативные TTS/ASR (озвучка ответов и диктовка `Ctrl+G` потоком) и
   preview-зрение Qwen3.5-VL через `--image`;
 - проверки качества: `make test` сверяет логиты с llama.cpp, отдельные

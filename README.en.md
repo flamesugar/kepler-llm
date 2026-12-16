@@ -483,7 +483,8 @@ What works today:
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools, automatic context compaction, session journal/`/resume` and a
   remote llama.cpp engine; saved sessions are also available from the CLI
-  (`kepler sessions list|export|delete`, `--json`);
+  (`kepler sessions list|export|delete`, `--json`) and one-shot prompts can
+  return a single JSON document (`kepler chat -p ... --format json --file ...`);
 - native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
   Qwen3.5-VL vision preview via `--image`;
 - quality gates: `make test` compares logits with llama.cpp, with separate
