@@ -404,7 +404,14 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
         free(path);
         return 1;
     }
+    char vis[PATH_MAX], whyv[256];
+    int vok = pl.supported &&
+              vision_find_for_model(path, pl.n_embd, NULL, vis, sizeof vis,
+                                    whyv, sizeof whyv) == 0;
     if (g_json) {
+        char vjson[PATH_MAX + 8];
+        if (vok) snprintf(vjson, sizeof vjson, "\"%s\"", vis);
+        else snprintf(vjson, sizeof vjson, "null");
         printf("{\"model\":\"%s\",\"arch\":\"%s\",\"supported\":%s,"
                "\"layers\":%d,\"layers_attn\":%d,\"layers_recurrent\":%d,"
                "\"n_embd\":%d,\"n_ff\":%d,\"n_vocab\":%d,"
@@ -413,16 +420,19 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
                "\"kv_bytes\":%llu,\"kv_elem\":%d,\"state_bytes\":%llu,"
                "\"compute_bytes\":%llu,\"reserve_bytes\":%llu,"
                "\"gpu_bytes\":%llu,\"device_total_bytes\":%llu,"
-               "\"device_free_bytes\":%llu,\"fits\":%s}\n",
+               "\"device_free_bytes\":%llu,\"fits\":%s,\"vision\":%s}\n",
                pl.path, pl.arch, pl.supported ? "true" : "false",
                pl.n_layer, pl.n_layer_full, pl.n_layer_recr,
                pl.n_embd, pl.n_ff, pl.n_vocab,
                c->ctx, pl.ctx_train, pl.ctx_max_fit,
                pl.file_bytes, pl.weight_bytes,
                pl.kv_bytes, pl.kv_elem, pl.state_bytes, pl.compute_bytes, pl.reserve_bytes,
-               pl.gpu_bytes, pl.budget_bytes, pl.free_bytes, pl.fits ? "true" : "false");
+               pl.gpu_bytes, pl.budget_bytes, pl.free_bytes, pl.fits ? "true" : "false",
+               vjson);
     } else {
         kc_plan_print(stdout, &pl, c);
+        if (vok) printf("  vision:   %s\n", vis);
+        else printf("  vision:   none (%s)\n", whyv[0] ? whyv : "images unavailable");
     }
     free(path);
     return 0;

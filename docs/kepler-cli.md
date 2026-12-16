@@ -407,6 +407,11 @@ port = 11435            # 11434 обычно занят Ollama
 - `scratch` — logits, scores, векторы и запас на CUDA graph;
 - `reserve` — `reserve_mb`.
 
+Заодно `kepler info` печатает строку `vision:` — путь к совместимому по
+ширине эмбеддинга `mmproj`, который нашёлся бы для этой модели (или
+`none` с причиной), а в `--json` это поле `vision` (путь или `null`).
+То есть до запуска видно, сработают ли `--image`/`view_image`.
+
 Итог: `gpu = weights(gpu_layers) + kv + state + scratch + reserve`,
 сравнение с `cuMemGetInfo` (всего/свободно). Если не влезает, `kepler run`
 честно предупреждает и уходит на CPU (или `--force`, чтобы попробовать
