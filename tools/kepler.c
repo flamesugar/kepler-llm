@@ -71,6 +71,7 @@ static void help(FILE *f) {
 "\n"
 "chat options (after `kepler chat`):\n"
 "  --mode chat|agent|plan   --allow-tools   --auto   --max-steps N   -n N\n"
+"  -p \"prompt\" -q           one answer instead of a REPL (add -f json)\n"
 "  --settings (edit ~/.config/kepler/chat.conf; no model needed)\n"
 "\n"
 "start options:\n"
@@ -589,8 +590,9 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chat")) chat = 1;
-        else if (!strcmp(argv[i], "--foreground") || !strcmp(argv[i], "-f")) fg = 1;
-        else if (!strcmp(argv[i], "--force")) force = 1;
+        else if (!force_chat && (!strcmp(argv[i], "--foreground") ||
+                                 !strcmp(argv[i], "-f"))) fg = 1;
+        else if (!force_chat && !strcmp(argv[i], "--force")) force = 1;
         else if (!strcmp(argv[i], "--place") && i + 1 < argc) place = argv[++i];
         else if ((!strcmp(argv[i], "--n-gpu-layers") || !strcmp(argv[i], "-ngl")) && i + 1 < argc)
             c->n_gpu_layers = atoi(argv[++i]);
@@ -693,7 +695,17 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
             args[na++] = "--model"; args[na++] = path;
         }
         args[na++] = "--ctx"; args[na++] = ctx_s;
-        args[na++] = "--repl";
+        // One-shot flags mean the caller wants a single answer, not a REPL:
+        // `kepler chat -q -p "..."`, `kepler chat -f json -p "..."`.
+        int oneshot = 0;
+        for (int i = 0; i < npass; i++) {
+            const char *a = pass[i];
+            if (!strcmp(a, "-p") || !strcmp(a, "--prompt") ||
+                !strcmp(a, "-q") || !strcmp(a, "--quiet") ||
+                !strcmp(a, "--json") || !strcmp(a, "-f") ||
+                !strcmp(a, "--format")) { oneshot = 1; break; }
+        }
+        if (!oneshot) args[na++] = "--repl";
         for (int i = 0; i < npass && na < 78; i++) args[na++] = (char *)pass[i];
         args[na] = NULL;
         execv(binpath, args);

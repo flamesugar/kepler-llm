@@ -265,6 +265,9 @@ kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
+# same via the wrapper: no REPL, answer only (or -f json for scripts)
+kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf -q -p "Hello!"
+
 # OpenAI/Ollama-compatible HTTP server (stream and tools)
 serve -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```

@@ -259,6 +259,9 @@ kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
+# то же через обёртку: без REPL, только ответ (или -f json для скриптов)
+kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf -q -p "Привет!"
+
 # HTTP-сервер, совместимый с Ollama/OpenAI (stream и tools)
 serve -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
