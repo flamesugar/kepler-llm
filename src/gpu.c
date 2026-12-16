@@ -30,6 +30,7 @@ static CUresult (*cuInit)(unsigned);
 static CUresult (*cuDeviceGet)(CUdevice*, int);
 static CUresult (*cuCtxCreate)(CUcontext*, unsigned, CUdevice);
 static CUresult (*cuCtxSetCurrent)(CUcontext);
+static CUresult (*cuCtxSetSharedMemConfig)(int);
 static CUresult (*cuModuleLoadData)(CUmodule*, const void*);
 static CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
 static CUresult (*cuMemAlloc)(CUdeviceptr*, size_t);
@@ -348,6 +349,7 @@ static int load_driver(void) {
     G(cuInit); G(cuDeviceGet); G(cuCtxCreate);
     cuCtxCreate = csym("cuCtxCreate_v2");
     cuCtxSetCurrent = dlsym(culib, "cuCtxSetCurrent");
+    cuCtxSetSharedMemConfig = dlsym(culib, "cuCtxSetSharedMemConfig");
     G(cuModuleLoadData); G(cuModuleGetFunction);
     cuMemAlloc = csym("cuMemAlloc_v2"); cuMemFree = csym("cuMemFree_v2");
     cuMemcpyHtoD = csym("cuMemcpyHtoD_v2"); cuMemcpyDtoH = csym("cuMemcpyDtoH_v2");
@@ -413,6 +415,8 @@ int gpu_init(void) {
         return -1;
     }
     if (cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
+    // 8-byte shared memory banks avoid ld.shared.v2/.v4 bank conflicts on Kepler.
+    if (cuCtxSetSharedMemConfig) cuCtxSetSharedMemConfig(2);
     g_dev_index = devi;
     g_dev = dev;
     g_ctx = ctx;
