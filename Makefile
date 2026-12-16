@@ -49,7 +49,7 @@ R ?= 4
 W ?= 4
 
 SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c
-SRC_MODEL := src/model.c src/gemma4.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c
+SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # Terminal line editing is chat frontend code, not engine code: it links into
@@ -217,7 +217,7 @@ tests/test_embed: tests/test_embed.c $(OBJ_MODEL) $(OBJ_CORE)
 tests/test_untied: tests/test_untied.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_gemma4: tests/test_gemma4.c src/gemma4.o $(OBJ_CORE)
+tests/test_gemma4: tests/test_gemma4.c src/gemma4.o src/forward_gemma4.o $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_tok_gemma4: tests/test_tok_gemma4.c $(OBJ_CORE)

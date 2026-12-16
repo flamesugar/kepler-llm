@@ -75,4 +75,19 @@ int  gemma4_is_model(const char *path);
 void gemma4_embed_row(const Gm4Model *m, int token, float *out);
 void gemma4_ple_row(const Gm4Model *m, int token, float *out);
 
+// ---- CPU inference -------------------------------------------------------
+typedef struct Gm4State Gm4State;
+
+// Per-session KV cache and scratch buffers. `max_t` is the number of tokens
+// the cache holds (1 <= max_t).
+Gm4State *gemma4_state_new(const Gm4Model *m, int max_t);
+void      gemma4_state_free(Gm4State *s);
+void      gemma4_state_reset(Gm4State *s);
+
+// Run one token at position `pos` (0-based). K/V for owner layers is written
+// at `pos`; shared layers read their source layer's cache. When `logits` is
+// non-NULL the final norm, tied LM head and softcap are applied and
+// n_vocab floats are written. Returns 0 on success.
+int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *logits);
+
 #endif

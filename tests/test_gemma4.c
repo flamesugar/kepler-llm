@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <math.h>
 
 typedef struct { const char *name; int nd; uint64_t dims[2]; uint32_t type; size_t bytes, off; } T;
 static int fails;
@@ -190,6 +191,25 @@ int main(void) {
     float prow[PLE * L];
     gemma4_ple_row(&m, 1, prow);
     CK(prow[0] > 0.5f && prow[PLE * L - 1] > 0.5f, "PLE token row dequantizes");
+
+    Gm4State *st = gemma4_state_new(&m, 8);
+    CK(st != NULL, "CPU state allocates");
+    float *lg = malloc((size_t)V * sizeof(float));
+    int rc0 = gemma4_forward(&m, st, 1, 0, lg);
+    int finite = 1;
+    for (int i = 0; i < V; i++)
+        if (!isfinite(lg[i]) || fabsf(lg[i]) > 30.0001f) finite = 0;
+    CK(rc0 == 0 && finite, "CPU forward produces bounded logits");
+    int rc1 = gemma4_forward(&m, st, 2, 1, lg);
+    finite = 1;
+    for (int i = 0; i < V; i++)
+        if (!isfinite(lg[i]) || fabsf(lg[i]) > 30.0001f) finite = 0;
+    CK(rc1 == 0 && finite, "CPU forward at position 1 with shared K/V");
+    gemma4_state_reset(st);
+    CK(gemma4_forward(&m, st, 1, 0, NULL) == 0, "forward without logits");
+    CK(gemma4_forward(&m, st, 1, 8, lg) != 0, "position past cache rejected");
+    free(lg);
+    gemma4_state_free(st);
 #undef CK
 
     gemma4_free(&m);
