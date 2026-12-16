@@ -433,16 +433,65 @@ typedef struct {
     char arch[64];
     int block_count, n_embd, n_ff, n_head, n_head_kv, head_dim, nextn, interval;
     int conv_kernel, d_inner, d_state, dt_rank, n_group;
+    int gemma4, head_dim_swa, shared_kv, ple_dim;
+    unsigned char swa[256];
+    int n_swa;
     int n_vocab, ctx_train;
     unsigned long long emb_bytes, head_bytes;
     int has_output;
 } Probe;
 
+static int skip_meta_val(Rd *r, uint32_t type) {
+    if (type == 8) { skip_str(r); return r->err ? -1 : 0; }
+    if (type == 9) {
+        uint32_t et = ru32(r);
+        uint64_t n = ru64(r);
+        if (r->err) return -1;
+        if (et == 8) {
+            for (uint64_t i = 0; i < n; i++) if (skip_str(r)) return -1;
+            return 0;
+        }
+        int esz = meta_size(et);
+        if (!esz || n > (uint64_t)1 << 40) { r->err = 1; return -1; }
+        rskip(r, (size_t)(n * (uint64_t)esz));
+        return r->err ? -1 : 0;
+    }
+    int sz = meta_size(type);
+    if (!sz) { r->err = 1; return -1; }
+    rskip(r, (size_t)sz);
+    return r->err ? -1 : 0;
+}
+
+// Read an integer/bool GGUF array; store the first `cap` entries and the max.
+static int read_int_array(Rd *r, int *dst, int cap, int *n_out, int *max_out) {
+    uint32_t et = ru32(r);
+    uint64_t n = ru64(r);
+    if (r->err) return -1;
+    int esz = meta_size(et);
+    if (!esz || et == 6 || et == 12 || et == 8) { r->err = 1; return -1; }
+    int maxv = 0, stored = 0;
+    for (uint64_t i = 0; i < n && !r->err; i++) {
+        uint64_t v = 0;
+        if (et == 4) { uint32_t t; if (rread(r, &t, 4)) break; v = t; }
+        else if (et == 5) { int32_t t; if (rread(r, &t, 4)) break; v = (uint64_t)(uint32_t)t; }
+        else if (et == 10 || et == 11) { if (rread(r, &v, 8)) break; }
+        else if (et == 1) { int8_t t; if (rread(r, &t, 1)) break; v = (uint64_t)(int64_t)t; }
+        else { unsigned char t; if (rread(r, &t, 1)) break; v = t; }
+        int sv = (int)v;
+        if (sv > maxv) maxv = sv;
+        if (stored < cap) dst[stored++] = sv;
+    }
+    if (r->err) return -1;
+    if (n_out) *n_out = stored;
+    if (max_out) *max_out = maxv;
+    return 0;
+}
+
 static void handle_meta(Probe *p, const char *key, uint32_t type, Rd *r) {
     // Scalar helpers: only the types we actually read.
     #define SCALAR_U(field) do { if (type == 4 || type == 5) field = (int)ru32(r); \
                                  else if (type == 10 || type == 11) field = (int)ru64(r); \
-                                 else rskip(r, 8); } while (0)
+                                 else skip_meta_val(r, type); } while (0)
     const char *dot = strchr(key, '.');
     const char *suf = dot ? dot + 1 : key;
     if (!strcmp(key, "general.architecture")) {
@@ -451,15 +500,35 @@ static void handle_meta(Probe *p, const char *key, uint32_t type, Rd *r) {
             if (n >= sizeof p->arch) n = sizeof p->arch - 1;
             rread(r, p->arch, (size_t)n);
             p->arch[n] = 0;
+            p->gemma4 = !strcmp(p->arch, "gemma4");
         } else skip_str(r);
+        return;
+    }
+    if (!strcmp(suf, "feed_forward_length")) {
+        if (type == 9) {
+            int mx = 0;
+            if (read_int_array(r, NULL, 0, NULL, &mx) == 0) p->n_ff = mx;
+        } else SCALAR_U(p->n_ff);
+        return;
+    }
+    if (!strcmp(key, "gemma4.attention.sliding_window_pattern")) {
+        if (type == 9) {
+            int tmp[256], n = 0;
+            if (read_int_array(r, tmp, 256, &n, NULL) == 0) {
+                p->n_swa = n;
+                for (int i = 0; i < n; i++) p->swa[i] = tmp[i] ? 1 : 0;
+            }
+        } else skip_meta_val(r, type);
         return;
     }
     if (!strcmp(suf, "block_count")) { SCALAR_U(p->block_count); return; }
     if (!strcmp(suf, "embedding_length")) { SCALAR_U(p->n_embd); return; }
-    if (!strcmp(suf, "feed_forward_length")) { SCALAR_U(p->n_ff); return; }
     if (!strcmp(suf, "attention.head_count")) { SCALAR_U(p->n_head); return; }
     if (!strcmp(suf, "attention.head_count_kv")) { SCALAR_U(p->n_head_kv); return; }
     if (!strcmp(suf, "attention.key_length")) { SCALAR_U(p->head_dim); return; }
+    if (!strcmp(suf, "attention.key_length_swa")) { SCALAR_U(p->head_dim_swa); return; }
+    if (!strcmp(suf, "attention.shared_kv_layers")) { SCALAR_U(p->shared_kv); return; }
+    if (!strcmp(suf, "embedding_length_per_layer_input")) { SCALAR_U(p->ple_dim); return; }
     if (!strcmp(suf, "nextn_predict_layers")) { SCALAR_U(p->nextn); return; }
     if (!strcmp(suf, "context_length")) { SCALAR_U(p->ctx_train); return; }
     if (!strcmp(suf, "full_attention_interval")) { SCALAR_U(p->interval); return; }
@@ -470,25 +539,7 @@ static void handle_meta(Probe *p, const char *key, uint32_t type, Rd *r) {
     if (!strcmp(suf, "ssm.group_count")) { SCALAR_U(p->n_group); return; }
     #undef SCALAR_U
     // Anything else: skip the value by type.
-    if (type == 8) { skip_str(r); return; }
-    if (type == 9) {
-        uint32_t et = ru32(r);
-        uint64_t n = ru64(r);
-        int esz = meta_size(et);
-        for (uint64_t i = 0; i < n && !r->err; i++) {
-            if (et == 8) skip_str(r);
-            else if (esz) rskip(r, (size_t)esz);
-            else { r->err = 1; return; }
-        }
-        return;
-    }
-    switch (type) {
-    case 0: case 1: case 7: rskip(r, 1); break;
-    case 2: case 3: rskip(r, 2); break;
-    case 4: case 5: case 6: rskip(r, 4); break;
-    case 10: case 11: case 12: rskip(r, 8); break;
-    default: r->err = 1;
-    }
+    skip_meta_val(r, type);
 }
 
 static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int probe,
@@ -569,6 +620,23 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     int head_dim = p.head_dim > 0 ? p.head_dim : (p.n_head > 0 ? p.n_embd / p.n_head : 0);
     int kvh = p.n_head_kv;
 
+    int g4 = p.gemma4;
+    int g4_ok = g4 && p.n_swa >= n_layer && n_layer <= (int)sizeof p.swa &&
+                p.head_dim_swa > 0 && p.head_dim > 0 &&
+                p.shared_kv >= 0 && p.shared_kv < p.block_count;
+    if (g4 && g4_ok) {
+        n_full = n_recr = 0;
+        for (int il = 0; il < n_layer; il++) {
+            if (p.swa[il]) n_recr++; else n_full++;
+        }
+        kvh = p.n_head_kv > 0 ? p.n_head_kv : 1;
+    } else if (g4) {
+        n_full = n_recr = 0;
+        kvh = p.n_head_kv;
+    } else {
+        kvh = p.n_head_kv;
+    }
+
     pl->n_layer_all = p.block_count;
     pl->n_layer = n_layer;
     pl->n_embd = p.n_embd;
@@ -581,15 +649,27 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     pl->n_layer_recr = n_recr;
     pl->kv_elem = kv_elem;
     snprintf(pl->arch, sizeof pl->arch, "%s", p.arch[0] ? p.arch : "?");
-    pl->supported = p.d_state > 0 && p.d_inner > 0 && p.conv_kernel > 0;
+    pl->supported = g4 ? g4_ok : (p.d_state > 0 && p.d_inner > 0 && p.conv_kernel > 0);
+    pl->cpu_only = g4;
     pl->emb_bytes = p.emb_bytes;
     pl->head_bytes = p.head_bytes;
     pl->layer_bytes = pl->weight_bytes > p.emb_bytes + p.head_bytes
                     ? pl->weight_bytes - p.emb_bytes - p.head_bytes : 0;
 
-    // K/V may use different formats; sizes and the q6/q4 fallback live in
-    // kv_fmt.h so the planner, allocator and snapshots cannot disagree.
-    {
+    if (g4 && g4_ok) {
+        // Gemma 4 keeps its own K/V for the first layers only (the rest read a
+        // shared source), in f32, all of them for the full context.
+        unsigned long long per = 0;
+        int own = p.block_count - p.shared_kv;
+        if (own > n_layer) own = n_layer;
+        for (int il = 0; il < own; il++)
+            per += 8ULL * (unsigned long long)(p.swa[il] ? p.head_dim_swa : p.head_dim);
+        pl->kv_bytes = per * (unsigned long long)c->ctx;
+        pl->kv_elem = 4;
+        pl->state_bytes = 0;
+    } else if (!g4) {
+        // K/V may use different formats; sizes and the q6/q4 fallback live in
+        // kv_fmt.h so the planner, allocator and snapshots cannot disagree.
         int kk = kv_code(c->kv_k), vv = kv_code(c->kv_v);
         kv_normalize(&kk, &vv, (size_t)head_dim);
         unsigned long long per = (unsigned long long)n_full * kvh * c->ctx;
@@ -598,7 +678,7 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
         pl->kv_bytes += per * (kv_scale_bytes(kk, (size_t)head_dim) +
                                kv_scale_bytes(vv, (size_t)head_dim));
     }
-    if (p.conv_kernel > 0) {
+    if (!g4 && p.conv_kernel > 0) {
         unsigned long long conv_dim = (unsigned long long)2 * p.d_state * p.n_group + p.d_inner;
         unsigned long long per = (unsigned long long)p.dt_rank * p.d_state * p.d_state * 4 +
                                  (unsigned long long)(p.conv_kernel - 1) * conv_dim * 4;
@@ -700,7 +780,9 @@ int kc_ctx_auto(const char *path, KeplerConfig *c) {
     KcPlan pl;
     int rc = kc_plan(path, c, &pl);
     int out = probe;
-    if (rc == 0 && pl.budget_bytes && pl.ctx_max_fit > 0) {
+    if (rc == 0 && pl.cpu_only) {
+        if (pl.ctx_train > 0 && out > pl.ctx_train) out = pl.ctx_train;
+    } else if (rc == 0 && pl.budget_bytes && pl.ctx_max_fit > 0) {
         out = pl.ctx_max_fit;
         if (out > 512) out -= out / 20;      // 5% safety margin
         if (out < 512) out = 512;
@@ -727,11 +809,18 @@ void kc_plan_print(FILE *f, const KcPlan *p, const KeplerConfig *c) {
     fmt_bytes(bud, sizeof bud, p->budget_bytes);
     fmt_bytes(fr, sizeof fr, p->free_bytes);
     fprintf(f, "model:   %s\n", p->path);
-    fprintf(f, "arch:    %s%s\n", p->arch, p->supported ? "" : "  (not supported by this engine — expects qwen35)");
-    fprintf(f, "layout:  %d layers (%d attn + %d recurrent), hidden %d, ffn %d, vocab %d\n",
-            p->n_layer, p->n_layer_full, p->n_layer_recr, p->n_embd, p->n_ff, p->n_vocab);
+    fprintf(f, "arch:    %s%s\n", p->arch, p->supported ? "" : "  (not supported by this engine — expects qwen35 or gemma4)");
+    if (!strcmp(p->arch, "gemma4"))
+        fprintf(f, "layout:  %d layers (%d full + %d sliding), hidden %d, ffn %d, vocab %d\n",
+                p->n_layer, p->n_layer_full, p->n_layer_recr, p->n_embd, p->n_ff, p->n_vocab);
+    else
+        fprintf(f, "layout:  %d layers (%d attn + %d recurrent), hidden %d, ffn %d, vocab %d\n",
+                p->n_layer, p->n_layer_full, p->n_layer_recr, p->n_embd, p->n_ff, p->n_vocab);
     fprintf(f, "weights: %s total (file weights %s, %d layers)\n", w, w, p->n_layer);
-    fprintf(f, "ctx:     %d tokens, kv K=%s V=%s (%s total), state %s\n", c->ctx, c->kv_k, c->kv_v, kv, st);
+    if (p->cpu_only)
+        fprintf(f, "ctx:     %d tokens, kv K=f32 V=f32 (%s total), state %s\n", c->ctx, kv, st);
+    else
+        fprintf(f, "ctx:     %d tokens, kv K=%s V=%s (%s total), state %s\n", c->ctx, c->kv_k, c->kv_v, kv, st);
     if (p->ctx_train > 0)
         fprintf(f, "model:   context_length %d tokens\n", p->ctx_train);
     if (p->ctx_max_fit > 0)
@@ -744,7 +833,9 @@ void kc_plan_print(FILE *f, const KcPlan *p, const KeplerConfig *c) {
     fprintf(f, "gpu:     %s needed (%d/%d layers on gpu)\n", tot, c->n_gpu_layers < 0 ? p->n_layer : c->n_gpu_layers, p->n_layer);
     if (p->budget_bytes)
         fprintf(f, "device:  %s total, %s free %s\n", p->gpu_name, bud, fr);
-    if (p->fits) fprintf(f, "verdict: fits in VRAM\n");
+    if (p->cpu_only)
+        fprintf(f, "verdict: runs on CPU (architecture has no GPU path yet)\n");
+    else if (p->fits) fprintf(f, "verdict: fits in VRAM\n");
     else if (c->n_gpu_layers > 0 && c->n_gpu_layers < p->n_layer)
         fprintf(f, "verdict: does NOT fit fully; %d/%d layers will run on the GPU (partial offload)\n",
                 c->n_gpu_layers, p->n_layer);

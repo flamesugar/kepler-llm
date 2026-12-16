@@ -4,6 +4,7 @@
 // K/V, layer 1 is full-attention and reuses layer 0's cache. Checks the
 // architecture split, per-layer FFN widths, PLE tensors and RoPE clamp table,
 // then frees the model.
+#include "config.h"
 #include "gemma4.h"
 #include "qfmt.h"
 #include <stdio.h>
@@ -162,6 +163,25 @@ int main(void) {
     fclose(f);
 
     if (gemma4_is_model(path) != 1) { printf("FAIL is_model\n"); fails++; }
+
+    {
+        KeplerConfig c;
+        kc_defaults(&c);
+        KcPlan pl;
+        int pr = kc_plan_meta(path, &c, &pl);
+        if (pr) { printf("FAIL planner read\n"); fails++; }
+        else {
+            #define CK(cond, msg) do { if (!(cond)) { printf("FAIL %s\n", msg); fails++; } else printf("PASS %s\n", msg); } while (0)
+            CK(pl.supported && pl.cpu_only && !strcmp(pl.arch, "gemma4"),
+               "planner marks gemma4 supported cpu-only");
+            CK(pl.n_layer_full == 1 && pl.n_layer_recr == 1,
+               "planner splits sliding/full layers");
+            CK(pl.kv_bytes == 8ULL * HDS * (unsigned long long)c.ctx,
+               "planner KV counts only owned f32 layer");
+            CK(pl.n_ff == 64, "planner keeps max per-layer FFN width");
+            #undef CK
+        }
+    }
 
     Gm4Model m;
     if (gemma4_load(&m, path)) {

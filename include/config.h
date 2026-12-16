@@ -70,6 +70,7 @@ typedef struct {
     unsigned long long free_bytes;      // device free right now (0 = unknown)
     int  kv_elem;                       // bytes per cache value (4/2/1)
     int  supported;                     // engine knows this architecture
+    int  cpu_only;                      // runtime has no GPU path for this arch
     int  fits;
     int  ctx_train;                     // model's context_length (0 = unknown)
     int  ctx_max_fit;                   // largest ctx that fits the device (0 = unknown)

@@ -13,6 +13,10 @@ static const KllmFamily families[] = {
     { "llm", "qwen35", "supported",
       "Qwen3.5 hybrid: gated delta net + attention, 0.8B/2B/4B",
       "chat MODEL.gguf, or kepler run MODEL.gguf" },
+    { "llm", "gemma4", "experimental",
+      "Gemma 4 text backbone (sliding/full attention, PLE) on the CPU path; "
+      "E2B/E4B chat and tool calls checked, images/audio not wired yet",
+      "chat MODEL.gguf (CPU)" },
     { "tts", "vits", "supported",
       "VITS: MMS-TTS-RUS and ru_vits grapheme exports",
       "tools/tts_native DIR \"text\"" },

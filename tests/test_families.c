@@ -42,6 +42,8 @@ int main(void) {
 
     const KllmFamily *q = kllm_family_find("llm", "qwen35");
     check(q && !strcmp(q->status, "supported"), "qwen35 is listed as supported");
+    const KllmFamily *g4 = kllm_family_find("llm", "gemma4");
+    check(g4 && !strcmp(g4->status, "experimental"), "gemma4 is listed as experimental");
     check(kllm_family_find("tts", "qwen35") == NULL,
           "lookup is kind-specific");
     check(kllm_family_find("llm", "no-such-family") == NULL,

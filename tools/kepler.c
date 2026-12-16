@@ -420,7 +420,8 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
                "\"kv_bytes\":%llu,\"kv_elem\":%d,\"state_bytes\":%llu,"
                "\"compute_bytes\":%llu,\"reserve_bytes\":%llu,"
                "\"gpu_bytes\":%llu,\"device_total_bytes\":%llu,"
-               "\"device_free_bytes\":%llu,\"fits\":%s,\"vision\":%s}\n",
+               "\"device_free_bytes\":%llu,\"fits\":%s,\"cpu_only\":%s,"
+               "\"vision\":%s}\n",
                pl.path, pl.arch, pl.supported ? "true" : "false",
                pl.n_layer, pl.n_layer_full, pl.n_layer_recr,
                pl.n_embd, pl.n_ff, pl.n_vocab,
@@ -428,6 +429,7 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
                pl.file_bytes, pl.weight_bytes,
                pl.kv_bytes, pl.kv_elem, pl.state_bytes, pl.compute_bytes, pl.reserve_bytes,
                pl.gpu_bytes, pl.budget_bytes, pl.free_bytes, pl.fits ? "true" : "false",
+               pl.cpu_only ? "true" : "false",
                vjson);
     } else {
         kc_plan_print(stdout, &pl, c);
@@ -546,9 +548,9 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
            (double)pl.compute_bytes / 1048576.0,
            (double)pl.reserve_bytes / 1048576.0);
 
-    const char *why = kc_backend_cpu(&kc);
+    const char *why = pl.cpu_only ? "architecture has no GPU path yet" : kc_backend_cpu(&kc);
     int gpu_by_req = !why && kc.n_gpu_layers != 0;
-    int can_autofit = pl.ctx_max_fit >= 512 && !pl.fits;
+    int can_autofit = !pl.cpu_only && pl.ctx_max_fit >= 512 && !pl.fits;
     int partial_by_req = kc.n_gpu_layers > 0 && kc.n_gpu_layers < pl.n_layer;
     int will_gpu = gpu_by_req && pl.budget_bytes && (pl.fits || can_autofit || kc.n_gpu_layers < 0 || partial_by_req);
     int kind = 0;
@@ -662,12 +664,13 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     int have_plan = path && kc_plan(path, c, &pl) == 0;
     if (have_plan) kc_plan_print(stdout, &pl, c);
     if (have_plan && !pl.supported) {
-        fprintf(stderr, "kepler: %s is not a qwen35 hybrid model; this engine cannot run it\n", pl.arch);
+        fprintf(stderr, "kepler: architecture %s is not supported by this engine\n", pl.arch);
         free(path);
         return 1;
     }
 
-    const char *why_cpu = kc_backend_cpu(c);
+    const char *why_cpu = have_plan && pl.cpu_only
+                        ? "architecture has no GPU path yet" : kc_backend_cpu(c);
     int auto_fit = 0;
     if (have_plan && !why_cpu && !pl.fits && pl.ctx_max_fit > 0 && pl.ctx_max_fit >= 512) {
         int fit = pl.ctx_max_fit;
