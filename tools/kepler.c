@@ -18,6 +18,7 @@
 #include "slots.h"
 #include "sessions_cli.h"
 #include "debug_cli.h"
+#include "vision_find.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -176,13 +177,20 @@ static int cmd_models(const KeplerConfig *c, const char *filter) {
             KcPlan p;
             memset(&p, 0, sizeof p);
             int ok = kc_plan_meta(g_models[i].path, c, &p) == 0;
+            char vis[PATH_MAX], why[256];
+            int vok = ok && p.supported &&
+                      vision_find_for_model(g_models[i].path, p.n_embd, NULL,
+                                            vis, sizeof vis, why, sizeof why) == 0;
             printf("%s{\"name\":\"%s\",\"path\":\"%s\",\"size\":%llu,"
                    "\"arch\":\"%s\",\"ctx\":%d,\"layers\":%d,\"embd\":%d,"
-                   "\"supported\":%s}",
+                   "\"supported\":%s,\"vision\":",
                    first ? "" : ",", g_models[i].name, g_models[i].path,
                    g_models[i].size, ok ? p.arch : "", ok ? p.ctx_train : 0,
                    ok ? p.n_layer_all : 0, ok ? p.n_embd : 0,
                    ok && p.supported ? "true" : "false");
+            if (vok) printf("\"%s\"", vis);
+            else fputs("null", stdout);
+            fputc('}', stdout);
             first = 0;
         }
         printf("]}\n");
@@ -193,7 +201,8 @@ static int cmd_models(const KeplerConfig *c, const char *filter) {
         return 0;
     }
     printf("models in %s:\n", c->model_dir);
-    printf("  %-44s %9s  %-14s %6s %6s %6s\n", "NAME", "SIZE", "ARCH", "CTX", "LAYERS", "EMBED");
+    printf("  %-44s %9s  %-14s %6s %6s %6s %7s\n", "NAME", "SIZE", "ARCH", "CTX",
+           "LAYERS", "EMBED", "VISION");
     int shown = 0;
     for (int i = 0; i < g_nmodels; i++) {
         if (filter && *filter && !ci_contains(g_models[i].name, filter)) continue;
@@ -202,9 +211,13 @@ static int cmd_models(const KeplerConfig *c, const char *filter) {
         int ok = kc_plan_meta(g_models[i].path, c, &p) == 0;
         char sz[32];
         human_size(g_models[i].size, sz, sizeof sz);
-        printf("  %-44s %9s  %-14s %6d %6d %6d\n", g_models[i].name, sz,
+        char vis[PATH_MAX], why[256];
+        int vok = ok && p.supported &&
+                  vision_find_for_model(g_models[i].path, p.n_embd, NULL,
+                                        vis, sizeof vis, why, sizeof why) == 0;
+        printf("  %-44s %9s  %-14s %6d %6d %6d %7s\n", g_models[i].name, sz,
                ok && p.arch[0] ? p.arch : "-", ok ? p.ctx_train : 0,
-               ok ? p.n_layer_all : 0, ok ? p.n_embd : 0);
+               ok ? p.n_layer_all : 0, ok ? p.n_embd : 0, vok ? "yes" : "-");
         shown++;
     }
     if (!shown) printf("  (nothing matches '%s')\n", filter);

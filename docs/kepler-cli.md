@@ -64,14 +64,17 @@ cd ~/kepler-llm
 
 `kepler list` печатает имена `*.gguf` из `[model].dir` (с `--json` — массив
 `{name,path,size}`). `kepler models` идёт дальше: читает только заголовок
-GGUF и добавляет архитектуру, тренировочный `ctx`, число слоёв и ширину
-эмбеддинга — полезно перед `kepler info` и при выборе модели для ноутбука.
+GGUF и добавляет архитектуру, тренировочный `ctx`, число слоёв, ширину
+эмбеддинга и колонку `VISION`: есть ли рядом (или в
+`~/.local/share/kepler/vision`) совместимый по размерности `mmproj*.gguf`.
+В JSON это поле `vision` — путь к проектору или `null`. Полезно перед
+`kepler info` и при выборе модели для ноутбука.
 Необязательный аргумент — подстрока имени.
 
 ```bash
 kepler models              # таблица NAME/SIZE/ARCH/CTX/LAYERS/EMBED
 kepler models 0.8b         # только совпадающие
-kepler models --json       # {dir, models:[{name,path,size,arch,ctx,layers,embd,supported}]}
+kepler models --json       # {dir, models:[{name,path,size,arch,ctx,layers,embd,supported,vision}]}
 ```
 
 ## Диагностика: `kepler debug`

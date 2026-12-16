@@ -430,7 +430,7 @@ tools/serve: tools/serve.c tools/serve_http.c tools/serve_http.h $(OBJ_MODEL) $(
 tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ)
+tools/kepler: tools/kepler.c tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c $(OBJ_CORE)

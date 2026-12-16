@@ -102,14 +102,16 @@ int main(void) {
 
     snprintf(cmd, sizeof cmd, "%s models --json", bin);
     out = run(cmd, &rc);
-    ok(rc == 0 && out && strstr(out, "\"models\":["),
-       "models --json returns the model array");
+    ok(rc == 0 && out && strstr(out, "\"models\":[") &&
+       strstr(out, "\"vision\":"),
+       "models --json returns the model array with vision info");
     free(out);
 
     snprintf(cmd, sizeof cmd, "%s models", bin);
     out = run(cmd, &rc);
-    ok(rc == 0 && out && (strstr(out, "NAME") || strstr(out, "no *.gguf")),
-       "models prints a table (or an empty-directory note)");
+    ok(rc == 0 && out && ((strstr(out, "NAME") && strstr(out, "VISION")) ||
+                          strstr(out, "no *.gguf")),
+       "models prints a table with a VISION column (or an empty-dir note)");
     free(out);
 
     printf("\ntest_debug_cli: passed (%d failures)\n", fails);
