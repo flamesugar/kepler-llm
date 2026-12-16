@@ -56,6 +56,12 @@ int main(void) {
     ok(rc != 0, "unknown --format name is rejected");
     free(out);
 
+    snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --policy 'write_file /etc/* maybe'",
+             chat);
+    out = run(cmd, &rc);
+    ok(rc != 0, "invalid --policy spec is rejected");
+    free(out);
+
     snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --format json", chat);
     out = run(cmd, &rc);
     ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&

@@ -142,6 +142,7 @@ typedef struct {
     int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
     ToolGuard *guard;            // repeated-call detector, reset per user turn
     unsigned approved;           // tools the user allowed for this session
+    int policy_cli_from;         // first cfg.policy rule added by --policy
     ChatConfig cfg;              // settings file values (system + user)
 
     // conversation history (for /save)
@@ -471,6 +472,7 @@ static void usage(const char *a0) {
         "      --mode M         chat | agent | plan (default chat)\n"
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
         "      --auto           approve policy 'ask' calls unless explicitly denied\n"
+        "      --policy SPEC    add a rule for this run: \"tool pattern allow|ask|deny\"\n"
         "      --max-steps N    hard ceiling on tool rounds per turn (default 0 = no ceiling)\n"
         "      --settings       open the settings panel and exit (no model needed)\n"
         "      --place P        device layout: auto (default), voice_gpu, voice_cpu,\n"
@@ -1609,6 +1611,7 @@ static void term_restore(void);   // defined with the raw-mode editor below
 static void reexec_self(Chat *c, const char *model, int ctx) {
     static char nb[16], cb[16], tb[32], kb[16], pb[16], mb[16], rb[16], lb[16], sb[24];
     static char ms[16];
+    static char pol[24][TOOL_POLICY_TOOL_MAX + TOOL_POLICY_RES_MAX + 24];
     const char *av[64]; int n = 0;
     av[n++] = g_exe;
     av[n++] = "--model"; av[n++] = model;
@@ -1617,6 +1620,15 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     av[n++] = "--mode"; av[n++] = mode_name(c->mode);
     if (c->allow_tools) av[n++] = "--allow-tools";
     if (c->auto_approve) av[n++] = "--auto";
+    // Rules from --policy live only in memory; chat.conf rules reload on
+    // their own, so carry just the CLI ones across the re-exec.
+    for (int i = c->policy_cli_from, k = 0;
+         i >= 0 && i < c->cfg.policy.n && k < 24 && n < 58; i++, k++) {
+        const ToolPolicyRule *r = &c->cfg.policy.v[i];
+        snprintf(pol[k], sizeof pol[k], "%s %s %s", r->tool, r->resource,
+                 tool_policy_effect_name((ToolPolicyEffect)r->effect));
+        av[n++] = "--policy"; av[n++] = pol[k];
+    }
     if (c->max_steps > 0) {
         snprintf(ms, sizeof ms, "%d", c->max_steps);
         av[n++] = "--max-steps"; av[n++] = ms;
@@ -5032,6 +5044,7 @@ int main(int argc, char **argv) {
     c.max_steps = 0;
     c.cmode = CHAT_MODE_QWEN;
     c.cfg = cfg;
+    c.policy_cli_from = cfg.policy.n;   // --policy adds rules after these
     c.sp.temp = kc.temp;
     c.sp.top_k = kc.top_k;
     c.sp.top_p = kc.top_p;
@@ -5099,6 +5112,14 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--allow-tools"))                   { c.allow_tools = 1; }
         else if (!strcmp(a, "--auto"))                          { c.auto_approve = 1; }
+        else if (!strcmp(a, "--policy")) {
+            if (!v[0] || tool_policy_add_spec(&c.cfg.policy, v) != 0) {
+                fprintf(stderr, "chat: --policy expects "
+                        "\"<tool> <pattern> <allow|ask|deny>\"\n");
+                return 1;
+            }
+            i++;
+        }
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--image"))                         { image_path = v; i++; }

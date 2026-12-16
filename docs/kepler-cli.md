@@ -513,6 +513,10 @@ policy run_command git * allow
 policy run_command rm -rf * deny
 ```
 
+Разовое правило для одного запуска (не пишется в `chat.conf`) задаёт
+`--policy "tool pattern effect"`; флаг повторяется. Удобно для скриптов:
+`chat -q -p "…" --auto --policy "run_command rg * allow" --policy "run_command * deny"`.
+
 Внутри чата те же правила смотрит и дописывает `/policy`: без аргумента
 печатает текущий список, `/policy <tool> <pattern> <effect>` добавляет
 правило и сохраняет `chat.conf`, `/policy clear` сбрасывает к встроенным
@@ -668,6 +672,9 @@ kepler chat -m model.gguf -p "Что в файле?" --file notes.txt --format j
 kepler chat -p "Кратко: что тут?" --file a.c --file b.h -q   # только ответ в stdout
 printf 'контекст\n' | kepler chat -p "вопрос" -q             # stdin + -p: stdin это контекст
 ```
+
+Для песочницы без правки конфига есть `--policy "tool pattern effect"`
+(повторяемый): правило действует только в этом процессе.
 
 `--format json` (`--json`) печатает в stdout ровно один документ: `answer`,
 счётчики токенов/времени и `exit_code`; ошибки (загрузка модели, отсутствующий
