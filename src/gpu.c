@@ -85,14 +85,14 @@ void gpu_graph_free(GpuGraphSet *s) {
     }
 }
 int gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n) {
-    CUresult r = g_drv.cuMemcpyHtoDAsync ? g_drv.cuMemcpyHtoDAsync(dst, src, n, g_stream)
-                                   : GD->h2d(&g_drv, dst, src, n);
+    int r = GD->h2d_async(&g_drv, dst, src, n, g_stream);
+    if (r == -1) r = GD->h2d(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n) {
-    CUresult r = g_drv.cuMemcpyDtoHAsync ? g_drv.cuMemcpyDtoHAsync(dst, src, n, g_stream)
-                                   : GD->d2h(&g_drv, dst, src, n);
+    int r = GD->d2h_async(&g_drv, dst, src, n, g_stream);
+    if (r == -1) r = GD->d2h(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2H_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
@@ -644,7 +644,7 @@ static CUfunction get_fn(qfmt_t f) {
     if (GD->module_fn(&g_drv, mod, "gemv", (void **)&fn[f])) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
     if (g_drv.cuFuncGetAttribute) {
         int nregs = 0, smem = 0;
-        g_drv.cuFuncGetAttribute(&smem, 1, fn[f]); g_drv.cuFuncGetAttribute(&nregs, 4, fn[f]);
+        GD->fn_attr(&g_drv, fn[f], 1, &smem); GD->fn_attr(&g_drv, fn[f], 4, &nregs);
         fprintf(stderr, "[gpu] %-6s regs=%d smem=%d (R=%d W=%d)\n", qf_name(f), nregs, smem, g_R[f], g_W[f]);
     }
     fn_ok[f] = 1;
@@ -692,8 +692,8 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     g_Rb[f][bi] = rr; g_Wb[f][bi] = ww;
     if (g_drv.cuFuncGetAttribute) {
         int nregs = 0, smem = 0, lmem = 0;
-        g_drv.cuFuncGetAttribute(&smem, 1, fnb[f][bi]); g_drv.cuFuncGetAttribute(&nregs, 4, fnb[f][bi]);
-        g_drv.cuFuncGetAttribute(&lmem, 3, fnb[f][bi]);
+        GD->fn_attr(&g_drv, fnb[f][bi], 1, &smem); GD->fn_attr(&g_drv, fnb[f][bi], 4, &nregs);
+        GD->fn_attr(&g_drv, fnb[f][bi], 3, &lmem);
         fprintf(stderr, "[gpu] %-6s B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n", qf_name(f), B, nregs, smem, lmem, rr, ww);
     }
     fnb_ok[f][bi] = 1;
@@ -1306,10 +1306,10 @@ int gpu_load_module_multi(const char *path, const char *const *names, void **fns
         if (info && g_drv.cuFuncGetAttribute) {
             // regs/thread decides occupancy; 0 means "spills to local memory".
             int regs = 0, smem = 0, lmem = 0, thr = 0;
-            g_drv.cuFuncGetAttribute(&regs, 4, (CUfunction)*(void**)fns[i]);
-            g_drv.cuFuncGetAttribute(&smem, 1, (CUfunction)*(void**)fns[i]);
-            g_drv.cuFuncGetAttribute(&lmem, 3, (CUfunction)*(void**)fns[i]);
-            g_drv.cuFuncGetAttribute(&thr, 0, (CUfunction)*(void**)fns[i]);
+            GD->fn_attr(&g_drv, fns[i], 4, &regs);
+            GD->fn_attr(&g_drv, fns[i], 1, &smem);
+            GD->fn_attr(&g_drv, fns[i], 3, &lmem);
+            GD->fn_attr(&g_drv, fns[i], 0, &thr);
             fprintf(stderr, "[kinfo] %-16s regs=%-3d smem=%-6d lmem=%-4d maxthr=%d\n",
                     names[i], regs, smem, lmem, thr);
         }
@@ -1374,30 +1374,30 @@ void gpu_ctx_sync(void) {
 }
 
 int gpu_event_create(void **ev) {
-    if (!g_drv.cuEventCreate) { snprintf(errbuf, sizeof errbuf, "no cuEventCreate"); return -1; }
-    CUresult r = g_drv.cuEventCreate(ev, 0);
-    if (r) { snprintf(errbuf, sizeof errbuf, "eventCreate(%d)", (int)r); return -1; }
+    int r = GD->event_create(&g_drv, ev);
+    if (r == -1) { snprintf(errbuf, sizeof errbuf, "no cuEventCreate"); return -1; }
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventCreate(%d)", r); return -1; }
     return 0;
 }
 void gpu_event_destroy(void *ev) {
-    if (ev && g_drv.cuEventDestroy) g_drv.cuEventDestroy(ev);
+    if (ev) GD->event_destroy(&g_drv, ev);
 }
 int gpu_event_record(void *ev) {
-    if (!g_drv.cuEventRecord) return -1;
-    CUresult r = g_drv.cuEventRecord(ev, g_stream);
-    if (r) { snprintf(errbuf, sizeof errbuf, "eventRecord(%d)", (int)r); return -1; }
+    int r = GD->event_record(&g_drv, ev, g_stream);
+    if (r == -1) return -1;
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventRecord(%d)", r); return -1; }
     return 0;
 }
 int gpu_event_sync(void *ev) {
-    if (!g_drv.cuEventSynchronize) return -1;
-    CUresult r = g_drv.cuEventSynchronize(ev);
-    if (r) { snprintf(errbuf, sizeof errbuf, "eventSync(%d)", (int)r); return -1; }
+    int r = GD->event_sync(&g_drv, ev);
+    if (r == -1) return -1;
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventSync(%d)", r); return -1; }
     return 0;
 }
 double gpu_event_ms(void *a, void *b) {
-    float ms = -1.0f;
-    if (!g_drv.cuEventElapsedTime || g_drv.cuEventElapsedTime(&ms, a, b)) return -1.0;
-    return (double)ms;
+    double ms = -1.0;
+    if (GD->event_ms(&g_drv, a, b, &ms)) return -1.0;
+    return ms;
 }
 
 int gpu_mem_copy(unsigned long long dst, unsigned long long src, size_t n) {
@@ -1435,6 +1435,6 @@ int gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, cha
     CUfunction f;
     r = g_drv.cuModuleGetFunction(&f, mod, entry);
     if (r) { snprintf(err, errlen, "no %s entry (%d)", entry, r); return -1; }
-    if (g_drv.cuFuncGetAttribute) { g_drv.cuFuncGetAttribute(smem, 1, f); g_drv.cuFuncGetAttribute(regs, 4, f); }
+    if (g_drv.cuFuncGetAttribute) { GD->fn_attr(&g_drv, f, 1, smem); GD->fn_attr(&g_drv, f, 4, regs); }
     return 0;
 }

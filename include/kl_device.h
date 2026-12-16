@@ -23,6 +23,11 @@ typedef struct KlDeviceOps {
     int  (*h2d)(const GpuDriver *d, unsigned long long dst, const void *src, size_t n);
     int  (*d2h)(const GpuDriver *d, void *dst, unsigned long long src, size_t n);
     int  (*d2d)(const GpuDriver *d, unsigned long long dst, unsigned long long src, size_t n);
+    // Async copies on a stream; -1 when the driver has no async entry point.
+    int  (*h2d_async)(const GpuDriver *d, unsigned long long dst, const void *src,
+                      size_t n, void *stream);
+    int  (*d2h_async)(const GpuDriver *d, void *dst, unsigned long long src,
+                      size_t n, void *stream);
 
     // Modules: JIT-load a PTX image and resolve an entry point by name.
     int  (*module_load)(const GpuDriver *d, const void *ptx, void **mod);
@@ -44,6 +49,15 @@ typedef struct KlDeviceOps {
     int  (*graph_launch)(const GpuDriver *d, void *exec, void *stream);
     void (*graph_exec_free)(const GpuDriver *d, void *exec);
     void (*graph_free)(const GpuDriver *d, void *graph);
+
+    // Optional kernel metadata (registers, shared/local memory, max threads).
+    int  (*fn_attr)(const GpuDriver *d, void *fn, int attr, int *out);
+    // Timing events, recorded on the active stream.
+    int  (*event_create)(const GpuDriver *d, void **ev);
+    void (*event_destroy)(const GpuDriver *d, void *ev);
+    int  (*event_record)(const GpuDriver *d, void *ev, void *stream);
+    int  (*event_sync)(const GpuDriver *d, void *ev);
+    int  (*event_ms)(const GpuDriver *d, void *a, void *b, double *ms);
 } KlDeviceOps;
 
 // Resolve the ops for a driver table. The table itself is static; a driver

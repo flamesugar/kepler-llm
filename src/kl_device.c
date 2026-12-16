@@ -45,6 +45,18 @@ static int dev_d2d(const GpuDriver *d, unsigned long long dst,
     return d->cuMemcpyDtoD((CUdeviceptr)dst, (CUdeviceptr)src, n);
 }
 
+static int dev_h2d_async(const GpuDriver *d, unsigned long long dst,
+                         const void *src, size_t n, void *stream) {
+    if (!d || !d->cuMemcpyHtoDAsync) return -1;
+    return d->cuMemcpyHtoDAsync((CUdeviceptr)dst, src, n, (CUstream)stream);
+}
+
+static int dev_d2h_async(const GpuDriver *d, void *dst,
+                         unsigned long long src, size_t n, void *stream) {
+    if (!d || !d->cuMemcpyDtoHAsync) return -1;
+    return d->cuMemcpyDtoHAsync(dst, (CUdeviceptr)src, n, (CUstream)stream);
+}
+
 static int dev_module_load(const GpuDriver *d, const void *ptx, void **mod) {
     if (!d || !ptx || !mod || !d->cuModuleLoadData) return -1;
     CUmodule m = NULL;
@@ -134,12 +146,51 @@ static void dev_graph_free(const GpuDriver *d, void *graph) {
     if (d && graph && d->cuGraphDestroy) d->cuGraphDestroy((CUgraph)graph);
 }
 
+static int dev_fn_attr(const GpuDriver *d, void *fn, int attr, int *out) {
+    if (!d || !fn || !out || !d->cuFuncGetAttribute) return -1;
+    return d->cuFuncGetAttribute(out, attr, (CUfunction)fn);
+}
+
+static int dev_event_create(const GpuDriver *d, void **ev) {
+    if (!d || !ev || !d->cuEventCreate) return -1;
+    void *e = NULL;
+    CUresult r = d->cuEventCreate(&e, 0);
+    if (r) return r;
+    *ev = e;
+    return 0;
+}
+
+static void dev_event_destroy(const GpuDriver *d, void *ev) {
+    if (d && ev && d->cuEventDestroy) d->cuEventDestroy(ev);
+}
+
+static int dev_event_record(const GpuDriver *d, void *ev, void *stream) {
+    if (!d || !ev || !d->cuEventRecord) return -1;
+    return d->cuEventRecord(ev, (CUstream)stream);
+}
+
+static int dev_event_sync(const GpuDriver *d, void *ev) {
+    if (!d || !ev || !d->cuEventSynchronize) return -1;
+    return d->cuEventSynchronize(ev);
+}
+
+static int dev_event_ms(const GpuDriver *d, void *a, void *b, double *ms) {
+    if (!d || !a || !b || !ms || !d->cuEventElapsedTime) return -1;
+    float f = -1.0f;
+    CUresult r = d->cuEventElapsedTime(&f, a, b);
+    if (r) return r;
+    *ms = (double)f;
+    return 0;
+}
+
 static const KlDeviceOps g_dev_cuda = {
     "cuda", dev_mem_alloc, dev_mem_free, dev_host_alloc, dev_host_free,
-    dev_h2d, dev_d2h, dev_d2d,
+    dev_h2d, dev_d2h, dev_d2d, dev_h2d_async, dev_d2h_async,
     dev_module_load, dev_module_fn, dev_launch, dev_sync, dev_stream_sync,
     dev_stream_create, dev_capture_begin, dev_capture_end,
-    dev_graph_instantiate, dev_graph_launch, dev_graph_exec_free, dev_graph_free
+    dev_graph_instantiate, dev_graph_launch, dev_graph_exec_free, dev_graph_free,
+    dev_fn_attr, dev_event_create, dev_event_destroy, dev_event_record,
+    dev_event_sync, dev_event_ms
 };
 
 const KlDeviceOps *kl_device_for(const GpuDriver *d) {

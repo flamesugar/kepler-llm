@@ -17,6 +17,7 @@ static void ok(int cond, const char *what) {
 static int n_alloc, n_free, n_halloc, n_hfree, n_h2d, n_d2h, n_d2d;
 static int n_mload, n_mfn, n_launch, n_csync, n_ssync, n_screate;
 static int n_cbegin, n_cend, n_inst, n_glaunch, n_gexecfree, n_gfree;
+static int n_h2da, n_d2ha, n_fattr, n_ecr, n_edestroy, n_erec, n_esync, n_ems;
 static size_t last_bytes, last_n;
 static unsigned long long last_out, last_dst, last_src;
 static void *last_host, *last_mod, *last_stream, *last_graph, *last_exec, *last_fn;
@@ -51,6 +52,29 @@ static CUresult f_d2h(void *d, CUdeviceptr s, size_t n) {
 static CUresult f_d2d(CUdeviceptr d, CUdeviceptr s, size_t n) {
     n_d2d++; last_dst = d; last_src = s; last_n = n;
     return g_copy_rc;
+}
+static CUresult f_h2da(CUdeviceptr d, const void *s, size_t n, CUstream st) {
+    n_h2da++; last_dst = d; last_src = (unsigned long long)(size_t)s;
+    last_n = n; last_stream = st; return g_copy_rc;
+}
+static CUresult f_d2ha(void *d, CUdeviceptr s, size_t n, CUstream st) {
+    n_d2ha++; last_host = d; last_src = s; last_n = n; last_stream = st;
+    return g_copy_rc;
+}
+static int f_fattr(int *v, int attr, CUfunction fn) {
+    n_fattr++; last_fn = fn; if (v) *v = attr + 10; return 0;
+}
+static CUresult f_ecr(void **ev, unsigned flags) {
+    n_ecr++; (void)flags; if (!ev) return 1; *ev = (void *)0x7700; return 0;
+}
+static CUresult f_edestroy(void *ev) { n_edestroy++; last_host = ev; return 0; }
+static CUresult f_erec(void *ev, CUstream st) {
+    n_erec++; last_host = ev; last_stream = st; return g_copy_rc;
+}
+static CUresult f_esync(void *ev) { n_esync++; last_host = ev; return g_copy_rc; }
+static CUresult f_ems(float *ms, void *a, void *b) {
+    n_ems++; (void)a; (void)b; if (g_copy_rc) return g_copy_rc;
+    *ms = 1.5f; return 0;
 }
 static CUresult f_ml(CUmodule *m, const void *ptx) {
     n_mload++; (void)ptx;
@@ -116,6 +140,14 @@ int main(void) {
     d.cuMemcpyHtoD = f_h2d;
     d.cuMemcpyDtoH = f_d2h;
     d.cuMemcpyDtoD = f_d2d;
+    d.cuMemcpyHtoDAsync = f_h2da;
+    d.cuMemcpyDtoHAsync = f_d2ha;
+    d.cuFuncGetAttribute = f_fattr;
+    d.cuEventCreate = f_ecr;
+    d.cuEventDestroy = f_edestroy;
+    d.cuEventRecord = f_erec;
+    d.cuEventSynchronize = f_esync;
+    d.cuEventElapsedTime = f_ems;
     d.cuModuleLoadData = f_ml;
     d.cuModuleGetFunction = f_mfn;
     d.cuLaunchKernel = f_launch;
@@ -179,6 +211,47 @@ int main(void) {
     ok(dev->h2d(&d, 1, &src, 2) == 5 && dev->d2h(&d, &src, 1, 2) == 5 &&
        dev->d2d(&d, 1, 2, 3) == 5, "copies propagate the driver error");
     g_copy_rc = 0;
+
+    // Async copies, kernel attributes, events.
+    ok(dev->h2d_async(&d, 0x10, &src, 24, (void *)0x5) == 0 &&
+       last_dst == 0x10 && last_n == 24 && last_stream == (void *)0x5,
+       "h2d_async forwards dst/src/size/stream");
+    ok(dev->d2h_async(&d, &src, 0x20, 48, (void *)0x6) == 0 &&
+       last_src == 0x20 && last_n == 48 && last_stream == (void *)0x6,
+       "d2h_async forwards dst/src/size/stream");
+    g_copy_rc = 14;
+    ok(dev->h2d_async(&d, 1, &src, 1, NULL) == 14 &&
+       dev->d2h_async(&d, &src, 1, 1, NULL) == 14,
+       "async copies propagate the driver error");
+    g_copy_rc = 0;
+    int attr = 0;
+    ok(dev->fn_attr(&d, (void *)0xBB00, 4, &attr) == 0 && attr == 14 &&
+       last_fn == (void *)0xBB00 && n_fattr == 1,
+       "fn_attr forwards function and attribute");
+    ok(dev->fn_attr(&d, NULL, 4, &attr) == -1 &&
+       dev->fn_attr(&d, (void *)0xBB00, 4, NULL) == -1,
+       "fn_attr rejects NULL function or output");
+
+    void *ev = NULL;
+    ok(dev->event_create(&d, &ev) == 0 && ev == (void *)0x7700 && n_ecr == 1,
+       "event_create returns the event handle");
+    ok(dev->event_record(&d, ev, (void *)0x5) == 0 && last_host == ev &&
+       last_stream == (void *)0x5, "event_record uses the given stream");
+    ok(dev->event_sync(&d, ev) == 0 && last_host == ev,
+       "event_sync forwards the event");
+    double ms = 0.0;
+    ok(dev->event_ms(&d, ev, ev, &ms) == 0 && ms == 1.5,
+       "event_ms returns elapsed milliseconds");
+    g_copy_rc = 15;
+    ok(dev->event_record(&d, ev, NULL) == 15 &&
+       dev->event_sync(&d, ev) == 15 &&
+       dev->event_ms(&d, ev, ev, &ms) == 15,
+       "event calls propagate the driver error");
+    g_copy_rc = 0;
+    dev->event_destroy(&d, ev);
+    dev->event_destroy(&d, NULL);
+    ok(n_edestroy == 1 && last_host == ev,
+       "event_destroy skips NULL");
 
     // Modules, launches, sync and graphs.
     void *mod = NULL, *fn = NULL;
@@ -281,7 +354,14 @@ int main(void) {
        dev->capture_begin(&empty, &src) == -1 &&
        dev->capture_end(&empty, &src, &hp) == -1 &&
        dev->graph_instantiate(&empty, &src, &hp) == -1 &&
-       dev->graph_launch(&empty, &src, &src) == -1,
+       dev->graph_launch(&empty, &src, &src) == -1 &&
+       dev->h2d_async(&empty, 1, &src, 1, NULL) == -1 &&
+       dev->d2h_async(&empty, &src, 1, 1, NULL) == -1 &&
+       dev->fn_attr(&empty, &src, 1, &src) == -1 &&
+       dev->event_create(&empty, &hp) == -1 &&
+       dev->event_record(&empty, &src, NULL) == -1 &&
+       dev->event_sync(&empty, &src) == -1 &&
+       dev->event_ms(&empty, &src, &src, &ms) == -1,
        "missing driver symbols and NULL driver answer -1");
     dev->mem_free(&empty, 0x10);
     dev->host_free(&empty, (void *)0x10);
