@@ -320,6 +320,9 @@ void kl_session_set_timeout(kl_session *s, int timeout_ms) {
 
 int kl_session_n_ctx(const kl_session *s) { return s ? rt_n_ctx(s->rt) : 0; }
 int kl_session_pos(const kl_session *s)   { return s ? rt_pos(s->rt) : 0; }
+const char *kl_session_backend(const kl_session *s) {
+    return s ? rt_backend_name(s->rt) : "none";
+}
 int kl_session_eos(const kl_session *s)   { return s ? rt_eos(s->rt) : -1; }
 int kl_session_is_eog(const kl_session *s, int id) {
     return s ? rt_is_eog(s->rt, id) : 0;

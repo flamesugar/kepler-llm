@@ -125,6 +125,9 @@ kl_status kl_session_reset(kl_session *s);
 
 int       kl_session_n_ctx(const kl_session *s);
 int       kl_session_pos(const kl_session *s);
+// Compute backend driving this session: "cpu", "cuda" or "hybrid".
+// Never NULL; "none" for an invalid handle.
+const char *kl_session_backend(const kl_session *s);
 int       kl_session_eos(const kl_session *s);
 int       kl_session_is_eog(const kl_session *s, int id);
 

@@ -50,6 +50,8 @@ int      rt_pos(Runtime *rt);
 const int *rt_hist(const Runtime *rt, int *n);
 size_t   rt_kv_bytes_per_token(Runtime *rt);
 int      rt_gpu_active(Runtime *rt);
+// Compute backend selected for this session: "cpu", "cuda" or "hybrid".
+const char *rt_backend_name(const Runtime *rt);
 int      rt_eos(Runtime *rt);
 int      rt_is_eog(Runtime *rt, int id);
 

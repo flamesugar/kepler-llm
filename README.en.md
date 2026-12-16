@@ -619,6 +619,7 @@ std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
 
 s.set_timeout(5000);        // 0 disables the deadline
 s.cancel();                 // from another thread or the token callback
+std::string be = s.backend(); // "cpu" | "cuda" | "hybrid"
 kl_caps caps = kepler::device_caps(0);
 ```
 

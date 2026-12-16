@@ -100,6 +100,8 @@ tests/test_kl_err
 tests/test_launch
 tests/test_kl_queue
 tests/test_gpu_driver
+tests/test_kl_cpu
+tests/test_backend
 tests/test_sampler
 tests/test_repack_band
 tests/test_chat

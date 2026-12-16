@@ -258,6 +258,8 @@ def load_library(path: Optional[str] = None) -> ctypes.CDLL:
     lib.kl_session_cancel.restype = None
     lib.kl_session_set_timeout.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.kl_session_set_timeout.restype = None
+    lib.kl_session_backend.argtypes = [ctypes.c_void_p]
+    lib.kl_session_backend.restype = ctypes.c_char_p
 
     _lib = lib
     return lib
@@ -455,6 +457,13 @@ class Session:
         if rc != KL_OK:
             raise KeplError(f"generate failed ({rc})", rc)
         return b"".join(chunks).decode(errors="replace")
+
+    @property
+    def backend(self) -> str:
+        """Compute backend in use: "cpu", "cuda" or "hybrid"."""
+        if not self._handle:
+            return "none"
+        return load_library().kl_session_backend(self._handle).decode()
 
     def cancel(self) -> None:
         """Ask a running generate() to stop after the current token.

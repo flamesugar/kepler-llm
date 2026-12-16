@@ -43,6 +43,7 @@ int main() {
     kepler::Session none;
     ok(!none, "default Session is empty");
     ok(none.n_ctx() == 0 && none.pos() == 0, "empty Session reports zero");
+    ok(none.backend() == "none", "empty Session has no backend");
     none.cancel();
     none.set_timeout(25);
     ok(true, "cancel/set_timeout on an empty Session are no-ops");

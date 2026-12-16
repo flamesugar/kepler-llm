@@ -231,12 +231,23 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 // Таймаут <= 0 выключает дедлайн. Статусы: KL_ECANCELED, KL_ETIMEDOUT.
 void kl_session_cancel(kl_session *s);
 void kl_session_set_timeout(kl_session *s, int timeout_ms);
+
+int         kl_session_n_ctx(const kl_session *s);
+int         kl_session_pos(const kl_session *s);
+// Чем считается forward: "cpu" (веса на CPU), "cuda" (все слои на GPU)
+// или "hybrid" (первые il0 слоёв на CPU, остальные на GPU). Для пустого
+// указателя — "none". Бэкенд выбирается один раз при создании сессии и
+// дальше не меняется.
+const char *kl_session_backend(const kl_session *s);
 ```
 
 Правила:
 
 - ошибка — код + `kl_error { int code; char msg[256]; }`, без глобального
   `gpu_last_error()`; `msg` можно не заполнять (`NULL`);
+- forward идёт через backend-таблицу (`cpu` / `cuda` / `hybrid`), поэтому
+  `kl_session_backend()` показывает, что реально считает токены; сырые
+  вызовы CUDA ниже неё спрятаны за `GpuDriver`;
 - `kl_model` потокобезопасен после загрузки (только refcount); сессии
   держат ссылку на модель, поэтому `unref` не освобождает её под ними;
 - одновременные вызовы `kl_model_load()` сериализуются: движок получает
@@ -367,10 +378,17 @@ Python-обёртка `device_caps()`; планировщик и выбор сп
 таблицу `GpuDriver` (`gpu_driver.h`), `tests/test_gpu_driver` проверяет
 `gpu_caps_from_driver()` на фейковом драйвере без GPU/CUDA.
 
-Осталось: вынести в `kl_backend` уровень выше driver API (память, модули,
-запуски, графы) и подключить CPU-бэкенд за тем же интерфейсом (сейчас
-`forward_cpu.c` вызывается напрямую); тест, где модель и сессия создаются
-без GPU через этот интерфейс.
+Сделано дальше: forward больше не ветвится по `rt->g`/`il0` в каждом вызове —
+сессия один раз выбирает таблицу `KlBackend` (`include/kl_backend.h`):
+`cpu`, `cuda` или `hybrid`; `rt_feed`, prefill и image-embedding идут через
+неё. Выбор виден снаружи: `kl_session_backend()`, Python `session.backend`,
+C++ `Session::backend()`. `tests/test_backend` проверяет выбор без модели,
+`tests/test_kl_cpu` грузит модель и гоняет две сессии, таймаут и отмену
+целиком на CPU без видеокарты.
+
+Осталось: уровень памяти/модулей/запусков/графов выше driver API (сейчас
+таблица бэкендов вызывает существующие `qw_forward_*`) и фейковый
+GPU-бэкенд, который считает без CUDA.
 
 ### 3. Наборы ядер под несколько SM — сделано
 

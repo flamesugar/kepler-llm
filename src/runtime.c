@@ -1,5 +1,6 @@
 // runtime.c — glue: GGUF + tokenizer + weights + KV/recurrent state.
 #include "runtime.h"
+#include "kl_backend.h"
 #include "chat.h"
 #include "think.h"
 #include "model.h"
@@ -63,6 +64,7 @@ struct Runtime {
     int         il0;      // first layer on the GPU (0 = fully on GPU)
     float      *hx;       // CPU->GPU hidden-state handoff for partial offload
     int         owns_model;
+    const KlBackend *be;  // selected once: cpu / cuda / hybrid
 };
 
 // Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4, 3=q6).
@@ -420,6 +422,7 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         if (!rt->hx) { why = "host prefill handoff buffer"; goto fail; }
     }
 
+    rt->be = kl_backend_for(rt->g != NULL, rt->il0);
     // Each session owns its graph set (QwGpu.graphs), so several sessions
     // keep the captured decode path instead of falling back to eager launches.
     r->n_sessions++;
@@ -1012,22 +1015,127 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     return 0;
 }
 
+// ---- compute backends -----------------------------------------------------
+//
+// The forward path is selected once per session. Keeping it in a table means
+// the rest of the runtime does not branch on GPU/partial/CPU per token, and a
+// future backend (another API, a reference implementation) plugs in here.
+struct KlBackend {
+    const char *name;
+    void (*feed)(Runtime *rt, int token, int with_head);
+    void (*prefill)(Runtime *rt, const int *ids, int n);
+    int  (*feed_embd)(Runtime *rt, int token, const float *embd,
+                      const int mpos[3], int with_head);
+};
+
+static int prefill_chunk(int def) {
+    const char *e = getenv("KLLM_PREFILL_B");
+    if (e) { int v = atoi(e); if (v >= 1 && v <= QF_PREFILL_CHUNK) return v; }
+    return def;
+}
+
+static void cpu_feed(Runtime *rt, int token, int with_head) {
+    (void)with_head;   // the CPU path always fills logits for compatibility
+    qw_forward(&rt->mdl->m, rt->st, token, rt->pos, rt->logits);
+}
+
+static void cpu_prefill(Runtime *rt, const int *ids, int n) {
+    // A QF_PREFILL_CHUNK-wide chunk amortises attention KV reads, GDN state
+    // and conv over more tokens; projections inside still run at
+    // QF_GEMV_MAXB rows, so a wide chunk does not spill registers.
+    int pb = prefill_chunk(QF_PREFILL_CHUNK);
+    for (int done = 0; done < n; ) {
+        int nb = n - done; if (nb > pb) nb = pb;
+        qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
+                                  rt->pos + done, rt->hx,
+                                  rt->mdl->m.hp.n_layer);
+        done += nb;
+    }
+}
+
+static int cpu_feed_embd(Runtime *rt, int token, const float *embd,
+                         const int mpos[3], int with_head) {
+    (void)token;
+    qw_forward_embd(&rt->mdl->m, rt->st, embd, rt->pos, mpos,
+                    with_head ? rt->logits : NULL);
+    return 0;
+}
+
+static void gpu_feed(Runtime *rt, int token, int with_head) {
+    if (with_head)
+        qw_forward_gpu(&rt->mdl->m, rt->st, rt->g, token, rt->pos, rt->logits);
+    else
+        qw_forward_gpu_prefill(&rt->mdl->m, rt->st, rt->g, token, rt->pos);
+}
+
+static void gpu_prefill(Runtime *rt, const int *ids, int n) {
+    qw_forward_gpu_prefill_batch(&rt->mdl->m, rt->st, rt->g, ids, n, rt->pos);
+}
+
+static int gpu_feed_embd(Runtime *rt, int token, const float *embd,
+                         const int mpos[3], int with_head) {
+    (void)rt; (void)token; (void)embd; (void)mpos; (void)with_head;
+    rt_set_error("image input needs the CPU backend (set KLLM_CPU=1)");
+    return -1;
+}
+
+static void hybrid_feed(Runtime *rt, int token, int with_head) {
+    qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
+    if (with_head)
+        qw_forward_gpu_suffix(&rt->mdl->m, rt->g, rt->hx, rt->pos, rt->logits);
+    else
+        qw_forward_gpu_suffix_prefill(&rt->mdl->m, rt->g, rt->hx, rt->pos);
+}
+
+static void hybrid_prefill(Runtime *rt, const int *ids, int n) {
+    // The CPU prefix is token-sequential (conv/GDN), the GPU suffix is
+    // batched. Overlapping the two measured slower on this Ivy Bridge +
+    // GT 740M pair (both bandwidth-bound), so keep serial chunks. B=8
+    // amortises CPU prefix state and matches the widest shared-memory batch;
+    // narrower chunks made 4B hybrid prefill 6x slower than per-token.
+    int pb = prefill_chunk(8);
+    for (int done = 0; done < n; ) {
+        int nb = n - done; if (nb > pb) nb = pb;
+        qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
+                                  rt->pos + done, rt->hx, rt->il0);
+        qw_forward_gpu_suffix_prefill_batch(&rt->mdl->m, rt->g, rt->hx,
+                                            rt->pos + done, nb);
+        done += nb;
+    }
+}
+
+static const KlBackend g_be_cpu = {
+    "cpu", cpu_feed, cpu_prefill, cpu_feed_embd
+};
+static const KlBackend g_be_cuda = {
+    "cuda", gpu_feed, gpu_prefill, gpu_feed_embd
+};
+static const KlBackend g_be_hybrid = {
+    "hybrid", hybrid_feed, hybrid_prefill, gpu_feed_embd
+};
+
+const KlBackend *kl_backend_for(int has_gpu, int il0) {
+    if (!has_gpu) return &g_be_cpu;
+    return il0 > 0 ? &g_be_hybrid : &g_be_cuda;
+}
+
+const char *kl_backend_name(const KlBackend *b) {
+    return b && b->name ? b->name : "none";
+}
+
+const char *rt_backend_name(const Runtime *rt) {
+    return rt ? kl_backend_name(rt->be) : "none";
+}
+
 // Feed one image embedding at `pos`: same graph as rt_feed, but the token row
 // is supplied and the rope positions are (t, h, w) instead of the text index.
 // Vision runs on the CPU path only, so this refuses a GPU session.
 static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
                              const int mpos[3], int with_head) {
     if (!rt || !embd) return -1;
-    if (rt->g) {
-        rt_set_error("image input needs the CPU path (set KLLM_CPU=1)");
-        return -1;
-    }
     if (token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    if (with_head)
-        qw_forward_embd(&rt->mdl->m, rt->st, embd, rt->pos, mpos, rt->logits);
-    else
-        qw_forward_embd(&rt->mdl->m, rt->st, embd, rt->pos, mpos, NULL);
+    if (rt->be->feed_embd(rt, token, embd, mpos, with_head) != 0) return -1;
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
     return 0;
@@ -1044,14 +1152,7 @@ int rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mp
 int rt_feed(Runtime *rt, int token) {
     if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    if (rt->g && rt->il0 == 0) {
-        qw_forward_gpu(&rt->mdl->m, rt->st, rt->g, token, rt->pos, rt->logits);
-    } else if (rt->g) {
-        qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
-        qw_forward_gpu_suffix(&rt->mdl->m, rt->g, rt->hx, rt->pos, rt->logits);
-    } else {
-        qw_forward(&rt->mdl->m, rt->st, token, rt->pos, rt->logits);
-    }
+    rt->be->feed(rt, token, 1);
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
     return 0;
@@ -1060,14 +1161,7 @@ int rt_feed(Runtime *rt, int token) {
 int rt_feed_prefill(Runtime *rt, int token) {
     if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    if (rt->g && rt->il0 == 0) {
-        qw_forward_gpu_prefill(&rt->mdl->m, rt->st, rt->g, token, rt->pos);
-    } else if (rt->g) {
-        qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
-        qw_forward_gpu_suffix_prefill(&rt->mdl->m, rt->g, rt->hx, rt->pos);
-    } else {
-        qw_forward(&rt->mdl->m, rt->st, token, rt->pos, rt->logits);
-    }
+    rt->be->feed(rt, token, 0);
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
     return 0;
@@ -1079,50 +1173,9 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         if (ids[i] < 0 || ids[i] >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos + n > rt->n_ctx) return -1;
     int m = n - 1;
-    if (m > 0 && rt->g && rt->il0 == 0) {
-        qw_forward_gpu_prefill_batch(&rt->mdl->m, rt->st, rt->g, ids, m, rt->pos);
+    if (m > 0) {
+        rt->be->prefill(rt, ids, m);
         for (int i = 0; i < m; i++) rt->hist[rt->n_hist++] = ids[i];
-        rt->pos += m;
-    } else if (m > 0 && rt->g) {
-        // Hybrid: the CPU prefix is token-sequential (conv/GDN), the GPU suffix
-        // is batched. Overlapping the two measured slower on this Ivy Bridge +
-        // GT 740M pair (host DRAM and GPU both bandwidth-bound), so keep the
-        // simple serial chunks: CPU produces B hidden states, GPU runs them in
-        // one weight pass. B=8 amortises the CPU prefix state work and matches
-        // the widest shared-memory batching kernel; narrower chunks (the old
-        // default of 2) left the GPU suffix doing 4x the arithmetic per row and
-        // made 4B hybrid prefill 6x slower than per-token. KLLM_PREFILL_B
-        // overrides it for measurements.
-        int pb = 8;
-        { const char *e = getenv("KLLM_PREFILL_B");
-          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_PREFILL_CHUNK) pb = v; } }
-        int done = 0;
-        while (done < m) {
-            int nb = m - done; if (nb > pb) nb = pb;
-            qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
-                                      rt->pos + done, rt->hx, rt->il0);
-            qw_forward_gpu_suffix_prefill_batch(&rt->mdl->m, rt->g, rt->hx,
-                                                rt->pos + done, nb);
-            for (int j = 0; j < nb; j++) rt->hist[rt->n_hist++] = ids[done + j];
-            done += nb;
-        }
-        rt->pos += m;
-    } else if (m > 0) {
-        // Pure CPU: no GPU suffix to overlap, so use the widest layer chunk.
-        // A QF_PREFILL_CHUNK-wide chunk amortises attention KV reads, GDN state
-        // and conv over more tokens; the projections inside still run at
-        // QF_GEMV_MAXB rows (see gemv_b), so B=16 does not spill registers.
-        int pb = QF_PREFILL_CHUNK;
-        { const char *e = getenv("KLLM_PREFILL_B");
-          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_PREFILL_CHUNK) pb = v; } }
-        int done = 0;
-        while (done < m) {
-            int nb = m - done; if (nb > pb) nb = pb;
-            qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
-                                      rt->pos + done, rt->hx, rt->mdl->m.hp.n_layer);
-            for (int j = 0; j < nb; j++) rt->hist[rt->n_hist++] = ids[done + j];
-            done += nb;
-        }
         rt->pos += m;
     }
     return rt_feed(rt, ids[n - 1]);

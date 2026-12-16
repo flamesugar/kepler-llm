@@ -151,6 +151,11 @@ public:
 
     int n_ctx() const { return kl_session_n_ctx(s_); }
     int pos() const { return kl_session_pos(s_); }
+    // "cpu", "cuda" or "hybrid" ("none" for an empty handle).
+    std::string backend() const {
+        const char *b = kl_session_backend(s_);
+        return b ? b : "none";
+    }
 
     void clear() { check(kl_session_reset(s_), kl_error{KL_OK, {}}, "reset"); }
 

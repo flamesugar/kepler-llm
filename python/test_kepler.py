@@ -54,6 +54,8 @@ def main() -> int:
                 print(f"generated: {text!r}")
                 fails += check(len(text) > 0, "generation returns text")
                 fails += check(s.n_ctx == 128 and s.pos > 0, "session ctx/pos")
+                fails += check(s.backend in ("cpu", "cuda", "hybrid"),
+                               "session reports its backend")
                 s.reset()
                 fails += check(s.pos == 0, "reset clears position")
     else:
