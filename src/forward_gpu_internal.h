@@ -30,7 +30,7 @@ extern double _pt;
 
 // One-token decode (gpu_decode.c). No host reads, safe to capture in a graph.
 int  gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
-                    float *logits, int *tok_out, int with_head);
+                    float *x_out, float *logits, int *tok_out, int with_head);
 void gpu_emit_token(QwModel *m, QwGpu *G, int with_head);
 
 // Batched prefill scratch (gpu_prefill.c). Stage helpers in gpu_gdn.c and
@@ -40,7 +40,8 @@ typedef struct {
     unsigned long long x, xn, attn, qkv_raw, qkv, z, out, fg, fu, decay, bt, q, k, v;
     size_t dx, dxn, dattn, dqr, dq, dz, dout, dfg, dfu, ddec, dbt, dqq, dkk, dvv;
 } BatchBuf;
-extern BatchBuf gpu_bb;
+extern BatchBuf gpu_bb_slots[GPU_MAX_DEVS];
+#define gpu_bb (gpu_bb_slots[gpu_current_slot()])
 
 // Recurrent branch (gpu_gdn.c). The projections are launched by the caller;
 // these run everything from conv_silu through the ssm_out projection.

@@ -14,21 +14,26 @@ double _pt;
 
 static int run_step(QwModel *m, QwGpu *G, int token, int pos,
                     float *logits, int *tok_out, int with_head) {
-    return gpu_run_step_x(m, G, token, NULL, pos, logits, tok_out, with_head);
+    return gpu_run_step_x(m, G, token, NULL, pos, NULL, logits, tok_out, with_head);
+}
+
+int qw_forward_gpu_stage0(QwModel *m, QwGpu *g0, int token, int pos, float *x_out) {
+    if (!g0 || !g0->full_ready || !x_out) return -1;
+    return gpu_run_step_x(m, g0, token, NULL, pos, x_out, NULL, NULL, 0);
 }
 
 void qw_forward_gpu_suffix(QwModel *m, QwGpu *g, const float *x, int pos, float *logits) {
-    if (g && g->full_ready) gpu_run_step_x(m, g, 0, x, pos, logits, NULL, 1);
+    if (g && g->full_ready) gpu_run_step_x(m, g, 0, x, pos, NULL, logits, NULL, 1);
 }
 
 void qw_forward_gpu_suffix_prefill(QwModel *m, QwGpu *g, const float *x, int pos) {
-    if (g && g->full_ready) gpu_run_step_x(m, g, 0, x, pos, NULL, NULL, 0);
+    if (g && g->full_ready) gpu_run_step_x(m, g, 0, x, pos, NULL, NULL, NULL, 0);
 }
 
 int qw_forward_gpu_suffix_greedy(QwModel *m, QwGpu *g, const float *x, int pos) {
     if (!g || !g->full_ready) return -1;
     int tok = -1;
-    gpu_run_step_x(m, g, 0, x, pos, NULL, &tok, 1);
+    gpu_run_step_x(m, g, 0, x, pos, NULL, NULL, &tok, 1);
     return tok;
 }
 

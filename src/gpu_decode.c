@@ -43,7 +43,7 @@ void gpu_emit_token(QwModel *m, QwGpu *G, int with_head) {
     const int E = h->n_embd, F = h->n_ff;
 
     if (prof_on) { gpu_stream_sync(); _pt = kllm_now_ms(); }
-    for (int il = G->il0; il < h->n_layer; il++) {
+    for (int il = G->il0; il < G->il1; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
 
@@ -81,7 +81,7 @@ void gpu_emit_token(QwModel *m, QwGpu *G, int with_head) {
         PMARK(P_FFN);
     }
 
-    if (with_head) {
+    if (with_head && G->has_head) {
         gpu_ops_rmsnorm(G->d_x, G->d_output_norm, G->d_xn, E, h->eps);
         GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
         gpu_gemv_dev(head, G->d_xn, G->d_logits);
@@ -93,15 +93,17 @@ void gpu_emit_token(QwModel *m, QwGpu *G, int with_head) {
 // Shared step: run/capture the token graph, then copy out exactly what the
 // caller asked for. Greedy decoding transfers 4 bytes instead of n_vocab*4.
 int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
-                   float *logits, int *tok_out, int with_head) {
+                   float *x_out, float *logits, int *tok_out, int with_head) {
+    if (!G || gpu_select_slot(G->dev_slot)) return -1;
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     double _t0 = kllm_now_ms();
 
-    static float *xh;
-    static int pos_src;
+    static _Thread_local float *xh;
+    static _Thread_local int xh_cap;
+    static _Thread_local int pos_src;
     static int no_graph = -1;
-    if (!xh) xh = malloc((size_t)m->hp.n_embd * 4);
+    if (xh_cap < E) { free(xh); xh = malloc((size_t)E * 4); xh_cap = xh ? E : 0; }
     if (no_graph < 0) {
         no_graph = getenv("KLLM_NOGRAPH") != NULL;
         const char *pv = getenv("KLLM_PROF");
@@ -152,7 +154,8 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
             exit(1);
         }
     }
-    if (logits) gpu_mem_d2h_async(logits, G->d_logits, (size_t)h->n_vocab * 4);
+    if (x_out)   gpu_mem_d2h_async(x_out, G->d_x, (size_t)E * 4);
+    if (logits)  gpu_mem_d2h_async(logits, G->d_logits, (size_t)h->n_vocab * 4);
     if (tok_out) gpu_mem_d2h_async(tok_out, G->d_arg_idx, 4);
     gpu_stream_sync();
 

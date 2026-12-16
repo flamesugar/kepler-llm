@@ -20,7 +20,7 @@ typedef struct CUfunc_st *CUfunction;
 typedef unsigned long long CUdeviceptr;
 
 static void *culib;
-static char errbuf[256];
+static _Thread_local char errbuf[256];
 static void *csym(const char *n) {
     void *p = dlsym(culib, n);
     if (!p) { snprintf(errbuf, sizeof errbuf, "missing symbol %s", n); return NULL; }
@@ -45,11 +45,8 @@ static CUresult (*cuMemGetInfo)(size_t*, size_t*);
 static CUresult (*cuDeviceGetName)(char*, int, CUdevice);
 static CUresult (*cuDeviceGetCount)(int*);
 static CUresult (*cuDeviceTotalMem)(size_t*, CUdevice);
-static CUdevice g_dev;
-static CUcontext g_ctx;                 // the process context, created once
-static int g_dev_index;                 // index chosen by KLLM_DEVICE
-static int g_inited;
 static int g_driver_loaded;
+static int g_opt_syms_loaded;
 
 // ---- optional stream / graph support (CUDA 11+) -------------------------
 typedef struct CUstream_st *CUstream;
@@ -75,26 +72,55 @@ static CUresult (*cuEventSynchronize)(void*);
 static CUresult (*cuEventElapsedTime)(float*, void*, void*);
 static CUresult (*cuEventDestroy)(void*);
 
-static CUstream g_stream;                  // NULL until graph mode is enabled
+// Per-device slot state so one process can drive multiple independent GPUs
+// concurrently from separate host threads (e.g. pipeline prefill).
+#define SHAPE_RULES_MAX 16
+typedef struct {
+    qfmt_t f; int M, K, R, W;
+    CUfunction fn;   // loaded on first use; NULL until then
+} ShapeRule;
+
+typedef struct {
+    CUdevice dev;
+    CUcontext ctx;
+    CUstream stream;                  // NULL until graph mode is enabled
+    int dev_index;
+    int inited;
+    CUdeviceptr g_x, g_y;
+    CUfunction fn[QF_NFMT];
+    int fn_ok[QF_NFMT];
+    CUfunction fnb[QF_NFMT][15];      // indexed by B-2
+    int fnb_ok[QF_NFMT][15];
+    int g_Rb[QF_NFMT][15], g_Wb[QF_NFMT][15];
+    CUfunction fnt[QF_NFMT];
+    int fnt_ok[QF_NFMT];
+    int fnt_bad[QF_NFMT];
+    ShapeRule g_rule[SHAPE_RULES_MAX];
+    int g_nrule;
+} GpuSlot;
+
+static GpuSlot g_slots[GPU_MAX_DEVS];
+static _Thread_local int g_slot = 0;
+#define GS (&g_slots[g_slot])
 
 int gpu_use_stream(void) {
-    if (g_stream) return 0;
+    if (GS->stream) return 0;
     if (!cuStreamCreate) { snprintf(errbuf, sizeof errbuf, "no cuStreamCreate"); return -1; }
-    if (cuStreamCreate(&g_stream, 0)) { snprintf(errbuf, sizeof errbuf, "cuStreamCreate failed"); return -1; }
+    if (cuStreamCreate(&GS->stream, 0)) { snprintf(errbuf, sizeof errbuf, "cuStreamCreate failed"); return -1; }
     return 0;
 }
 int gpu_capture_begin(GpuGraphSet *s, int slot) {
     if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS) return -1;
     if (gpu_use_stream()) return -1;
     if (!cuStreamBeginCapture) { snprintf(errbuf, sizeof errbuf, "no cuStreamBeginCapture"); return -1; }
-    CUresult r = cuStreamBeginCapture(g_stream, 1 /* GLOBAL */);
+    CUresult r = cuStreamBeginCapture(GS->stream, 1 /* GLOBAL */);
     if (r) { snprintf(errbuf, sizeof errbuf, "beginCapture(%d)", r); return -1; }
     return 0;
 }
 int gpu_capture_end(GpuGraphSet *s, int slot) {
     if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS) return -1;
     CUgraph g = NULL;
-    CUresult r = cuStreamEndCapture(g_stream, &g);
+    CUresult r = cuStreamEndCapture(GS->stream, &g);
     if (r) { snprintf(errbuf, sizeof errbuf, "endCapture(%d)", r); return -1; }
     s->graph[slot] = g;
     if (cuGraphInstantiateWithFlags)
@@ -104,12 +130,12 @@ int gpu_capture_end(GpuGraphSet *s, int slot) {
     else { snprintf(errbuf, sizeof errbuf, "no graph instantiate"); return -1; }
     if (r) { snprintf(errbuf, sizeof errbuf, "instantiate(%d)", r); return -1; }
     if (getenv("KLLM_GRAPH_DEBUG"))
-        fprintf(stderr, "[graph] captured slot %d set %p\n", slot, (void *)s);
+        fprintf(stderr, "[graph] captured slot %d set %p dev %d\n", slot, (void *)s, GS->dev_index);
     return 0;
 }
 int gpu_graph_launch(GpuGraphSet *s, int slot) {
     if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS || !s->exec[slot]) return -1;
-    CUresult r = cuGraphLaunch((CUgraphExec)s->exec[slot], g_stream);
+    CUresult r = cuGraphLaunch((CUgraphExec)s->exec[slot], GS->stream);
     if (r) { snprintf(errbuf, sizeof errbuf, "graphLaunch(%d)", r); return -1; }
     return 0;
 }
@@ -125,20 +151,20 @@ void gpu_graph_free(GpuGraphSet *s) {
     }
 }
 int gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n) {
-    CUresult r = cuMemcpyHtoDAsync ? cuMemcpyHtoDAsync(dst, src, n, g_stream)
+    CUresult r = cuMemcpyHtoDAsync ? cuMemcpyHtoDAsync(dst, src, n, GS->stream)
                                    : cuMemcpyHtoD(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n) {
-    CUresult r = cuMemcpyDtoHAsync ? cuMemcpyDtoHAsync(dst, src, n, g_stream)
+    CUresult r = cuMemcpyDtoHAsync ? cuMemcpyDtoHAsync(dst, src, n, GS->stream)
                                    : cuMemcpyDtoH(dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2H_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_stream_sync(void) {
-    if (cuStreamSynchronize && g_stream) {
-        CUresult r = cuStreamSynchronize(g_stream);
+    if (cuStreamSynchronize && GS->stream) {
+        CUresult r = cuStreamSynchronize(GS->stream);
         if (r) { snprintf(errbuf, sizeof errbuf, "streamSync(%d)", r); return -1; }
         return 0;
     }
@@ -146,16 +172,11 @@ int gpu_stream_sync(void) {
     return 0;
 }
 
-static CUdeviceptr g_x, g_y;
 // Per-format launch config. Measured on GT 740M (2 SM) after the unroll work:
 // every K-quant prefers 4 rows/warp; only Q8_0 gains from 8 (its 8-bit body is
 // short enough to hide behind more independent rows).
 static int g_R[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 8, [QF_F32] = 2 };
 static int g_W[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 4 };
-// Batched kernels can need a different tile than the single-row one: Q8 uses
-// R=8, but B=4 with R=8 needs 292 registers on sm_30. The B=4 Q8 kernel is
-// generated as R=4W4 instead, so remember the tile actually loaded.
-static int g_Rb[QF_NFMT][15], g_Wb[QF_NFMT][15];
 // Shared-memory batched tile (kernels/gen_gemm_smem.py). For B>=3 the x tile
 // lives in shared memory instead of registers, so the 63-register cap no longer
 // limits the batch width. Measured best tile for q4k/q5k/q6k on this card.
@@ -170,21 +191,9 @@ const int kllm_cfg_W[] = {2, 4};
 const int kllm_ncfg_R = (int)(sizeof kllm_cfg_R / sizeof kllm_cfg_R[0]);
 const int kllm_ncfg_W = (int)(sizeof kllm_cfg_W / sizeof kllm_cfg_W[0]);
 
-// Per-shape launch override: gpu_apply_launch_plan() loads the measured table
-// (include/launch_plan.h) into these rules at model load. The forward pass only
-// does a small linear scan per launch, so a table is as fast as a tuner and
-// costs no extra PTX modules. Tensor shapes are fixed for the life of a model.
-#define SHAPE_RULES_MAX 16
-typedef struct {
-    qfmt_t f; int M, K, R, W;
-    CUfunction fn;   // loaded on first use; NULL until then
-} ShapeRule;
-static ShapeRule g_rule[SHAPE_RULES_MAX];
-static int g_nrule;
-
 static ShapeRule *shape_find(qfmt_t f, int M, int K) {
-    for (int i = 0; i < g_nrule; i++)
-        if (g_rule[i].f == f && g_rule[i].M == M && g_rule[i].K == K) return &g_rule[i];
+    for (int i = 0; i < GS->g_nrule; i++)
+        if (GS->g_rule[i].f == f && GS->g_rule[i].M == M && GS->g_rule[i].K == K) return &GS->g_rule[i];
     return NULL;
 }
 
@@ -294,31 +303,20 @@ const char *kllm_kernels_dir(void) {
     return apply_sm_pack(buf);
 }
 
-static CUfunction fn[QF_NFMT];
-static int fn_ok[QF_NFMT];
-// Batched (B>=2) variants: same weights, same launch geometry, B inputs.
-static CUfunction fnb[QF_NFMT][15];   // indexed by B-2
-static int fnb_ok[QF_NFMT][15];
-
-static double now_ms(void) { return kllm_now_ms(); }
-
-static const char *fmt_file(qfmt_t f) {
-    switch (f) {
-        case QF_Q4: return "gemv_q4"; case QF_Q4K: return "gemv_q4k"; case QF_Q5K: return "gemv_q5k";
-        case QF_Q6K: return "gemv_q6k"; case QF_Q8: return "gemv_q8";
-        case QF_F32: return "gemv_f32"; default: return NULL;
-    }
-}
-
 int gpu_set_launch(int R, int W) {   // explicit override for every format
     for (int f = 0; f < QF_NFMT; f++) { g_R[f] = R; g_W[f] = W; }
-    memset(fn_ok, 0, sizeof fn_ok);
-    memset(fnb_ok, 0, sizeof fnb_ok);
+    for (int s = 0; s < GPU_MAX_DEVS; s++) {
+        memset(g_slots[s].fn_ok, 0, sizeof g_slots[s].fn_ok);
+        memset(g_slots[s].fnb_ok, 0, sizeof g_slots[s].fnb_ok);
+    }
     return 0;
 }
 int gpu_set_launch_fmt(qfmt_t f, int R, int W) {
-    g_R[f] = R; g_W[f] = W; fn_ok[f] = 0;
-    for (int b = 0; b < 15; b++) fnb_ok[f][b] = 0;
+    g_R[f] = R; g_W[f] = W;
+    for (int s = 0; s < GPU_MAX_DEVS; s++) {
+        g_slots[s].fn_ok[f] = 0;
+        for (int b = 0; b < 15; b++) g_slots[s].fnb_ok[f][b] = 0;
+    }
     return 0;
 }
 
@@ -332,7 +330,10 @@ static void parse_cfg(void) {
         char name[16]; int R = 0, W = 0;
         if (sscanf(tok, "%15[^=]=%d:%d", name, &R, &W) != 3) continue;
         for (int f = 0; f < QF_NFMT; f++)
-            if (!strcmp(name, qf_name((qfmt_t)f))) { g_R[f] = R; g_W[f] = W; fn_ok[f] = 0; }
+            if (!strcmp(name, qf_name((qfmt_t)f))) {
+                g_R[f] = R; g_W[f] = W;
+                for (int s = 0; s < GPU_MAX_DEVS; s++) g_slots[s].fn_ok[f] = 0;
+            }
     }
 }
 
@@ -365,10 +366,20 @@ static int load_driver(void) {
     return 0;
 }
 
-int gpu_init(void) {
-    if (g_inited) return 0;
-    if (load_driver()) return -1;
-    // Optional: graph capture. Older drivers may not expose it.
+static double now_ms(void) { return kllm_now_ms(); }
+
+static const char *fmt_file(qfmt_t f) {
+    switch (f) {
+        case QF_Q4: return "gemv_q4"; case QF_Q4K: return "gemv_q4k"; case QF_Q5K: return "gemv_q5k";
+        case QF_Q6K: return "gemv_q6k"; case QF_Q8: return "gemv_q8";
+        case QF_F32: return "gemv_f32"; default: return NULL;
+    }
+}
+
+static void load_opt_syms(void) {
+    if (g_opt_syms_loaded) return;
+    g_opt_syms_loaded = 1;
+    // Optional: graph capture & streams. Older drivers may not expose all of them.
     cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
     if (!cuStreamCreate) cuStreamCreate = dlsym(culib, "cuStreamCreate");
     cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
@@ -390,6 +401,37 @@ int gpu_init(void) {
     cuEventSynchronize = dlsym(culib, "cuEventSynchronize");
     cuEventElapsedTime = dlsym(culib, "cuEventElapsedTime");
     cuEventDestroy = dlsym(culib, "cuEventDestroy");
+}
+
+int gpu_select_slot(int slot) {
+    if (slot < 0 || slot >= GPU_MAX_DEVS || !g_slots[slot].inited) return -1;
+    if (g_slot != slot && cuCtxSetCurrent) {
+        if (cuCtxSetCurrent(g_slots[slot].ctx)) {
+            snprintf(errbuf, sizeof errbuf, "cuCtxSetCurrent(slot %d) failed", slot);
+            return -1;
+        }
+    }
+    g_slot = slot;
+    return 0;
+}
+
+int gpu_current_slot(void) { return g_slot; }
+
+int gpu_slot_device_index(int slot) {
+    if (slot < 0 || slot >= GPU_MAX_DEVS || !g_slots[slot].inited) return -1;
+    return g_slots[slot].dev_index;
+}
+
+int gpu_init_slot(int slot, int devi) {
+    if (slot < 0 || slot >= GPU_MAX_DEVS) return -1;
+    if (devi < 0) devi = 0;
+    if (g_slots[slot].inited && g_slots[slot].dev_index == devi) {
+        g_slot = slot;
+        if (cuCtxSetCurrent) cuCtxSetCurrent(GS->ctx);
+        return 0;
+    }
+    if (load_driver()) return -1;
+    load_opt_syms();
     CUdevice dev; CUcontext ctx;
     CUresult rc = cuInit(0);
     if (rc) {
@@ -402,37 +444,37 @@ int gpu_init(void) {
             snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc);
         return -1;
     }
-    // One process still drives one GPU, but on a multi-GPU host it can be any
-    // of them. KLLM_DEVICE selects the index (default 0).
-    const char *denv = getenv("KLLM_DEVICE");
-    int devi = denv && *denv ? atoi(denv) : 0;
-    if (devi < 0) devi = 0;
     if (cuDeviceGet(&dev, devi)) {
         snprintf(errbuf, sizeof errbuf,
                  "no CUDA device %d (set KLLM_DEVICE to a valid index)", devi);
         return -1;
     }
     if (cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
-    g_dev_index = devi;
-    g_dev = dev;
-    g_ctx = ctx;
+    g_slots[slot].dev_index = devi;
+    g_slots[slot].dev = dev;
+    g_slots[slot].ctx = ctx;
+    g_slots[slot].inited = 1;
+    g_slot = slot;
     parse_cfg();
-    g_inited = 1;
+    // Ensure kllm_kernels_dir() is resolved cleanly before any worker thread runs.
+    (void)kllm_kernels_dir();
     return 0;
 }
 
-// Make the process context current on the calling thread. CUDA keeps the
-// current context per thread, so a worker thread (the chat speech queue)
-// must bind once before it launches kernels that belong to the same device
-// context. Returns 0 when bound, -1 when no context exists yet -- in that
-// case the caller may become the owner by calling gpu_init() itself.
+int gpu_init(void) {
+    if (g_slots[0].inited) return gpu_select_slot(0);
+    const char *denv = getenv("KLLM_DEVICE");
+    int devi = denv && *denv ? atoi(denv) : 0;
+    return gpu_init_slot(0, devi);
+}
+
 int gpu_bind_thread(void) {
-    if (!g_inited || !g_ctx || !cuCtxSetCurrent) return -1;
-    return cuCtxSetCurrent(g_ctx) ? -1 : 0;
+    if (g_slot < 0 || g_slot >= GPU_MAX_DEVS || !GS->inited || !GS->ctx || !cuCtxSetCurrent) return -1;
+    return cuCtxSetCurrent(GS->ctx) ? -1 : 0;
 }
 
 int gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b) {
-    if (gpu_init()) return -1;
+    if (!GS->inited && gpu_init()) return -1;
     size_t fr = 0, tot = 0;
     if (!cuMemGetInfo || cuMemGetInfo(&fr, &tot)) return -1;
     if (free_b) *free_b = fr;
@@ -441,22 +483,19 @@ int gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b) {
 }
 
 int gpu_device_name(char *out, int cap) {
-    if (gpu_init()) return -1;
+    if (!GS->inited && gpu_init()) return -1;
     if (!cuDeviceGetName || !out || cap <= 0) return -1;
-    return cuDeviceGetName(out, cap, g_dev) ? -1 : 0;
+    return cuDeviceGetName(out, cap, GS->dev) ? -1 : 0;
 }
 
 int gpu_device_caps(int *sm, int *n_sm) {
-    if (gpu_init()) return -1;
+    if (!GS->inited && gpu_init()) return -1;
     int major = 0, minor = 0, nm = 0;
     if (cuDeviceGetAttribute) {
-        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR and
-        // MULTIPROCESSOR_COUNT; the numeric ids are stable in the driver ABI.
-        cuDeviceGetAttribute(&major, 75, g_dev);
-        cuDeviceGetAttribute(&minor, 76, g_dev);
-        cuDeviceGetAttribute(&nm, 16, g_dev);
+        cuDeviceGetAttribute(&major, 75, GS->dev);
+        cuDeviceGetAttribute(&minor, 76, GS->dev);
+        cuDeviceGetAttribute(&nm, 16, GS->dev);
     }
-    // Without attributes, keep the build-time SM as a best guess.
     if (major == 0) {
         const char *e = getenv("KLLM_SM");
         int v = e ? atoi(e) : 30;
@@ -468,9 +507,7 @@ int gpu_device_caps(int *sm, int *n_sm) {
     return 0;
 }
 
-// -1 when the process cannot drive a device (missing libcuda, bad KLLM_DEVICE);
-// 0 is a real device index, so callers must not treat it as "no GPU".
-int gpu_device_index(void) { return gpu_init() ? -1 : g_dev_index; }
+int gpu_device_index(void) { return (!GS->inited && gpu_init()) ? -1 : GS->dev_index; }
 
 // Number of CUDA devices the driver reports (0 when libcuda is missing).
 int gpu_device_count(void) {
@@ -523,7 +560,7 @@ int gpu_graph_supported(void) {
 }
 
 static CUfunction get_fn(qfmt_t f) {
-    if (fn_ok[f]) return fn[f];
+    if (GS->fn_ok[f]) return GS->fn[f];
     const char *base = fmt_file(f);
     if (!base) { snprintf(errbuf, sizeof errbuf, "no kernel for fmt %d", f); return NULL; }
     char path[512];
@@ -538,14 +575,14 @@ static CUfunction get_fn(qfmt_t f) {
     CUresult r = cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s) = %d", path, r); return NULL; }
-    if (cuModuleGetFunction(&fn[f], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
-    if (cuFuncGetAttribute) {
+    if (cuModuleGetFunction(&GS->fn[f], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
+    if (cuFuncGetAttribute && GS->dev_index == 0) {
         int nregs = 0, smem = 0;
-        cuFuncGetAttribute(&smem, 1, fn[f]); cuFuncGetAttribute(&nregs, 4, fn[f]);
+        cuFuncGetAttribute(&smem, 1, GS->fn[f]); cuFuncGetAttribute(&nregs, 4, GS->fn[f]);
         fprintf(stderr, "[gpu] %-6s regs=%d smem=%d (R=%d W=%d)\n", qf_name(f), nregs, smem, g_R[f], g_W[f]);
     }
-    fn_ok[f] = 1;
-    return fn[f];
+    GS->fn_ok[f] = 1;
+    return GS->fn[f];
 }
 
 // Load the B-token variant of the same format. Layout and launch geometry are
@@ -554,7 +591,7 @@ static CUfunction get_fn(qfmt_t f) {
 static CUfunction get_fnb(qfmt_t f, int B) {
     if (B < 2 || B > 16) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return NULL; }
     int bi = B - 2;
-    if (fnb_ok[f][bi]) return fnb[f][bi];
+    if (GS->fnb_ok[f][bi]) return GS->fnb[f][bi];
     const char *base = fmt_file(f);
     if (!base) { snprintf(errbuf, sizeof errbuf, "no kernel for fmt %d", f); return NULL; }
     char path[512];
@@ -585,60 +622,51 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     CUresult r = cuModuleLoadData(&mod, ptx);
     free(ptx);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuModuleLoadData(%s) = %d", path, r); return NULL; }
-    if (cuModuleGetFunction(&fnb[f][bi], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
-    g_Rb[f][bi] = rr; g_Wb[f][bi] = ww;
+    if (cuModuleGetFunction(&GS->fnb[f][bi], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
+    GS->g_Rb[f][bi] = rr; GS->g_Wb[f][bi] = ww;
     if (cuFuncGetAttribute) {
         int nregs = 0, smem = 0, lmem = 0;
-        cuFuncGetAttribute(&smem, 1, fnb[f][bi]); cuFuncGetAttribute(&nregs, 4, fnb[f][bi]);
-        cuFuncGetAttribute(&lmem, 3, fnb[f][bi]);
+        cuFuncGetAttribute(&smem, 1, GS->fnb[f][bi]); cuFuncGetAttribute(&nregs, 4, GS->fnb[f][bi]);
+        cuFuncGetAttribute(&lmem, 3, GS->fnb[f][bi]);
         fprintf(stderr, "[gpu] %-6s B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n", qf_name(f), B, nregs, smem, lmem, rr, ww);
     }
-    fnb_ok[f][bi] = 1;
-    return fnb[f][bi];
+    GS->fnb_ok[f][bi] = 1;
+    return GS->fnb[f][bi];
 }
 
 static int launch_b(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
     CUfunction f = get_fnb(g->fmt, B);
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
-    int rb = g_Rb[g->fmt][B - 2], wb = g_Wb[g->fmt][B - 2];
+    int rb = GS->g_Rb[g->fmt][B - 2], wb = GS->g_Wb[g->fmt][B - 2];
     unsigned span = (unsigned)(wb * rb);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(wb * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(wb * 32), 1, 1, 0, GS->stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel b%d (%d)", B, r); return -1; }
     return 0;
 }
 
-// --- tiled prefill GEMM ---------------------------------------------------
-// gemm_tile_<fmt>.ptx is generated by kernels/gen_gemm_tile.py. It computes a
-// 64x64 output tile per block, dequantising each 32-value weight chunk into
-// shared memory once and reusing it for all 64 tokens. Missing kernels are not
-// fatal: the caller falls back to the row GEMV.
-static CUfunction fnt[QF_NFMT];
-static int fnt_ok[QF_NFMT];
-static int fnt_bad[QF_NFMT];
-
 static CUfunction get_tile(qfmt_t f) {
     if (f < 0 || f >= QF_NFMT) return NULL;
-    if (fnt_ok[f]) return fnt[f];
-    if (fnt_bad[f]) return NULL;
+    if (GS->fnt_ok[f]) return GS->fnt[f];
+    if (GS->fnt_bad[f]) return NULL;
     const char *base = fmt_file(f);
-    if (!base) { fnt_bad[f] = 1; return NULL; }
+    if (!base) { GS->fnt_bad[f] = 1; return NULL; }
     char path[512];
     snprintf(path, sizeof path, "%s/gemm_tile_%s.ptx", kllm_kernels_dir(), base + 5);
     FILE *fp = fopen(path, "rb");
-    if (!fp) { fnt_bad[f] = 1; return NULL; }
+    if (!fp) { GS->fnt_bad[f] = 1; return NULL; }
     fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
     char *ptx = malloc(sz + 1);
-    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); fnt_bad[f] = 1; return NULL; }
+    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); GS->fnt_bad[f] = 1; return NULL; }
     ptx[sz] = 0; fclose(fp);
     CUmodule mod;
     CUresult r = cuModuleLoadData(&mod, ptx);
     free(ptx);
-    if (r) { fnt_bad[f] = 1; return NULL; }
-    if (cuModuleGetFunction(&fnt[f], mod, "gemv")) { fnt_bad[f] = 1; return NULL; }
-    fnt_ok[f] = 1;
-    return fnt[f];
+    if (r) { GS->fnt_bad[f] = 1; return NULL; }
+    if (cuModuleGetFunction(&GS->fnt[f], mod, "gemv")) { GS->fnt_bad[f] = 1; return NULL; }
+    GS->fnt_ok[f] = 1;
+    return GS->fnt[f];
 }
 
 int gpu_tile_available(qfmt_t f) { return get_tile(f) != NULL; }
@@ -648,7 +676,7 @@ static int launch_tile(GpuTensor *g, unsigned long long xdev, unsigned long long
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned grid = (unsigned)((g->M + 63) / 64);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, g_stream, args, NULL);
+    CUresult r = cuLaunchKernel(f, grid, 1, 1, 256, 1, 1, 0, GS->stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel tile (%d)", r); return -1; }
     return 0;
 }
@@ -710,8 +738,9 @@ double gpu_bench_b(GpuTensor *g, int B, int iters) {
 }
 
 int gpu_alloc_xy(int kmax, int mmax) {
-    if (cuMemAlloc(&g_x, (size_t)kmax * 4)) return -1;
-    if (cuMemAlloc(&g_y, (size_t)mmax * 4)) return -1;
+    if (kmax <= 0 || mmax <= 0) return 0;
+    if (cuMemAlloc(&GS->g_x, (size_t)kmax * 4)) return -1;
+    if (cuMemAlloc(&GS->g_y, (size_t)mmax * 4)) return -1;
     return 0;
 }
 
@@ -787,10 +816,10 @@ void gpu_free_tensor(GpuTensor *g) {
 static int launch_nosync(GpuTensor *g) {
     CUfunction f = get_fn(g->fmt);
     if (!f) return -1;
-    void *args[] = { &g->s, &g->mn, &g->q, &g_x, &g_y, &g->M, &g->K };
+    void *args[] = { &g->s, &g->mn, &g->q, &GS->g_x, &GS->g_y, &g->M, &g->K };
     unsigned span = (unsigned)(g_W[g->fmt] * g_R[g->fmt]);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(g_W[g->fmt] * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(g_W[g->fmt] * 32), 1, 1, 0, GS->stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel (%d)", r); return -1; }
     return 0;
 }
@@ -805,9 +834,9 @@ static int launch(GpuTensor *g) {
 void gpu_gemv_sync(GpuTensor *g, const float *x, float *y) {
     CUresult r;
     errbuf[0] = 0;
-    if ((r = cuMemcpyHtoD(g_x, x, (size_t)g->K * 4))) { snprintf(errbuf, sizeof errbuf, "H2D x (%d)", r); return; }
+    if ((r = cuMemcpyHtoD(GS->g_x, x, (size_t)g->K * 4))) { snprintf(errbuf, sizeof errbuf, "H2D x (%d)", r); return; }
     if (launch(g)) return;
-    if ((r = cuMemcpyDtoH(y, g_y, (size_t)g->Mlog * 4))) { snprintf(errbuf, sizeof errbuf, "D2H y (%d)", r); return; }
+    if ((r = cuMemcpyDtoH(y, GS->g_y, (size_t)g->Mlog * 4))) { snprintf(errbuf, sizeof errbuf, "D2H y (%d)", r); return; }
 }
 
 // Load "<base>_R<R>W<W>.ptx" and return its `gemv` entry, or NULL.
@@ -839,7 +868,7 @@ static int launch_cfg(qfmt_t f, int R, int W, GpuTensor *g,
     unsigned span = (unsigned)(W * R);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
-    CUresult r = cuLaunchKernel(fnc, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = cuLaunchKernel(fnc, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, GS->stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel cfg R%dW%d (%d)", R, W, (int)r); return -1; }
     return 0;
 }
@@ -866,7 +895,7 @@ int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev)
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned span = (unsigned)(W * R);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, g_stream, args, NULL);
+    CUresult r = cuLaunchKernel(f, grid, 1, 1, (unsigned)(W * 32), 1, 1, 0, GS->stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel dev (%d)", r); return -1; }
     return 0;
 }
@@ -887,15 +916,15 @@ int gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W) {
                     qf_name(f), M, K, r->R, r->W, R, W);
         r->R = R; r->W = W; r->fn = NULL; return 0;
     }
-    if (g_nrule >= SHAPE_RULES_MAX) return -1;
-    g_rule[g_nrule] = (ShapeRule){f, M, K, R, W, NULL};
-    g_nrule++;
+    if (GS->g_nrule >= SHAPE_RULES_MAX) return -1;
+    GS->g_rule[GS->g_nrule] = (ShapeRule){f, M, K, R, W, NULL};
+    GS->g_nrule++;
     return 0;
 }
 
 void gpu_clear_shapes(void) {
     // Modules stay alive until the context goes away; only the table is reset.
-    g_nrule = 0;
+    GS->g_nrule = 0;
 }
 
 // Table lookup for the shapes the model has: see include/launch_plan.h.
@@ -924,7 +953,7 @@ int gpu_apply_launch_plan(void) {
 double gpu_bench_async(GpuTensor *g, int iters) {
     static float *sx = NULL;
     if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
+    cuMemcpyHtoD(GS->g_x, sx, (size_t)g->K * 4);
     for (int i = 0; i < 20; i++) if (launch_nosync(g)) return -1;
     cuCtxSynchronize();
     double best = 1e30;
@@ -941,7 +970,7 @@ double gpu_bench_async(GpuTensor *g, int iters) {
 double gpu_bench(GpuTensor *g, int iters) {
     static float *sx = NULL;
     if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
+    cuMemcpyHtoD(GS->g_x, sx, (size_t)g->K * 4);
     for (int i = 0; i < 10; i++) if (launch(g)) return -1;
     cuCtxSynchronize();
     double best = 1e30;
@@ -1045,7 +1074,7 @@ int gpu_mem_d2h(void *dst, unsigned long long src, size_t n) {
 int gpu_kernel_launch(void *fn, unsigned gx, unsigned gy, unsigned gz,
                       unsigned bx, unsigned by, unsigned bz,
                       unsigned smem, void **args) {
-    CUresult r = cuLaunchKernel((CUfunction)fn, gx,gy,gz, bx,by,bz, smem, g_stream, args, NULL);
+    CUresult r = cuLaunchKernel((CUfunction)fn, gx,gy,gz, bx,by,bz, smem, GS->stream, args, NULL);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel(%d)", r); return -1; }
     // Debug aid: make every launch synchronous so a kernel fault is reported
     // at the launch that caused it instead of the next memcpy.
@@ -1071,7 +1100,7 @@ void gpu_event_destroy(void *ev) {
 }
 int gpu_event_record(void *ev) {
     if (!cuEventRecord) return -1;
-    CUresult r = cuEventRecord(ev, g_stream);
+    CUresult r = cuEventRecord(ev, GS->stream);
     if (r) { snprintf(errbuf, sizeof errbuf, "eventRecord(%d)", (int)r); return -1; }
     return 0;
 }

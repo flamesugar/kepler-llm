@@ -49,6 +49,9 @@ typedef struct {
 
     int n_layer;
     int il0;                           // first layer resident on the GPU (0 = all)
+    int il1;                           // exclusive upper bound of layers on this GPU
+    int dev_slot;                      // CUDA context slot (0..GPU_MAX_DEVS-1)
+    int has_head;                      // 1 if LM head + output_norm live on this GPU
     int core_mode;                     // attention/GDN of every layer resident,
                                        // FFN only where ffn_ready is set
     int ffn_all;                       // every layer's FFN resident (graphs usable)
@@ -64,6 +67,9 @@ QwGpu *qw_gpu_new(QwModel *m, int max_t);
 // LM head and the token embedding still live on the device, so the suffix can
 // finish a token without another host round trip.
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0);
+// Layer-range offload onto a specific CUDA device slot: layers [il0, il1).
+// When has_head == 0, LM head and output norm are skipped on this device.
+QwGpu *qw_gpu_new_range(QwModel *m, int max_t, int il0, int il1, int dev_slot, int has_head);
 // Priority offload: keep the attention/GDN/norm part of every layer resident
 // and put each layer's FFN on the device only when ffn_gpu[il] is non-zero.
 // The forward runs the FFN of the remaining layers on the CPU, so the model

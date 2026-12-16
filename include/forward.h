@@ -16,6 +16,10 @@ void     qw_forward_gpu_prefill(QwModel *m, QwState *st, QwGpu *g, int token, in
 // still applied in order, so the result matches the per-token path.
 void     qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *g,
                                       const int *tokens, int n, int pos0);
+void     qw_forward_gpu_prefill_pipeline(QwModel *m, QwGpu *g0, QwGpu *g1,
+                                         const int *tokens, int n, int pos0);
+// Stage 0 of a 2-GPU split: run layers [0, g0->il1) on g0 and copy d_x -> x_out.
+int      qw_forward_gpu_stage0(QwModel *m, QwGpu *g0, int token, int pos, float *x_out);
 // Greedy decode step: the argmax runs on the device, only 4 bytes come back.
 int      qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *g, int token, int pos);
 

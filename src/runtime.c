@@ -40,6 +40,7 @@ typedef struct RtModel RtModel;
 struct RtModel {
     QwModel    m;
     QwGpu     *g;       // weight tensors; state lives in each session
+    QwGpu     *g2;      // optional stage-1 weights on a second GPU (KLLM_DEVICES)
     Tokenizer *tok;
     char      *path;    // model file, for the snapshot fingerprint
     int        n_ctx;
@@ -48,6 +49,7 @@ struct RtModel {
     long long  slot_ram_mb;            // cost reported to the slot pool
     long long  slot_vram_mb;
     int        il0;                    // first layer on the GPU (suffix plan)
+    int        split_layer;            // stage-0/stage-1 layer boundary when g2 != NULL
     int        gpu_partial;            // core plan left some FFN on the CPU
     unsigned char *ffn_gpu;            // core plan mask, for the reported VRAM
 };
@@ -56,14 +58,28 @@ struct Runtime {
     RtModel    *mdl;    // borrowed
     QwState    *st;
     QwGpu      *g;      // this session's GPU state (NULL on the CPU path)
+    QwGpu      *g2;     // optional stage-1 GPU state on the second GPU
     int         n_ctx, pos;
     int        *hist, n_hist;
     float      *logits;
     uint64_t    rng;
     int         il0;      // first layer on the GPU (0 = fully on GPU)
     float      *hx;       // CPU->GPU hidden-state handoff for partial offload
+    float      *hx_pipe;  // GPU0->GPU1 hidden-state handoff for 2-GPU split
+    int         hx_pipe_pinned;
     int         owns_model;
 };
+
+static int parse_dual_devices(int devs[2]) {
+    const char *env = getenv("KLLM_DEVICES");
+    if (!env || !*env) return 0;
+    int a = -1, b = -1;
+    if (sscanf(env, "%d,%d", &a, &b) == 2 && a >= 0 && b >= 0 && a != b) {
+        devs[0] = a; devs[1] = b;
+        return 1;
+    }
+    return 0;
+}
 
 // Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4, 3=q6).
 static void plan_cfg_kv(KeplerConfig *kc) {
@@ -267,7 +283,32 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     }
     int n_layer = r->m.hp.n_layer;
     int il0 = 0;
-    if (!getenv("KLLM_CPU") && want != 0) {
+    int dual_devs[2] = {0, 0};
+    if (!getenv("KLLM_CPU") && want != 0 &&
+        parse_dual_devices(dual_devs) && n_layer >= 2 && gpu_device_count() >= 2) {
+        int split = n_layer / 2;
+        const char *se = getenv("KLLM_SPLIT");
+        if (se && *se) {
+            int v = atoi(se);
+            if (v >= 1 && v < n_layer) split = v;
+        }
+        if (gpu_init_slot(0, dual_devs[0]) == 0 && gpu_init_slot(1, dual_devs[1]) == 0) {
+            r->g  = qw_gpu_new_range(&r->m, r->n_ctx, 0, split, 0, 0);
+            r->g2 = r->g ? qw_gpu_new_range(&r->m, r->n_ctx, split, n_layer, 1, 1) : NULL;
+            gpu_select_slot(0);
+            if (r->g && r->g2) {
+                r->split_layer = split;
+                il0 = 0;
+                fprintf(stderr, "[dual-gpu] dev%d layers [0..%d) | dev%d layers [%d..%d) (ctx %d)\n",
+                        dual_devs[0], split, dual_devs[1], split, n_layer, r->n_ctx);
+            } else {
+                qw_gpu_free(r->g2); r->g2 = NULL;
+                qw_gpu_free(r->g);  r->g  = NULL;
+                gpu_select_slot(0);
+            }
+        }
+    }
+    if (!r->g && !getenv("KLLM_CPU") && want != 0) {
         int gin = gpu_init() == 0;
         if (!gin) fprintf(stderr, "runtime: gpu_init failed: %s\n", gpu_last_error());
         unsigned long long dev_free = 0, dev_total = 0;
@@ -362,13 +403,15 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             fprintf(stderr, "runtime: GPU path unavailable at ctx %d; FALLING BACK TO CPU "
                             "(single-threaded, ~1 tok/s). Lower --ctx / [model] ctx to fit VRAM "
                             "or set KLLM_GPU_LAYERS.\n", r->n_ctx);
-    } else {
+    } else if (!r->g) {
         fprintf(stderr, "runtime: KLLM_CPU=1, using CPU (single-threaded)\n");
     }
 
     // Turn the fully loaded handle into a weights-only template. Each session
     // then pays for exactly one set of KV/recurrent/scratch buffers.
-    if (r->g) qw_gpu_drop_state(r->g);
+    if (r->g)  qw_gpu_drop_state(r->g);
+    if (r->g2) qw_gpu_drop_state(r->g2);
+    if (r->g)  gpu_select_slot(0);
     r->path = strdup(path);
     r->il0 = il0;
     rt_slot_register(r, t_load0);
@@ -379,6 +422,7 @@ void rt_model_free(RtModel *r) {
     if (!r) return;
     slot_unregister(r->slot_id);
     free(r->ffn_gpu);
+    qw_gpu_free(r->g2);
     qw_gpu_free(r->g);
     qw_free(&r->m);
     tok_free(r->tok);
@@ -408,6 +452,15 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         rt->g = qw_gpu_clone_state(&r->m, r->g, rt->n_ctx);
         if (!rt->g) { why = "device KV/recurrent/scratch state"; goto fail; }
         rt->il0 = r->g->il0;
+    }
+    if (r->g2) {
+        rt->g2 = qw_gpu_clone_state(&r->m, r->g2, rt->n_ctx);
+        if (!rt->g2) { why = "second GPU KV/recurrent/scratch state"; goto fail; }
+        size_t pbytes = (size_t)r->m.hp.n_embd * 4;
+        gpu_select_slot(0);
+        if (gpu_host_alloc(pbytes, (void **)&rt->hx_pipe) == 0) rt->hx_pipe_pinned = 1;
+        else rt->hx_pipe = malloc(pbytes);
+        if (!rt->hx_pipe) { why = "dual-GPU handoff buffer"; goto fail; }
     }
     if (!rt->g || rt->il0 > 0) {
         // CPU KV/state is only useful when the GPU path is not in use: at a
@@ -445,8 +498,10 @@ fail:
         else
             rt_set_error("cannot allocate %s at ctx %d", why, rt->n_ctx);
     }
+    if (rt->g2) qw_gpu_free(rt->g2);
     if (rt->g) qw_gpu_free(rt->g);
     if (rt->st) qw_state_free(rt->st, &r->m);
+    if (rt->hx_pipe) { if (rt->hx_pipe_pinned) gpu_host_free(rt->hx_pipe); else free(rt->hx_pipe); }
     free(rt->hx); free(rt->hist); free(rt->logits);
     free(rt);
     if (owns) rt_model_free(r);
@@ -465,8 +520,10 @@ Runtime *rt_new(const char *path, int n_ctx) {
 void rt_session_free(Runtime *rt) {
     if (!rt) return;
     RtModel *r = rt->mdl;
+    if (rt->g2) qw_gpu_free(rt->g2);
     if (rt->g) qw_gpu_free(rt->g);
     if (rt->st) qw_state_free(rt->st, &r->m);
+    if (rt->hx_pipe) { if (rt->hx_pipe_pinned) gpu_host_free(rt->hx_pipe); else free(rt->hx_pipe); }
     free(rt->hx);
     free(rt->hist);
     free(rt->logits);
@@ -537,6 +594,8 @@ void rt_reset(Runtime *rt) {
     if (!rt) return;
     qw_state_reset(rt->st, &rt->mdl->m);
     qw_gpu_reset(rt->g, &rt->mdl->m);
+    qw_gpu_reset(rt->g2, &rt->mdl->m);
+    if (rt->g) gpu_select_slot(0);
     rt->pos = rt->n_hist = 0;
 }
 
@@ -776,6 +835,7 @@ fail:
 
 RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
     if (!rt || !path) return NULL;
+    if (rt->g2) return NULL; /* prefix snapshots are single-GPU only */
     if (rt->g && !rt->g->full_ready) return NULL;
     if (!rt->g && !rt->st) return NULL;
     FILE *f = fopen(path, "rb");
@@ -859,6 +919,7 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
 
 RtSnap *rt_snapshot(Runtime *rt) {
     if (!rt || rt->pos <= 0) return NULL;
+    if (rt->g2) return NULL; /* prefix snapshots are single-GPU only */
     if (rt->g && !rt->g->full_ready) return NULL;
     if (!rt->g && !rt->st) return NULL;
     QwModel *m = &rt->mdl->m;
@@ -945,6 +1006,7 @@ RtSnap *rt_snapshot(Runtime *rt) {
 
 int rt_restore(Runtime *rt, const RtSnap *s) {
     if (!rt || !s || s->n <= 0 || s->n > rt->n_ctx) return -1;
+    if (rt->g2) return -1; /* prefix snapshots are single-GPU only */
     if (rt->g && !rt->g->full_ready) return -1;
     if (!rt->g && !rt->st) return -1;
     QwModel *m = &rt->mdl->m;
@@ -1044,7 +1106,10 @@ int rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mp
 int rt_feed(Runtime *rt, int token) {
     if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    if (rt->g && rt->il0 == 0) {
+    if (rt->g && rt->g2) {
+        if (qw_forward_gpu_stage0(&rt->mdl->m, rt->g, token, rt->pos, rt->hx_pipe)) return -1;
+        qw_forward_gpu_suffix(&rt->mdl->m, rt->g2, rt->hx_pipe, rt->pos, rt->logits);
+    } else if (rt->g && rt->il0 == 0) {
         qw_forward_gpu(&rt->mdl->m, rt->st, rt->g, token, rt->pos, rt->logits);
     } else if (rt->g) {
         qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
@@ -1060,7 +1125,10 @@ int rt_feed(Runtime *rt, int token) {
 int rt_feed_prefill(Runtime *rt, int token) {
     if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    if (rt->g && rt->il0 == 0) {
+    if (rt->g && rt->g2) {
+        if (qw_forward_gpu_stage0(&rt->mdl->m, rt->g, token, rt->pos, rt->hx_pipe)) return -1;
+        qw_forward_gpu_suffix_prefill(&rt->mdl->m, rt->g2, rt->hx_pipe, rt->pos);
+    } else if (rt->g && rt->il0 == 0) {
         qw_forward_gpu_prefill(&rt->mdl->m, rt->st, rt->g, token, rt->pos);
     } else if (rt->g) {
         qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
@@ -1079,7 +1147,11 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         if (ids[i] < 0 || ids[i] >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos + n > rt->n_ctx) return -1;
     int m = n - 1;
-    if (m > 0 && rt->g && rt->il0 == 0) {
+    if (m > 0 && rt->g && rt->g2) {
+        qw_forward_gpu_prefill_pipeline(&rt->mdl->m, rt->g, rt->g2, ids, m, rt->pos);
+        for (int i = 0; i < m; i++) rt->hist[rt->n_hist++] = ids[i];
+        rt->pos += m;
+    } else if (m > 0 && rt->g && rt->il0 == 0) {
         qw_forward_gpu_prefill_batch(&rt->mdl->m, rt->st, rt->g, ids, m, rt->pos);
         for (int i = 0; i < m; i++) rt->hist[rt->n_hist++] = ids[i];
         rt->pos += m;
@@ -1265,7 +1337,11 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     float *hx = malloc((size_t)n * E * 4);
     if (!hx) return -1;
     int ok = 0;
-    if (rt->g && rt->il0 == 0) {
+    if (rt->g && rt->g2) {
+        if (qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->g, ids, n, 0, hx) == 0)
+            ok = qw_forward_gpu_suffix_hidden_batch(&rt->mdl->m, rt->g2, hx, 0, n, hx) == 0;
+        gpu_select_slot(0);
+    } else if (rt->g && rt->il0 == 0) {
         ok = qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->g, ids, n, 0, hx) == 0;
     } else if (rt->g) {
         // Prefix on CPU in small chunks, suffix on GPU; the same buffer holds

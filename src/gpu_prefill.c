@@ -5,13 +5,14 @@
 // sequential per token (conv ring, GDN scan, KV append + attention) still runs
 // token by token, in order, so the recurrent state stays exact.
 #include "forward_gpu_internal.h"
+#include <pthread.h>
 
 // Formats with a tiled GEMM (kernels/gemm_tile) run a full 64-token block;
 // formats without one still use the shared-memory GEMV, whose sweet spot on the
 // 63-register Kepler cap is 7. The chunking loop below keeps both correct: it
 // just slices at BB_CAP.
 #define BB_CAP 64
-BatchBuf gpu_bb;
+BatchBuf gpu_bb_slots[GPU_MAX_DEVS];
 
 // Runtime batch width for A/B measurements; defaults to the compiled cap.
 static int bb_cap(void) {
@@ -113,15 +114,15 @@ int gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, i
     return 0;
 }
 
-// Run layers [il_start, n_layer) over `nb` rows already staged in gpu_bb.x.
-// This is the single batched body shared by full-GPU prefill (il_start=0) and
-// hybrid prefill (il_start=g->il0, rows uploaded from the CPU hidden state).
-static void prefill_batch_rows(QwModel *m, QwGpu *G, int il_start, int nb, int pos0) {
+// Run layers [il_start, il_end) over `nb` rows already staged in gpu_bb.x.
+// This is the single batched body shared by full-GPU prefill (il_start=0),
+// hybrid prefill (il_start=g->il0) and dual-GPU stage prefill [il0, il1).
+static void prefill_batch_rows(QwModel *m, QwGpu *G, int il_start, int il_end, int nb, int pos0) {
     const QwHparams *h = &m->hp;
     const int E = h->n_embd, F = h->n_ff;
     BatchBuf *B = &gpu_bb;
 
-    for (int il = il_start; il < h->n_layer; il++) {
+    for (int il = il_start; il < il_end; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
 
@@ -210,12 +211,13 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G,
         for (int i = 0; i < n; i++) qw_forward(m, st, tokens[i], pos0 + i, tmp);
         return;
     }
+    if (gpu_select_slot(G->dev_slot)) return;
     if (bb_ensure(h)) {                 // no scratch: keep the old path working
         for (int i = 0; i < n; i++) qw_forward_gpu_prefill(m, st, G, tokens[i], pos0 + i);
         return;
     }
 
-    static float *xh; static int xcap;
+    static _Thread_local float *xh; static _Thread_local int xcap;
     if (xcap < E) { free(xh); xh = malloc((size_t)E * 4); xcap = E; }
     { const char *pv = getenv("KLLM_PROF");
       if (pv && atoi(pv) >= 2) { prof_on = 1; gpu_stream_sync(); _pt = kllm_now_ms(); } }
@@ -231,9 +233,169 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G,
             qw_embed_row(m, tokens[done + j], xh);
             gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4, xh, (size_t)E * 4);
         }
-        prefill_batch_rows(m, G, 0, nb, pos0 + done);
+        prefill_batch_rows(m, G, G->il0, G->il1, nb, pos0 + done);
         done += nb;
     }
+}
+
+typedef struct {
+    QwModel *m;
+    QwGpu *G1;
+    int n, pos0, cap;
+    float *ring[2];
+    int state[2];   // 0=free for GPU0, 1=ready for GPU1
+    int count[2];
+    int cpos[2];
+    int err;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} PipeCtx;
+
+static void *pipe_stage1_worker(void *arg) {
+    PipeCtx *P = arg;
+    if (gpu_select_slot(P->G1->dev_slot)) {
+        pthread_mutex_lock(&P->mu);
+        P->err = 1;
+        pthread_cond_broadcast(&P->cv);
+        pthread_mutex_unlock(&P->mu);
+        return NULL;
+    }
+    const int E = P->m->hp.n_embd;
+    BatchBuf *B1 = &gpu_bb;
+    int done = 0, chunk = 0;
+    while (done < P->n) {
+        int s = chunk & 1;
+        pthread_mutex_lock(&P->mu);
+        while (P->state[s] != 1 && !P->err)
+            pthread_cond_wait(&P->cv, &P->mu);
+        if (P->err) { pthread_mutex_unlock(&P->mu); break; }
+        int nb = P->count[s];
+        int p0 = P->cpos[s];
+        pthread_mutex_unlock(&P->mu);
+
+        if (gpu_mem_h2d_async(B1->x, P->ring[s], (size_t)nb * E * 4) || gpu_stream_sync()) {
+            pthread_mutex_lock(&P->mu);
+            P->err = 1;
+            pthread_cond_broadcast(&P->cv);
+            pthread_mutex_unlock(&P->mu);
+            break;
+        }
+        pthread_mutex_lock(&P->mu);
+        P->state[s] = 0;
+        pthread_cond_broadcast(&P->cv);
+        pthread_mutex_unlock(&P->mu);
+
+        prefill_batch_rows(P->m, P->G1, P->G1->il0, P->G1->il1, nb, p0);
+        done += nb;
+        chunk++;
+    }
+    gpu_stream_sync();
+    return NULL;
+}
+
+void qw_forward_gpu_prefill_pipeline(QwModel *m, QwGpu *G0, QwGpu *G1,
+                                     const int *tokens, int n, int pos0) {
+    if (!m || !G0 || !G1 || n <= 0) return;
+    const int E = m->hp.n_embd;
+    int cap = bb_cap();
+    if (getenv("KLLM_PREFILL_NOBATCH") || !gpu_batch_profitable(m) ||
+        !G0->ffn_all || !G1->ffn_all) {
+        float *xmid = malloc((size_t)E * 4);
+        if (!xmid) return;
+        for (int i = 0; i < n; i++) {
+            if (qw_forward_gpu_stage0(m, G0, tokens[i], pos0 + i, xmid) == 0)
+                qw_forward_gpu_suffix_prefill(m, G1, xmid, pos0 + i);
+        }
+        free(xmid);
+        return;
+    }
+
+    if (gpu_select_slot(G1->dev_slot) || bb_ensure(&m->hp) ||
+        gpu_select_slot(G0->dev_slot) || bb_ensure(&m->hp)) {
+        float *xmid = malloc((size_t)E * 4);
+        if (xmid) {
+            for (int i = 0; i < n; i++) {
+                if (qw_forward_gpu_stage0(m, G0, tokens[i], pos0 + i, xmid) == 0)
+                    qw_forward_gpu_suffix_prefill(m, G1, xmid, pos0 + i);
+            }
+            free(xmid);
+        }
+        return;
+    }
+
+    size_t slot_bytes = (size_t)cap * E * 4;
+    PipeCtx P;
+    memset(&P, 0, sizeof P);
+    P.m = m; P.G1 = G1; P.n = n; P.pos0 = pos0; P.cap = cap;
+    int pinned[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        if (gpu_host_alloc(slot_bytes, (void **)&P.ring[i]) == 0) pinned[i] = 1;
+        else P.ring[i] = malloc(slot_bytes);
+        if (!P.ring[i]) {
+            for (int j = 0; j < i; j++) {
+                if (pinned[j]) gpu_host_free(P.ring[j]); else free(P.ring[j]);
+            }
+            return;
+        }
+    }
+    pthread_mutex_init(&P.mu, NULL);
+    pthread_cond_init(&P.cv, NULL);
+
+    static _Thread_local float *xh; static _Thread_local int xcap;
+    if (xcap < E) { free(xh); xh = malloc((size_t)E * 4); xcap = E; }
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, pipe_stage1_worker, &P)) {
+        for (int i = 0; i < 2; i++) {
+            if (pinned[i]) gpu_host_free(P.ring[i]); else free(P.ring[i]);
+        }
+        pthread_mutex_destroy(&P.mu);
+        pthread_cond_destroy(&P.cv);
+        return;
+    }
+
+    BatchBuf *B0 = &gpu_bb;
+    int done = 0, chunk = 0;
+    while (done < n) {
+        int nb = n - done; if (nb > cap) nb = cap;
+        if (nb == 3) nb = 2;
+        for (int j = 0; j < nb; j++) {
+            qw_embed_row(m, tokens[done + j], xh);
+            gpu_mem_h2d_async(B0->x + (size_t)j * B0->dx * 4, xh, (size_t)E * 4);
+        }
+        prefill_batch_rows(m, G0, G0->il0, G0->il1, nb, pos0 + done);
+
+        int s = chunk & 1;
+        pthread_mutex_lock(&P.mu);
+        while (P.state[s] != 0 && !P.err)
+            pthread_cond_wait(&P.cv, &P.mu);
+        if (P.err) { pthread_mutex_unlock(&P.mu); break; }
+        pthread_mutex_unlock(&P.mu);
+
+        if (gpu_mem_d2h_async(P.ring[s], B0->x, (size_t)nb * E * 4) || gpu_stream_sync()) {
+            pthread_mutex_lock(&P.mu);
+            P.err = 1;
+            pthread_cond_broadcast(&P.cv);
+            pthread_mutex_unlock(&P.mu);
+            break;
+        }
+        pthread_mutex_lock(&P.mu);
+        P.count[s] = nb;
+        P.cpos[s] = pos0 + done;
+        P.state[s] = 1;
+        pthread_cond_broadcast(&P.cv);
+        pthread_mutex_unlock(&P.mu);
+
+        done += nb;
+        chunk++;
+    }
+    pthread_join(th, NULL);
+    pthread_mutex_destroy(&P.mu);
+    pthread_cond_destroy(&P.cv);
+    for (int i = 0; i < 2; i++) {
+        if (pinned[i]) gpu_host_free(P.ring[i]); else free(P.ring[i]);
+    }
+    gpu_select_slot(G0->dev_slot);
 }
 
 // Hybrid prefill: the CPU prefix already produced `n` hidden states packed as
@@ -243,6 +405,7 @@ void qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *G,
                                          const float *hx, int pos0, int n) {
     const int E = m->hp.n_embd;
     if (!G || !G->full_ready || n <= 0) return;
+    if (gpu_select_slot(G->dev_slot)) return;
     if (getenv("KLLM_PREFILL_NOBATCH") || !G->ffn_all || bb_ensure(&m->hp)) {
         for (int i = 0; i < n; i++)
             qw_forward_gpu_suffix_prefill(m, G, hx + (size_t)i * E, pos0 + i);
@@ -256,7 +419,7 @@ void qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *G,
         for (int j = 0; j < nb; j++)
             gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4,
                               hx + (size_t)(done + j) * E, (size_t)E * 4);
-        prefill_batch_rows(m, G, G->il0, nb, pos0 + done);
+        prefill_batch_rows(m, G, G->il0, G->il1, nb, pos0 + done);
         done += nb;
     }
 }
@@ -275,7 +438,7 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, int il_start,
         if (nb == 3) nb = 2;
         for (int j = 0; j < nb; j++) {
             if (tokens) {
-                static float *xh; static int xcap;
+                static _Thread_local float *xh; static _Thread_local int xcap;
                 if (xcap < E) { free(xh); xh = malloc((size_t)E * 4); xcap = E; }
                 qw_embed_row(m, tokens[done + j], xh);
                 gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4, xh, (size_t)E * 4);
@@ -284,7 +447,7 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, int il_start,
                                   hx + (size_t)(done + j) * E, (size_t)E * 4);
             }
         }
-        prefill_batch_rows(m, G, il_start, nb, pos0 + done);
+        prefill_batch_rows(m, G, il_start, G->il1, nb, pos0 + done);
         if (gpu_mem_d2h(hout + (size_t)done * E, B->x, (size_t)nb * B->dx * 4))
             return;
         done += nb;
@@ -294,10 +457,11 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, int il_start,
 int qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *G, const int *tokens,
                                 int n, int pos0, float *hout) {
     if (!G || !G->full_ready || n <= 0) return -1;
+    if (gpu_select_slot(G->dev_slot)) return -1;
     if (!G->ffn_all) {
         const int E = m->hp.n_embd;
         for (int i = 0; i < n; i++) {
-            gpu_run_step_x(m, G, tokens[i], NULL, pos0 + i, NULL, NULL, 0);
+            gpu_run_step_x(m, G, tokens[i], NULL, pos0 + i, NULL, NULL, NULL, 0);
             if (gpu_mem_d2h(hout + (size_t)i * E, G->d_x, (size_t)E * 4)) return -1;
         }
         return 0;
@@ -310,10 +474,11 @@ int qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *G, const int *tokens,
 int qw_forward_gpu_suffix_hidden_batch(QwModel *m, QwGpu *G, const float *hx,
                                        int pos0, int n, float *hout) {
     if (!G || !G->full_ready || n <= 0) return -1;
+    if (gpu_select_slot(G->dev_slot)) return -1;
     if (!G->ffn_all) {
         const int E = m->hp.n_embd;
         for (int i = 0; i < n; i++) {
-            gpu_run_step_x(m, G, 0, hx + (size_t)i * E, pos0 + i, NULL, NULL, 0);
+            gpu_run_step_x(m, G, 0, hx + (size_t)i * E, pos0 + i, NULL, NULL, NULL, 0);
             if (gpu_mem_d2h(hout + (size_t)i * E, G->d_x, (size_t)E * 4)) return -1;
         }
         return 0;

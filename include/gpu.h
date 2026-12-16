@@ -3,6 +3,8 @@
 #define GPU_H
 #include "qfmt.h"
 
+#define GPU_MAX_DEVS 4
+
 typedef struct {
     unsigned long long s, mn, q, x, y;
     int M, K;      // M == padded rows used by the kernel
@@ -12,6 +14,10 @@ typedef struct {
 } GpuTensor;
 
 int  gpu_init(void);
+int  gpu_init_slot(int slot, int dev_index);
+int  gpu_select_slot(int slot);
+int  gpu_current_slot(void);
+int  gpu_slot_device_index(int slot);
 // Directory that holds the generated *.ptx files (resolved from the exe path).
 const char *kllm_kernels_dir(void);
 int  gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b);
