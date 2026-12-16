@@ -395,15 +395,35 @@ char *make_turn_prompt(Chat *c, const char *user, int first) {
 
 // Tool results are the user turn that follows an assistant call in ChatML.
 // Rendering them as one message keeps consecutive results in one envelope.
+// Gemma 4 instead labels each result with the name of the call it answers, so
+// the names are recovered from the assistant message that made the calls.
 char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
+    char **names = NULL;
+    int nn = 0;
+    for (int i = c->n_hist - 1; i >= 0; i--) {
+        if (c->h_role[i] && !strcmp(c->h_role[i], "assistant")) {
+            names = chat_call_names(c->h_text[i], c->cmode, &nn);
+            break;
+        }
+    }
     size_t cap = 4096;
     for (int i = 0; i < n; i++) cap += strlen(msgs[i].content ? msgs[i].content : "");
     char *out = malloc(cap);
-    if (!out) return NULL;
-    if (chat_prompt_mode(msgs, n, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                         c->think, out, cap) < 0) { free(out); return NULL; }
-    size_t len = strlen(out);
-    memmove(out + 1, out, len + 1);
+    if (!out) { chat_call_names_free(names, nn); return NULL; }
+    int rc = chat_prompt_tool_results(msgs, n, (const char *const *)names, nn,
+                                      c->cmode ? c->cmode : CHAT_MODE_QWEN,
+                                      out + 1, cap - 1);
+    chat_call_names_free(names, nn);
+    if (rc < 0) { free(out); return NULL; }
+    size_t len = strlen(out + 1);
+    // The Qwen template appends its assistant header itself; the live loop
+    // feeds the separator newline before the next turn. Gemma 4 continues the
+    // open model turn directly, so it takes no extra newline.
+    if (c->cmode == CHAT_MODE_GEMMA4) {
+        memmove(out, out + 1, len + 1);
+        return out;
+    }
+    memmove(out + 1, out + 1, len + 1);
     out[0] = '\n';
     return out;
 }

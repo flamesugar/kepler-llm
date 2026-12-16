@@ -53,6 +53,17 @@ int chat_parse_calls_mode(const char *text, ChatMode m, ChatToolCalls *out, char
 // One ChatML tool call, in the form the template replays it in history.
 int chat_render_tool_call(char **out, const char *name, const char *args);
 
+// Names of the calls in an already-rendered assistant message, in order.
+// Only the Gemma 4 dialect needs them (tool results are labelled); other
+// modes return an empty list.
+char **chat_call_names(const char *text, ChatMode m, int *n);
+void chat_call_names_free(char **names, int n);
+
+// Tool results as a continuation of the model turn. Qwen ignores `names` and
+// renders the usual user turn; Gemma 4 needs the names to label each block.
+int chat_prompt_tool_results(const ChatMsg *msgs, int n, const char *const *names, int nn,
+                             ChatMode m, char *out, size_t cap);
+
 // Lower-level pieces, used by tests and by serve.
 int chat_prompt(const ChatMsg *msgs, int n, const ChatTool *tools, int ntools,
                 int dialect_qwen, int think, char *out, size_t cap);

@@ -254,7 +254,8 @@ void run_turn(Chat *c, const char *line) {
 
         ChatToolCalls tc = {0};
         char *clean = NULL;
-        int had_marker = asst && (strstr(asst, "<tool_call>") || strstr(asst, "<function="));
+        int had_marker = asst && (strstr(asst, "<tool_call>") || strstr(asst, "<function=") ||
+                                  strstr(asst, "<|tool_call>"));
         if (c->mode != MODE_CHAT && !c->raw)
             chat_parse_calls_mode(asst ? asst : "", c->cmode, &tc, &clean);
         else
@@ -516,7 +517,7 @@ void repl(Chat *c) {
 // `asst` returns the generated text (caller frees).
 // Tool-call markup must not reach the terminal: hold back a suffix that could
 // be the start of a marker until it either completes or turns out to be text.
-static const char *const g_markers[] = { "<tool_call>", "<function=" };
+static const char *const g_markers[] = { "<tool_call>", "<function=", "<|tool_call>" };
 
 static size_t marker_suffix_len(const char *s, size_t n) {
     size_t best = 0;

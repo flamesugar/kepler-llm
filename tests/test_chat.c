@@ -204,6 +204,52 @@ static void test_prompt(void) {
         check(chat_mode_name(CHAT_MODE_GEMMA4) != NULL &&
               !strcmp(chat_mode_name(CHAT_MODE_GEMMA4), "gemma4"), "mode: gemma4 label");
     }
+    {
+        ChatTool gt = {
+            "read", "Read a file",
+            "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\","
+            "\"description\":\"Path\"}},\"required\":[\"path\"]}"};
+        ChatMsg gm[2] = {
+            {"user", "Read bug.py"},
+            {"assistant", "<|tool_call>call:read{path:<|\"|>bug.py<|\"|>}<tool_call|>"},
+        };
+        int gn = chat_prompt_mode(gm, 1, &gt, 1, CHAT_MODE_GEMMA4, 0, buf, sizeof buf);
+        check(gn > 0, "gemma4 tools: prompt renders");
+        check(contains(buf, "<|tool>declaration:read{description:<|\"|>Read a file<|\"|>,parameters:{"),
+              "gemma4 tools: declaration");
+        check(contains(buf, "type:<|\"|>STRING<|\"|>") &&
+              contains(buf, "required:[<|\"|>path<|\"|>]"),
+              "gemma4 tools: schema translated");
+
+        // The call DSL comes back as JSON arguments.
+        ChatToolCalls tc; char *clean = NULL;
+        const char *txt = "I'll read it.\n<|tool_call>call:read{path:<|\"|>bug.py<|\"|>,"
+                          "n:3,deep:{x:[true,null]},note:raw text}<tool_call|>";
+        check(chat_parse_calls_mode(txt, CHAT_MODE_GEMMA4, &tc, &clean) == 0 &&
+              tc.n == 1 && !strcmp(tc.v[0].name, "read"),
+              "gemma4 tools: call parses");
+        check(tc.n == 1 &&
+              !strcmp(tc.v[0].args,
+                      "{\"path\":\"bug.py\",\"n\":3,\"deep\":{\"x\":[true,null]},\"note\":\"raw text\"}"),
+              "gemma4 tools: arguments are JSON");
+        check(clean && !strcmp(clean, "I'll read it."), "gemma4 tools: clean text");
+        chat_tool_calls_free(&tc);
+        free(clean);
+
+        // Results continue the model turn and carry the call names.
+        ChatMsg tr[3] = {
+            {"user", "Read bug.py"},
+            {"assistant", "<|tool_call>call:read{path:<|\"|>bug.py<|\"|>}<tool_call|>"},
+            {"tool", "line1\nline2"},
+        };
+        gn = chat_prompt_mode(tr, 3, NULL, 0, CHAT_MODE_GEMMA4, 0, buf, sizeof buf);
+        check(gn > 0 && contains(buf, "<|tool_response>response:read{value:<|\"|>line1\nline2<|\"|>}"
+                                      "<tool_response|>"),
+              "gemma4 tools: response block named");
+        check(!contains(buf, "<tool_call|><turn|>"), "gemma4 tools: model turn stays open");
+        check(gn > 16 && !strcmp(buf + gn - 16, "<tool_response|>"),
+              "gemma4 tools: no new model header after results");
+    }
     check(chat_detect_mode("<|start_header_id|>user<|end_header_id|>\n") == CHAT_MODE_GENERIC,
           "detect: llama headers are generic");
     check(chat_detect_mode("plain text") == CHAT_MODE_GENERIC, "detect: no markers is generic");
