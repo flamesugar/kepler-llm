@@ -213,5 +213,34 @@ int  model_picker_startup(const char *dir, const char *current,
                           char *out, size_t cap);
 int  settings_panel(ChatConfig *c, Chat *chat, int *saved);
 
+// Dialog turn, generation loop and REPL (tools/chat_turn.c).
+int  chat_pos(const Chat *c);
+const char *chat_backend(const Chat *c);
+const char *mode_name(int m);
+const char *mode_prompt(int m);
+int  local_tool(const char *name);
+void ui_sync_mcp(Chat *c);
+void warn_budget(Chat *c);
+const char *last_answer(const Chat *c);
+void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb);
+void install_sigint(void);
+int  handle_cmd(Chat *c, char *line);
+void trim_tool_results(Chat *c, char **res, int n);
+char *compact_build(Chat *c, const char *user, int *after);
+extern double g_esc_armed_ms;
+int  gen_esc_poll(Chat *c);
+int  generate(Chat *c, const char *pre, int close_msg, int stream,
+              int hold_markup, char **asst, size_t *shown,
+              int *ptok, double *pms, int *gtok, double *gms, double *ttfb);
+int  generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
+                     char **asst, size_t *shown,
+                     int *ptok, double *pms, int *gtok, double *gms, double *ttfb);
+void run_turn(Chat *c, const char *line);
+void repl(Chat *c);
+
+void install_sigwinch(void);
+void hist_push(Chat *c, const char *role, const char *text);
+void update_found_cb(void *ctx, const char *latest);
+
 
 #endif
