@@ -1,6 +1,7 @@
 // gpu.c — minimal libcuda driver wrapper (no CUDA toolkit needed).
 #define _GNU_SOURCE   // dladdr(), for locating kernels next to libkepler.so
 #include "gpu.h"
+#include "kl_device.h"
 #include "launch_plan.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,8 @@
 // Every driver call goes through this table (filled by load_driver() below).
 // Tests can pass a fake GpuDriver to gpu_caps_from_driver() without libcuda.
 static GpuDriver g_drv;
+// Engine-level device ops over the driver table (include/kl_device.h).
+#define GD kl_device_for(&g_drv)
 
 static void *culib;
 static char errbuf[256];
@@ -85,13 +88,13 @@ void gpu_graph_free(GpuGraphSet *s) {
 }
 int gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n) {
     CUresult r = g_drv.cuMemcpyHtoDAsync ? g_drv.cuMemcpyHtoDAsync(dst, src, n, g_stream)
-                                   : g_drv.cuMemcpyHtoD(dst, src, n);
+                                   : GD->h2d(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n) {
     CUresult r = g_drv.cuMemcpyDtoHAsync ? g_drv.cuMemcpyDtoHAsync(dst, src, n, g_stream)
-                                   : g_drv.cuMemcpyDtoH(dst, src, n);
+                                   : GD->d2h(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2H_async(%zu)=%d", n, r); return -1; }
     return 0;
 }
@@ -790,30 +793,30 @@ int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long yde
 // Bench a batched launch. x is B*K, y is B*M, both device-side and untimed.
 double gpu_bench_b(GpuTensor *g, int B, int iters) {
     CUdeviceptr xb = 0, yb = 0;
-    if (g_drv.cuMemAlloc(&xb, (size_t)g->K * 4 * B)) return -1;
-    if (g_drv.cuMemAlloc(&yb, (size_t)g->M * 4 * B)) { g_drv.cuMemFree(xb); return -1; }
+    if (GD->mem_alloc(&g_drv, (size_t)g->K * 4 * B, &xb)) return -1;
+    if (GD->mem_alloc(&g_drv, (size_t)g->M * 4 * B, &yb)) { GD->mem_free(&g_drv, xb); return -1; }
     float *hx = malloc((size_t)g->K * 4 * B);
     for (int i = 0; i < g->K * B; i++) hx[i] = (float)(i % 17) * 0.01f;
-    g_drv.cuMemcpyHtoD(xb, hx, (size_t)g->K * 4 * B);
+    GD->h2d(&g_drv, xb, hx, (size_t)g->K * 4 * B);
     free(hx);
     int tile = (B == 64 && get_tile(g->fmt) != NULL);
-    for (int i = 0; i < 10; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { g_drv.cuMemFree(xb); g_drv.cuMemFree(yb); return -1; }
+    for (int i = 0; i < 10; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
     g_drv.cuCtxSynchronize();
     double best = 1e30;
     for (int round = 0; round < 3; round++) {
         double t0 = now_ms();
-        for (int i = 0; i < iters; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { g_drv.cuMemFree(xb); g_drv.cuMemFree(yb); return -1; }
+        for (int i = 0; i < iters; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
         g_drv.cuCtxSynchronize();
         double ms = kllm_dt_ms(t0) / iters;
         if (ms < best) best = ms;
     }
-    g_drv.cuMemFree(xb); g_drv.cuMemFree(yb);
+    GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb);
     return best;
 }
 
 int gpu_alloc_xy(int kmax, int mmax) {
-    if (g_drv.cuMemAlloc(&g_x, (size_t)kmax * 4)) return -1;
-    if (g_drv.cuMemAlloc(&g_y, (size_t)mmax * 4)) return -1;
+    if (GD->mem_alloc(&g_drv, (size_t)kmax * 4, &g_x)) return -1;
+    if (GD->mem_alloc(&g_drv, (size_t)mmax * 4, &g_y)) return -1;
     return 0;
 }
 
@@ -830,9 +833,9 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
             return -1;
         }
         size_t qb = (size_t)t->Mp * t->K * 4;
-        CUresult r = g_drv.cuMemAlloc(&g->q, qb);
+        CUresult r = GD->mem_alloc(&g_drv, qb, &g->q);
         if (r) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc f32 quants (%d)", r); return -1; }
-        if ((r = g_drv.cuMemcpyHtoD(g->q, t->f32_il ? t->f32_il : t->f32, qb))) {
+        if ((r = GD->h2d(&g_drv, g->q, t->f32_il ? t->f32_il : t->f32, qb))) {
             snprintf(errbuf, sizeof errbuf, "H2D f32 quants (%d)", r); return -1;
         }
         g->s = g->mn = 0;
@@ -862,27 +865,27 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
         if (!sm) { snprintf(errbuf, sizeof errbuf, "oom packing scales"); return -1; }
         for (size_t i = 0; i < n; i++)
             sm[i] = (uint32_t)sc_src[i] | ((uint32_t)mn_src[i] << 16);
-        if ((r = g_drv.cuMemAlloc(&g->s, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "cuMemAlloc sm (%d)", r); return -1; }
-        if ((r = g_drv.cuMemcpyHtoD(g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
+        if ((r = GD->mem_alloc(&g_drv, n * 4, &g->s))) { free(sm); snprintf(errbuf, sizeof errbuf, "cuMemAlloc sm (%d)", r); return -1; }
+        if ((r = GD->h2d(&g_drv, g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
         free(sm);
         g->mn = g->s;
     } else {
-        if ((r = g_drv.cuMemAlloc(&g->s, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
-        if ((r = g_drv.cuMemcpyHtoD(g->s, sc_src, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "H2D scales (%d)", r); return -1; }
+        if ((r = GD->mem_alloc(&g_drv, (size_t)t->Mp * nb * 2, &g->s))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
+        if ((r = GD->h2d(&g_drv, g->s, sc_src, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "H2D scales (%d)", r); return -1; }
         g->mn = g->s;
     }
     size_t qb = (t->fmt == QF_Q4 || t->fmt == QF_Q4K) ? (size_t)t->Mp * nb * 16 : (size_t)t->Mp * t->K;
-    if ((r = g_drv.cuMemAlloc(&g->q, qb))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc quants (%d)", r); return -1; }
-    if ((r = g_drv.cuMemcpyHtoD(g->q, q_src, qb))) { snprintf(errbuf, sizeof errbuf, "H2D quants (%d)", r); return -1; }
+    if ((r = GD->mem_alloc(&g_drv, qb, &g->q))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc quants (%d)", r); return -1; }
+    if ((r = GD->h2d(&g_drv, g->q, q_src, qb))) { snprintf(errbuf, sizeof errbuf, "H2D quants (%d)", r); return -1; }
     g->ready = 1;
     return 0;
 }
 
 void gpu_free_tensor(GpuTensor *g) {
     if (!g->ready) return;
-    if (g->s) g_drv.cuMemFree(g->s);
-    if (g->mn && g->mn != g->s) g_drv.cuMemFree(g->mn);
-    if (g->q) g_drv.cuMemFree(g->q);
+    if (g->s) GD->mem_free(&g_drv, g->s);
+    if (g->mn && g->mn != g->s) GD->mem_free(&g_drv, g->mn);
+    if (g->q) GD->mem_free(&g_drv, g->q);
     memset(g, 0, sizeof *g);
 }
 
@@ -907,9 +910,9 @@ static int launch(GpuTensor *g) {
 void gpu_gemv_sync(GpuTensor *g, const float *x, float *y) {
     CUresult r;
     errbuf[0] = 0;
-    if ((r = g_drv.cuMemcpyHtoD(g_x, x, (size_t)g->K * 4))) { snprintf(errbuf, sizeof errbuf, "H2D x (%d)", r); return; }
+    if ((r = GD->h2d(&g_drv, g_x, x, (size_t)g->K * 4))) { snprintf(errbuf, sizeof errbuf, "H2D x (%d)", r); return; }
     if (launch(g)) return;
-    if ((r = g_drv.cuMemcpyDtoH(y, g_y, (size_t)g->Mlog * 4))) { snprintf(errbuf, sizeof errbuf, "D2H y (%d)", r); return; }
+    if ((r = GD->d2h(&g_drv, y, g_y, (size_t)g->Mlog * 4))) { snprintf(errbuf, sizeof errbuf, "D2H y (%d)", r); return; }
 }
 
 // Load "<base>_R<R>W<W>.ptx" and return its `gemv` entry, or NULL.
@@ -1237,7 +1240,7 @@ int gpu_apply_launch_plan(void) {
 double gpu_bench_async(GpuTensor *g, int iters) {
     static float *sx = NULL;
     if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    g_drv.cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
+    GD->h2d(&g_drv, g_x, sx, (size_t)g->K * 4);
     for (int i = 0; i < 20; i++) if (launch_nosync(g)) return -1;
     g_drv.cuCtxSynchronize();
     double best = 1e30;
@@ -1254,7 +1257,7 @@ double gpu_bench_async(GpuTensor *g, int iters) {
 double gpu_bench(GpuTensor *g, int iters) {
     static float *sx = NULL;
     if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    g_drv.cuMemcpyHtoD(g_x, sx, (size_t)g->K * 4);
+    GD->h2d(&g_drv, g_x, sx, (size_t)g->K * 4);
     for (int i = 0; i < 10; i++) if (launch(g)) return -1;
     g_drv.cuCtxSynchronize();
     double best = 1e30;
@@ -1317,7 +1320,7 @@ int gpu_load_module_multi(const char *path, const char *const *names, void **fns
 }
 
 int gpu_mem_alloc(size_t bytes, unsigned long long *out) {
-    CUresult r = g_drv.cuMemAlloc((CUdeviceptr*)out, bytes);
+    CUresult r = GD->mem_alloc(&g_drv, bytes, (unsigned long long *)out);
     if (r) {
         size_t fr = 0, tot = 0;
         if (g_drv.cuMemGetInfo) g_drv.cuMemGetInfo(&fr, &tot);
@@ -1332,26 +1335,25 @@ int gpu_mem_alloc(size_t bytes, unsigned long long *out) {
     }
     return 0;
 }
-void gpu_mem_free(unsigned long long p) { if (p) g_drv.cuMemFree(p); }
+void gpu_mem_free(unsigned long long p) { if (p) GD->mem_free(&g_drv, p); }
 // Page-locked host memory for copy staging. Pinning lets the driver DMA
 // straight out of it instead of bouncing through its own staging buffer.
 int gpu_host_alloc(size_t bytes, void **out) {
-    if (!g_drv.cuMemAllocHost) return -1;
-    CUresult r = g_drv.cuMemAllocHost(out, bytes);
+    CUresult r = GD->host_alloc(&g_drv, bytes, out);
     if (r) { snprintf(errbuf, sizeof errbuf, "MemAllocHost(%zu)=%d", bytes, (int)r); return -1; }
     return 0;
 }
 void gpu_host_free(void *p) {
-    if (p && g_drv.cuMemFreeHost) g_drv.cuMemFreeHost(p);
+    if (p) GD->host_free(&g_drv, p);
 }
 
 int gpu_mem_h2d(unsigned long long dst, const void *src, size_t n) {
-    CUresult r = g_drv.cuMemcpyHtoD(dst, src, n);
+    CUresult r = GD->h2d(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D(%zu)=%d", n, r); return -1; }
     return 0;
 }
 int gpu_mem_d2h(void *dst, unsigned long long src, size_t n) {
-    CUresult r = g_drv.cuMemcpyDtoH(dst, src, n);
+    CUresult r = GD->d2h(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2H(%zu)=%d", n, r); return -1; }
     return 0;
 }
@@ -1401,7 +1403,7 @@ double gpu_event_ms(void *a, void *b) {
 }
 
 int gpu_mem_copy(unsigned long long dst, unsigned long long src, size_t n) {
-    CUresult r = g_drv.cuMemcpyDtoD(dst, src, n);
+    CUresult r = GD->d2d(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "D2D(%zu)=%d", n, r); return -1; }
     return 0;
 }

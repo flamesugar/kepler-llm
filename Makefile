@@ -48,7 +48,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c
+SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c
 SRC_MODEL := src/model.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -103,7 +103,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
@@ -297,6 +297,9 @@ tests/test_kl_queue: tests/test_kl_queue.c src/kl_queue.o
 tests/test_gpu_driver: tests/test_gpu_driver.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_kl_device: tests/test_kl_device.c src/kl_device.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tests/test_backend: tests/test_backend.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -358,16 +361,16 @@ tools/audio_probe: tools/audio_probe.c src/audio_capture.o
 tools/audio_play: tools/audio_play.c src/audio_output.o src/audio_capture.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/onnx_probe: tools/onnx_probe.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tools/onnx_probe: tools/onnx_probe.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/asr_native: tools/asr_native.c $(OBJ_CORE) src/audio_capture.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_tts: tests/test_tts.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tests/test_tts: tests/test_tts.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
 tests/test_slots: tests/test_slots.c $(OBJ_CORE)
@@ -379,10 +382,10 @@ tests/test_slot_pool: tests/test_slot_pool.c src/slot_pool.o
 tests/test_manifest: tests/test_manifest.c src/manifest.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision_gpu.o src/onnx_gpu.o src/onnx.o src/gpu.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
+tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision_gpu.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_vision_gpu: tests/test_vision_gpu.c src/onnx_gpu.o src/onnx.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
+tests/test_vision_gpu: tests/test_vision_gpu.c src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_families: tests/test_families.c src/families.o
@@ -391,13 +394,13 @@ tests/test_families: tests/test_families.c src/families.o
 tests/test_gemm_f32: tests/test_gemm_f32.c src/gemm_f32.o src/par.o src/cpu_isa.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_backend_ops: tests/test_backend_ops.c src/backend_ops.o src/onnx_gpu.o src/onnx.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gemm_f32.o src/par.o
+tests/test_backend_ops: tests/test_backend_ops.c src/backend_ops.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gemm_f32.o src/par.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_model_dir: tests/test_model_dir.c src/model_dir.o src/manifest.o src/families.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_pipeline: tests/test_pipeline.c src/pipeline.o src/pipelines.o src/model_dir.o src/manifest.o src/families.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tests/test_pipeline: tests/test_pipeline.c src/pipeline.o src/pipelines.o src/model_dir.o src/manifest.o src/families.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_pipelines: tests/test_pipelines.c src/pipelines.o src/model_dir.o src/manifest.o src/families.o
@@ -406,16 +409,16 @@ tests/test_pipelines: tests/test_pipelines.c src/pipelines.o src/model_dir.o src
 tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_speak: tests/test_speak.c tools/chat_speak.c src/chat_config.o src/speech_text.o src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o $(TOOLPOLICY_OBJ) $(AGENT_OBJ)
+tests/test_speak: tests/test_speak.c tools/chat_speak.c src/chat_config.o src/speech_text.o src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o $(TOOLPOLICY_OBJ) $(AGENT_OBJ)
 	$(CC) $(CFLAGS) -Itools -o $@ $^ $(LDLIBS) -lm
 
-tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
 tests/test_onnx: tests/test_onnx.c src/onnx.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_onnx_exec: tests/test_onnx_exec.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tests/test_onnx_exec: tests/test_onnx_exec.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
 tests/test_audio: tests/test_audio.c src/audio_capture.o src/audio_output.o
@@ -677,7 +680,7 @@ FAST_TESTS := tests/test_isa tests/test_untied tests/test_jsongram \
               tests/test_tool_guard tests/test_ngram tests/test_audio \
               tests/test_front tests/test_onnx tests/test_onnx_exec \
               tests/test_tts tests/test_speak tests/test_sampler \
-              tests/test_vision tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_backend tests/test_sessions_cli tests/test_chat_oneshot tests/test_debug_cli tests/test_kepler_cpp
+              tests/test_vision tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_sessions_cli tests/test_chat_oneshot tests/test_debug_cli tests/test_kepler_cpp
 
 test-fast: all tests/test_kepler_cpp
 	@for t in $(FAST_TESTS); do \

@@ -100,6 +100,7 @@ tests/test_kl_err
 tests/test_launch
 tests/test_kl_queue
 tests/test_gpu_driver
+tests/test_kl_device
 tests/test_kl_cpu
 tests/test_backend
 tests/test_sessions_cli
