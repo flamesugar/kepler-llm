@@ -537,6 +537,7 @@ static void help(void) {
           "  /session         суммарная статистика сессии\n"
           "  /settings        панель настроек (s — сохранить)\n"
           "  /set key value   изменить и сохранить настройку\n"
+          "  /policy [tool pattern allow|ask|deny | clear]  правила доступа\n"
           "  /update [check]  обновить программу (check — только проверить)\n"
           "  /mode chat|agent|plan  сменить режим (контекст сохраняется)\n"
           "  /reset /clear    очистить диалог (настройки остаются)\n"
@@ -578,6 +579,7 @@ static void help(void) {
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
       "  /set key value   change one setting and save it\n"
+      "  /policy [tool pattern allow|ask|deny | clear]  tool permission rules\n"
       "  /update [check]  update to the latest release (check only reports)\n"
       "  /mode chat|agent|plan  switch mode (keeps the conversation)\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
@@ -1213,7 +1215,9 @@ static char *mode_rules_alloc(const Chat *c) {
         "absolute path; do not use run_command with echo/cat redirection for "
         "file creation. For 'desktop' or 'рабочий стол' use the Desktop "
         "directory above. Never overwrite an existing screenshot or image "
-        "unless the user explicitly asks.";
+        "unless the user explicitly asks. If a tool call is denied by the user "
+        "or the permission policy, do not retry it with another spelling or "
+        "tool: explain the limitation in your answer.";
     size_t cap = strlen(base) + strlen(extra) + strlen(cwd) + strlen(home) +
                  strlen(desk) + 32;
     char *out = malloc(cap);
@@ -2013,6 +2017,38 @@ static int handle_cmd(Chat *c, char *line) {
             }
             if (chatc_save(&c->cfg) == 0) chat_log("[saved to %s]\n", path);
             else chat_log("[could not write %s]\n", path);
+        }
+    } else if (!strcmp(cmd, "policy")) {
+        while (*arg == ' ') arg++;
+        if (!*arg) {
+            if (!c->cfg.policy.n)
+                chat_log("[policy: none (read tools allow, write/exec/MCP ask)]\n");
+            else
+                for (int i = 0; i < c->cfg.policy.n; i++) {
+                    const ToolPolicyRule *r = &c->cfg.policy.v[i];
+                    chat_log("[%s %s %s]\n",
+                             tool_policy_effect_name((ToolPolicyEffect)r->effect),
+                             r->tool, r->resource);
+                }
+        } else if (!strcmp(arg, "clear") || !strcmp(arg, "reset") ||
+                   !strcmp(arg, "off")) {
+            tool_policy_init(&c->cfg.policy);
+            chatc_save(&c->cfg);
+            chat_log("[policy cleared (built-in defaults)]\n");
+        } else {
+            char val[512];
+            snprintf(val, sizeof val, "%s", arg);
+            char *nl = strpbrk(val, "\r\n");
+            if (nl) *nl = 0;
+            // `chatc_set` takes the same "tool pattern effect" spec as the
+            // chat.conf line; a rejected value leaves the list unchanged.
+            if (chatc_set(&c->cfg, "policy", val) != 0) {
+                chat_log("[usage: /policy | /policy clear | "
+                         "/policy <tool> <pattern> <allow|ask|deny>]\n");
+            } else {
+                chatc_save(&c->cfg);
+                chat_log("[policy added: %s]\n", val);
+            }
         }
     } else if (!strcmp(cmd, "update")) {
         int check = !strcmp(arg, "check") || !strcmp(arg, "--check");
@@ -3332,6 +3368,7 @@ static const CuiCmd g_cmds[] = {
     { "/model",    "pick a model or reload a path", NULL, "выбрать модель или путь" },
     { "/ctx",      "reload with a different context size", NULL, "другой размер контекста" },
     { "/set",      "change one setting and save it", NULL, "изменить и сохранить настройку" },
+    { "/policy",   "show or add tool permission rules", NULL, "правила доступа к инструментам" },
     { "/lang",     "interface language: en or ru", NULL, "язык интерфейса: en или ru" },
     { "/update",   "check for and install a newer release", NULL, "проверить и установить новую версию" },
     { "/n",        "max new tokens", NULL, "макс. новых токенов" },
