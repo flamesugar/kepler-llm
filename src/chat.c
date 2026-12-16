@@ -238,11 +238,49 @@ static int render_generic(SB *b, const ChatMsg *msgs, int n, const ChatTool *too
     return 0;
 }
 
+// Gemma 4 turn template: <bos>, an optional system turn (also used for a plain
+// tool list), one <|turn>role\n...<turn|>\n block per message, then the model
+// generation prompt. Tool call/response DSL and the thinking channel are T4.6.
+static int render_gemma4(SB *b, const ChatMsg *msgs, int n, const ChatTool *tools,
+                         int ntools, int think) {
+    (void)think;
+    if (sb_s(b, "<bos>")) return -1;
+    int i = 0;
+    int has_sys = n > 0 && msgs[0].role &&
+                  (!strcmp(msgs[0].role, "system") || !strcmp(msgs[0].role, "developer"));
+    if (has_sys || ntools > 0) {
+        if (sb_s(b, "<|turn>system\n")) return -1;
+        if (has_sys && msgs[0].content && sb_s(b, msgs[0].content)) return -1;
+        if (ntools > 0) {
+            if (has_sys && msgs[0].content && *msgs[0].content && sb_s(b, "\n\n")) return -1;
+            if (sb_s(b, "Available functions:\n")) return -1;
+            for (int k = 0; k < ntools; k++) {
+                if (sb_s(b, "- ") || sb_s(b, tools[k].name ? tools[k].name : "")) return -1;
+                if (tools[k].description &&
+                    (sb_s(b, ": ") || sb_s(b, tools[k].description))) return -1;
+                if (sb_c(b, '\n')) return -1;
+            }
+        }
+        if (sb_s(b, "<turn|>\n")) return -1;
+        if (has_sys) i = 1;
+    }
+    for (; i < n; i++) {
+        const char *role = msgs[i].role ? msgs[i].role : "user";
+        if (!strcmp(role, "assistant")) role = "model";
+        if (!strcmp(role, "tool")) continue;
+        if (sb_s(b, "<|turn>") || sb_s(b, role) || sb_c(b, '\n')) return -1;
+        if (msgs[i].content && sb_s(b, msgs[i].content)) return -1;
+        if (sb_s(b, "<turn|>\n")) return -1;
+    }
+    if (sb_s(b, "<|turn>model\n")) return -1;
+    return 0;
+}
+
 // Which dialect a model speaks, from its render of a trivial conversation.
-// Qwen ChatML markers → qwen; anything else falls back to the plain
-// "functions in the system turn" form that most open models can follow.
 ChatMode chat_detect_mode(const char *rendered) {
     if (!rendered) return CHAT_MODE_GENERIC;
+    if (strstr(rendered, "<|turn>") && strstr(rendered, "<turn|>"))
+        return CHAT_MODE_GEMMA4;
     if (strstr(rendered, "<|im_start|>") && strstr(rendered, "<|im_end|>"))
         return CHAT_MODE_QWEN;
     return CHAT_MODE_GENERIC;
@@ -364,6 +402,7 @@ const char *chat_mode_name(ChatMode m) {
     case CHAT_MODE_QWEN: return "qwen";
     case CHAT_MODE_GENERIC: return "generic";
     case CHAT_MODE_JSON: return "json";
+    case CHAT_MODE_GEMMA4: return "gemma4";
     default: return "none";
     }
 }
@@ -373,6 +412,7 @@ ChatMode chat_mode_parse(const char *s) {
     if (!strcmp(s, "qwen")) return CHAT_MODE_QWEN;
     if (!strcmp(s, "generic")) return CHAT_MODE_GENERIC;
     if (!strcmp(s, "json")) return CHAT_MODE_JSON;
+    if (!strcmp(s, "gemma4") || !strcmp(s, "gemma")) return CHAT_MODE_GEMMA4;
     return CHAT_MODE_NONE;
 }
 
@@ -459,6 +499,7 @@ int chat_prompt_mode(const ChatMsg *msgs, int n, const ChatTool *tools, int ntoo
     switch (m) {
     case CHAT_MODE_JSON: rc = render_generic_json(&b, msgs, n, tools, ntools); break;
     case CHAT_MODE_GENERIC: rc = render_generic(&b, msgs, n, tools, ntools, think); break;
+    case CHAT_MODE_GEMMA4: rc = render_gemma4(&b, msgs, n, tools, ntools, think); break;
     default: rc = render_qwen(&b, msgs, n, tools, ntools, think); break;
     }
     if (rc || b.n + 1 > cap) { free(b.p); return -1; }

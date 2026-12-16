@@ -186,6 +186,24 @@ static void test_prompt(void) {
 
     // Dialect detection: the model's own render decides.
     check(chat_detect_mode(buf) == CHAT_MODE_QWEN, "detect: chatml is qwen");
+    {
+        ChatMsg g4[3] = {
+            {"system", "You answer in one word."},
+            {"user", "Capital of France?"},
+            {"assistant", "Paris"},
+        };
+        int gn = chat_prompt_mode(g4, 2, NULL, 0, CHAT_MODE_GEMMA4, 0, buf, sizeof buf);
+        check(gn > 0, "gemma4 prompt: renders");
+        check(contains(buf, "<bos><|turn>system\nYou answer in one word.<turn|>\n"),
+              "gemma4 prompt: system turn");
+        check(contains(buf, "<|turn>user\nCapital of France?<turn|>\n<|turn>model\n"),
+              "gemma4 prompt: user turn and model header");
+        check(count_of(buf, "<bos>") == 1, "gemma4 prompt: one bos");
+        check(chat_detect_mode(buf) == CHAT_MODE_GEMMA4, "detect: turn tags are gemma4");
+        check(chat_mode_parse("gemma4") == CHAT_MODE_GEMMA4, "mode: gemma4 name");
+        check(chat_mode_name(CHAT_MODE_GEMMA4) != NULL &&
+              !strcmp(chat_mode_name(CHAT_MODE_GEMMA4), "gemma4"), "mode: gemma4 label");
+    }
     check(chat_detect_mode("<|start_header_id|>user<|end_header_id|>\n") == CHAT_MODE_GENERIC,
           "detect: llama headers are generic");
     check(chat_detect_mode("plain text") == CHAT_MODE_GENERIC, "detect: no markers is generic");

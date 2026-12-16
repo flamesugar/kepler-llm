@@ -16,7 +16,7 @@
 //   json    — no special tokens at all; the model answers a call with one
 //             JSON object {"name":...,"arguments":{...}}. Small checkpoints
 //             that keep drifting out of the XML format tend to hold this one.
-typedef enum { CHAT_MODE_NONE, CHAT_MODE_QWEN, CHAT_MODE_GENERIC, CHAT_MODE_JSON } ChatMode;
+typedef enum { CHAT_MODE_NONE, CHAT_MODE_QWEN, CHAT_MODE_GENERIC, CHAT_MODE_JSON, CHAT_MODE_GEMMA4 } ChatMode;
 
 // One OpenAI function declaration. `spec` is the JSON Schema object, copied
 // into the prompt verbatim so the model sees the shape the client sent.

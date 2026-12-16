@@ -4,6 +4,7 @@
 #include "chat.h"
 #include "think.h"
 #include "model.h"
+#include "gemma4.h"
 #include "forward.h"
 #include "gpu_model.h"
 #include "gpu.h"
@@ -38,8 +39,12 @@ const char *rt_last_error(void) { return g_rt_error; }
 // rt_new() still creates both and frees both, so existing callers are source
 // compatible; rt_model_load()/rt_session_new() expose the split.
 typedef struct RtModel RtModel;
+enum { RT_ARCH_QWEN = 0, RT_ARCH_GEMMA4 = 1 };
+
 struct RtModel {
     QwModel    m;
+    Gm4Model   gm4;    // only for RT_ARCH_GEMMA4; `m` is empty then
+    int        arch;
     QwGpu     *g;       // weight tensors; state lives in each session
     Tokenizer *tok;
     char      *path;    // model file, for the snapshot fingerprint
@@ -56,6 +61,7 @@ struct RtModel {
 struct Runtime {
     RtModel    *mdl;    // borrowed
     QwState    *st;
+    Gm4State   *st4;    // RT_ARCH_GEMMA4 session state
     QwGpuState *gs;     // this session's GPU state (NULL on the CPU path)
     int         n_ctx, pos;
     int        *hist, n_hist;
@@ -66,6 +72,21 @@ struct Runtime {
     int         owns_model;
     const KlBackend *be;  // selected once: cpu / cuda / hybrid
 };
+
+// Architecture-neutral accessors. Gemma 4 keeps its hparams in Gm4Model and
+// has no GPU path yet; the Qwen3.5 fields stay untouched.
+static int rt_m_vocab(const RtModel *m) {
+    return m->arch == RT_ARCH_GEMMA4 ? m->gm4.hp.n_vocab : m->m.hp.n_vocab;
+}
+static int rt_m_embd(const RtModel *m) {
+    return m->arch == RT_ARCH_GEMMA4 ? m->gm4.hp.n_embd : m->m.hp.n_embd;
+}
+static int rt_m_layer(const RtModel *m) {
+    return m->arch == RT_ARCH_GEMMA4 ? m->gm4.hp.n_layer : m->m.hp.n_layer;
+}
+static int rt_is_g4(const Runtime *rt) {
+    return rt && rt->mdl && rt->mdl->arch == RT_ARCH_GEMMA4;
+}
 
 // Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4, 3=q6).
 static void plan_cfg_kv(KeplerConfig *kc) {
@@ -272,6 +293,23 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         free(r); return NULL;
     }
 
+    r->arch = gemma4_is_model(path) == 1 ? RT_ARCH_GEMMA4 : RT_ARCH_QWEN;
+    if (r->arch == RT_ARCH_GEMMA4) {
+        if (gemma4_load(&r->gm4, path)) {
+            rt_set_error("%s: unsupported or corrupt Gemma 4 GGUF (details above)", path);
+            tok_free(r->tok); free(r); return NULL;
+        }
+        if (r->gm4.hp.ctx_train > 0 && r->n_ctx > r->gm4.hp.ctx_train) {
+            fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
+                    r->n_ctx, r->gm4.hp.ctx_train);
+            r->n_ctx = r->gm4.hp.ctx_train;
+        }
+        r->path = strdup(path);
+        r->il0 = 0;
+        rt_slot_register(r, t_load0);
+        return r;
+    }
+
     if (qw_load(&r->m, path)) {
         rt_set_error("%s: unsupported or corrupt GGUF (details above)", path);
         tok_free(r->tok); free(r); return NULL;
@@ -402,7 +440,8 @@ void rt_model_free(RtModel *r) {
     slot_unregister(r->slot_id);
     free(r->ffn_gpu);
     qw_gpu_free(r->g);
-    qw_free(&r->m);
+    if (r->arch == RT_ARCH_GEMMA4) gemma4_free(&r->gm4);
+    else qw_free(&r->m);
     tok_free(r->tok);
     free(r->path);
     free(r);
@@ -422,9 +461,17 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
     rt->rng = 0x9E3779B97F4A7C15ull;
     rt->owns_model = owns;
 
-    rt->logits = malloc((size_t)r->m.hp.n_vocab * 4);
+    rt->logits = malloc((size_t)rt_m_vocab(r) * 4);
     rt->hist = malloc((size_t)r->n_ctx * sizeof(int));
     if (!rt->logits || !rt->hist) { why = "host logits/history buffer"; goto fail; }
+
+    if (r->arch == RT_ARCH_GEMMA4) {
+        rt->st4 = gemma4_state_new(&r->gm4, rt->n_ctx);
+        if (!rt->st4) { why = "Gemma 4 KV/scratch state"; goto fail; }
+        rt->be = kl_backend_for(0, rt_m_layer(r));
+        r->n_sessions++;
+        return rt;
+    }
 
     if (r->g) {
         rt->gs = qw_gpu_state_new(&r->m, r->g, rt->n_ctx);
@@ -470,6 +517,7 @@ fail:
     }
     qw_gpu_state_free(rt->gs);
     if (rt->st) qw_state_free(rt->st, &r->m);
+    gemma4_state_free(rt->st4);
     free(rt->hx); free(rt->hist); free(rt->logits);
     free(rt);
     if (owns) rt_model_free(r);
@@ -490,6 +538,7 @@ void rt_session_free(Runtime *rt) {
     RtModel *r = rt->mdl;
     qw_gpu_state_free(rt->gs);
     if (rt->st) qw_state_free(rt->st, &r->m);
+    gemma4_state_free(rt->st4);
     free(rt->hx);
     free(rt->hist);
     free(rt->logits);
@@ -504,11 +553,11 @@ void rt_session_free(Runtime *rt) {
 void rt_free(Runtime *rt) { rt_session_free(rt); }
 
 int rt_n_ctx(Runtime *rt)     { return rt ? rt->n_ctx : 0; }
-int rt_n_vocab(Runtime *rt)   { return rt ? rt->mdl->m.hp.n_vocab : 0; }
-int rt_n_embd(Runtime *rt)    { return rt ? rt->mdl->m.hp.n_embd : 0; }
-int rt_model_n_layer(RtModel *m) { return m ? m->m.hp.n_layer : 0; }
+int rt_n_vocab(Runtime *rt)   { return rt ? rt_m_vocab(rt->mdl) : 0; }
+int rt_n_embd(Runtime *rt)    { return rt ? rt_m_embd(rt->mdl) : 0; }
+int rt_model_n_layer(RtModel *m) { return m ? rt_m_layer(m) : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
-int rt_model_n_vocab(RtModel *m) { return m ? m->m.hp.n_vocab : 0; }
+int rt_model_n_vocab(RtModel *m) { return m ? rt_m_vocab(m) : 0; }
 int rt_model_gpu_active(RtModel *m) { return m && m->g; }
 long long rt_model_ram_mb(const RtModel *m) { return m ? m->slot_ram_mb : 0; }
 long long rt_model_vram_mb(const RtModel *m) { return m ? m->slot_vram_mb : 0; }
@@ -529,6 +578,16 @@ const int *rt_hist(const Runtime *rt, int *n) {
 // K+V bytes occupied by one token in all full-attention layers.
 size_t rt_kv_bytes_per_token(Runtime *rt) {
     if (!rt) return 0;
+    if (rt->mdl->arch == RT_ARCH_GEMMA4) {
+        const Gm4Hparams *h = &rt->mdl->gm4.hp;
+        size_t per = 0;
+        for (int il = 0; il < h->n_layer; il++) {
+            const Gm4Layer *L = &rt->mdl->gm4.layers[il];
+            if (L->has_kv)
+                per += (size_t)2 * h->n_head_kv * (size_t)L->head_dim * sizeof(float);
+        }
+        return per;
+    }
     const QwHparams *h = &rt->mdl->m.hp;
     // Match the formats gpu_model actually allocates (KLLM_KV_K/V), instead
     // of assuming f16: q8 halves this and q6/q4 shrink it further.
@@ -558,8 +617,12 @@ int rt_piece(Runtime *rt, int id, char *buf, int cap) {
 
 void rt_reset(Runtime *rt) {
     if (!rt) return;
-    qw_state_reset(rt->st, &rt->mdl->m);
-    qw_gpu_state_reset(rt->gs, &rt->mdl->m);
+    if (rt->mdl->arch == RT_ARCH_GEMMA4) {
+        gemma4_state_reset(rt->st4);
+    } else {
+        qw_state_reset(rt->st, &rt->mdl->m);
+        qw_gpu_state_reset(rt->gs, &rt->mdl->m);
+    }
     rt->pos = rt->n_hist = 0;
 }
 
@@ -1158,7 +1221,11 @@ const char *rt_backend_name(const Runtime *rt) {
 static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
                              const int mpos[3], int with_head) {
     if (!rt || !embd) return -1;
-    if (token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
+    if (rt_is_g4(rt)) {
+        rt_set_error("image embeddings are not supported for this architecture");
+        return -1;
+    }
+    if (token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt->be->feed_embd(rt, token, embd, mpos, with_head) != 0) return -1;
     rt->hist[rt->n_hist++] = token;
@@ -1175,18 +1242,32 @@ int rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mp
 }
 
 int rt_feed(Runtime *rt, int token) {
-    if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
+    if (!rt || token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    rt->be->feed(rt, token, 1);
+    if (rt_is_g4(rt)) {
+        if (gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, rt->logits)) {
+            rt_set_error("Gemma 4 forward failed at position %d", rt->pos);
+            return -1;
+        }
+    } else {
+        rt->be->feed(rt, token, 1);
+    }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
     return 0;
 }
 
 int rt_feed_prefill(Runtime *rt, int token) {
-    if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
+    if (!rt || token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    rt->be->feed(rt, token, 0);
+    if (rt_is_g4(rt)) {
+        if (gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, NULL)) {
+            rt_set_error("Gemma 4 forward failed at position %d", rt->pos);
+            return -1;
+        }
+    } else {
+        rt->be->feed(rt, token, 0);
+    }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
     return 0;
@@ -1194,9 +1275,15 @@ int rt_feed_prefill(Runtime *rt, int token) {
 
 int rt_prefill(Runtime *rt, const int *ids, int n) {
     if (!rt || !ids || n <= 0) return -1;
+    const int vocab = rt_m_vocab(rt->mdl);
     for (int i = 0; i < n; i++)
-        if (ids[i] < 0 || ids[i] >= rt->mdl->m.hp.n_vocab) return -1;
+        if (ids[i] < 0 || ids[i] >= vocab) return -1;
     if (rt->pos + n > rt->n_ctx) return -1;
+    if (rt_is_g4(rt)) {
+        for (int i = 0; i + 1 < n; i++)
+            if (rt_feed_prefill(rt, ids[i])) return -1;
+        return rt_feed(rt, ids[n - 1]);
+    }
     int m = n - 1;
     if (m > 0) {
         rt->be->prefill(rt, ids, m);
@@ -1308,12 +1395,12 @@ const float *rt_logits(Runtime *rt) { return rt ? rt->logits : NULL; }
 
 int rt_sample(Runtime *rt, const SampleParams *p) {
     if (!rt || !p) return -1;
-    return sp_sample(rt->logits, rt->mdl->m.hp.n_vocab, rt->hist, rt->n_hist, p, &rt->rng);
+    return sp_sample(rt->logits, rt_m_vocab(rt->mdl), rt->hist, rt->n_hist, p, &rt->rng);
 }
 
 int rt_sample_allow(Runtime *rt, const SampleParams *p, const unsigned char *allow) {
     if (!rt || !p) return -1;
-    return sp_sample_allow(rt->logits, rt->mdl->m.hp.n_vocab, rt->hist, rt->n_hist,
+    return sp_sample_allow(rt->logits, rt_m_vocab(rt->mdl), rt->hist, rt->n_hist,
                            p, &rt->rng, allow);
 }
 
@@ -1325,13 +1412,17 @@ int rt_token_bytes(Runtime *rt, int id, const unsigned char **out) {
 int rt_greedy(Runtime *rt) {
     if (!rt) return -1;
     int bi = 0;
-    for (int i = 1; i < rt->mdl->m.hp.n_vocab; i++)
+    for (int i = 1; i < rt_m_vocab(rt->mdl); i++)
         if (rt->logits[i] > rt->logits[bi]) bi = i;
     return bi;
 }
 
 int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     if (!rt || !ids || n <= 0 || !out) return -1;
+    if (rt_is_g4(rt)) {
+        rt_set_error("embeddings are not supported for this architecture");
+        return -1;
+    }
     const int E = rt->mdl->m.hp.n_embd;
     if (cap < E) return -1;
     for (int i = 0; i < n; i++)
@@ -1387,11 +1478,57 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     return E;
 }
 
+// Text-only Gemma 4 turn template: <bos>, an optional system turn, one
+// <|turn>role\n...<turn|>\n block per message, then the model generation
+// prompt. Tool declarations and the reasoning channel are a later step (T4.6);
+// this covers plain conversation so the model is usable end to end.
+static int g4_cat(char *out, size_t cap, size_t *at, const char *s) {
+    size_t n = strlen(s);
+    if (*at + n + 1 > cap) return -1;
+    memcpy(out + *at, s, n);
+    *at += n;
+    out[*at] = 0;
+    return 0;
+}
+static int g4_catf(char *out, size_t cap, size_t *at, const char *fmt, const char *a) {
+    int n = snprintf(out + *at, cap - *at, fmt, a);
+    if (n < 0 || (size_t)n >= cap - *at) return -1;
+    *at += (size_t)n;
+    return 0;
+}
+static int gemma4_chat_prompt(const ChatMsg *msgs, int n,
+                              char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    size_t at = 0;
+    out[0] = 0;
+    if (g4_cat(out, cap, &at, "<bos>")) return -1;
+    int first = 0;
+    if (n > 0 && msgs[0].role &&
+        (!strcmp(msgs[0].role, "system") || !strcmp(msgs[0].role, "developer"))) {
+        if (g4_cat(out, cap, &at, "<|turn>system\n")) return -1;
+        if (msgs[0].content && g4_cat(out, cap, &at, msgs[0].content)) return -1;
+        if (g4_cat(out, cap, &at, "<turn|>\n")) return -1;
+        first = 1;
+    }
+    for (int i = first; i < n; i++) {
+        const char *role = msgs[i].role ? msgs[i].role : "user";
+        if (!strcmp(role, "assistant")) role = "model";
+        if (!strcmp(role, "tool")) continue;   // tool results are T4.6
+        if (g4_catf(out, cap, &at, "<|turn>%s\n", role)) return -1;
+        if (msgs[i].content && g4_cat(out, cap, &at, msgs[i].content)) return -1;
+        if (g4_cat(out, cap, &at, "<turn|>\n")) return -1;
+    }
+    if (g4_cat(out, cap, &at, "<|turn>model\n")) return -1;
+    return (int)at;
+}
+
 // Chat rendering lives in chat.c: tools and tool results follow the model's
 // own Qwen ChatML dialect. The CLI keeps the no-tools form.
 int rt_chat_prompt(Runtime *rt, const ChatMsg *msgs, int n,
                    char *out, size_t cap, int think) {
-    (void)rt;
+    (void)think;
+    if (rt_is_g4(rt))
+        return gemma4_chat_prompt(msgs, n, out, cap);
     return chat_prompt_mode(msgs, n, NULL, 0, CHAT_MODE_QWEN, think, out, cap);
 }
 
