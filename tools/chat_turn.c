@@ -5,6 +5,8 @@
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "oneshot.h"
+#include "think.h"
+#include "clocksub.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -509,3 +511,230 @@ void repl(Chat *c) {
     if (g_cui) { cui_free(g_cui); g_cui = NULL; }
 }
 
+// Feed `pre` then decode. close_msg=1 feeds the EOS token afterwards so the
+// next turn can continue the same sequence with a fresh user message.
+// `asst` returns the generated text (caller frees).
+// Tool-call markup must not reach the terminal: hold back a suffix that could
+// be the start of a marker until it either completes or turns out to be text.
+static const char *const g_markers[] = { "<tool_call>", "<function=" };
+
+static size_t marker_suffix_len(const char *s, size_t n) {
+    size_t best = 0;
+    for (size_t i = 0; i < sizeof g_markers / sizeof g_markers[0]; i++) {
+        const char *m = g_markers[i];
+        size_t ml = strlen(m);
+        for (size_t k = n < ml - 1 ? n : ml - 1; k > best; k--)
+            if (!memcmp(s + n - k, m, k)) { best = k; break; }
+    }
+    return best;
+}
+
+// Earliest complete marker at or after s, or NULL.
+static const char *marker_find(const char *s) {
+    const char *best = NULL;
+    for (size_t i = 0; i < sizeof g_markers / sizeof g_markers[0]; i++) {
+        const char *p = strstr(s, g_markers[i]);
+        if (p && (!best || p < best)) best = p;
+    }
+    return best;
+}
+
+// Shared token-to-screen state. The local decoder hands over one token at a
+// time; the remote engine hands over arbitrary pieces, but the filtering
+// (think blocks, held-back tool markup) must be identical so the agent loop
+// and transcript behave the same on both engines.
+typedef struct {
+    Chat *c;
+    int stream, hold_markup, stream_done, in_think;
+    int first_piece;
+    char *as; size_t an, ac;
+    size_t out_n;
+} Out;
+
+static void out_piece(Out *o, const char *piece, int pn) {
+    if (pn <= 0) return;
+    Chat *c = o->c;
+    if (o->stream && !o->first_piece) {
+        o->first_piece = 1;
+        ui_thinking_stop();              // prefill is over, tokens start now
+    }
+    if (think_is_open(piece, pn)) {
+        o->in_think = 1;
+        return;
+    }
+    if (think_is_close(piece, pn)) {
+        o->in_think = 0;
+        return;
+    }
+    if (o->in_think && !c->show_all) {
+        if (c->think) ui_stream(CUI_THINK, piece, (size_t)pn);
+        return;
+    }
+    if (o->an + (size_t)pn + 1 > o->ac) {
+        size_t nc = (o->an + (size_t)pn + 1) * 2;
+        char *p = realloc(o->as, nc);
+        if (!p) return;
+        o->as = p;
+        o->ac = nc;
+    }
+    memcpy(o->as + o->an, piece, (size_t)pn);
+    o->an += (size_t)pn;
+    o->as[o->an] = 0;
+
+    if (o->stream && o->hold_markup) {
+        // Stream the text up to a marker; once one appears, keep the rest
+        // for the parser so the call renders as a card.
+        const char *mk = marker_find(o->as + o->out_n);
+        if (mk) {
+            if ((size_t)(mk - o->as) > o->out_n) {
+                ui_write_out(o->as + o->out_n, (size_t)(mk - o->as) - o->out_n);
+                o->out_n = (size_t)(mk - o->as);
+            }
+            o->hold_markup = 0;
+            o->stream_done = 1;
+        } else {
+            size_t safe = o->an - marker_suffix_len(o->as, o->an);
+            if (safe > o->out_n) {
+                ui_write_out(o->as + o->out_n, safe - o->out_n);
+                o->out_n = safe;
+            }
+        }
+    } else if (o->stream && !o->stream_done) {
+        ui_write_out(piece, (size_t)pn);
+        o->out_n = o->an;
+    }
+}
+
+// Finish streaming: release a held-back tail that turned out to be plain text.
+static char *out_finish(Out *o, size_t *shown) {
+    if (o->stream && o->hold_markup && !o->stream_done &&
+        o->as && o->an > o->out_n) {
+        ui_write_out(o->as + o->out_n, o->an - o->out_n);
+        o->out_n = o->an;
+    }
+    *shown = o->out_n;
+    ui_thinking_stop();
+    if (!o->as) {
+        o->as = malloc(1);
+        if (o->as) o->as[0] = 0;
+    }
+    return o->as;
+}
+
+int generate(Chat *c, const char *pre, int close_msg, int stream,
+                    int hold_markup, char **asst, size_t *shown,
+                    int *ptok, double *pms, int *gtok, double *gms, double *ttfb) {
+    double t_all = now_ms();             // Enter -> first token, includes prefill
+    *shown = 0;
+    c->last_err[0] = 0;
+    if (feed_text(c, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
+
+    Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    if (!c->gen_flags) {
+        c->gen_cap = rt_n_ctx(c->rt);
+        if (c->gen_cap > 0) c->gen_flags = calloc((size_t)c->gen_cap, 1);
+    }
+    int gen = 0;
+    double t0 = now_ms(), first = -1, last_foot = 0;
+    int tok;
+    g_esc_armed_ms = 0;
+    while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
+        if (g_intr || gen_esc_poll(c)) break;
+        // --greedy only lowers the temperature to 0, so the repetition penalty
+        // (the model's 1.05) still applies. A raw argmax on the logits and a
+        // --repeat-penalty 1.0 remain available for pure-greedy experiments.
+        tok = c->raw_greedy ? rt_greedy(c->rt) : rt_sample(c->rt, &c->sp);
+        if (tok < 0) break;
+        char piece[512];
+        if (rt_is_eog(c->rt, tok)) break;
+        int pn = rt_piece(c->rt, tok, piece, (int)sizeof piece);
+        if (first < 0) first = kllm_dt_ms(t_all);
+        out_piece(&o, piece, pn);
+        gen++;
+        if (ui_on() && first >= 0) {
+            double now = now_ms();
+            if (now - last_foot >= 120) {
+                cui_set_context_used(g_cui, chat_pos(c));
+                ui_footer_update(gen, gen > 0 ? 1000.0 * gen / (now - t0) : 0.0);
+                last_foot = now;
+            }
+        }
+        if (rt_feed(c->rt, tok)) break;
+        if (c->gen_flags) {
+            int at = rt_pos(c->rt) - 1;
+            if (at >= 0 && at < c->gen_cap) c->gen_flags[at] = 1;
+        }
+    }
+    *gms = kllm_dt_ms(t0);
+    *gtok = gen;
+    *ttfb = first;
+    g_esc_armed_ms = 0;
+    *asst = out_finish(&o, shown);
+    if (ui_on()) ui_footer_update(gen, *gms > 0 ? 1000.0 * gen / *gms : 0.0);
+
+    if (close_msg) {
+        int e = rt_eos(c->rt);
+        if (e >= 0 && rt_pos(c->rt) < rt_n_ctx(c->rt)) rt_feed(c->rt, e);
+    }
+    return 0;
+}
+
+static int remote_sink(void *ud, const char *piece, size_t n) {
+    Out *o = ud;
+    if (gen_esc_poll(o->c)) return 1;      // stop the stream on double Esc
+    out_piece(ud, piece, (int)n);
+    return 0;
+}
+
+// Same contract as generate(), but the prompt chunk and the reply live in the
+// engine's own sequence. remote_generate appends <|im_end|> itself, so the
+// close_msg flag is implicit.
+int generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
+                           char **asst, size_t *shown,
+                           int *ptok, double *pms, int *gtok, double *gms,
+                           double *ttfb) {
+    double t0 = now_ms();
+    size_t out_n = 0;
+    *shown = 0;
+    Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    char err[256] = "";
+    char *raw = NULL;
+    int pt = 0, gt = 0;
+    double ppm = 0, ggm = 0, tf = -1;
+    float temp = (c->greedy || c->raw_greedy) ? 0.0f : c->sp.temp;
+    g_esc_armed_ms = 0;
+    int rc = remote_generate(c->rem, pre, c->npred, temp, c->sp.top_k,
+                             c->sp.top_p, c->sp.min_p, c->sp.repeat_penalty,
+                             c->sp.repeat_last, c->sp.seed, remote_sink, &o,
+                             &raw, &pt, &gt, &ppm, &ggm, &tf, err, sizeof err);
+    g_esc_armed_ms = 0;
+    free(raw);
+    double wall = kllm_dt_ms(t0);
+    if (rc) {
+        if (g_intr) {
+            // Double Esc stopped the stream: keep the partial answer, like
+            // the local path does on Ctrl-C, and let the caller report it.
+            if (ppm <= 0) ppm = wall;
+            if (ggm <= 0) ggm = wall;
+            *ptok = pt; *pms = ppm; *gtok = gt; *gms = ggm; *ttfb = tf;
+            *asst = out_finish(&o, shown);
+            return 0;
+        }
+        out_finish(&o, &out_n);           // keep whatever already streamed
+        free(o.as);
+        ui_thinking_stop();
+        if (err[0]) chat_log("[engine: %s]\n", err);
+        return -1;
+    }
+    // The server reports prompt/predicted timings in ms. Fall back to wall
+    // time so the stats line stays meaningful with a server that omits them.
+    if (ppm <= 0) ppm = wall;
+    if (ggm <= 0) ggm = wall;
+    *ptok = pt; *pms = ppm; *gtok = gt; *gms = ggm; *ttfb = tf;
+    *asst = out_finish(&o, shown);
+    if (ui_on()) {
+        cui_set_context_used(g_cui, chat_pos(c));
+        ui_footer_update(gt, ggm > 0 ? 1000.0 * gt / ggm : 0.0);
+    }
+    return 0;
+}

@@ -238,6 +238,11 @@ int  generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
 void run_turn(Chat *c, const char *line);
 void repl(Chat *c);
 
+// Prompt/compaction/vision helpers (tools/chat_prompt.c).
+int  feed_text(Chat *c, const char *text, int *ntok, double *ms);
+int  vision_init(Chat *c);
+void hist_drop_prefix(Chat *c, int n);
+
 void install_sigwinch(void);
 void hist_push(Chat *c, const char *role, const char *text);
 void update_found_cb(void *ctx, const char *latest);
