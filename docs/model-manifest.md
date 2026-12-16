@@ -67,7 +67,7 @@ TTS возвращает найденный каталог, поэтому гр�
 | ключ | пайплайн | смысл | умолчание |
 |---|---|---|---|
 | `kind` | все | `tts`, `asr`, `vision` | не проверяется |
-| `family` | все | `vits`, `gigaam`, `qwen3vl` | не проверяется |
+| `family` | все | `vits`, `gigaam`, `qwen3vl`, `gemma4v` | не проверяется |
 | `graph` | tts, asr | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx` |
 | `mmproj` | vision | файл проектора в каталоге | `mmproj.gguf` |
 | `vocab` | asr | словарь CTC | кэш Hugging Face |
@@ -119,6 +119,16 @@ Vision-модель:
   "kind": "vision",
   "family": "qwen3vl",
   "mmproj": "mmproj-0.8B-F16.gguf"
+}
+```
+
+Проектор Gemma 4 отличается семейством (`gemma4v`), всё остальное так же:
+
+```json
+{
+  "kind": "vision",
+  "family": "gemma4v",
+  "mmproj": "gemma-4-E2B-it-mmproj-F16.gguf"
 }
 ```
 

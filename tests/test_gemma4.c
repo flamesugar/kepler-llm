@@ -228,6 +228,27 @@ int main(void) {
     gemma4_state_reset(st);
     CK(gemma4_forward(&m, st, 1, 0, NULL) == 0, "forward without logits");
     CK(gemma4_forward(&m, st, 1, 8, lg) != 0, "position past cache rejected");
+
+    // Supplied raw embeddings (image rows) bypass the sqrt(n_embd) token
+    // scaling and take their PLE rows from token 0.
+    float emb[E];
+    for (int i = 0; i < E; i++) emb[i] = 0.25f + 0.01f * (float)i;
+    float *lg2 = malloc((size_t)V * sizeof(float));
+    gemma4_state_reset(st);
+    finite = 1;
+    int rc_e = gemma4_forward_embd(&m, st, emb, 0, lg);
+    for (int i = 0; i < V; i++)
+        if (!isfinite(lg[i]) || fabsf(lg[i]) > 30.0001f) finite = 0;
+    CK(rc_e == 0 && finite, "raw embedding forward produces bounded logits");
+    gemma4_state_reset(st);
+    CK(gemma4_forward_embd(&m, st, emb, 0, lg2) == 0 &&
+       !memcmp(lg, lg2, (size_t)V * sizeof(float)),
+       "raw embedding forward is repeatable after reset");
+    CK(gemma4_forward_embd(&m, st, NULL, 0, lg) != 0,
+       "raw embedding forward rejects NULL");
+    CK(gemma4_forward_embd(&m, st, emb, 8, lg) != 0,
+       "raw embedding forward rejects position past cache");
+    free(lg2);
     free(lg);
     gemma4_state_free(st);
 #undef CK

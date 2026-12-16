@@ -727,9 +727,20 @@ int vision_init(Chat *c) {
         vision_free(c->vis); c->vis = NULL;
         return -1;
     }
-    if (tok_one(c->rt, "<|image_pad|>") < 0 ||
-        tok_one(c->rt, "<|vision_start|>") < 0 ||
-        tok_one(c->rt, "<|vision_end|>") < 0) {
+    const int g4 = rt_is_gemma4(c->rt);
+    const int vis_g4 = vision_arch(c->vis) == VISION_ARCH_GEMMA4V;
+    if (g4 != vis_g4) {
+        snprintf(c->last_err, sizeof c->last_err,
+                 "vision: %s: projector architecture does not match %s",
+                 c->mmproj, g4 ? "Gemma 4" : "Qwen3.5-VL");
+        chat_log("[%s]\n", c->last_err);
+        vision_free(c->vis); c->vis = NULL;
+        return -1;
+    }
+    if (g4 ? (tok_one(c->rt, "<|image>") < 0 || tok_one(c->rt, "<image|>") < 0)
+           : (tok_one(c->rt, "<|image_pad|>") < 0 ||
+              tok_one(c->rt, "<|vision_start|>") < 0 ||
+              tok_one(c->rt, "<|vision_end|>") < 0)) {
         snprintf(c->last_err, sizeof c->last_err,
                  "vision: tokenizer has no vision tokens; not a VL model");
         chat_log("[%s]\n", c->last_err);

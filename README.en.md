@@ -210,8 +210,8 @@ More options and troubleshooting: [INSTALL.md](INSTALL.md).
 
 Text LLMs are standard GGUF files with `general.architecture = qwen35` (the
 Qwen3.5 family, GPU/CPU/hybrid) or `gemma4` (the Gemma 4 text backbone: E2B is
-checked, CPU-only for now and experimental; Gemma 4 image/audio `mmproj`
-inputs are not wired yet). TTS/ASR models are separate ONNX
+checked, CPU-only for now and experimental; Gemma 4 image inputs via a
+`gemma4v` `mmproj` are wired, audio is not yet). TTS/ASR models are separate ONNX
 graphs (optionally with a `kepler.json` manifest), and vision uses a separate
 `mmproj*.gguf`. Models are not bundled in the repository or the release
 archive. The fastest way to get a text model:
@@ -239,7 +239,8 @@ Voice and vision are configured separately: TTS looks in
 GigaAM-v4 from the Hugging Face cache or `~/.local/share/kepler/asr`, and
 vision uses `mmproj*.gguf` next to the model (or in its immediate
 subdirectories) or an installed model under `~/.local/share/kepler/vision`
-via `kepler.json`; the projector must match the text model embedding width.
+via `kepler.json`; the projector must match the text model embedding width
+and architecture (`qwen3vl` or `gemma4v`).
 Check discovered pipelines
 with `tools/model_info --scan ~/.local/share/kepler`; step-by-step notes are
 in [docs/kepler-cli.md](docs/kepler-cli.md) and
@@ -337,10 +338,11 @@ shows recognisers and `--asr-auto-pull` allows downloading a missing model.
 Vision is enabled with `--image`: `--mmproj` or `KEPLER_VISION_MMPROJ` wins
 when set, otherwise chat looks for a compatible `mmproj*.gguf` next to the
 model, in its immediate subdirectories and in the installed vision pipeline.
-The projector width is checked against the text model embedding; on a
-mismatch chat names a matching model for `/model` or asks for `--mmproj`
-instead of just saying "no mmproj". `agent` also has `view_image` and
-`screenshot` tools.
+The projector width is checked against the text model embedding, and the
+projector architecture against the model architecture (Qwen3.5-VL ↔ `qwen3vl`,
+Gemma 4 ↔ `gemma4v`); on a mismatch chat names a matching model for `/model`
+or asks for `--mmproj` instead of just saying "no mmproj". `agent` also has
+`view_image` and `screenshot` tools.
 
 Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
 layer: `/etc/kepler/chat.conf`). Change and save one value with
@@ -443,6 +445,9 @@ same machine).
 - Gemma 4 text backbone (experimental, CPU): sliding/full attention with
   shared K/V, PLE, its native chat template and a tool-call DSL
   (`<|tool_call>`).
+- Gemma 4 vision (experimental, CPU): a `gemma4v` tower (patch 48, 3×3
+  average pooling, GELU projector) through a separate `mmproj`, with
+  `<|image>`/`<image|>` markers; Gemma 4 audio is not wired yet.
 - Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 for matrices, F16/F32 for norms
   and other small tensors; GGUF tensor types are repacked into GPU-native
   layouts at load time.
@@ -467,15 +472,17 @@ same machine).
   `Ctrl+G` in chat (streamed dictation), `--mic`/`--mic-file`,
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,
   `tools/asr_native` (in the source tree).
-- Vision: Qwen3.5-VL via a separate `mmproj*.gguf` (our own CLIP encoder,
-  no llama.cpp; preview). `chat --image photo.png --mmproj mmproj.gguf -p
-  "what is this?"` (or `--image` with an installed vision model). `chat`
-  picks a `mmproj` whose output width matches the text model embedding and
-  suggests a matching model on a mismatch. The encoder
+- Vision: Qwen3.5-VL and (experimentally) Gemma 4 images on CPU via a
+  separate `mmproj*.gguf` (our own encoders, no llama.cpp; preview).
+  `chat --image photo.png --mmproj mmproj.gguf -p "what is this?"` (or
+  `--image` with an installed vision model). `chat` picks a `mmproj` whose
+  output width and architecture (`qwen3vl`/`gemma4v`) match the text model
+  and suggests a matching model on a mismatch. The Qwen3.5-VL encoder
   chooses CPU or GPU from the patch grid (the card from 96 patch tokens;
   `KEPLER_VISION_GPU=1/0` forces the choice); patch embeddings replace
-  `<|image_pad|>` with mrope row/column positions. In `agent` mode
-  `view_image` and `screenshot` tools are available.
+  `<|image_pad|>` with mrope row/column positions. Gemma 4 is CPU-only and
+  its embeddings sit between `<|image>` and `<image|>` without a pad token.
+  In `agent` mode `view_image` and `screenshot` tools are available.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, session journal/`/resume`, remote
   llama.cpp engine support, a separate settings file, voice, mouse support
@@ -497,8 +504,8 @@ not a demo either: it runs real models on a 12-year-old laptop.
 What works today:
 
 - Qwen3.5-0.8B/2B/4B in GGUF (Q4/Q5/Q6/Q8) on GPU, CPU, or hybrid when
-  weights do not fit in VRAM; experimental Gemma 4 E2B (text, chat and
-  tool calls) on the CPU path;
+  weights do not fit in VRAM; experimental Gemma 4 E2B (text, chat, tool
+  calls and images via `mmproj`) on the CPU path;
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools, automatic context compaction, session journal/`/resume` and a
@@ -506,7 +513,7 @@ What works today:
   (`kepler sessions list|export|delete`, `--json`) and one-shot prompts can
   return a single JSON document (`kepler chat -p ... --format json --file ...`);
 - native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
-  Qwen3.5-VL vision preview via `--image`;
+  Qwen3.5-VL / Gemma 4 vision preview via `--image`;
 - quality gates: `make test` compares logits with llama.cpp, with separate
   tests for quants, offload, long context and HTTP; `make test-fast` runs the
   model-free suite.
@@ -516,9 +523,9 @@ Where it is still rough:
 - one GPU family (Kepler, sm_30) and a narrow model set are tested in depth;
   other cards and drivers may surprise you;
 - the API, `chat.conf` format and flags may still change;
-- voice and vision are previews: verified on `ru_vits`/MMS, GigaAM-v4 and
-  Qwen3.5-VL, but there is no image or music generation yet, and vision has
-  seen less testing than text; Gemma 4 has no GPU path or multimodal inputs
+- voice and vision are previews: verified on `ru_vits`/MMS, GigaAM-v4,
+  Qwen3.5-VL and Gemma 4, but there is no image or music generation yet, and
+  vision has seen less testing than text; Gemma 4 has no GPU path or audio
   yet;
 - there are no production guarantees: backups, output checks and your own
   tests remain your responsibility.

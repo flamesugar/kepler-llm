@@ -460,9 +460,10 @@ make kernel-packs SM_PACKS="30 50 61 75 86"
 ## Чего не делаем
 
 - обучение, файнтюн, мульти-GPU, тензорный параллелизм;
-- другие архитектуры кроме qwen35/GDN и текстового Gemma 4 (CPU-путь;
-  Qwen3.8 на arch qwen35 с `output_gate_type=swish` и untied head
-  поддержана; Gemma 4 MoE/мультимодальные входы, Qwen4/QSA — нет);
+- другие архитектуры кроме qwen35/GDN и Gemma 4 (CPU-путь: текст и
+  изображения через `gemma4v`, без аудио; Qwen3.8 на arch qwen35 с
+  `output_gate_type=swish` и untied head поддержана; Gemma 4 MoE и аудио,
+  Qwen4/QSA — нет);
 - стабильный ABI 1.0 до разреза модели/сессии;
 - C++/Rust API как основной: C ABI достаточно для Python и Go;
 - не обещаем sm_30 на новых драйверах, где NVIDIA его уже убрала.

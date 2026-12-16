@@ -55,7 +55,9 @@ static void set_err(const char *what, const char *name) {
     snprintf(g_err, sizeof g_err, "%s%s%s", what, name ? ": " : "", name ? name : "");
 }
 
-static float *t_f32(GgufFile *g, const char *name, size_t want) {
+void vision_set_error(const char *what, const char *name) { set_err(what, name); }
+
+float *vision_load_f32(GgufFile *g, const char *name, size_t want) {
     GgufTensor *t = gguf_find(g, name);
     if (!t) { set_err("missing tensor", name); return NULL; }
     size_t n = 1;
@@ -69,7 +71,7 @@ static float *t_f32(GgufFile *g, const char *name, size_t want) {
 }
 
 // Convert an F16/F32 GGUF matrix to row-major F32 [rows][cols].
-static float *t_mat(GgufFile *g, const char *name, int rows, int cols) {
+float *vision_load_mat(GgufFile *g, const char *name, int rows, int cols) {
     GgufTensor *t = gguf_find(g, name);
     if (!t) { set_err("missing tensor", name); return NULL; }
     size_t n = 1;
@@ -94,9 +96,10 @@ static float *t_mat(GgufFile *g, const char *name, int rows, int cols) {
 void vision_free(VisionEngine *v) {
     if (!v) return;
     slot_unregister(v->slot_id);
+    vision_gemma4_free(v);
     free(v->patch_w[0]); free(v->patch_w[1]); free(v->patch_ws); free(v->patch_b);
     free(v->pos); free(v->post_w); free(v->post_b);
-    for (int i = 0; i < v->L; i++) {
+    if (v->layers) for (int i = 0; i < v->L; i++) {
         VL *l = &v->layers[i];
         free(l->ln1_w); free(l->ln1_b);
         free(l->qkv_w); free(l->qkv_b);
@@ -139,8 +142,10 @@ static const char *vision_mmproj_path(const char *path, char *out, size_t cap) {
     return out;
 }
 
-int vision_peek_dim(const char *mmproj_path, int *dim, char *err, size_t errcap) {
+static int vision_peek(const char *mmproj_path, int *dim, int *arch_out,
+                       char *err, size_t errcap) {
     if (dim) *dim = 0;
+    if (arch_out) *arch_out = -1;
     char resolved[1024];
     g_err[0] = 0;
     const char *rp = vision_mmproj_path(mmproj_path, resolved, sizeof resolved);
@@ -160,7 +165,11 @@ int vision_peek_dim(const char *mmproj_path, int *dim, char *err, size_t errcap)
         return -1;
     }
     const char *pt = gguf_str(&g, "clip.projector_type");
-    if (!pt || strcmp(pt, "qwen3vl_merger")) {
+    if (!pt) pt = gguf_str(&g, "clip.vision.projector_type");
+    int varch = -1;
+    if (pt && !strcmp(pt, "qwen3vl_merger")) varch = VISION_ARCH_QWEN3VL;
+    else if (pt && !strcmp(pt, "gemma4v")) varch = VISION_ARCH_GEMMA4V;
+    if (varch < 0) {
         if (err) snprintf(err, errcap, "%s: unsupported projector %s", rp, pt ? pt : "?");
         gguf_close(&g);
         return -1;
@@ -173,7 +182,16 @@ int vision_peek_dim(const char *mmproj_path, int *dim, char *err, size_t errcap)
     }
     gguf_close(&g);
     if (dim) *dim = (int)proj;
+    if (arch_out) *arch_out = varch;
     return 0;
+}
+
+int vision_peek_dim(const char *mmproj_path, int *dim, char *err, size_t errcap) {
+    return vision_peek(mmproj_path, dim, NULL, err, errcap);
+}
+
+int vision_peek_arch(const char *mmproj_path, int *arch, char *err, size_t errcap) {
+    return vision_peek(mmproj_path, NULL, arch, err, errcap);
 }
 
 // The two patch kernels are always used as their sum; folding them once keeps
@@ -185,6 +203,23 @@ int vision_patch_fuse(VisionEngine *v) {
     for (size_t i = 0; i < n; i++) w[i] = v->patch_w[0][i] + v->patch_w[1][i];
     v->patch_ws = w;
     return 0;
+}
+
+static void vision_slot_register(VisionEngine *v, const char *mmproj_path,
+                                 double t_load0) {
+    Slot s;
+    memset(&s, 0, sizeof s);
+    snprintf(s.modality, sizeof s.modality, "vision");
+    snprintf(s.file, sizeof s.file, "%s", mmproj_path);
+    snprintf(s.backend, sizeof s.backend, "cpu");
+    snprintf(s.caps, sizeof s.caps, "image,embed");
+    s.weights_mb = slot_file_mb(mmproj_path);
+    s.ram_mb = s.weights_mb;
+    s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+    v->ram_mb = s.ram_mb;
+    char serr[128];
+    if (slot_register(&s, serr, sizeof serr) == 0)
+        snprintf(v->slot_id, sizeof v->slot_id, "%s", s.id);
 }
 
 VisionEngine *vision_load(const char *mmproj_path) {
@@ -209,10 +244,18 @@ VisionEngine *vision_load(const char *mmproj_path) {
         goto fail;
     }
     const char *proj_type = gguf_str(&g, "clip.projector_type");
+    if (!proj_type) proj_type = gguf_str(&g, "clip.vision.projector_type");
+    if (proj_type && !strcmp(proj_type, "gemma4v")) {
+        if (vision_gemma4_load(v, &g)) goto fail;
+        gguf_close(&g);
+        vision_slot_register(v, mmproj_path, t_load0);
+        return v;
+    }
     if (!proj_type || strcmp(proj_type, "qwen3vl_merger")) {
         set_err("unsupported projector", proj_type);
         goto fail;
     }
+    v->arch = VISION_ARCH_QWEN3VL;
 
     uint32_t u;
 #define U32(field, key) do { if (gguf_u32(&g, key, &u)) { set_err("missing metadata", key); goto fail; } v->field = (int)u; } while (0)
@@ -254,12 +297,12 @@ VisionEngine *vision_load(const char *mmproj_path) {
         goto fail;
     }
 
-    v->patch_w[0] = t_mat(&g, "v.patch_embd.weight",   v->C, 3 * v->patch * v->patch);
-    v->patch_w[1] = t_mat(&g, "v.patch_embd.weight.1", v->C, 3 * v->patch * v->patch);
-    v->patch_b    = t_f32(&g, "v.patch_embd.bias", v->C);
-    v->pos        = t_mat(&g, "v.position_embd.weight", v->n_per_side * v->n_per_side, v->C);
-    v->post_w     = t_f32(&g, "v.post_ln.weight", v->C);
-    v->post_b     = t_f32(&g, "v.post_ln.bias", v->C);
+    v->patch_w[0] = vision_load_mat(&g, "v.patch_embd.weight",   v->C, 3 * v->patch * v->patch);
+    v->patch_w[1] = vision_load_mat(&g, "v.patch_embd.weight.1", v->C, 3 * v->patch * v->patch);
+    v->patch_b    = vision_load_f32(&g, "v.patch_embd.bias", v->C);
+    v->pos        = vision_load_mat(&g, "v.position_embd.weight", v->n_per_side * v->n_per_side, v->C);
+    v->post_w     = vision_load_f32(&g, "v.post_ln.weight", v->C);
+    v->post_b     = vision_load_f32(&g, "v.post_ln.bias", v->C);
     if (!v->patch_w[0] || !v->patch_w[1] || !v->patch_b || !v->pos || !v->post_w || !v->post_b)
         goto fail;
     if (vision_patch_fuse(v)) goto fail;
@@ -271,10 +314,10 @@ VisionEngine *vision_load(const char *mmproj_path) {
         VL *l = &v->layers[i];
 #define T(dst, suffix, rows, cols) do { \
         snprintf(name, sizeof name, "v.blk.%d.%s", i, suffix); \
-        dst = t_mat(&g, name, rows, cols); if (!dst) goto fail; } while (0)
+        dst = vision_load_mat(&g, name, rows, cols); if (!dst) goto fail; } while (0)
 #define B(dst, suffix, n) do { \
         snprintf(name, sizeof name, "v.blk.%d.%s", i, suffix); \
-        dst = t_f32(&g, name, n); if (!dst) goto fail; } while (0)
+        dst = vision_load_f32(&g, name, n); if (!dst) goto fail; } while (0)
         B(l->ln1_w, "ln1.weight", v->C);
         B(l->ln1_b, "ln1.bias", v->C);
         T(l->qkv_w, "attn_qkv.weight", 3 * v->C, v->C);
@@ -292,29 +335,15 @@ VisionEngine *vision_load(const char *mmproj_path) {
     }
 
     v->proj_in = 4 * v->C;
-    v->mm0_w = t_mat(&g, "mm.0.weight", v->proj_in, v->proj_in);
-    v->mm0_b = t_f32(&g, "mm.0.bias", v->proj_in);
-    v->mm2_w = t_mat(&g, "mm.2.weight", v->proj, v->proj_in);
-    v->mm2_b = t_f32(&g, "mm.2.bias", v->proj);
+    v->mm0_w = vision_load_mat(&g, "mm.0.weight", v->proj_in, v->proj_in);
+    v->mm0_b = vision_load_f32(&g, "mm.0.bias", v->proj_in);
+    v->mm2_w = vision_load_mat(&g, "mm.2.weight", v->proj, v->proj_in);
+    v->mm2_b = vision_load_f32(&g, "mm.2.bias", v->proj);
     if (!v->mm0_w || !v->mm0_b || !v->mm2_w || !v->mm2_b)
         goto fail;
 
     gguf_close(&g);
-    {
-        Slot s;
-        memset(&s, 0, sizeof s);
-        snprintf(s.modality, sizeof s.modality, "vision");
-        snprintf(s.file, sizeof s.file, "%s", mmproj_path);
-        snprintf(s.backend, sizeof s.backend, "cpu");
-        snprintf(s.caps, sizeof s.caps, "image,embed");
-        s.weights_mb = slot_file_mb(mmproj_path);
-        s.ram_mb = s.weights_mb;
-        s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
-        v->ram_mb = s.ram_mb;
-        char serr[128];
-        if (slot_register(&s, serr, sizeof serr) == 0)
-            snprintf(v->slot_id, sizeof v->slot_id, "%s", s.id);
-    }
+    vision_slot_register(v, mmproj_path, t_load0);
     return v;
 
 fail:
@@ -323,6 +352,7 @@ fail:
     return NULL;
 }
 
+int vision_arch(const VisionEngine *v) { return v ? v->arch : -1; }
 int vision_text_dim(const VisionEngine *v) { return v ? v->proj : 0; }
 
 // Host megabytes the projector keeps resident (weights read from the mmproj).
@@ -342,10 +372,19 @@ static int round_by_factor(float x, int f) {
 static int ceil_by_factor(float x, int f) { return (int)ceilf(x / (float)f) * f; }
 static int floor_by_factor(float x, int f) { return (int)floorf(x / (float)f) * f; }
 
+// Gemma 4's calc_size_preserved_ratio uses std::round (half away from zero),
+// while the Qwen3-VL path matches Python round() (half to even).
+static int round_by_factor_away(float x, int f) {
+    return (int)roundf(x / (float)f) * f;
+}
+
 void vision_target_size(const VisionEngine *v, int w, int h, int *tw, int *th) {
     const int align = v->patch * v->merge;
-    int wb = round_by_factor((float)w, align);
-    int hb = round_by_factor((float)h, align);
+    const int away = v->arch == VISION_ARCH_GEMMA4V;
+    int wb = away ? round_by_factor_away((float)w, align)
+                  : round_by_factor((float)w, align);
+    int hb = away ? round_by_factor_away((float)h, align)
+                  : round_by_factor((float)h, align);
     if (wb < align) wb = align;
     if (hb < align) hb = align;
     if ((int64_t)hb * wb > v->max_pixels) {
@@ -623,6 +662,9 @@ static void apply_vision_rope(float *qkv, int n, int H, int D, const int *rows, 
 
 int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
                   float **out, int *n_tokens) {
+    if (!v) { set_err("no vision engine", NULL); return -1; }
+    if (v->arch == VISION_ARCH_GEMMA4V)
+        return vision_gemma4_encode(v, pix, tw, th, out, n_tokens);
     const BackendOps *bo = backend_ops_find("cpu");
     if (!bo) { set_err("backend ops unavailable", "cpu"); return -1; }
     const int C = v->C, F = v->F, H = v->H, D = v->D, P = v->patch;

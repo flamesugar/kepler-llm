@@ -16,6 +16,7 @@
 #include "slot_pool.h"
 #include "slots.h"
 #include "gpu.h"
+#include "vision_find.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -925,6 +926,14 @@ static int vision_ensure(void) {
     if (vision_text_dim(g_vis) != rt_n_embd(g_rt)) {
         fprintf(stderr, "serve: vision output %d != model embedding %d\n",
                 vision_text_dim(g_vis), rt_n_embd(g_rt));
+        vision_free(g_vis);
+        g_vis = NULL;
+        return -1;
+    }
+    const int g4 = rt_is_gemma4(g_rt);
+    if (g4 != (vision_arch(g_vis) == VISION_ARCH_GEMMA4V)) {
+        fprintf(stderr, "serve: vision %s: projector architecture does not match %s\n",
+                g_mmproj, g4 ? "Gemma 4 (gemma4v)" : "Qwen3.5-VL (qwen3vl_merger)");
         vision_free(g_vis);
         g_vis = NULL;
         return -1;
@@ -2026,31 +2035,10 @@ static int srv_listen(const char *host, int port) {
     return s;
 }
 
-// Locate a mmproj next to the model when --mmproj was not given.
+// Locate a compatible mmproj next to the model when --mmproj was not given.
 static int find_mmproj(const char *model, char *out, size_t cap) {
-    const char *slash = strrchr(model, '/');
-    char dir[PATH_MAX];
-    if (slash) {
-        size_t n = (size_t)(slash - model);
-        if (n >= sizeof dir) return -1;
-        memcpy(dir, model, n); dir[n] = 0;
-    } else {
-        snprintf(dir, sizeof dir, ".");
-    }
-    DIR *d = opendir(dir);
-    if (!d) return -1;
-    struct dirent *e;
-    int found = -1;
-    while ((e = readdir(d))) {
-        size_t l = strlen(e->d_name);
-        if (strncmp(e->d_name, "mmproj", 6) != 0) continue;
-        if (l < 5 || strcmp(e->d_name + l - 5, ".gguf") != 0) continue;
-        snprintf(out, cap, "%s/%s", dir, e->d_name);
-        found = 0;
-        break;
-    }
-    closedir(d);
-    return found;
+    int dim = vision_peek_model_dim(model);
+    return vision_find_for_model(model, dim, NULL, out, cap, NULL, 0);
 }
 
 

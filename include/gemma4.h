@@ -89,5 +89,9 @@ void      gemma4_state_reset(Gm4State *s);
 // non-NULL the final norm, tied LM head and softcap are applied and
 // n_vocab floats are written. Returns 0 on success.
 int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *logits);
+// Run one supplied embedding row (n_embd floats) at `pos`, unscaled, with the
+// token-0 per-layer embedding and sequential positions. Returns 0 on success.
+int gemma4_forward_embd(const Gm4Model *m, Gm4State *s, const float *embd,
+                        int pos, float *logits);
 
 #endif

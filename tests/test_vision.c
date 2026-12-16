@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,6 +49,37 @@ static int all_finite(const float *p, size_t n) {
 static void write_file(const char *path, const char *text) {
     FILE *f = fopen(path, "w");
     if (f) { fputs(text, f); fclose(f); }
+}
+
+// Metadata-only GGUF header: enough for vision_find_for_model's architecture
+// and embedding-width checks without weights.
+static void put_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void put_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void put_str(FILE *f, const char *s) {
+    uint64_t n = strlen(s);
+    put_u64(f, n);
+    fwrite(s, 1, (size_t)n, f);
+}
+static void write_peek_model(const char *path, const char *arch, uint32_t embd) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite("GGUF", 1, 4, f);
+    put_u32(f, 3);
+    put_u64(f, 0);   // tensors
+    put_u64(f, 2);   // metadata entries
+    put_str(f, "general.architecture");
+    put_u32(f, 8);   // string
+    put_str(f, arch);
+    char key[96];
+    snprintf(key, sizeof key, "%s.embedding_length", arch);
+    put_str(f, key);
+    put_u32(f, 4);   // u32
+    put_u32(f, embd);
+    // gguf_open requires the tensor-data alignment padding to be present even
+    // when the header declares zero tensors.
+    long pos = ftell(f);
+    while (pos > 0 && pos % 32) { fputc(0, f); pos++; }
+    fclose(f);
 }
 
 static void mkdirs(const char *path) {
@@ -184,8 +217,167 @@ static void find_checks(const char *mmproj, int dim) {
     if (system(cmd)) { /* best effort */ }
 }
 
+
+// Gemma 4 vision tower ("gemma4v"): 16-layer ViT, 3x3 pooling, 48-pixel
+// alignment. Like the Qwen check this is structural (model files are not in
+// git): projector width, geometry, token count, finite repeatable embeddings
+// and a difference between two images.
+static float *planar_pattern(int w, int h, int variant) {
+    float *pix = malloc((size_t)3 * w * h * sizeof *pix);
+    if (!pix) return NULL;
+    const size_t plane = (size_t)w * h;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            for (int c = 0; c < 3; c++) {
+                int v = variant == 0 ? (x * 7 + y * 13 + c * 29) & 255
+                                     : ((x / 4 + y / 6 + c) & 1) ? 0 : 255;
+                pix[(size_t)c * plane + (size_t)y * w + x] = (float)v / 255.0f;
+            }
+    return pix;
+}
+
+static void gemma4_checks(const char *mmproj) {
+    int pd = -1, pa = -1;
+    char err[256] = "";
+    check(vision_peek_dim(mmproj, &pd, err, sizeof err) == 0 && pd == 1536,
+          "gemma4 peek: projector width matches");
+    check(vision_peek_arch(mmproj, &pa, err, sizeof err) == 0 &&
+          pa == VISION_ARCH_GEMMA4V, "gemma4 peek: projector architecture");
+    VisionEngine *v = vision_load(mmproj);
+    check(v != NULL, "gemma4 mmproj loads");
+    if (!v) { printf("gemma4: %s\n", vision_error()); return; }
+    check(vision_arch(v) == VISION_ARCH_GEMMA4V, "gemma4 arch tag");
+    check(vision_text_dim(v) == 1536, "gemma4 projector width");
+    check(vision_patch_size(v) == 16 && vision_merge(v) == 3 &&
+          vision_image_size(v) == 224, "gemma4 patch/merge/image size");
+
+    int tw = 0, th = 0;
+    vision_target_size(v, 96, 96, &tw, &th);
+    check(tw == 432 && th == 432, "gemma4 tiny input scales to min pixels");
+    vision_target_size(v, 120, 3000, &tw, &th);
+    check(tw == 144 && th == 3024,
+          "gemma4 target size rounds half away and aligns to 48");
+
+    unsigned char *rgb = pattern(60, 40, 0);
+    float *pix = NULL;
+    int ptw = 0, pth = 0;
+    check(rgb != NULL && vision_preprocess(v, rgb, 60, 40, &pix, &ptw, &pth) == 0,
+          "gemma4 preprocess");
+    check(ptw % 48 == 0 && pth % 48 == 0 && all_finite(pix, (size_t)3 * ptw * pth),
+          "gemma4 preprocessed pixels aligned and finite");
+    free(pix);
+    free(rgb);
+
+    float *p48a = planar_pattern(48, 48, 0);
+    float *p48b = planar_pattern(48, 48, 1);
+    float *p96 = planar_pattern(96, 96, 0);
+    check(p48a && p48b && p96, "gemma4 fixtures allocated");
+    if (p48a && p48b && p96) {
+        float *e0 = NULL, *e0b = NULL, *e1 = NULL, *e96 = NULL;
+        int n0 = 0, n0b = 0, n1 = 0, n96 = 0;
+        check(vision_encode(v, p48a, 48, 48, &e0, &n0) == 0 && n0 == 1,
+              "gemma4 encode 48x48 gives one token");
+        check(e0 && all_finite(e0, 1536), "gemma4 48x48 embedding finite");
+        check(vision_encode(v, p48a, 48, 48, &e0b, &n0b) == 0 &&
+              n0b == n0 && e0b && !memcmp(e0, e0b, 1536 * sizeof *e0),
+              "gemma4 same pixels encode identically");
+        check(vision_encode(v, p48b, 48, 48, &e1, &n1) == 0 && n1 == 1,
+              "gemma4 encode second 48x48 image");
+        int diff = 0;
+        if (e1) for (int i = 0; i < 1536; i++)
+            if (e1[i] != e0[i]) { diff = 1; break; }
+        check(diff, "gemma4 different images encode differently");
+        check(vision_encode(v, p96, 96, 96, &e96, &n96) == 0 &&
+              n96 == (96 / 48) * (96 / 48) &&
+              all_finite(e96, (size_t)n96 * 1536),
+              "gemma4 96x96 gives a 2x2 grid of merged tokens");
+        float *bad = NULL;
+        int nbad = 0;
+        check(vision_encode(v, p96, 50, 50, &bad, &nbad) != 0 &&
+              vision_error() && *vision_error(),
+              "gemma4 rejects unaligned size with a reason");
+        free(e0); free(e0b); free(e1); free(e96);
+    }
+    free(p48a); free(p48b); free(p96);
+    vision_free(v);
+
+    // Discovery matches the projector architecture, not just the output
+    // width: a Gemma 4 model must skip a qwen3vl_merger projector even when
+    // widths match, and a Qwen model must not accept gemma4v.
+    char abs[PATH_MAX];
+    if (realpath(mmproj, abs)) {
+        char root[] = "/tmp/kepler-vision-arch-XXXXXX";
+        if (mkdtemp(root)) {
+            char sub[512], mf[1200], body[PATH_MAX + 160];
+            snprintf(sub, sizeof sub, "%s/proj", root);
+            mkdirs(sub);
+            snprintf(mf, sizeof mf, "%s/kepler.json", sub);
+            snprintf(body, sizeof body,
+                     "{\"kind\":\"vision\",\"family\":\"gemma4v\","
+                     "\"mmproj\":\"%s\"}\n", abs);
+            write_file(mf, body);
+            char gm[600], qm[600], out[1024] = "", why[512] = "";
+            snprintf(gm, sizeof gm, "%s/gemma4.gguf", root);
+            snprintf(qm, sizeof qm, "%s/qwen.gguf", root);
+            write_peek_model(gm, "gemma4", 1536);
+            write_peek_model(qm, "qwen35", 1536);
+            check(vision_find_for_model(gm, 1536, NULL, out, sizeof out,
+                                        why, sizeof why) == 0 &&
+                  !strcmp(out, sub),
+                  "gemma4 find: selects gemma4v for a gemma4 model");
+            out[0] = 0; why[0] = 0;
+            check(vision_find_for_model(qm, 1536, NULL, out, sizeof out,
+                                        why, sizeof why) == -1 &&
+                  strstr(why, "architecture"),
+                  "gemma4 find: rejects gemma4v for a Qwen model");
+
+            // A prefixed projector name in the model's own directory
+            // ("gemma-4-E2B-it-mmproj-F16.gguf") is discovered too.
+            char linkp[700], ownroot[] = "/tmp/kepler-vision-own-XXXXXX";
+            char cmd[600];
+            if (mkdtemp(ownroot)) {
+                char ownm[600];
+                snprintf(ownm, sizeof ownm, "%s/gemma4.gguf", ownroot);
+                write_peek_model(ownm, "gemma4", 1536);
+                snprintf(linkp, sizeof linkp,
+                         "%s/gemma-4-E2B-it-mmproj-F16.gguf", ownroot);
+                if (symlink(abs, linkp) == 0) {
+                    out[0] = 0; why[0] = 0;
+                    check(vision_find_for_model(ownm, 1536, NULL, out,
+                                                sizeof out, why, sizeof why) == 0 &&
+                          !strcmp(out, linkp),
+                          "gemma4 find: discovers a -mmproj- GGUF next to the model");
+                }
+                snprintf(cmd, sizeof cmd, "rm -rf '%s'", ownroot);
+                if (system(cmd)) { /* best effort */ }
+            }
+            snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
+            if (system(cmd)) { /* best effort */ }
+        }
+    }
+}
+
 int main(void) {
     manifest_checks();
+
+    {
+        const char *home = getenv("HOME");
+        char gp[512] = "";
+        const char *gmm = getenv("KEPLER_GEMMA4_VISION_MMPROJ");
+        if (!gmm || !*gmm) {
+            if (home) snprintf(gp, sizeof gp,
+                               "%s/models/gemma-4-E2B-it-mmproj-F16.gguf", home);
+            gmm = gp[0] ? gp : NULL;
+        }
+        FILE *gf = gmm ? fopen(gmm, "rb") : NULL;
+        if (gf) {
+            fclose(gf);
+            gemma4_checks(gmm);
+        } else {
+            printf("gemma4 vision: mmproj not found (%s), skipped\n",
+                   gmm ? gmm : "(no HOME)");
+        }
+    }
 
     const char *mmproj = getenv("KEPLER_VISION_MMPROJ");
     char path[512];

@@ -26,6 +26,9 @@ static const KllmFamily families[] = {
     { "vision", "qwen3vl", "supported",
       "CLIP tower + qwen3vl_merger projector (CPU or GPU)",
       "vision_probe DIR out.bin W H pattern; chat --mmproj DIR" },
+    { "vision", "gemma4v", "experimental",
+      "Gemma 4 vision tower + gemma4v projector (CPU; 3x3 patch pooling)",
+      "vision_probe DIR out.bin W H pattern; chat --mmproj DIR" },
 };
 
 int kllm_family_count(void) {

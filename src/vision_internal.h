@@ -6,6 +6,8 @@
 #ifndef KLLM_VISION_INTERNAL_H
 #define KLLM_VISION_INTERNAL_H
 #include "slots.h"
+#include "gguf.h"
+#include "vision.h"
 
 typedef struct {
     float *ln1_w, *ln1_b;
@@ -16,7 +18,10 @@ typedef struct {
     float *down_w, *down_b;    // [C, F], [C]
 } VL;
 
+typedef struct VisionGemma4 VisionGemma4;
+
 struct VisionEngine {
+    int arch;
     int C, F, L, H, D, patch, merge, proj;
     int img_size, n_per_side;
     float eps, mean[3], std[3];
@@ -31,6 +36,7 @@ struct VisionEngine {
     float *mm0_w, *mm0_b;      // [proj_in, 4*C], [proj_in]
     float *mm2_w, *mm2_b;      // [proj, proj_in], [proj]
     int    proj_in;
+    VisionGemma4 *g4;          // Gemma 4 vision tower weights (arch == GEMMA4V)
     char   slot_id[SLOT_ID_MAX];
     long long ram_mb;          // weights, as reported to the slot registry
 };
@@ -45,5 +51,20 @@ int vision_patch_fuse(struct VisionEngine *v);
 int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
                       const int *rows, const int *cols,
                       float **out, int *n_tokens);
+
+// Error text shared with the architecture loaders in vision.c.
+void vision_set_error(const char *what, const char *name);
+
+// Tensor loaders shared with the architecture loaders. Both return a malloc'd
+// row-major F32 copy and report failures through vision_set_error().
+float *vision_load_f32(GgufFile *g, const char *name, size_t want);
+float *vision_load_mat(GgufFile *g, const char *name, int rows, int cols);
+
+// Gemma 4 vision tower (vision_gemma4.c). vision.c owns the VisionEngine
+// allocation, metadata-independent preprocessing and the slot registry.
+int  vision_gemma4_load(struct VisionEngine *v, GgufFile *g);
+void vision_gemma4_free(struct VisionEngine *v);
+int  vision_gemma4_encode(const struct VisionEngine *v, const float *pix,
+                          int tw, int th, float **out, int *n_tokens);
 
 #endif

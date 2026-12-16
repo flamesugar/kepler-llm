@@ -14,6 +14,20 @@
 #define PATH_MAX 4096
 #endif
 
+static int peek_model_arch(const char *model_path, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!model_path || !*model_path) return 0;
+    struct stat st;
+    if (stat(model_path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    GgufFile g;
+    if (gguf_open(&g, model_path)) return 0;
+    const char *arch = gguf_str(&g, "general.architecture");
+    int ok = arch && *arch;
+    if (ok && out && cap) snprintf(out, cap, "%s", arch);
+    gguf_close(&g);
+    return ok;
+}
+
 int vision_peek_model_dim(const char *model_path) {
     if (!model_path || !*model_path) return -1;
     struct stat st;
@@ -70,8 +84,14 @@ static int cmp_str(const void *a, const void *b) {
 
 static int is_mmproj_name(const char *name) {
     size_t n = strlen(name);
-    return !strncmp(name, "mmproj", 6) && n >= 11 &&
-           !strcmp(name + n - 5, ".gguf");
+    if (n < 11 || strcmp(name + n - 5, ".gguf")) return 0;
+    if (!strncmp(name, "mmproj", 6)) return 1;
+    // Also accept prefixed projector names such as
+    // "gemma-4-E2B-it-mmproj-F16.gguf" (and underscore/dot variants).
+    for (const char *p = strstr(name, "mmproj"); p; p = strstr(p + 1, "mmproj"))
+        if (p > name && (p[-1] == '-' || p[-1] == '_' || p[-1] == '.'))
+            return 1;
+    return 0;
 }
 
 static void collect_dir(const char *dir, StrList *out) {
@@ -232,18 +252,35 @@ int vision_find_for_model(const char *model_path, int model_dim,
             sl_add(&cand, installed);
     }
 
-    int found_any = 0, mismatch_dim = 0;
-    char mismatch_path[PATH_MAX] = "", first_err[256] = "", first_err_path[PATH_MAX] = "";
+    char model_arch[64] = "";
+    const int have_model_arch = peek_model_arch(model_path, model_arch, sizeof model_arch);
+    const int model_g4 = have_model_arch && !strcmp(model_arch, "gemma4");
+
+    int found_any = 0, mismatch_dim = 0, mismatch_arch = 0, mismatch_arch_val = -1;
+    char mismatch_path[PATH_MAX] = "", arch_path[PATH_MAX] = "";
+    char first_err[256] = "", first_err_path[PATH_MAX] = "";
     for (int i = 0; i < cand.n; i++) {
         int d = 0;
         char err[192] = "";
         if (vision_peek_dim(cand.v[i], &d, err, sizeof err) == 0) {
-            if (model_dim <= 0 || d == model_dim) {
+            int va = -1;
+            if (vision_peek_arch(cand.v[i], &va, err, sizeof err) != 0) continue;
+            int arch_ok = 1;
+            if (have_model_arch)
+                arch_ok = model_g4 ? (va == VISION_ARCH_GEMMA4V)
+                                   : (va != VISION_ARCH_GEMMA4V);
+            if ((model_dim <= 0 || d == model_dim) && arch_ok) {
                 snprintf(out, outcap, "%s", cand.v[i]);
                 sl_free(&cand);
                 return 0;
             }
-            if (!found_any) {
+            if (model_dim <= 0 || d == model_dim) {
+                if (!mismatch_arch) {
+                    mismatch_arch = 1;
+                    mismatch_arch_val = va;
+                    snprintf(arch_path, sizeof arch_path, "%s", cand.v[i]);
+                }
+            } else if (!found_any) {
                 found_any = 1;
                 mismatch_dim = d;
                 snprintf(mismatch_path, sizeof mismatch_path, "%s", cand.v[i]);
@@ -256,7 +293,20 @@ int vision_find_for_model(const char *model_path, int model_dim,
     sl_free(&cand);
 
     if (why && whycap) {
-        if (found_any) {
+        if (mismatch_arch) {
+            const char *has = mismatch_arch_val == VISION_ARCH_GEMMA4V
+                                  ? "gemma4v" : "qwen3vl_merger";
+            if (model_g4)
+                snprintf(why, whycap,
+                         "no mmproj matching Gemma 4 architecture (found %s: %s); "
+                         "pass a gemma4v projector with --mmproj FILE",
+                         arch_path, has);
+            else
+                snprintf(why, whycap,
+                         "no mmproj matching model architecture %s (found %s: %s); "
+                         "pass a compatible projector with --mmproj FILE",
+                         model_arch, arch_path, has);
+        } else if (found_any) {
             char sug[256];
             suggest_model(model_path, mismatch_dim, sug, sizeof sug);
             if (sug[0])

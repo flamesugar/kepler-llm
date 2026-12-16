@@ -126,8 +126,11 @@ CPU-ядрах и на CUDA-ядрах `src/onnx_gpu.c`. Операторы вы
 исторические имена остаются умолчаниями, поэтому новый чекпоинт того же
 семейства добавляется данными. Vision тоже ищется в
 `~/.local/share/kepler/vision` по `kepler.json` (`mmproj`), если
-`--mmproj` не задан и рядом с моделью нет `mmproj*.gguf`. Для vision манифест называет `mmproj` (по умолчанию `mmproj.gguf`),
-а каталог чужой модальности отвергается до открытия GGUF.
+`--mmproj` не задан и рядом с моделью нет подходящего `mmproj*.gguf`.
+Для vision манифест называет `mmproj` (по умолчанию `mmproj.gguf`),
+а каталог чужой модальности отвергается до открытия GGUF. Автопоиск
+проектора сверяет и ширину (`projection_dim` с `embedding_length`), и
+архитектуру (`qwen3vl_merger` для qwen35, `gemma4v` для gemma4).
 Скорость — контракт: `make perf-baseline` снимает точку, `make perf-gate`
 сравнивает с ней по prompt/prefill/decode и падает при просадке сверх
 допуска. У звука свой гейт: `make perf-audio-baseline` синтезирует одну
@@ -234,6 +237,7 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
 | `src/backend_ops.c` | реестр именованных f32-операций: CPU-эталоны и CUDA-запускалки общих ядер (`layer_norm`, `gelu`, `softmax`, `add`, `matmul`) |
 | `src/vision_gpu.c` | башня CLIP и проектор на карте (авто с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
+| `src/vision_gemma4.c` | Gemma 4 vision (CPU): patch-embedding 48×48, 2D RoPE, 3×3 average pool, проектор с GELU |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/pipeline.c` | общая обёртка ONNX-пайплайна: `kepler.json`, граф, исполнитель, выбор бэкенда |
 | `src/pipelines.c` | реестр видов пайплайнов: env-переменные, имена файлов, исторические каталоги, автопоиск |

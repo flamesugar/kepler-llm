@@ -153,25 +153,17 @@ static void project_ple(const Gm4Model *m, Gm4State *s, const float *inp) {
     }
 }
 
-int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *logits) {
-    if (!m || !s || token < 0 || token >= m->hp.n_vocab) return -1;
-    if (pos < 0 || pos >= s->max_t) return -1;
+// Shared layer loop, starting from the embedding already in s->x and the
+// per-layer projection already folded into s->ple_proj.
+static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *logits) {
+    if (!m || !s || pos < 0 || pos >= s->max_t) return -1;
     const Gm4Hparams *h = &m->hp;
-
-    // Token embedding, scaled by sqrt(n_embd); PLE tables for this token.
-    gemma4_embed_row(m, token, s->x);
-    float emb_scale = sqrtf((float)h->n_embd);
-    for (int i = 0; i < h->n_embd; i++) s->x[i] *= emb_scale;
-    if (h->n_embd_per_layer > 0) {
-        gemma4_ple_row(m, token, s->ple_tok);
-        project_ple(m, s, s->x);
-    }
 
     for (int il = 0; il < h->n_layer; il++) {
         const Gm4Layer *L = &m->layers[il];
         const int D = L->head_dim;
         const int nq = h->n_head, nkv = h->n_head_kv;
-        const int qdim = nq * D, kdim = nkv * D;
+        const int kdim = nkv * D;
 
         rmsnorm(s->x, L->attn_norm, h->n_embd, h->eps, s->xn);
 
@@ -282,4 +274,37 @@ int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *lo
         memcpy(logits, s->logits, (size_t)h->n_vocab * sizeof(float));
     }
     return 0;
+}
+
+int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *logits) {
+    if (!m || !s || token < 0 || token >= m->hp.n_vocab) return -1;
+    if (pos < 0 || pos >= s->max_t) return -1;
+    const Gm4Hparams *h = &m->hp;
+
+    // Token embedding, scaled by sqrt(n_embd); PLE tables for this token.
+    gemma4_embed_row(m, token, s->x);
+    float emb_scale = sqrtf((float)h->n_embd);
+    for (int i = 0; i < h->n_embd; i++) s->x[i] *= emb_scale;
+    if (h->n_embd_per_layer > 0) {
+        gemma4_ple_row(m, token, s->ple_tok);
+        project_ple(m, s, s->x);
+    }
+    return gemma4_run_layers(m, s, pos, logits);
+}
+
+// Forward supplied raw embeddings (one vector of n_embd floats) at `pos`.
+// Unlike token rows, raw inputs are not scaled by sqrt(n_embd). In the
+// multimodal graph (llama.cpp src/models/gemma4.cpp) per-layer embeddings for
+// such rows come from the token-0 table row.
+int gemma4_forward_embd(const Gm4Model *m, Gm4State *s, const float *embd,
+                        int pos, float *logits) {
+    if (!m || !s || !embd) return -1;
+    if (pos < 0 || pos >= s->max_t) return -1;
+    const Gm4Hparams *h = &m->hp;
+    memcpy(s->x, embd, (size_t)h->n_embd * sizeof(float));
+    if (h->n_embd_per_layer > 0) {
+        gemma4_ple_row(m, 0, s->ple_tok);
+        project_ple(m, s, s->x);
+    }
+    return gemma4_run_layers(m, s, pos, logits);
 }

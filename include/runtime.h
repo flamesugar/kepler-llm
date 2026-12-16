@@ -30,6 +30,7 @@ void     rt_free(Runtime *rt);
 int      rt_n_ctx(Runtime *rt);
 int      rt_n_vocab(Runtime *rt);
 int      rt_n_embd(Runtime *rt);
+int      rt_is_gemma4(const Runtime *rt);   // 1 for the Gemma 4 text backbone
 int      rt_model_n_layer(RtModel *m);
 int      rt_model_n_ctx(RtModel *m);
 int      rt_model_n_vocab(RtModel *m);

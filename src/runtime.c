@@ -555,6 +555,7 @@ void rt_free(Runtime *rt) { rt_session_free(rt); }
 int rt_n_ctx(Runtime *rt)     { return rt ? rt->n_ctx : 0; }
 int rt_n_vocab(Runtime *rt)   { return rt ? rt_m_vocab(rt->mdl) : 0; }
 int rt_n_embd(Runtime *rt)    { return rt ? rt_m_embd(rt->mdl) : 0; }
+int rt_is_gemma4(const Runtime *rt) { return rt_is_g4(rt); }
 int rt_model_n_layer(RtModel *m) { return m ? rt_m_layer(m) : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
 int rt_model_n_vocab(RtModel *m) { return m ? rt_m_vocab(m) : 0; }
@@ -1221,13 +1222,21 @@ const char *rt_backend_name(const Runtime *rt) {
 static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
                              const int mpos[3], int with_head) {
     if (!rt || !embd) return -1;
-    if (rt_is_g4(rt)) {
-        rt_set_error("image embeddings are not supported for this architecture");
-        return -1;
-    }
     if (token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
-    if (rt->be->feed_embd(rt, token, embd, mpos, with_head) != 0) return -1;
+    if (rt_is_g4(rt)) {
+        if (rt->gs || rt->be->feed_embd != cpu_feed_embd) {
+            rt_set_error("Gemma 4 image input needs the CPU backend");
+            return -1;
+        }
+        if (gemma4_forward_embd(&rt->mdl->gm4, rt->st4, embd, rt->pos,
+                                with_head ? rt->logits : NULL)) {
+            rt_set_error("Gemma 4 embedding forward failed at position %d", rt->pos);
+            return -1;
+        }
+    } else if (rt->be->feed_embd(rt, token, embd, mpos, with_head) != 0) {
+        return -1;
+    }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
     return 0;
@@ -1326,7 +1335,7 @@ static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
     free(pix);
     const int patch = vision_patch_size(vis), merge = vision_merge(vis);
     const int gw = patch > 0 && merge > 0 ? tw / patch / merge : 0;
-    const int E = rt->mdl->m.hp.n_embd;
+    const int E = rt_m_embd(rt->mdl);
     if (gw <= 0 || gw > nt || E != vision_text_dim(vis)) {
         free(emb); rt_set_error("image grid or embedding width mismatch");
         return -1;
@@ -1335,8 +1344,11 @@ static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
     if (rt_feed_prefill(rt, tok_start)) rc = -1;
     const int p0 = rt->pos;
     for (int j = 0; j < nt && !rc; j++) {
+        // Gemma 4 has no image-pad token: its image embeddings sit directly
+        // between <|image> and <image|>, so record token 0 in the history.
+        int hist_tok = rt_is_g4(rt) ? 0 : tok_pad;
         int mp[3] = { p0, p0 + j / gw, p0 + j % gw };
-        if (rt_feed_prefill_embd(rt, tok_pad, emb + (size_t)j * E, mp)) rc = -1;
+        if (rt_feed_prefill_embd(rt, hist_tok, emb + (size_t)j * E, mp)) rc = -1;
     }
     free(emb);
     if (!rc) {
@@ -1352,12 +1364,31 @@ int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
         rt_set_error("image input needs the CPU path (set KLLM_CPU=1)");
         return -1;
     }
-    const int vs = rt_special_id(rt, "<|vision_start|>");
-    const int vp = rt_special_id(rt, "<|image_pad|>");
-    const int ve = rt_special_id(rt, "<|vision_end|>");
-    if (vs < 0 || vp < 0 || ve < 0) {
-        rt_set_error("tokenizer has no <|vision_*|> tokens; not a VL vocabulary");
+    const int g4 = rt_is_g4(rt);
+    if (g4 != (vision_arch(vis) == VISION_ARCH_GEMMA4V)) {
+        rt_set_error(g4 ? "Gemma 4 model needs a gemma4v vision projector"
+                        : "Qwen3.5-VL model needs a qwen3vl_merger vision projector");
         return -1;
+    }
+    int vs, vp, ve;
+    if (g4) {
+        // Gemma 4: <|image> <image embeddings...> <image|>; there is no pad
+        // token between the embeddings.
+        vs = rt_special_id(rt, "<|image>");
+        vp = 0;
+        ve = rt_special_id(rt, "<image|>");
+        if (vs < 0 || ve < 0) {
+            rt_set_error("tokenizer has no <|image>/<image|> tokens; not a Gemma 4 VL vocabulary");
+            return -1;
+        }
+    } else {
+        vs = rt_special_id(rt, "<|vision_start|>");
+        vp = rt_special_id(rt, "<|image_pad|>");
+        ve = rt_special_id(rt, "<|vision_end|>");
+        if (vs < 0 || vp < 0 || ve < 0) {
+            rt_set_error("tokenizer has no <|vision_*|> tokens; not a VL vocabulary");
+            return -1;
+        }
     }
     char *buf = strdup(text);
     int *ids = malloc(sizeof(int) * (size_t)rt->n_ctx);
