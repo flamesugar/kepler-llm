@@ -1,10 +1,10 @@
 // kl_device.h — device-level operations above the CUDA driver table.
 //
 // GpuDriver is the raw symbol table; KlDeviceOps is the engine's view of a
-// device: allocate/free device and pinned host memory, and copy between host,
-// device and device. gpu.c talks to the card through this table only, so a
-// fake GpuDriver exercises the memory path without CUDA. Module loading,
-// kernel launches and graphs join this table in the following steps.
+// device: memory (device and pinned host allocation, copies), modules and
+// kernel launches, context/stream sync, and captured graphs. gpu.c performs
+// these operations through this table, so a fake GpuDriver exercises them
+// without CUDA.
 #ifndef KLLM_KL_DEVICE_H
 #define KLLM_KL_DEVICE_H
 
@@ -23,6 +23,27 @@ typedef struct KlDeviceOps {
     int  (*h2d)(const GpuDriver *d, unsigned long long dst, const void *src, size_t n);
     int  (*d2h)(const GpuDriver *d, void *dst, unsigned long long src, size_t n);
     int  (*d2d)(const GpuDriver *d, unsigned long long dst, unsigned long long src, size_t n);
+
+    // Modules: JIT-load a PTX image and resolve an entry point by name.
+    int  (*module_load)(const GpuDriver *d, const void *ptx, void **mod);
+    int  (*module_fn)(const GpuDriver *d, void *mod, const char *name, void **fn);
+    // Kernel launch on a stream (NULL = default context stream).
+    int  (*launch)(const GpuDriver *d, void *fn,
+                   unsigned gx, unsigned gy, unsigned gz,
+                   unsigned bx, unsigned by, unsigned bz,
+                   unsigned smem, void *stream, void **args);
+    int  (*sync)(const GpuDriver *d);
+    int  (*stream_sync)(const GpuDriver *d, void *stream);
+
+    // Streams and captured graphs. graph_instantiate prefers the flags form
+    // (CUDA 11+) and falls back to the legacy cuGraphInstantiate.
+    int  (*stream_create)(const GpuDriver *d, void **stream);
+    int  (*capture_begin)(const GpuDriver *d, void *stream);
+    int  (*capture_end)(const GpuDriver *d, void *stream, void **graph);
+    int  (*graph_instantiate)(const GpuDriver *d, void *graph, void **exec);
+    int  (*graph_launch)(const GpuDriver *d, void *exec, void *stream);
+    void (*graph_exec_free)(const GpuDriver *d, void *exec);
+    void (*graph_free)(const GpuDriver *d, void *graph);
 } KlDeviceOps;
 
 // Resolve the ops for a driver table. The table itself is static; a driver

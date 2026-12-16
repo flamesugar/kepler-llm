@@ -15,10 +15,16 @@ static void ok(int cond, const char *what) {
 }
 
 static int n_alloc, n_free, n_halloc, n_hfree, n_h2d, n_d2h, n_d2d;
+static int n_mload, n_mfn, n_launch, n_csync, n_ssync, n_screate;
+static int n_cbegin, n_cend, n_inst, n_glaunch, n_gexecfree, n_gfree;
 static size_t last_bytes, last_n;
 static unsigned long long last_out, last_dst, last_src;
-static void *last_host;
-static CUresult g_alloc_rc, g_halloc_rc, g_copy_rc;
+static void *last_host, *last_mod, *last_stream, *last_graph, *last_exec, *last_fn;
+static unsigned gx_l, gy_l, gz_l, bx_l, by_l, bz_l, smem_l;
+static const char *last_name;
+static CUresult g_alloc_rc, g_halloc_rc, g_copy_rc, g_ml_rc, g_mfn_rc;
+static CUresult g_launch_rc, g_sync_rc, g_ssync_rc, g_sc_rc, g_cap_rc, g_inst_rc, g_gl_rc;
+static int n_inst_flags;         // WithFlags entry point was used
 
 static CUresult f_alloc(CUdeviceptr *o, size_t n) {
     n_alloc++; last_bytes = n;
@@ -46,6 +52,59 @@ static CUresult f_d2d(CUdeviceptr d, CUdeviceptr s, size_t n) {
     n_d2d++; last_dst = d; last_src = s; last_n = n;
     return g_copy_rc;
 }
+static CUresult f_ml(CUmodule *m, const void *ptx) {
+    n_mload++; (void)ptx;
+    if (g_ml_rc) return g_ml_rc;
+    *m = (CUmodule)0xAA00;
+    return 0;
+}
+static CUresult f_mfn(CUfunction *f, CUmodule m, const char *name) {
+    n_mfn++; last_mod = m; last_name = name;
+    if (g_mfn_rc) return g_mfn_rc;
+    *f = (CUfunction)0xBB00;
+    return 0;
+}
+static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                         unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                         void *stream, void **args, void **extra) {
+    n_launch++; last_fn = f; gx_l = gx; gy_l = gy; gz_l = gz;
+    bx_l = bx; by_l = by; bz_l = bz; smem_l = smem; last_stream = stream;
+    (void)args; (void)extra;
+    return g_launch_rc;
+}
+static CUresult f_csync(void) { n_csync++; return g_sync_rc; }
+static CUresult f_sc(CUstream *s, unsigned flags) {
+    n_screate++; (void)flags;
+    if (g_sc_rc) return g_sc_rc;
+    *s = (CUstream)0xCC00;
+    return 0;
+}
+static CUresult f_ssync(CUstream s) { n_ssync++; last_stream = s; return g_ssync_rc; }
+static CUresult f_cbegin(CUstream s, int mode) {
+    n_cbegin++; last_stream = s; (void)mode; return g_cap_rc;
+}
+static CUresult f_cend(CUstream s, CUgraph *g) {
+    n_cend++; last_stream = s;
+    if (g_cap_rc) return g_cap_rc;
+    *g = (CUgraph)0xDD00;
+    return 0;
+}
+static CUresult f_inst(CUgraphExec *e, CUgraph g, void *a, void *b, size_t n);
+static CUresult f_inst_flags(CUgraphExec *e, CUgraph g, unsigned long long flags) {
+    n_inst_flags++; (void)flags;
+    return f_inst(e, g, NULL, NULL, 0);
+}
+static CUresult f_inst(CUgraphExec *e, CUgraph g, void *a, void *b, size_t n) {
+    n_inst++; last_graph = g; (void)a; (void)b; (void)n;
+    if (g_inst_rc) return g_inst_rc;
+    *e = (CUgraphExec)0xEE00;
+    return 0;
+}
+static CUresult f_gl(CUgraphExec e, CUstream s) {
+    n_glaunch++; last_exec = e; last_stream = s; return g_gl_rc;
+}
+static CUresult f_gexecfree(CUgraphExec e) { n_gexecfree++; last_exec = e; return 0; }
+static CUresult f_gfree(CUgraph g) { n_gfree++; last_graph = g; return 0; }
 
 int main(void) {
     GpuDriver d;
@@ -57,6 +116,19 @@ int main(void) {
     d.cuMemcpyHtoD = f_h2d;
     d.cuMemcpyDtoH = f_d2h;
     d.cuMemcpyDtoD = f_d2d;
+    d.cuModuleLoadData = f_ml;
+    d.cuModuleGetFunction = f_mfn;
+    d.cuLaunchKernel = f_launch;
+    d.cuCtxSynchronize = f_csync;
+    d.cuStreamCreate = f_sc;
+    d.cuStreamSynchronize = f_ssync;
+    d.cuStreamBeginCapture = f_cbegin;
+    d.cuStreamEndCapture = f_cend;
+    d.cuGraphInstantiateWithFlags = f_inst_flags;
+    d.cuGraphInstantiate = f_inst;
+    d.cuGraphLaunch = f_gl;
+    d.cuGraphExecDestroy = f_gexecfree;
+    d.cuGraphDestroy = f_gfree;
 
     const KlDeviceOps *dev = kl_device_for(&d);
     ok(dev != NULL && strcmp(kl_device_name(dev), "cuda") == 0,
@@ -108,6 +180,90 @@ int main(void) {
        dev->d2d(&d, 1, 2, 3) == 5, "copies propagate the driver error");
     g_copy_rc = 0;
 
+    // Modules, launches, sync and graphs.
+    void *mod = NULL, *fn = NULL;
+    ok(dev->module_load(&d, "ptx", &mod) == 0 && mod == (void *)0xAA00 &&
+       n_mload == 1, "module_load returns the module handle");
+    g_ml_rc = 4;
+    mod = NULL;
+    ok(dev->module_load(&d, "ptx", &mod) == 4 && mod == NULL,
+       "module_load propagates the JIT error");
+    g_ml_rc = 0;
+    ok(dev->module_load(&d, NULL, &mod) == -1,
+       "module_load rejects an empty image");
+    ok(dev->module_fn(&d, (void *)0xAA00, "gemv", &fn) == 0 &&
+       fn == (void *)0xBB00 && last_mod == (void *)0xAA00 &&
+       strcmp(last_name, "gemv") == 0, "module_fn forwards module and name");
+    g_mfn_rc = 6;
+    fn = NULL;
+    ok(dev->module_fn(&d, (void *)0xAA00, "nope", &fn) == 6 && fn == NULL,
+       "module_fn propagates a missing symbol");
+
+    int args[2] = { 0, 0 };
+    ok(dev->launch(&d, (void *)0xBB00, 7, 2, 1, 256, 1, 1, 0, (void *)0x5,
+                   (void **)args) == 0 &&
+       last_fn == (void *)0xBB00 && gx_l == 7 && gy_l == 2 && gz_l == 1 &&
+       bx_l == 256 && by_l == 1 && bz_l == 1 && last_stream == (void *)0x5,
+       "launch forwards function, grid, block and stream");
+    g_launch_rc = 8;
+    ok(dev->launch(&d, (void *)0xBB00, 1, 1, 1, 1, 1, 1, 0, NULL,
+                   (void **)args) == 8, "launch propagates the driver error");
+    g_launch_rc = 0;
+    ok(dev->sync(&d) == 0 && n_csync == 1, "sync calls cuCtxSynchronize");
+    g_sync_rc = 9;
+    ok(dev->sync(&d) == 9, "sync propagates the driver error");
+    g_sync_rc = 0;
+
+    void *stream = NULL;
+    ok(dev->stream_create(&d, &stream) == 0 && stream == (void *)0xCC00 &&
+       n_screate == 1, "stream_create returns the stream");
+    g_sc_rc = 10;
+    stream = NULL;
+    ok(dev->stream_create(&d, &stream) == 10 && stream == NULL,
+       "stream_create propagates the driver error");
+    g_sc_rc = 0;
+    stream = (void *)0xCC00;
+    ok(dev->stream_sync(&d, stream) == 0 && last_stream == stream,
+       "stream_sync forwards the stream");
+    g_ssync_rc = 11;
+    ok(dev->stream_sync(&d, stream) == 11 &&
+       dev->stream_sync(&d, NULL) == -1, "stream_sync error and NULL stream");
+    g_ssync_rc = 0;
+
+    void *graph = NULL, *exec = NULL;
+    ok(dev->capture_begin(&d, stream) == 0 && last_stream == stream,
+       "capture_begin forwards the stream");
+    ok(dev->capture_end(&d, stream, &graph) == 0 && graph == (void *)0xDD00 &&
+       n_cend == 1, "capture_end returns the captured graph");
+    g_inst_rc = 12;
+    ok(dev->graph_instantiate(&d, graph, &exec) == 12 && exec == NULL,
+       "graph_instantiate propagates the instantiate error");
+    g_inst_rc = 0;
+    ok(dev->graph_instantiate(&d, graph, &exec) == 0 &&
+       exec == (void *)0xEE00 && last_graph == graph && n_inst_flags == 2,
+       "graph_instantiate uses the flags form when present");
+    ok(dev->graph_launch(&d, exec, stream) == 0 && last_exec == exec &&
+       last_stream == stream, "graph_launch forwards exec and stream");
+    g_gl_rc = 13;
+    ok(dev->graph_launch(&d, exec, stream) == 13,
+       "graph_launch propagates the driver error");
+    g_gl_rc = 0;
+    dev->graph_exec_free(&d, exec);
+    dev->graph_free(&d, graph);
+    ok(n_gexecfree == 1 && last_exec == exec && n_gfree == 1 &&
+       last_graph == graph, "graph frees forward both handles");
+    dev->graph_exec_free(&d, NULL);
+    dev->graph_free(&d, NULL);
+    ok(n_gexecfree == 1 && n_gfree == 1, "NULL graph handles are not freed");
+    // No flags form: fall back to the legacy instantiate.
+    d.cuGraphInstantiateWithFlags = NULL;
+    exec = NULL;
+    ok(dev->graph_instantiate(&d, graph, &exec) == 0 &&
+       exec == (void *)0xEE00, "graph_instantiate falls back to legacy form");
+    d.cuGraphInstantiate = NULL;
+    ok(dev->graph_instantiate(&d, graph, &exec) == -1,
+       "graph_instantiate without either symbol answers -1");
+
     // A driver with no optional symbols: every call fails cleanly.
     GpuDriver empty;
     memset(&empty, 0, sizeof empty);
@@ -117,7 +273,15 @@ int main(void) {
        dev->h2d(&empty, 1, &src, 1) == -1 &&
        dev->d2h(&empty, &src, 1, 1) == -1 &&
        dev->d2d(&empty, 1, 1, 1) == -1 &&
-       dev->mem_alloc(NULL, 8, &p) == -1,
+       dev->mem_alloc(NULL, 8, &p) == -1 &&
+       dev->module_load(&empty, "ptx", &hp) == -1 &&
+       dev->module_fn(&empty, &src, "x", &hp) == -1 &&
+       dev->launch(&empty, &src, 1, 1, 1, 1, 1, 1, 0, NULL, &hp) == -1 &&
+       dev->sync(&empty) == -1 && dev->stream_sync(&empty, &src) == -1 &&
+       dev->capture_begin(&empty, &src) == -1 &&
+       dev->capture_end(&empty, &src, &hp) == -1 &&
+       dev->graph_instantiate(&empty, &src, &hp) == -1 &&
+       dev->graph_launch(&empty, &src, &src) == -1,
        "missing driver symbols and NULL driver answer -1");
     dev->mem_free(&empty, 0x10);
     dev->host_free(&empty, (void *)0x10);

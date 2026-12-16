@@ -41,7 +41,7 @@ typedef struct GpuDriver {
     CUresult (*cuDeviceGetCount)(int*);
     CUresult (*cuDeviceTotalMem)(size_t*, CUdevice);
     CUresult (*cuDriverGetVersion)(int*);
-    CUstream (*cuStreamCreate)(CUstream*, unsigned);
+    CUresult (*cuStreamCreate)(CUstream*, unsigned);
     CUresult (*cuStreamDestroy)(CUstream);
     CUresult (*cuStreamSynchronize)(CUstream);
     CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);

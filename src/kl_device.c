@@ -45,9 +45,101 @@ static int dev_d2d(const GpuDriver *d, unsigned long long dst,
     return d->cuMemcpyDtoD((CUdeviceptr)dst, (CUdeviceptr)src, n);
 }
 
+static int dev_module_load(const GpuDriver *d, const void *ptx, void **mod) {
+    if (!d || !ptx || !mod || !d->cuModuleLoadData) return -1;
+    CUmodule m = NULL;
+    CUresult r = d->cuModuleLoadData(&m, ptx);
+    if (r) return r;
+    *mod = m;
+    return 0;
+}
+
+static int dev_module_fn(const GpuDriver *d, void *mod, const char *name,
+                         void **fn) {
+    if (!d || !mod || !name || !fn || !d->cuModuleGetFunction) return -1;
+    CUfunction f = NULL;
+    CUresult r = d->cuModuleGetFunction(&f, (CUmodule)mod, name);
+    if (r) return r;
+    *fn = f;
+    return 0;
+}
+
+static int dev_launch(const GpuDriver *d, void *fn,
+                      unsigned gx, unsigned gy, unsigned gz,
+                      unsigned bx, unsigned by, unsigned bz,
+                      unsigned smem, void *stream, void **args) {
+    if (!d || !fn || !d->cuLaunchKernel) return -1;
+    return d->cuLaunchKernel((CUfunction)fn, gx, gy, gz, bx, by, bz, smem,
+                             (CUstream)stream, args, NULL);
+}
+
+static int dev_sync(const GpuDriver *d) {
+    if (!d || !d->cuCtxSynchronize) return -1;
+    return d->cuCtxSynchronize();
+}
+
+static int dev_stream_sync(const GpuDriver *d, void *stream) {
+    if (!d || !stream || !d->cuStreamSynchronize) return -1;
+    return d->cuStreamSynchronize((CUstream)stream);
+}
+
+static int dev_stream_create(const GpuDriver *d, void **stream) {
+    if (!d || !stream || !d->cuStreamCreate) return -1;
+    CUstream s = NULL;
+    CUresult r = d->cuStreamCreate(&s, 0);
+    if (r) return r;
+    *stream = s;
+    return 0;
+}
+
+static int dev_capture_begin(const GpuDriver *d, void *stream) {
+    if (!d || !stream || !d->cuStreamBeginCapture) return -1;
+    return d->cuStreamBeginCapture((CUstream)stream, 1 /* GLOBAL */);
+}
+
+static int dev_capture_end(const GpuDriver *d, void *stream, void **graph) {
+    if (!d || !stream || !graph || !d->cuStreamEndCapture) return -1;
+    CUgraph g = NULL;
+    CUresult r = d->cuStreamEndCapture((CUstream)stream, &g);
+    if (r) return r;
+    *graph = g;
+    return 0;
+}
+
+static int dev_graph_instantiate(const GpuDriver *d, void *graph, void **exec) {
+    if (!d || !graph || !exec) return -1;
+    CUgraphExec e = NULL;
+    CUresult r;
+    if (d->cuGraphInstantiateWithFlags)
+        r = d->cuGraphInstantiateWithFlags(&e, (CUgraph)graph, 0);
+    else if (d->cuGraphInstantiate)
+        r = d->cuGraphInstantiate(&e, (CUgraph)graph, NULL, NULL, 0);
+    else
+        return -1;
+    if (r) return r;
+    *exec = e;
+    return 0;
+}
+
+static int dev_graph_launch(const GpuDriver *d, void *exec, void *stream) {
+    if (!d || !exec || !d->cuGraphLaunch) return -1;
+    return d->cuGraphLaunch((CUgraphExec)exec, (CUstream)stream);
+}
+
+static void dev_graph_exec_free(const GpuDriver *d, void *exec) {
+    if (d && exec && d->cuGraphExecDestroy) d->cuGraphExecDestroy((CUgraphExec)exec);
+}
+
+static void dev_graph_free(const GpuDriver *d, void *graph) {
+    if (d && graph && d->cuGraphDestroy) d->cuGraphDestroy((CUgraph)graph);
+}
+
 static const KlDeviceOps g_dev_cuda = {
     "cuda", dev_mem_alloc, dev_mem_free, dev_host_alloc, dev_host_free,
-    dev_h2d, dev_d2h, dev_d2d
+    dev_h2d, dev_d2h, dev_d2d,
+    dev_module_load, dev_module_fn, dev_launch, dev_sync, dev_stream_sync,
+    dev_stream_create, dev_capture_begin, dev_capture_end,
+    dev_graph_instantiate, dev_graph_launch, dev_graph_exec_free, dev_graph_free
 };
 
 const KlDeviceOps *kl_device_for(const GpuDriver *d) {
