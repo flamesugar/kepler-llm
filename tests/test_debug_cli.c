@@ -69,6 +69,32 @@ int main(void) {
        strstr(out, "\"read_only\":false"), "debug agents --json lists the modes");
     free(out);
 
+    // Policy rules from chat.conf are reported by `debug agents`.
+    char conf[] = "/tmp/kdbg-conf-XXXXXX";
+    int cfd = mkstemp(conf);
+    ok(cfd >= 0, "temp chat.conf created");
+    if (cfd >= 0) {
+        const char *body = "policy write_file /etc/* deny\n"
+                           "policy run_command git * allow\n";
+        write(cfd, body, strlen(body));
+        close(cfd);
+        snprintf(cmd, sizeof cmd,
+                 "KLLM_CHAT_CONFIG=%s %s debug agents --json", conf, bin);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "\"policy\":[{") &&
+           strstr(out, "\"tool\":\"write_file\"") &&
+           strstr(out, "\"effect\":\"deny\""),
+           "debug agents --json includes the chat.conf policy rules");
+        free(out);
+        snprintf(cmd, sizeof cmd, "KLLM_CHAT_CONFIG=%s %s debug agents", conf, bin);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "deny  write_file") &&
+           strstr(out, "(later rules win)"),
+           "debug agents prints the policy table");
+        free(out);
+        unlink(conf);
+    }
+
     snprintf(cmd, sizeof cmd, "%s debug nonsense", bin);
     out = run(cmd, &rc);
     ok(rc != 0, "debug rejects an unknown subcommand");

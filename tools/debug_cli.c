@@ -135,13 +135,70 @@ static int cmd_config(const KeplerConfig *c, int json) {
     return 0;
 }
 
+// chat.conf paths, mirroring src/chat_config.c without linking the config
+// module (which would drag the whole tool layer into the manager CLI).
+static void chat_conf_paths(char *sys, size_t scap, char *user, size_t ucap) {
+    const char *e = getenv("KLLM_CHAT_SYS_CONFIG");
+    snprintf(sys, scap, "%s", e && *e ? e : "/etc/kepler/chat.conf");
+    e = getenv("KLLM_CHAT_CONFIG");
+    if (e && *e) { snprintf(user, ucap, "%s", e); return; }
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) snprintf(user, ucap, "%s/kepler/chat.conf", xdg);
+    else snprintf(user, ucap, "%s/.config/kepler/chat.conf", home_dir());
+}
+
+#define POLICY_MAX_LINES 64
+#define POLICY_LINE_MAX  256
+
+typedef struct { char tool[64], pattern[160], effect[16]; } PolicyRow;
+
+// Collect `policy tool pattern effect` lines from one chat.conf. Later files
+// are read after earlier ones, matching chatc_load (system, then user).
+static int read_policy(const char *path, PolicyRow *rows, int *n, char *files,
+                       size_t fcap) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (files[0]) { strncat(files, ", ", fcap - strlen(files) - 1); }
+    strncat(files, path, fcap - strlen(files) - 1);
+    char line[1024];
+    int added = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (strncmp(s, "policy", 6) || (s[6] != ' ' && s[6] != '\t')) continue;
+        s += 6;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t l = strlen(s);
+        while (l && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ' ||
+                     s[l - 1] == '\t')) s[--l] = 0;
+        if (!*s || *n >= POLICY_MAX_LINES) continue;
+        PolicyRow *r = &rows[(*n)++];
+        snprintf(r->tool, sizeof r->tool, "%s", s);
+        char *sp = strchr(r->tool, ' ');
+        if (!sp) sp = strchr(r->tool, '\t');
+        if (sp) { *sp = 0; snprintf(r->pattern, sizeof r->pattern, "%s", sp + 1); }
+        char *eff = strrchr(r->pattern, ' ');
+        if (!eff) eff = strrchr(r->pattern, '\t');
+        if (eff) { *eff = 0; snprintf(r->effect, sizeof r->effect, "%s", eff + 1); }
+        added++;
+    }
+    fclose(f);
+    return added;
+}
+
 static int cmd_agents(int json) {
     static const char *const agent_tools[] = {
         "read_file", "list_dir", "view_image", "write_file", "run_command", "screenshot"
     };
     static const char *const plan_tools[] = { "read_file", "list_dir", "view_image" };
+    static PolicyRow rows[POLICY_MAX_LINES];
+    char sys[1024], user[1024], files[2200] = "";
+    chat_conf_paths(sys, sizeof sys, user, sizeof user);
+    int nr = 0;
+    read_policy(sys, rows, &nr, files, sizeof files);
+    read_policy(user, rows, &nr, files, sizeof files);
     if (json) {
-        fputs("[{\"id\":\"chat\",\"read_only\":true,\"tools\":[]},", stdout);
+        fputs("{\"agents\":[{\"id\":\"chat\",\"read_only\":true,\"tools\":[]},", stdout);
         fputs("{\"id\":\"agent\",\"read_only\":false,\"tools\":[", stdout);
         for (size_t i = 0; i < sizeof agent_tools / sizeof agent_tools[0]; i++) {
             if (i) fputc(',', stdout);
@@ -152,12 +209,31 @@ static int cmd_agents(int json) {
             if (i) fputc(',', stdout);
             json_str(stdout, plan_tools[i]);
         }
-        fputs("]}]\n", stdout);
+        fputs("]}],\"policy\":[", stdout);
+        for (int i = 0; i < nr; i++) {
+            if (i) fputc(',', stdout);
+            fputs("{\"tool\":", stdout);
+            json_str(stdout, rows[i].tool);
+            fputs(",\"pattern\":", stdout);
+            json_str(stdout, rows[i].pattern);
+            fputs(",\"effect\":", stdout);
+            json_str(stdout, rows[i].effect);
+            fputc('}', stdout);
+        }
+        fputs("],\"policy_files\":", stdout);
+        json_str(stdout, files);
+        fputs("}\n", stdout);
         return 0;
     }
     puts("chat   plain conversation, no tools");
     printf("agent  %s\n", "read_file list_dir view_image write_file run_command screenshot");
     printf("plan   %s (read-only)\n", "read_file list_dir view_image");
+    if (!nr) puts("policy none (read tools allow, write/exec/MCP ask)");
+    else {
+        printf("policy from %s (later rules win):\n", files);
+        for (int i = 0; i < nr; i++)
+            printf("  %-5s %-16s %s\n", rows[i].effect, rows[i].tool, rows[i].pattern);
+    }
     return 0;
 }
 
