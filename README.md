@@ -221,6 +221,11 @@ kepler pull --list            # встроенный список
 ссылку `https://`. Встроенный список — `qwen3.5-0.8b`, `qwen3.5-2b` и
 `qwen3.5-4b` (4B рассчитан на карту побольше или GPU+CPU offload).
 
+Что уже лежит в каталоге, показывают `kepler list` и `kepler models` (второй
+читает заголовок GGUF и добавляет архитектуру, `ctx`, слои и эмбеддинг;
+`--json` — для скриптов). `kepler debug paths|config|agents` печатает пути,
+действующий конфиг и режимы чата — удобно приложить к bug report.
+
 Голос и зрение настраиваются отдельно: TTS по умолчанию ищется в
 `~/.local/share/kepler/tts/ru_vits` (запасной — `mms_rus`), ASR — GigaAM-v4
 из кэша Hugging Face или `~/.local/share/kepler/asr`, vision — `mmproj*.gguf`

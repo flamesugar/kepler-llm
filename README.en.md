@@ -225,6 +225,12 @@ It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
 `https://` URL. The built-in list is `qwen3.5-0.8b`, `qwen3.5-2b` and
 `qwen3.5-4b` (4B expects a bigger card or GPU+CPU offload).
 
+See what is already in the model directory with `kepler list` and
+`kepler models` (the latter reads the GGUF header and adds architecture,
+`ctx`, layers and embedding size; `--json` for scripts). `kepler debug
+paths|config|agents` prints the resolved paths, the effective config and the
+chat modes — handy for bug reports.
+
 Voice and vision are configured separately: TTS looks in
 `~/.local/share/kepler/tts/ru_vits` by default (fallback `mms_rus`), ASR uses
 GigaAM-v4 from the Hugging Face cache or `~/.local/share/kepler/asr`, and

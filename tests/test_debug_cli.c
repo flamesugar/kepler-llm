@@ -1,0 +1,91 @@
+// test_debug_cli — `kepler models` and `kepler debug paths|config|agents`
+// against the built manager binary. No model is loaded; only headers are read.
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+static int fails;
+static void ok(int cond, const char *what) {
+    printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) fails++;
+}
+
+#pragma GCC diagnostic ignored "-Wunused-result"
+static char *run(const char *cmd, int *rc) {
+    char tmp[] = "/tmp/kdbg-XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) return NULL;
+    close(fd);
+    char full[1200];
+    snprintf(full, sizeof full, "%s >%s 2>/dev/null", cmd, tmp);
+    int r = system(full);
+    *rc = WIFEXITED(r) ? WEXITSTATUS(r) : -1;
+    FILE *f = fopen(tmp, "r");
+    char *buf = NULL;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        buf = malloc((size_t)n + 1);
+        if (buf && n > 0) fread(buf, 1, (size_t)n, f);
+        if (buf) buf[n > 0 ? n : 0] = 0;
+        fclose(f);
+    }
+    unlink(tmp);
+    return buf;
+}
+
+int main(void) {
+    const char *bin = getenv("KLLM_DEBUG_BIN");
+    if (!bin) bin = "./tools/kepler";
+    char cmd[1024];
+    int rc = 0;
+
+    snprintf(cmd, sizeof cmd, "%s debug paths --json", bin);
+    char *out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"sessions\"") &&
+       strstr(out, "\"kepler_config\""), "debug paths --json is one JSON object");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug paths", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "sessions") && !strchr(out, '{'),
+       "debug paths prints a plain table without --json");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug config --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "\"values\"") &&
+       strstr(out, "[model]") && strstr(out, "\"exists\""),
+       "debug config --json carries the effective values");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug agents --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "\"agent\"") && strstr(out, "\"plan\"") &&
+       strstr(out, "\"read_only\":false"), "debug agents --json lists the modes");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug nonsense", bin);
+    out = run(cmd, &rc);
+    ok(rc != 0, "debug rejects an unknown subcommand");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s models --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "\"models\":["),
+       "models --json returns the model array");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s models", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && (strstr(out, "NAME") || strstr(out, "no *.gguf")),
+       "models prints a table (or an empty-directory note)");
+    free(out);
+
+    printf("\ntest_debug_cli: passed (%d failures)\n", fails);
+    return fails ? 1 : 0;
+}

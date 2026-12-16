@@ -17,6 +17,7 @@
 #include "qfmt.h"
 #include "slots.h"
 #include "sessions_cli.h"
+#include "debug_cli.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -47,7 +48,8 @@ static void help(FILE *f) {
 "\n"
 "usage: kepler <command> [model] [options]\n"
 "\n"
-"  list                     models in the configured directory\n"
+"  list                     model names in the configured directory\n"
+"  models [filter]          models with arch, params and context\n"
 "  pull   [name|url]        download a GGUF model (resume + GGUF check)\n"
 "  info   [model]           memory plan (weights / kv / state / scratch)\n"
 "  benchmark [model]        prefill/decode table at 128/512/2048/4096 tokens\n"
@@ -56,6 +58,7 @@ static void help(FILE *f) {
 "  chat   [model]           interactive terminal chat (chat/agent/plan modes)\n"
 "  start  [options]         start the resident engine (loads models on demand)\n"
 "  sessions [list|export|delete]  saved chat journals (newest first)\n"
+"  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
 "  config [show|init|set k v|path]\n"
@@ -151,6 +154,60 @@ static void print_models(const KeplerConfig *c) {
     printf("models in %s:\n", c->model_dir);
     for (int i = 0; i < g_nmodels; i++)
         printf("  %2d) %s\n", i + 1, g_models[i].name);
+}
+
+static void human_size(unsigned long long n, char *out, size_t cap) {
+    if (n >= 1000000000ULL) snprintf(out, cap, "%.1f GiB", n / 1073741824.0);
+    else if (n >= 1000000ULL) snprintf(out, cap, "%.0f MiB", n / 1048576.0);
+    else snprintf(out, cap, "%llu B", n);
+}
+
+// `kepler models` — like `list`, plus the metadata scripted callers need:
+// architecture, context window, layer and embedding counts from the GGUF
+// header only (kc_plan_meta does not load weights).
+static int cmd_models(const KeplerConfig *c, const char *filter) {
+    scan_models(c);
+    if (g_json) {
+        printf("{\"dir\":\"%s\",\"models\":[", c->model_dir);
+        int first = 1;
+        for (int i = 0; i < g_nmodels; i++) {
+            if (filter && *filter && !ci_contains(g_models[i].name, filter)) continue;
+            KcPlan p;
+            memset(&p, 0, sizeof p);
+            int ok = kc_plan_meta(g_models[i].path, c, &p) == 0;
+            printf("%s{\"name\":\"%s\",\"path\":\"%s\",\"size\":%llu,"
+                   "\"arch\":\"%s\",\"ctx\":%d,\"layers\":%d,\"embd\":%d,"
+                   "\"supported\":%s}",
+                   first ? "" : ",", g_models[i].name, g_models[i].path,
+                   g_models[i].size, ok ? p.arch : "", ok ? p.ctx_train : 0,
+                   ok ? p.n_layer_all : 0, ok ? p.n_embd : 0,
+                   ok && p.supported ? "true" : "false");
+            first = 0;
+        }
+        printf("]}\n");
+        return 0;
+    }
+    if (!g_nmodels) {
+        printf("no *.gguf in %s\n", c->model_dir);
+        return 0;
+    }
+    printf("models in %s:\n", c->model_dir);
+    printf("  %-44s %9s  %-14s %6s %6s %6s\n", "NAME", "SIZE", "ARCH", "CTX", "LAYERS", "EMBED");
+    int shown = 0;
+    for (int i = 0; i < g_nmodels; i++) {
+        if (filter && *filter && !ci_contains(g_models[i].name, filter)) continue;
+        KcPlan p;
+        memset(&p, 0, sizeof p);
+        int ok = kc_plan_meta(g_models[i].path, c, &p) == 0;
+        char sz[32];
+        human_size(g_models[i].size, sz, sizeof sz);
+        printf("  %-44s %9s  %-14s %6d %6d %6d\n", g_models[i].name, sz,
+               ok && p.arch[0] ? p.arch : "-", ok ? p.ctx_train : 0,
+               ok ? p.n_layer_all : 0, ok ? p.n_embd : 0);
+        shown++;
+    }
+    if (!shown) printf("  (nothing matches '%s')\n", filter);
+    return 0;
 }
 
 // Returns a malloc'd absolute path or NULL.
@@ -1338,6 +1395,8 @@ int main(int argc, char **argv) {
     const char *cmd = argc > 1 ? argv[1] : "help";
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { help(stdout); return 0; }
     if (!strcmp(cmd, "list")) { print_models(&c); return 0; }
+    if (!strcmp(cmd, "models")) return cmd_models(&c, argc > 2 ? argv[2] : NULL);
+    if (!strcmp(cmd, "debug")) return debug_cmd(argc - 2, argv + 2, &c, g_json);
     if (!strcmp(cmd, "pull")) return cmd_pull(&c, argc - 2, argv + 2);
     if (!strcmp(cmd, "sessions") || !strcmp(cmd, "session"))
         return sessions_cmd(argc - 2, argv + 2, g_json);

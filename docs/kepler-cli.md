@@ -51,12 +51,44 @@ cd ~/kepler-llm
 ./tools/kepler config path
 ./tools/kepler sessions list         # сохранённые сессии чата
 ./tools/kepler sessions export ID    # экспорт сессии в JSON
+./tools/kepler models                # модели с арх., ctx и числом слоёв
+./tools/kepler debug paths           # куда kepler пишет данные и логи
 ```
 
 Состояние запусков: `~/.local/share/kepler/runs/<name>.json` и `.log`,
 движок — `~/.local/share/kepler/engine.json` и `engine.log`.
 Остановка — SIGTERM, затем SIGKILL через 3 с (движку даётся 15 с, чтобы
 успеть выгрузить модель).
+
+## Каталог моделей: `kepler list` и `kepler models`
+
+`kepler list` печатает имена `*.gguf` из `[model].dir` (с `--json` — массив
+`{name,path,size}`). `kepler models` идёт дальше: читает только заголовок
+GGUF и добавляет архитектуру, тренировочный `ctx`, число слоёв и ширину
+эмбеддинга — полезно перед `kepler info` и при выборе модели для ноутбука.
+Необязательный аргумент — подстрока имени.
+
+```bash
+kepler models              # таблица NAME/SIZE/ARCH/CTX/LAYERS/EMBED
+kepler models 0.8b         # только совпадающие
+kepler models --json       # {dir, models:[{name,path,size,arch,ctx,layers,embd,supported}]}
+```
+
+## Диагностика: `kepler debug`
+
+```bash
+kepler debug paths         # home/data/cache/config/state/tmp/models/runs/sessions/...
+kepler debug config        # путь к kepler.conf и действующие значения
+kepler debug agents        # режимы chat/agent/plan и их инструменты
+kepler debug paths --json  # один JSON-объект для bug report / скриптов
+```
+
+`paths` помечает `(missing)` отсутствующие файлы (`chat.conf`, `mcp.conf`,
+`kepler.conf`); `config` печатает тот же вывод, что `kepler config`, вместе
+с источником (или `(defaults)`, если файла нет). `agents` — статическая
+таблица режимов: `chat` без инструментов, `agent` с записью и командами,
+`plan` только для чтения; реальные разрешения дополнительно сужаются
+правилами `policy` из `chat.conf`.
 
 ## Модели: `kepler pull`
 
