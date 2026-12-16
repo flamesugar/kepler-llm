@@ -17,6 +17,7 @@
 #include "remote.h"
 #include "mcp.h"
 #include "tool_guard.h"
+#include <signal.h>
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
 typedef struct {
@@ -167,6 +168,42 @@ int  resume_session(Chat *c, char *arg);
 void snapshot_save(Chat *c);
 void snapshot_maybe_save(Chat *c);
 void snapshot_forget(Chat *c);
+
+// Terminal/TUI helpers (tools/chat_tui.c).
+double now_ms(void);
+extern volatile sig_atomic_t g_intr, g_winch;
+extern int g_raw_on;
+extern unsigned char g_in[4096];
+extern size_t g_in_n, g_in_i;
+extern int g_mouse_b, g_mouse_x, g_mouse_y, g_mouse_release;
+extern int g_mouse_drag, g_mouse_drag_x, g_mouse_drag_y;
+extern CuiHit g_mouse_drag_hit;
+extern int g_mouse_drag_item;
+enum { KEY_MOUSE = -3, KEY_SHIFT_TAB = -4, KEY_CTRL_P = -5,
+       KEY_PGUP = -6, KEY_PGDN = -7 };
+int  term_raw(void);
+void term_restore(void);
+int  term_width(void);
+int  term_rows(void);
+void mouse_set(int on);
+void mouse_force_off(void);
+int  mouse_drag_event(void);
+int  read_key(unsigned char *c);
+int  key_timeout(unsigned char *c, int ms);
+char *read_message_tty(Chat *c, const char *prompt);
+void ui_thinking_start(void);
+void ui_thinking_stop(void);
+void ui_footer_update(long gen, double tps);
+void ui_write_out(const char *s, size_t n);
+void ui_stream(CuiStyle st, const char *s, size_t n);
+void ui_tool_line(const char *fmt, ...);
+void ui_user_message(const char *s);
+
+// Chat/panel/agent entry points shared with the TUI module.
+void mode_switch(Chat *c, int m);
+void speak_last(Chat *c);
+void open_settings(Chat *c);
+void update_command(Chat *c, int check_only, int confirm);
 
 
 #endif
