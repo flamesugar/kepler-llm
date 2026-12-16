@@ -300,7 +300,9 @@ Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n` denies,
 and `ф`/`a` always allows that tool for the session (both EN and RU layouts
 work; `--allow-tools` skips the questions for scripts, `--auto` approves the
 `ask` level but never `deny`). Declarative rules `policy <tool> <pattern>
-allow|ask|deny` with path and command wildcards live in `chat.conf`. The
+allow|ask|deny` with path and command wildcards live in `chat.conf`, can be
+added with `/policy` inside the chat, or passed for one run as
+`--policy "..."`. The
 `agent`/`plan` system prompt includes the current directory, home and the desktop directory
 from XDG `user-dirs.dirs`, and tools accept `~/...`, `Desktop/...` and
 `Рабочий стол/...` paths. Switch with `--mode agent` or `/mode agent`; the
