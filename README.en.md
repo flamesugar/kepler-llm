@@ -227,7 +227,8 @@ It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
 
 See what is already in the model directory with `kepler list` and
 `kepler models` (the latter reads the GGUF header and adds architecture,
-`ctx`, layers and embedding size; `--json` for scripts). `kepler debug
+`ctx`, layers, embedding size and whether a compatible vision `mmproj` is
+available; `--json` for scripts). `kepler debug
 paths|config|agents` prints the resolved paths, the effective config and the
 chat modes — handy for bug reports.
 
