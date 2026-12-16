@@ -88,7 +88,7 @@ int agent_desktop_dir(char *out, size_t cap) {
 
 // Expand tool paths: ~/... and the desktop aliases (Desktop/..., Рабочий
 // стол/... and ~/Desktop/...) resolve to real directories.
-static int expand_tool_path(const char *in, char *out, size_t cap) {
+int agent_tool_expand_path(const char *in, char *out, size_t cap) {
     if (!in) in = "";
     const char *home = getenv("HOME");
     char desk[PATH_MAX];
@@ -358,6 +358,52 @@ char *agent_tool_summary(const char *name, const char *args) {
     return strdup(name);
 }
 
+// Canonical resource string used by the permission policy: the expanded
+// path for file tools, the command line for run_command, and the URL/path
+// for screenshot. Caller frees.
+char *agent_tool_resource(const char *name, const char *args) {
+    if (!name) return strdup("");
+    char raw[1024];
+    if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
+        !strcmp(name, "view_image")) {
+        if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
+            char path[PATH_MAX];
+            if (agent_tool_expand_path(raw, path, sizeof path) == 0)
+                return strdup(path);
+            return strdup(raw);
+        }
+        return strdup("");
+    }
+    if (!strcmp(name, "list_dir")) {
+        if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
+            char path[PATH_MAX];
+            if (agent_tool_expand_path(raw, path, sizeof path) == 0)
+                return strdup(path);
+            return strdup(raw);
+        }
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof cwd)) return strdup(cwd);
+        return strdup(".");
+    }
+    if (!strcmp(name, "run_command")) {
+        char *cmd = agent_arg_dup(args, "command");
+        return cmd ? cmd : strdup("");
+    }
+    if (!strcmp(name, "screenshot")) {
+        char *url = agent_arg_dup(args, "url");
+        if (url && *url) return url;
+        free(url);
+        if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
+            char path[PATH_MAX];
+            if (agent_tool_expand_path(raw, path, sizeof path) == 0)
+                return strdup(path);
+            return strdup(raw);
+        }
+        return strdup("desktop");
+    }
+    return strdup(args ? args : "");
+}
+
 // ---- read_file / list_dir --------------------------------------------------
 
 typedef struct { char *p; size_t n, cap; } Buf;
@@ -384,7 +430,7 @@ static int tool_read_file(const char *args, char **out) {
         *out = strdup("ERROR: read_file needs a non-empty \"path\".");
         return -1;
     }
-    if (expand_tool_path(raw, path, sizeof path) != 0) {
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
         *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }
@@ -453,7 +499,7 @@ static int tool_list_dir(const char *args, char **out) {
     char raw[PATH_MAX] = ".", path[PATH_MAX];
     agent_arg_str(args, "path", raw, sizeof raw);
     if (!raw[0]) snprintf(raw, sizeof raw, ".");
-    if (expand_tool_path(raw, path, sizeof path) != 0) {
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
         *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }
@@ -517,7 +563,7 @@ static int tool_write_file(const char *args, char **out) {
         *out = strdup("ERROR: write_file needs a non-empty \"path\".");
         return -1;
     }
-    if (expand_tool_path(raw, path, sizeof path) != 0) {
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
         *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }
@@ -680,7 +726,7 @@ static int refuse_image_overwrite(const char *cmd, char **out) {
         raw[n] = 0;
         if (!raw[0]) continue;
         char path[PATH_MAX];
-        if (expand_tool_path(raw, path, sizeof path) != 0) continue;
+        if (agent_tool_expand_path(raw, path, sizeof path) != 0) continue;
         struct stat st;
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
             *out = fmt_alloc("ERROR: refusing to overwrite existing image %s with "
@@ -806,7 +852,7 @@ static int tool_view_image(const char *args, char **out) {
         *out = strdup("ERROR: view_image needs a non-empty \"path\".");
         return -1;
     }
-    if (expand_tool_path(raw, path, sizeof path) != 0) {
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
         *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }
@@ -1018,7 +1064,7 @@ static int tool_screenshot(const char *args, char **out) {
     char url[2048] = "", raw[PATH_MAX] = "", path[PATH_MAX] = "";
     agent_arg_str(args, "url", url, sizeof url);
     if (agent_arg_str(args, "path", raw, sizeof raw)) raw[0] = 0;
-    if (raw[0] && expand_tool_path(raw, path, sizeof path) != 0) {
+    if (raw[0] && agent_tool_expand_path(raw, path, sizeof path) != 0) {
         *out = fmt_alloc("ERROR: path too long: %s", raw);
         return -1;
     }

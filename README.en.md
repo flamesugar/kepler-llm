@@ -289,8 +289,10 @@ and `run_command`, plus `view_image` and `screenshot` when a vision projector
 is available; `plan` is read-only (`read_file`, `list_dir`, `view_image`).
 Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n` denies,
 and `ф`/`a` always allows that tool for the session (both EN and RU layouts
-work; `--allow-tools` skips the questions for scripts). The `agent`/`plan`
-system prompt includes the current directory, home and the desktop directory
+work; `--allow-tools` skips the questions for scripts, `--auto` approves the
+`ask` level but never `deny`). Declarative rules `policy <tool> <pattern>
+allow|ask|deny` with path and command wildcards live in `chat.conf`. The
+`agent`/`plan` system prompt includes the current directory, home and the desktop directory
 from XDG `user-dirs.dirs`, and tools accept `~/...`, `Desktop/...` and
 `Рабочий стол/...` paths. Switch with `--mode agent` or `/mode agent`; the
 mode is shown in the status line. Switching modes mid-conversation keeps the

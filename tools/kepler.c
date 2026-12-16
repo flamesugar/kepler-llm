@@ -67,7 +67,7 @@ static void help(FILE *f) {
 "  --place P   device layout: auto|voice_gpu|voice_cpu|llm_cpu|sequential\n"
 "\n"
 "chat options (after `kepler chat`):\n"
-"  --mode chat|agent|plan   --allow-tools   --max-steps N   -n N   --greedy\n"
+"  --mode chat|agent|plan   --allow-tools   --auto   --max-steps N   -n N\n"
 "  --settings (edit ~/.config/kepler/chat.conf; no model needed)\n"
 "\n"
 "start options:\n"

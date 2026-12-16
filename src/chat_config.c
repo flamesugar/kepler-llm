@@ -83,6 +83,7 @@ void chatc_defaults(ChatConfig *c) {
     c->speak_model[0] = 0;
     c->speak_max = 0;
     snprintf(c->place, sizeof c->place, "auto");
+    tool_policy_init(&c->policy);
 }
 
 // ---- values ---------------------------------------------------------------
@@ -220,6 +221,8 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         snprintf(c->speak_model, sizeof c->speak_model, "%s", val);
     } else if (!strcmp(key, "speak_max")) {
         if (parse_int(val, 0, &c->speak_max)) return 1;
+    } else if (!strcmp(key, "policy")) {
+        return tool_policy_add_spec(&c->policy, val);
     } else if (!strcmp(key, "place") || !strcmp(key, "layout")) {
         if (strcmp(val, "auto") && strcmp(val, "voice_gpu") &&
             strcmp(val, "voice_cpu") && strcmp(val, "llm_cpu") &&
@@ -341,6 +344,11 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "dict_hold %s\n",
                    c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off") < 0;
     bad |= fprintf(f, "dict_silence %d\n", c->dict_silence) < 0;
+    for (int i = 0; i < c->policy.n; i++) {
+        const ToolPolicyRule *r = &c->policy.v[i];
+        bad |= fprintf(f, "policy %s %s %s\n", r->tool, r->resource,
+                       tool_policy_effect_name((ToolPolicyEffect)r->effect)) < 0;
+    }
     if (fflush(f) || ferror(f)) bad = 1;
     if (fclose(f)) bad = 1;
     if (bad) { unlink(tmp); return -1; }
@@ -377,4 +385,9 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->place[0] ? c->place : "auto",
             c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off",
             c->dict_silence);
+    for (int i = 0; i < c->policy.n; i++) {
+        const ToolPolicyRule *r = &c->policy.v[i];
+        fprintf(f, "policy %s %s %s\n", r->tool, r->resource,
+                tool_policy_effect_name((ToolPolicyEffect)r->effect));
+    }
 }

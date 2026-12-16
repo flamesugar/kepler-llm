@@ -9,6 +9,7 @@
 #include "chat_config.h"
 #include "chat_ui.h"
 #include "oneshot.h"
+#include "tool_policy.h"
 #include "lineedit.h"
 #include "mcp.h"
 #include "ngram.h"
@@ -137,6 +138,7 @@ typedef struct {
     McpSet *mcp;                 // configured MCP servers (stdio or HTTP)
     ChatTool *tools_owned;       // local + MCP declarations, rebuilt on /mode
     int allow_tools;             // --allow-tools: no approval prompt
+    int auto_approve;            // --auto: approve ask-level calls unless denied
     int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
     ToolGuard *guard;            // repeated-call detector, reset per user turn
     unsigned approved;           // tools the user allowed for this session
@@ -468,6 +470,7 @@ static void usage(const char *a0) {
         "      --raw            no chat template\n"
         "      --mode M         chat | agent | plan (default chat)\n"
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
+        "      --auto           approve policy 'ask' calls unless explicitly denied\n"
         "      --max-steps N    hard ceiling on tool rounds per turn (default 0 = no ceiling)\n"
         "      --settings       open the settings panel and exit (no model needed)\n"
         "      --place P        device layout: auto (default), voice_gpu, voice_cpu,\n"
@@ -1609,6 +1612,7 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     av[n++] = "--repl";
     av[n++] = "--mode"; av[n++] = mode_name(c->mode);
     if (c->allow_tools) av[n++] = "--allow-tools";
+    if (c->auto_approve) av[n++] = "--auto";
     if (c->max_steps > 0) {
         snprintf(ms, sizeof ms, "%d", c->max_steps);
         av[n++] = "--max-steps"; av[n++] = ms;
@@ -1991,7 +1995,7 @@ static int handle_cmd(Chat *c, char *line) {
         if (!key[0]) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
-                   "max_steps compact compact_pct mcp log snap snap_every "
+                   "max_steps policy compact compact_pct mcp log snap snap_every "
                    "keep_days keep_mb keep_auto mouse update_check model ctx seed lang\n");
             return 0;
         }
@@ -4389,13 +4393,23 @@ static int tool_index(Chat *c, const char *name) {
     return -1;
 }
 
-// Dangerous tools (write/exec, and every MCP tool) ask first unless
-// --allow-tools or the user already chose "always" for that tool. Without a
-// TTY the answer is no.
-static int approve_tool(Chat *c, int idx, const char *name) {
+// Permission decision: policy rules (chat.conf `policy tool pattern effect`,
+// last match wins) override the built-in default (read-only allow, write/exec
+// and every MCP tool ask). deny is final even with --auto/--allow-tools; allow
+// skips the prompt; ask prompts unless --auto/--allow-tools/always. Without a
+// TTY an unresolved ask is denied.
+static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
     int danger = !local_tool(name) || agent_tool_needs_approval(name);
-    if (!danger) return 1;
-    if (c->allow_tools) return 1;
+    char *res = agent_tool_resource(name, args);
+    ToolPolicyEffect def = danger ? TP_ASK : TP_ALLOW;
+    ToolPolicyEffect eff = tool_policy_decide(&c->cfg.policy, name, res, def);
+    free(res);
+    if (eff == TP_DENY) {
+        chat_log("  denied: %s is blocked by permission policy\n", name);
+        return 0;
+    }
+    if (eff == TP_ALLOW) return 1;
+    if (c->allow_tools || c->auto_approve) return 1;
     if (idx >= 0 && idx < 32 && (c->approved & (1u << idx))) return 1;
     if (!g_raw_on) {
         chat_log("  denied: %s needs approval and there is no TTY (use --allow-tools)\n", name);
@@ -4630,7 +4644,7 @@ static void run_turn(Chat *c, const char *line) {
                              name, mode_name(c->mode));
                 tool_guard_block(c->guard, name, args, res);
                 ui_tool_line("\xe2\x9c\x97 %s (unavailable)", sum ? sum : name);
-            } else if (!approve_tool(c, ti, name)) {
+            } else if (!approve_tool(c, ti, name, args)) {
                 res = strdup("ERROR: the user denied this tool call.");
                 tool_guard_block(c->guard, name, args, res);
                 ui_tool_line("\xe2\x9c\x97 %s (denied)", sum ? sum : name);
@@ -5047,6 +5061,7 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--allow-tools"))                   { c.allow_tools = 1; }
+        else if (!strcmp(a, "--auto"))                          { c.auto_approve = 1; }
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--image"))                         { image_path = v; i++; }

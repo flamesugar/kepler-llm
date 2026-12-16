@@ -31,6 +31,13 @@ char *agent_tool_summary(const char *name, const char *args);
 // text) and must be freed by the caller. Returns 0 on success, -1 on failure.
 int agent_tool_run(const char *name, const char *args, char **out);
 
+// Permission-policy resource for a call: expanded path for file tools, the
+// command for run_command, URL/path for screenshot. Caller frees.
+char *agent_tool_resource(const char *name, const char *args);
+
+// Expand `~/...`, `Desktop/...` and `Рабочий стол/...` to real paths.
+int agent_tool_expand_path(const char *in, char *out, size_t cap);
+
 // Let the frontend's Ctrl-C flag abort a running command: when the flag
 // becomes non-zero the child process group is killed and the call fails.
 // Pass NULL to clear. Not required for the read-only tools.

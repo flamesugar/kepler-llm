@@ -8,6 +8,7 @@
 #ifndef KLLM_CHAT_CONFIG_H
 #define KLLM_CHAT_CONFIG_H
 #include <stdio.h>
+#include "tool_policy.h"
 
 typedef struct {
     char mode[16];        // chat | agent | plan
@@ -48,6 +49,10 @@ typedef struct {
     int  speak_auto;      // speak every reply without asking
     char speak_model[512];// TTS directory; empty = KEPLER_TTS_ONNX / default
     int  speak_max;       // speak at most this many characters (0 = no limit)
+
+    // Declarative tool permissions, one "policy tool pattern effect" line
+    // per rule (see tool_policy.h). Empty means the built-in defaults.
+    ToolPolicy policy;
 } ChatConfig;
 
 void chatc_defaults(ChatConfig *c);
