@@ -103,6 +103,37 @@ int main(void) {
     free(out);
     unlink("/tmp/kllm-oneshot-context.txt");
 
+    // REPL `/policy`: add, list and clear, all persisted into a temp config.
+    char pconf[] = "/tmp/kllm-pol-XXXXXX";
+    int pfd = mkstemp(pconf);
+    if (pfd >= 0) {
+        close(pfd);
+        unlink(pconf);   // chat creates it with 0600 on save
+        snprintf(cmd, sizeof cmd,
+                 "printf '/policy write_file /etc/* deny\\n/policy\\n"
+                 "/policy bogus x y\\n/policy clear\\n/policy\\n/exit\\n' | "
+                 "KLLM_CHAT_CONFIG=%s %s -m %s --ctx 512 --repl -n 2 --no-stats 2>/dev/null",
+                 pconf, chat, model);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "policy added: write_file /etc/* deny") &&
+           strstr(out, "[deny write_file /etc/*]") &&
+           strstr(out, "usage: /policy") &&
+           strstr(out, "policy cleared") &&
+           strstr(out, "[policy: none"),
+           "REPL /policy adds, lists, rejects and clears rules");
+        free(out);
+        FILE *pf = fopen(pconf, "r");
+        int leftover = 0;
+        if (pf) {
+            char line[512];
+            while (fgets(line, sizeof line, pf))
+                if (!strncmp(line, "policy ", 7)) leftover = 1;
+            fclose(pf);
+        }
+        ok(!leftover, "/policy clear removes the rules from chat.conf");
+        unlink(pconf);
+    }
+
     printf("\ntest_chat_oneshot: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
