@@ -205,5 +205,13 @@ void speak_last(Chat *c);
 void open_settings(Chat *c);
 void update_command(Chat *c, int check_only, int confirm);
 
+// Settings panel and model picker (tools/chat_panel.c).
+extern int g_lang_ru;
+int  same_model(const char *a, const char *b);
+int  model_picker(Chat *c, char *out, size_t cap);
+int  model_picker_startup(const char *dir, const char *current,
+                          char *out, size_t cap);
+int  settings_panel(ChatConfig *c, Chat *chat, int *saved);
+
 
 #endif
