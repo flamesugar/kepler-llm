@@ -567,3 +567,44 @@ int settings_panel(ChatConfig *c, Chat *chat, int *saved) {
     return changed;
 }
 
+void open_settings(Chat *c) {
+    char path[1024] = "";
+    chatc_user_path(path, sizeof path);
+    if (!g_raw_on) {
+        chatc_print(stdout, &c->cfg);
+        chat_log("[config: %s]\n", path);
+        return;
+    }
+    cfg_from_chat(c);
+    int old_ctx = c->ctx;
+    char old_model[sizeof c->cfg.model];
+    char old_place[sizeof c->cfg.place];
+    snprintf(old_model, sizeof old_model, "%s", c->model ? c->model : "");
+    snprintf(old_place, sizeof old_place, "%s", c->cfg.place);
+    int saved = 0;
+    int changed = settings_panel(&c->cfg, c, &saved);
+    int reload_model = !same_model(c->cfg.model, old_model);
+    int reload_ctx = c->cfg.ctx > 0 && c->cfg.ctx != old_ctx;
+    int reload_place = strcmp(c->cfg.place, old_place) != 0;
+    if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
+    mouse_set(c->cfg.mouse);
+    if (reload_model || reload_ctx || reload_place) {
+        const char *m = reload_model ? c->cfg.model : c->model;
+        int nc = reload_ctx ? c->cfg.ctx : c->ctx;
+        if (reload_model && reload_ctx)
+            chat_log("[%s %s, ctx %d ...]\n", trc("reloading", "перезапуск"), m, nc);
+        else if (reload_model)
+            chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), m);
+        else if (reload_ctx)
+            chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), nc);
+        else
+            chat_log("[%s place %s ...]\n", trc("reloading with", "перезапуск с"),
+                     c->cfg.place);
+        reexec_self(c, m, nc);
+    }
+    chat_apply_cfg(c);
+    if (ui_on()) cui_redraw(g_cui);
+    chat_log("[%s %s%s; %s]\n", trc("settings", "настройки"),
+           changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
+           saved ? trc(", saved", ", сохранены") : "", path);
+}

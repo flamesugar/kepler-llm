@@ -243,6 +243,20 @@ int  feed_text(Chat *c, const char *text, int *ntok, double *ms);
 int  vision_init(Chat *c);
 void hist_drop_prefix(Chat *c, int n);
 
+// Slash commands, mode/config and updates (tools/chat_cmd.c).
+extern const char *g_exe;
+void cfg_from_chat(Chat *c);
+void chat_apply_cfg(Chat *c);
+void help(void);
+void reexec_self(Chat *c, const char *model, int ctx);
+void session_stats(Chat *c);
+void hist_clear(Chat *c);
+char *read_all_stdin(void);
+void ngram_report(Chat *c);
+void mcp_sync(Chat *c);
+void mcp_offer(Chat *c);
+void save_chat(Chat *c, const char *path);
+
 void install_sigwinch(void);
 void hist_push(Chat *c, const char *role, const char *text);
 void update_found_cb(void *ctx, const char *latest);
