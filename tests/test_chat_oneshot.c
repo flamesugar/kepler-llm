@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <limits.h>
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -40,6 +42,9 @@ static char *run(const char *cmd, int *rc) {
 int main(void) {
     const char *chat = getenv("KLLM_CHAT_BIN");
     if (!chat) chat = "./tools/chat";
+    // A few checks run the binary from another directory, so resolve it now.
+    static char chat_abs[4096];
+    if (realpath(chat, chat_abs)) chat = chat_abs;
     const char *model = getenv("KLLM_TEST_MODEL");
 
     // Argument validation needs no model at all: these exit before loading.
@@ -102,6 +107,31 @@ int main(void) {
        "--file context reaches the model; -q prints only the answer");
     free(out);
     unlink("/tmp/kllm-oneshot-context.txt");
+
+    // Policy reaches the tool loop without touching chat.conf: an allow rule
+    // runs the call with no TTY prompt, a deny rule blocks it.
+    mkdir("/tmp/kllm-pol-agent", 0755);
+    snprintf(cmd, sizeof cmd,
+             "cd /tmp/kllm-pol-agent && printf 'Run the shell command echo hi "
+             "using run_command, then answer briefly.\\n/exit\\n' | "
+             "%s -m %s --ctx 2048 --repl --mode agent -n 200 --no-stats "
+             "--policy 'run_command * allow' 2>/dev/null", chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "run_command") && strstr(out, "\xe2\x9c\x93 ok"),
+       "--policy allow runs a tool call with no approval prompt");
+    free(out);
+
+    snprintf(cmd, sizeof cmd,
+             "cd /tmp/kllm-pol-agent && printf 'Run the shell command echo hi "
+             "using run_command, then answer briefly.\\n/exit\\n' | "
+             "%s -m %s --ctx 2048 --repl --mode agent --auto -n 200 --no-stats "
+             "--policy 'run_command * deny' 2>/dev/null", chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "blocked by permission policy") &&
+       strstr(out, "(denied)"),
+       "--policy deny blocks the call even with --auto");
+    free(out);
+    rmdir("/tmp/kllm-pol-agent");
 
     // REPL `/policy`: add, list and clear, all persisted into a temp config.
     char pconf[] = "/tmp/kllm-pol-XXXXXX";
