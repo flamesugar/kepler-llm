@@ -209,7 +209,9 @@ More options and troubleshooting: [INSTALL.md](INSTALL.md).
 ## Get a model
 
 Text LLMs are standard GGUF files with `general.architecture = qwen35` (the
-Qwen3.5 family is what is supported today). TTS/ASR models are separate ONNX
+Qwen3.5 family, GPU/CPU/hybrid) or `gemma4` (the Gemma 4 text backbone: E2B is
+checked, CPU-only for now and experimental; Gemma 4 image/audio `mmproj`
+inputs are not wired yet). TTS/ASR models are separate ONNX
 graphs (optionally with a `kepler.json` manifest), and vision uses a separate
 `mmproj*.gguf`. Models are not bundled in the repository or the release
 archive. The fastest way to get a text model:
@@ -438,6 +440,9 @@ same machine).
 ## Features
 
 - Hybrid Qwen3.5 forward: full attention + gated delta-net (GDN) layers.
+- Gemma 4 text backbone (experimental, CPU): sliding/full attention with
+  shared K/V, PLE, its native chat template and a tool-call DSL
+  (`<|tool_call>`).
 - Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 for matrices, F16/F32 for norms
   and other small tensors; GGUF tensor types are repacked into GPU-native
   layouts at load time.
@@ -492,7 +497,8 @@ not a demo either: it runs real models on a 12-year-old laptop.
 What works today:
 
 - Qwen3.5-0.8B/2B/4B in GGUF (Q4/Q5/Q6/Q8) on GPU, CPU, or hybrid when
-  weights do not fit in VRAM;
+  weights do not fit in VRAM; experimental Gemma 4 E2B (text, chat and
+  tool calls) on the CPU path;
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools, automatic context compaction, session journal/`/resume` and a
@@ -512,7 +518,8 @@ Where it is still rough:
 - the API, `chat.conf` format and flags may still change;
 - voice and vision are previews: verified on `ru_vits`/MMS, GigaAM-v4 and
   Qwen3.5-VL, but there is no image or music generation yet, and vision has
-  seen less testing than text;
+  seen less testing than text; Gemma 4 has no GPU path or multimodal inputs
+  yet;
 - there are no production guarantees: backups, output checks and your own
   tests remain your responsibility.
 
