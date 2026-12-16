@@ -39,6 +39,57 @@ static void json_escape(FILE *f, const char *s) {
 
 void slog_json_escape(FILE *f, const char *s) { json_escape(f, s); }
 
+static char *meta_path_for(const char *journal) {
+    if (!journal || !*journal) return NULL;
+    size_t n = strlen(journal) + 6;
+    char *p = malloc(n);
+    if (p) snprintf(p, n, "%s.meta", journal);
+    return p;
+}
+
+int slog_meta_read(const char *journal, SlogMeta *m) {
+    if (!m) return -1;
+    memset(m, 0, sizeof *m);
+    m->ctx = -1;
+    char *p = meta_path_for(journal);
+    if (!p) return -1;
+    FILE *f = fopen(p, "r");
+    free(p);
+    if (!f) return -1;
+    char line[PATH_MAX + 48];
+    while (fgets(line, sizeof line, f)) {
+        char *e = line + strlen(line);
+        while (e > line && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+        if (!strncmp(line, "model=", 6))
+            snprintf(m->model, sizeof m->model, "%s", line + 6);
+        else if (!strncmp(line, "ctx=", 4))
+            m->ctx = atoi(line + 4);
+        else if (!strncmp(line, "version=", 8))
+            snprintf(m->version, sizeof m->version, "%s", line + 8);
+    }
+    fclose(f);
+    return 0;
+}
+
+int slog_meta_write(const char *journal, const char *model, int ctx,
+                    const char *version) {
+    char *p = meta_path_for(journal);
+    if (!p) return -1;
+    // 0600 from the first byte: the model path can name a private checkpoint.
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    free(p);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); return -1; }
+    char vm[PATH_MAX], vv[sizeof ((SlogMeta*)0)->version];
+    snprintf(vm, sizeof vm, "%s", model ? model : "");
+    snprintf(vv, sizeof vv, "%s", version ? version : "");
+    for (char *q = vm; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
+    for (char *q = vv; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
+    fprintf(f, "version=%s\nmodel=%s\nctx=%d\n", vv, vm, ctx);
+    return fclose(f) == 0 ? 0 : -1;
+}
+
 int slog_default_dir(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     const char *d = getenv("KLLM_CHAT_LOG_DIR");

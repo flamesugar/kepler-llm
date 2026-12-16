@@ -253,8 +253,8 @@ static int resume_session(Chat *c, char *arg);
 static void snapshot_save(Chat *c);
 static void snapshot_maybe_save(Chat *c);
 static void snapshot_forget(Chat *c);
-static void model_short_name(const char *path, char *out, size_t cap);
 static void journal_meta_write(Chat *c);
+static void model_short_name(const char *path, char *out, size_t cap);
 static void mouse_set(int on);
 
 // ---- MCP servers -----------------------------------------------------------
@@ -2316,69 +2316,12 @@ static void history_after_scroll(Chat *c, int dir) {
 
 // ---- journal metadata ------------------------------------------------------
 
-// A tiny key=value file beside the journal: which model and window produced
-// it. /sessions prints it, /resume warns when the current model or window is
-// different (which explains a refused tail or an ignored snapshot). Journals
-// written before this file existed simply show nothing.
-
-typedef struct {
-    char model[PATH_MAX];
-    int ctx;
-    char version[32];
-} JournalMeta;
-
-static char *meta_path_for(const char *journal) {
-    if (!journal || !*journal) return NULL;
-    size_t n = strlen(journal) + 6;
-    char *p = malloc(n);
-    if (p) snprintf(p, n, "%s.meta", journal);
-    return p;
-}
-
-static int journal_meta_read(const char *journal, JournalMeta *m) {
-    memset(m, 0, sizeof *m);
-    m->ctx = -1;
-    char *p = meta_path_for(journal);
-    if (!p) return -1;
-    FILE *f = fopen(p, "r");
-    free(p);
-    if (!f) return -1;
-    char line[PATH_MAX + 40];
-    while (fgets(line, sizeof line, f)) {
-        char *e = line + strlen(line);
-        while (e > line && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
-        if (!strncmp(line, "model=", 6))
-            snprintf(m->model, sizeof m->model, "%s", line + 6);
-        else if (!strncmp(line, "ctx=", 4))
-            m->ctx = atoi(line + 4);
-        else if (!strncmp(line, "version=", 8))
-            snprintf(m->version, sizeof m->version, "%s", line + 8);
-    }
-    fclose(f);
-    return 0;
-}
+// The model/ctx/version tag beside the journal lives in session_log.c, so the
+// CLI can list and export sessions without linking the whole chat.
 
 static void journal_meta_write(Chat *c) {
     if (!c->log) return;
-    char *p = meta_path_for(slog_path(c->log));
-    if (!p) return;
-    char model[PATH_MAX];
-    snprintf(model, sizeof model, "%s", c->model ? c->model : "");
-    char *nl = strchr(model, '\n');   // one field per line, so no newlines
-    if (nl) *nl = 0;
-    // 0600 from the first byte: the model path can name a private checkpoint.
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0) {
-        FILE *f = fdopen(fd, "w");
-        if (f) {
-            fprintf(f, "version=%s\nmodel=%s\nctx=%d\n",
-                    KEPLER_VERSION, model, chat_ctx(c));
-            fclose(f);
-        } else {
-            close(fd);
-        }
-    }
-    free(p);
+    slog_meta_write(slog_path(c->log), c->model, chat_ctx(c), KEPLER_VERSION);
 }
 
 // ---- saved sessions: /sessions and /resume -------------------------------
@@ -2458,8 +2401,8 @@ static int session_list(SessionEntry **out) {
         if (snprintf(kv, sizeof kv, "%s.kv", path) < (int)sizeof kv &&
             stat(kv, &ks) == 0 && S_ISREG(ks.st_mode) && ks.st_size > 0)
             s->snap_mb = (long)((ks.st_size + 1048575) / 1048576);
-        JournalMeta jm;
-        if (journal_meta_read(path, &jm) == 0) {
+        SlogMeta jm;
+        if (slog_meta_read(path, &jm) == 0) {
             char mn[40] = "";
             if (jm.model[0]) model_short_name(jm.model, mn, sizeof mn);
             if (jm.ctx > 0)
@@ -2926,8 +2869,8 @@ static int resume_session(Chat *c, char *arg) {
     }
     int n = slog_count(l);
     int ctx = rt_n_ctx(c->rt);
-    JournalMeta jm;
-    int have_meta = journal_meta_read(path, &jm) == 0;
+    SlogMeta jm;
+    int have_meta = slog_meta_read(path, &jm) == 0;
     if (have_meta) {
         if (jm.ctx > 0 && jm.ctx != ctx)
             chat_log("[resume: %s %d, %s %d]\n",

@@ -10,9 +10,19 @@
 #ifndef KLLM_SESSION_LOG_H
 #define KLLM_SESSION_LOG_H
 
+#include <limits.h>
 #include <stdio.h>
+#include <time.h>
 
 typedef struct SessionLog SessionLog;
+
+// Metadata written next to a journal as `<journal>.meta`: which model and
+// window produced it. Older journals have no such file; ctx is then -1.
+typedef struct {
+    char model[PATH_MAX];
+    int  ctx;
+    char version[32];
+} SlogMeta;
 
 // Visit callback for slog_each. Return non-zero to stop the walk.
 typedef int (*SlogVisit)(void *ctx, const char *role, const char *text);
@@ -38,6 +48,12 @@ int slog_default_dir(char *out, size_t cap);
 // Read-only summary for /sessions: number of complete records and a copy of
 // the first record's text (malloc'd, may be NULL). Does not modify the file.
 int slog_peek(const char *path, int *count, char **first_text);
+
+// Read/write the .meta file beside `journal`. slog_meta_read() zeroes the
+// struct and sets ctx = -1 when the file is missing. Both return 0 on success.
+int slog_meta_read(const char *journal, SlogMeta *m);
+int slog_meta_write(const char *journal, const char *model, int ctx,
+                    const char *version);
 
 // Append one message. Returns 0 on success; a failed journal is closed so the
 // caller can disable paging instead of retrying forever.

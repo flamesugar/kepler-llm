@@ -7,6 +7,7 @@
 //   kepler ps                   running instances + loaded model slots
 //   kepler stop <name|all>      stop one or every instance
 //   kepler config [init|set k v|path]
+//   kepler sessions [list|export|delete]   saved chat journals
 //
 // Instances are tracked in ~/.local/share/kepler/runs/<name>.json and logs
 // live next to them.
@@ -15,6 +16,7 @@
 #include "gpu.h"
 #include "qfmt.h"
 #include "slots.h"
+#include "sessions_cli.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -53,6 +55,7 @@ static void help(FILE *f) {
 "  run    [model]           start one model server (picker on a tty)\n"
 "  chat   [model]           interactive terminal chat (chat/agent/plan modes)\n"
 "  start  [options]         start the resident engine (loads models on demand)\n"
+"  sessions [list|export|delete]  saved chat journals (newest first)\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
 "  config [show|init|set k v|path]\n"
@@ -1336,6 +1339,8 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { help(stdout); return 0; }
     if (!strcmp(cmd, "list")) { print_models(&c); return 0; }
     if (!strcmp(cmd, "pull")) return cmd_pull(&c, argc - 2, argv + 2);
+    if (!strcmp(cmd, "sessions") || !strcmp(cmd, "session"))
+        return sessions_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "ps")) return cmd_ps();
     if (!strcmp(cmd, "start")) return cmd_start(&c, argc - 2, argv + 2);
     if (!strcmp(cmd, "stop")) return cmd_stop(argc > 2 ? argv[2] : NULL);

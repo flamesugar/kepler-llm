@@ -49,6 +49,8 @@ cd ~/kepler-llm
 ./tools/kepler config init          # записать файл настроек
 ./tools/kepler config set model.ctx 4096
 ./tools/kepler config path
+./tools/kepler sessions list         # сохранённые сессии чата
+./tools/kepler sessions export ID    # экспорт сессии в JSON
 ```
 
 Состояние запусков: `~/.local/share/kepler/runs/<name>.json` и `.log`,
@@ -593,6 +595,25 @@ yes` удаляет; текущая открытая сессия не трог�
 попадёт. `/reset` и сжатие контекста удаляют снимок, потому что живой KV
 перестаёт соответствовать журналу. В `/sessions` у таких сессий виден
 размер `kv …M`.
+
+### Сессии из CLI
+
+Тот же журнал доступен без запуска чата — из `kepler`:
+
+```sh
+kepler sessions list                 # таблица: ID, сообщения, ctx, снимок, время
+kepler sessions list -n 20 --json    # последние 20 в JSON для скриптов
+kepler sessions export <ID>          # JSON {version, model, ctx, messages[...]}
+kepler sessions export <ID> -o out.json
+kepler sessions delete <ID> --yes    # журнал + .kv + .meta
+```
+
+ID — имя файла без `.jsonl` (`chat-20261216-005851-294601`); можно передать
+и полный путь к журналу. `export` берёт модель, `ctx` и версию из `.meta`,
+поэтому результат годится и для передачи в другой инструмент, и для
+резервной копии. Каталог задаётся тем же `KLLM_CHAT_LOG_DIR`; `delete`
+без `--yes` спрашивает подтверждение, а в неинтерактивном режиме
+отказывается. Это операции над файлами, модель при этом не загружается.
 
 ### MCP-серверы
 

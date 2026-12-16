@@ -484,7 +484,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 - `serve` как OpenAI/Ollama-совместимый endpoint для скриптов и приложений;
 - `kepler chat`: режимы chat/agent/plan, выбор модели, история, настройки,
   MCP-инструменты, автосжатие контекста, журнал/`/resume` и удалённый
-  llama.cpp;
+  llama.cpp; сохранённые сессии доступны из CLI (`kepler sessions
+  list|export|delete`, `--json`);
 - нативные TTS/ASR (озвучка ответов и диктовка `Ctrl+G` потоком) и
   preview-зрение Qwen3.5-VL через `--image`;
 - проверки качества: `make test` сверяет логиты с llama.cpp, отдельные

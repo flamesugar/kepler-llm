@@ -482,7 +482,8 @@ What works today:
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools, automatic context compaction, session journal/`/resume` and a
-  remote llama.cpp engine;
+  remote llama.cpp engine; saved sessions are also available from the CLI
+  (`kepler sessions list|export|delete`, `--json`);
 - native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
   Qwen3.5-VL vision preview via `--image`;
 - quality gates: `make test` compares logits with llama.cpp, with separate
