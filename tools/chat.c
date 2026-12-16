@@ -54,7 +54,7 @@ static double now_ms(void) {
 // messages the user reads are switched. Kept as a small helper so every call
 // site makes the two variants explicit and stays easy to review.
 static int g_lang_ru;
-static const char *trc(const char *en, const char *ru) {
+const char *trc(const char *en, const char *ru) {
     return g_lang_ru ? ru : en;
 }
 
@@ -68,8 +68,8 @@ static void on_sigint(int s) { (void)s; g_intr = 1; }
 // of blocks and every redraw paints a whole frame. Nothing prints directly to
 // the terminal while the full-screen UI is on, so a finished answer cannot be
 // re-printed over the lines that are already visible.
-static ChatUI *g_cui;
-static int g_ui_failed;
+ChatUI *g_cui;
+int g_ui_failed;
 static volatile sig_atomic_t g_winch;
 
 static void on_winch(int s) { (void)s; g_winch = 1; }
@@ -81,7 +81,7 @@ static void install_sigwinch(void) {
     sigaction(SIGWINCH, &sa, NULL);
 }
 
-static int ui_on(void) { return !g_ui_failed && g_cui && cui_on(g_cui); }
+int ui_on(void) { return !g_ui_failed && g_cui && cui_on(g_cui); }
 
 static void ui_thinking_start(void);
 static void ui_thinking_stop(void);
@@ -119,81 +119,12 @@ int chat_log(const char *fmt, ...) {
 // editor and arrow/mouse sequences are dropped. Defined after read_key.
 static double g_esc_armed_ms;
 
-typedef struct {
-    Runtime *rt;
-    Remote *rem;                 // non-NULL: tokens come from a llama.cpp server
-    SampleParams sp;
-    int greedy, raw_greedy, think, raw, stats_on, show_all, npred, ctx;
-    char *sys, *model;
-    int started;                 // KV already holds the base + at least one turn
-    int mode_dirty;              // next turn must announce the new tool set
-    int warned_budget;           // small n_predict warning already shown
-    char model_dir[512];         // where the model picker looks for *.gguf
-
-    // agent state
-    int mode;                    // MODE_CHAT / MODE_AGENT / MODE_PLAN
-    ChatMode cmode;              // dialect detected from the model template
-    const ChatTool *tools;
-    int ntools;
-    McpSet *mcp;                 // configured MCP servers (stdio or HTTP)
-    ChatTool *tools_owned;       // local + MCP declarations, rebuilt on /mode
-    int allow_tools;             // --allow-tools: no approval prompt
-    int auto_approve;            // --auto: approve ask-level calls unless denied
-    int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
-    ToolGuard *guard;            // repeated-call detector, reset per user turn
-    unsigned approved;           // tools the user allowed for this session
-    int policy_cli_from;         // first cfg.policy rule added by --policy
-    ChatConfig cfg;              // settings file values (system + user)
-
-    // conversation history (for /save)
-    char **h_role, **h_text;
-    int n_hist, cap_hist;
-
-    // context compaction: summary covers h_*[0, summary_upto)
-    char *summary;
-    int summary_upto;
-    int compactions;
-    int force_compact;           // /compact asks for one on the next turn
-
-    // session totals
-    long tot_read, tot_gen;
-    double tot_ms, tot_dec_ms;
-    int turns;
-
-    // full conversation journal and the page of it currently on screen
-    SessionLog *log;             // NULL when persistence is off or failed
-    int view_end;                // records [view_end - page, view_end) shown
-    int page;                    // records per scrollback page
-    int paged;                   // view is not the live tail
-    int repl;                    // the interactive loop is running
-
-    // snapshot of the KV/recurrent state next to the journal, so a later
-    // /resume can skip most of the prefill
-    int snap_off;                // disabled by env, reset/compaction or write errors
-    int snap_fail;               // consecutive failed saves
-    int turn_no, snap_turn;      // completed turns vs. the last saved snapshot
-    unsigned char *gen_flags;    // per-position: 1 if the model generated it
-    int gen_cap;
-
-    // vision: the backend is chosen per image (CPU for small grids, the card
-    // above the crossing; KEPLER_VISION_GPU forces one). `mmproj` is resolved
-    // at startup (--mmproj or a mmproj*.gguf next to the model); the engine
-    // loads on the first image.
-    VisionEngine *vis;
-    char mmproj[PATH_MAX];
-    char last_err[512];      // actual reason when the last generate failed
-
-    UpdateCheck upd;             // background GitHub release check
-} Chat;
-
-enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
-
 static int gen_esc_poll(Chat *c);
 
 // Model identity and context size come from either the local runtime or the
 // remote engine. Keeping the two behind helpers avoids a second code path for
 // every status line and limit check.
-static int chat_ctx(const Chat *c) {
+int chat_ctx(const Chat *c) {
     return c->rem ? remote_ctx(c->rem) : (c->rt ? rt_n_ctx(c->rt) : 0);
 }
 static int chat_pos(const Chat *c) {
@@ -252,14 +183,6 @@ static void mode_bind(Chat *c) {
 }
 
 static void hist_clear(Chat *c);
-static void sessions_command(Chat *c, const char *arg);
-static void sessions_auto_prune(Chat *c);
-static int resume_session(Chat *c, char *arg);
-static void snapshot_save(Chat *c);
-static void snapshot_maybe_save(Chat *c);
-static void snapshot_forget(Chat *c);
-static void journal_meta_write(Chat *c);
-static void model_short_name(const char *path, char *out, size_t cap);
 static void mouse_set(int on);
 
 // ---- MCP servers -----------------------------------------------------------
@@ -417,8 +340,6 @@ static void cfg_from_chat(Chat *c) {
     g->max_steps = c->max_steps;
 }
 
-static void history_open(Chat *c);
-static void history_close(Chat *c);
 
 // Apply the settings struct to the live session. A mode change resets the
 // context, exactly like /mode.
@@ -602,7 +523,7 @@ static void hist_clear(Chat *c) {
 
 // Add one message to the in-RAM window without touching the journal. /resume
 // uses this to rebuild the live history from a file it is already reading.
-static void hist_add(Chat *c, const char *role, const char *text) {
+void hist_add(Chat *c, const char *role, const char *text) {
     if (c->n_hist == c->cap_hist) {
         int cap = c->cap_hist ? c->cap_hist * 2 : 16;
         char **r = realloc(c->h_role, sizeof(char *) * (size_t)cap);
@@ -669,7 +590,7 @@ static void hist_drop_prefix(Chat *c, int n) {
 
 // Drop the live context and everything derived from it. Settings and the
 // loaded model stay. Used by /reset, /sys and the end of the session.
-static void ctx_clear(Chat *c) {
+void ctx_clear(Chat *c) {
     if (c->rem) remote_reset(c->rem);
     else rt_reset(c->rt);
     c->started = 0;
@@ -1195,7 +1116,7 @@ static int generate_remote(Chat *c, const char *pre, int stream, int hold_markup
 // answers in prose and never reaches for the tools. Agent/plan also get the
 // real cwd/home/Desktop paths so the model does not guess ~/Desktop and does
 // not try to create a text file with `echo > screenshot.png`.
-static char *mode_rules_alloc(const Chat *c) {
+char *mode_rules_alloc(const Chat *c) {
     const char *base = NULL;
     if (c->mode == MODE_PLAN)
         base = "You are in plan mode. Use read_file and list_dir to inspect the "
@@ -1239,7 +1160,7 @@ static const char *speak_style(const Chat *c) {
            "user asks for them.";
 }
 
-static char *make_turn_prompt(Chat *c, const char *user, int first) {
+char *make_turn_prompt(Chat *c, const char *user, int first) {
     char *rules = mode_rules_alloc(c);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
                  (rules ? strlen(rules) : 0) + 32768;
@@ -1325,7 +1246,7 @@ static char *make_turn_prompt(Chat *c, const char *user, int first) {
 
 // Tool results are the user turn that follows an assistant call in ChatML.
 // Rendering them as one message keeps consecutive results in one envelope.
-static char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
+char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
     size_t cap = 4096;
     for (int i = 0; i < n; i++) cap += strlen(msgs[i].content ? msgs[i].content : "");
     char *out = malloc(cap);
@@ -1351,7 +1272,7 @@ static char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
 
 // Back a byte cut off a UTF-8 continuation byte so a slice never ends inside a
 // multi-byte character. The digest and the tool budget both cut by bytes.
-static size_t utf8_floor(const char *s, size_t n) {
+size_t utf8_floor(const char *s, size_t n) {
     while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
     return n;
 }
@@ -2245,833 +2166,6 @@ static void ui_tool_line(const char *fmt, ...) {
 
 static void ui_user_message(const char *s) {
     if (ui_on()) cui_note(g_cui, CUI_USER, "%s", s);
-}
-
-// ---- session journal and scrollback --------------------------------------
-
-#define HISTORY_PAGE_RECORDS 120
-#define HISTORY_TEXT_BYTES   1600
-
-static int history_page_records(const Chat *c) {
-    return c->page >= 2 ? c->page : HISTORY_PAGE_RECORDS;
-}
-
-// One journal record as a transcript block. Old tool output is shown as its
-// beginning: the full text stays in the file and in /save, but a scrollback
-// page must stay small enough to render instantly.
-static void history_note(const char *role, const char *text) {
-    CuiStyle st = CUI_ASSIST;
-    const char *label = "";
-    const char *body = text ? text : "";
-    char *owned = NULL;
-    if (!strcmp(role, "assistant")) {
-        const char *m = strstr(body, "<tool_call>");
-        if (!m) m = strstr(body, "<|tool_call|>");
-        if (m) {
-            size_t k = (size_t)(m - body);
-            owned = malloc(k + 64);
-            if (owned) {
-                memcpy(owned, body, k);
-                snprintf(owned + k, 64, "\n… [%s]", trc("tool call", "вызов инструмента"));
-                body = owned;
-            }
-        }
-    }
-    size_t cap = !strcmp(role, "tool") ? 600 : HISTORY_TEXT_BYTES;
-    if (strlen(body) > cap) {
-        size_t k = utf8_floor(body, cap);
-        char *t = malloc(k + 8);
-        if (t) {
-            memcpy(t, body, k);
-            memcpy(t + k, " …", 4);
-            free(owned);
-            owned = t;
-            body = t;
-        }
-    }
-    if (!strcmp(role, "user")) { st = CUI_USER; label = "❯ "; }
-    else if (!strcmp(role, "tool")) { st = CUI_TOOL; label = "⚙ "; }
-    cui_note(g_cui, st, "%s%s", label, body);
-    free(owned);
-}
-
-// Repaint the transcript from the journal, newest at the bottom. Called with
-// the UI idle: keys are only read between turns.
-static void history_render(Chat *c) {
-    if (!ui_on() || !c->log) return;
-    int n = slog_count(c->log);
-    int end = c->view_end > n ? n : c->view_end;
-    int start = end - history_page_records(c);
-    if (start < 0) start = 0;
-    cui_batch_begin(g_cui);
-    cui_clear(g_cui);
-    for (int i = start; i < end; i++) {
-        char *role = NULL, *text = NULL;
-        if (slog_read(c->log, i, &role, &text) == 0)
-            history_note(role ? role : "", text ? text : "");
-        free(role);
-        free(text);
-    }
-    cui_batch_end(g_cui);        // renders with scroll at 0: the seam is visible
-}
-
-static void history_open(Chat *c) {
-    if (!c->repl || c->log || !c->cfg.log) return;
-    c->log = slog_open(NULL);
-    if (!c->log) return;
-    const char *v = getenv("KLLM_CHAT_PAGE");
-    int page = v && *v ? atoi(v) : 0;
-    if (page >= 2 && page <= 5000) c->page = page;
-    c->paged = 0;
-    c->view_end = slog_count(c->log);
-    journal_meta_write(c);
-    if (c->cfg.keep_auto) sessions_auto_prune(c);
-}
-
-static void history_close(Chat *c) {
-    if (c->log) slog_close(c->log);
-    c->log = NULL;
-    c->paged = 0;
-}
-
-// Load one page older (-1) or newer (+1). Returns 1 when the transcript was
-// rebuilt, 0 when there is nothing in that direction.
-static int history_page(Chat *c, int dir) {
-    if (!c->log || !ui_on()) return 0;
-    int n = slog_count(c->log), page = history_page_records(c);
-    int end = c->view_end > n ? n : c->view_end;
-    if (dir < 0) {
-        if (end <= page) return 0;        // [0, end) is already all there is
-        end -= page;
-    } else {
-        if (end >= n) return 0;
-        end += page;
-        if (end > n) end = n;
-    }
-    c->view_end = end;
-    c->paged = end < n;
-    history_render(c);
-    return 1;
-}
-
-// Back to the live tail: called when a turn starts, so a page somebody left
-// on screen never swallows the new prompt.
-static void history_live(Chat *c) {
-    if (!c->log || !c->paged) return;
-    c->paged = 0;
-    c->view_end = slog_count(c->log);
-    history_render(c);
-}
-
-// A scroll reached an edge. Page only in the direction the user asked for:
-// a short page can be at both edges at once, and paging back and forth would
-// make PgUp/PgDn fight each other.
-static void history_after_scroll(Chat *c, int dir) {
-    if (!ui_on() || !c->log) return;
-    if (dir < 0) {
-        if (cui_at_top(g_cui)) history_page(c, -1);
-    } else if (c->paged && cui_at_bottom(g_cui)) {
-        history_page(c, +1);
-    }
-}
-
-// ---- journal metadata ------------------------------------------------------
-
-// The model/ctx/version tag beside the journal lives in session_log.c, so the
-// CLI can list and export sessions without linking the whole chat.
-
-static void journal_meta_write(Chat *c) {
-    if (!c->log) return;
-    slog_meta_write(slog_path(c->log), c->model, chat_ctx(c), KEPLER_VERSION);
-}
-
-// ---- saved sessions: /sessions and /resume -------------------------------
-
-typedef struct {
-    char path[PATH_MAX];
-    time_t mtime;
-    int msgs;
-    long snap_mb;                // 0 when there is no resume snapshot
-    char tag[64];                // "Qwen3.5-4B ctx2048" from the .meta file
-    char preview[96];
-} SessionEntry;
-
-static int session_cmp(const void *a, const void *b) {
-    const SessionEntry *x = a, *y = b;
-    if (x->mtime != y->mtime) return x->mtime < y->mtime ? 1 : -1;
-    return strcmp(y->path, x->path);
-}
-
-// One line of the first message, clipped on a UTF-8 boundary. Journal entries
-// can hold a whole file dump; the picker needs a label, not a transcript.
-static void session_preview(char *dst, size_t cap, const char *src) {
-    size_t n = 0, limit = cap > 4 ? cap - 4 : cap;
-    int space = 0, clipped = 0;
-    const unsigned char *p = (const unsigned char *)(src ? src : "");
-    for (; *p; p++) {
-        unsigned char c = *p;
-        if (n >= limit) { clipped = 1; break; }
-        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
-            if (!space) { dst[n++] = ' '; space = 1; }
-            continue;
-        }
-        dst[n++] = (char)c;
-        space = 0;
-    }
-    dst[n] = 0;
-    if (clipped) {
-        size_t cut = utf8_floor(dst, n);
-        memcpy(dst + cut, " …", 4);
-    }
-}
-
-static int session_list(SessionEntry **out) {
-    *out = NULL;
-    char dir[PATH_MAX];
-    if (slog_default_dir(dir, sizeof dir) != 0) return 0;
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    SessionEntry *v = NULL;
-    int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        size_t l = strlen(e->d_name);
-        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path)
-            continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        int msgs = 0;
-        char *first = NULL;
-        if (slog_peek(path, &msgs, &first) != 0 || msgs <= 0) { free(first); continue; }
-        if (n == cap) {
-            int nc = cap ? cap * 2 : 16;
-            SessionEntry *p = realloc(v, sizeof *p * (size_t)nc);
-            if (!p) { free(first); break; }
-            v = p;
-            cap = nc;
-        }
-        SessionEntry *s = &v[n];
-        memset(s, 0, sizeof *s);
-        snprintf(s->path, sizeof s->path, "%s", path);
-        s->mtime = st.st_mtime;
-        s->msgs = msgs;
-        char kv[PATH_MAX + 4];
-        struct stat ks;
-        if (snprintf(kv, sizeof kv, "%s.kv", path) < (int)sizeof kv &&
-            stat(kv, &ks) == 0 && S_ISREG(ks.st_mode) && ks.st_size > 0)
-            s->snap_mb = (long)((ks.st_size + 1048575) / 1048576);
-        SlogMeta jm;
-        if (slog_meta_read(path, &jm) == 0) {
-            char mn[40] = "";
-            if (jm.model[0]) model_short_name(jm.model, mn, sizeof mn);
-            if (jm.ctx > 0)
-                snprintf(s->tag, sizeof s->tag, "%s ctx%d", mn, jm.ctx);
-            else
-                snprintf(s->tag, sizeof s->tag, "%s", mn);
-        }
-        session_preview(s->preview, sizeof s->preview, first);
-        free(first);
-        n++;
-    }
-    closedir(d);
-    if (n > 1) qsort(v, (size_t)n, sizeof *v, session_cmp);
-    *out = v;
-    return n;
-}
-
-// ---- retention: /sessions clean -------------------------------------------
-
-typedef struct {
-    char path[PATH_MAX];
-    char name[NAME_MAX + 1];
-    time_t mtime;
-    long long bytes;
-} PruneEntry;
-
-static int prune_cmp(const void *a, const void *b) {
-    const PruneEntry *x = a, *y = b;
-    if (x->mtime != y->mtime) return x->mtime < y->mtime ? -1 : 1;
-    return strcmp(x->path, y->path);
-}
-
-// Remove whole sessions (journal + snapshot + meta), oldest first, by age
-// and/or by total size. The journal this process has open is never touched.
-// `yes` is the confirmation step: without it only the plan is printed.
-// `quiet` (automatic mode) skips the preview and prints only a summary when
-// something was actually removed.
-static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
-    char dir[PATH_MAX];
-    if (slog_default_dir(dir, sizeof dir) != 0) {
-        if (!quiet) chat_log("[sessions: %s]\n",
-                             trc("no journal directory",
-                                 "каталог журналов не найден"));
-        return;
-    }
-    DIR *d = opendir(dir);
-    if (!d) return;
-    const char *cur = c->log ? slog_path(c->log) : NULL;
-    PruneEntry *v = NULL;
-    int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        size_t l = strlen(e->d_name);
-        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
-            (int)sizeof path) continue;
-        if (cur && !strcmp(path, cur)) continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        long long bytes = st.st_size;
-        static const char *const ext[] = { ".kv", ".meta" };
-        for (int i = 0; i < 2; i++) {
-            char x[PATH_MAX + 8];
-            struct stat xs;
-            if (snprintf(x, sizeof x, "%s%s", path, ext[i]) < (int)sizeof x &&
-                stat(x, &xs) == 0 && S_ISREG(xs.st_mode))
-                bytes += xs.st_size;
-        }
-        if (n == cap) {
-            int nc = cap ? cap * 2 : 16;
-            PruneEntry *p = realloc(v, sizeof *p * (size_t)nc);
-            if (!p) break;
-            v = p;
-            cap = nc;
-        }
-        snprintf(v[n].path, sizeof v[n].path, "%s", path);
-        snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
-        v[n].mtime = st.st_mtime;
-        v[n].bytes = bytes;
-        n++;
-    }
-    closedir(d);
-    if (n > 0) qsort(v, (size_t)n, sizeof *v, prune_cmp);
-    unsigned char *del = n > 0 ? calloc((size_t)n, 1) : NULL;
-    if (n > 0 && !del) { free(v); return; }
-
-    time_t now = time(NULL);
-    for (int i = 0; i < n; i++)
-        if (days > 0 && now - v[i].mtime > (time_t)days * 86400) del[i] = 1;
-    long long limit = mb > 0 ? (long long)mb << 20 : 0, remain = 0;
-    for (int i = 0; i < n; i++) if (!del[i]) remain += v[i].bytes;
-    for (int i = 0; i < n && limit > 0 && remain > limit; i++) {
-        if (del[i]) continue;
-        del[i] = 1;
-        remain -= v[i].bytes;
-    }
-    int cnt = 0;
-    long long freed = 0;
-    for (int i = 0; i < n; i++) if (del[i]) { cnt++; freed += v[i].bytes; }
-    long long freed_mb = (freed + 1048575) / 1048576;
-
-    if (cnt == 0) {
-        if (!quiet)
-            chat_log("[sessions: %s]\n",
-                     trc("nothing to remove", "нечего удалять"));
-    } else if (!yes) {
-        chat_log("[sessions: %d %s, %lld MB]\n", cnt,
-                 trc("to remove", "к удалению"), freed_mb);
-        int shown = 0;
-        for (int i = 0; i < n && shown < 10; i++) {
-            if (!del[i]) continue;
-            struct tm tm;
-            localtime_r(&v[i].mtime, &tm);
-            chat_log("  %04d-%02d-%02d %02d:%02d  %6lld MB  %s\n",
-                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                     tm.tm_hour, tm.tm_min,
-                     (v[i].bytes + 1048575) / 1048576, v[i].name);
-            shown++;
-        }
-        if (cnt > shown)
-            chat_log("  ... %d %s\n", cnt - shown, trc("more", "ещё"));
-        if (days > 0 && days != c->cfg.keep_days)
-            chat_log("[%s /sessions clean %d yes]\n",
-                     trc("delete with", "удалить:"), days);
-        else
-            chat_log("[%s]\n", trc("run /sessions clean yes to delete",
-                                   "удалить: /sessions clean yes"));
-    } else {
-        int removed = 0;
-        for (int i = 0; i < n; i++) {
-            if (!del[i]) continue;
-            static const char *const ext[] = { "", ".kv", ".meta" };
-            for (int k = 0; k < 3; k++) {
-                char x[PATH_MAX + 8];
-                if (snprintf(x, sizeof x, "%s%s", v[i].path, ext[k]) <
-                    (int)sizeof x)
-                    remove(x);
-            }
-            removed++;
-        }
-        chat_log("[sessions: %s %d, %lld MB]\n",
-                 trc("removed", "удалено"), removed, freed_mb);
-    }
-    free(del);
-    free(v);
-}
-
-static void sessions_auto_prune(Chat *c) {
-    sessions_prune(c, c->cfg.keep_days, c->cfg.keep_mb, 1, 1);
-}
-
-static void sessions_command(Chat *c, const char *arg) {
-    if (arg && !strncmp(arg, "clean", 5)) {
-        const char *p = arg + 5;
-        int yes = 0, days = -1;
-        while (*p) {
-            while (*p == ' ') p++;
-            if (!*p) break;
-            if (!strncmp(p, "yes", 3) && (p[3] == 0 || p[3] == ' ')) {
-                yes = 1;
-                p += 3;
-            } else if (*p >= '0' && *p <= '9') {
-                days = atoi(p);
-                while (*p >= '0' && *p <= '9') p++;
-            } else {
-                break;
-            }
-        }
-        if (days < 0) days = c->cfg.keep_days;
-        sessions_prune(c, days, c->cfg.keep_mb, yes, 0);
-        return;
-    }
-    SessionEntry *v = NULL;
-    int n = session_list(&v);
-    char dir[PATH_MAX];
-    if (n <= 0) {
-        if (slog_default_dir(dir, sizeof dir) == 0)
-            chat_log("[sessions: %s %s]\n",
-                     trc("none saved in", "нет сохранённых в"), dir);
-        else
-            chat_log("[sessions: %s]\n",
-                     trc("no journal directory", "каталог журналов не найден"));
-        free(v);
-        return;
-    }
-    slog_default_dir(dir, sizeof dir);
-    chat_log("[sessions in %s]\n", dir);
-    for (int i = 0; i < n && i < 20; i++) {
-        struct tm tm;
-        localtime_r(&v[i].mtime, &tm);
-        char kvm[20] = "";
-        if (v[i].snap_mb > 0)
-            snprintf(kvm, sizeof kvm, "  kv %ldM", v[i].snap_mb);
-        chat_log("  %2d) %04d-%02d-%02d %02d:%02d  %5d %s%s%s%s  %s\n",
-                 i + 1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                 tm.tm_hour, tm.tm_min, v[i].msgs,
-                 trc("msgs", "сообщ."), kvm,
-                 v[i].tag[0] ? "  " : "", v[i].tag, v[i].preview);
-    }
-    if (n > 20) chat_log("  ... %d %s\n", n - 20, trc("more", "ещё"));
-    chat_log("[%s]\n", trc("resume with /resume N or /resume PATH",
-                           "продолжить: /resume N или /resume PATH"));
-    free(v);
-}
-
-typedef struct { char *role, *text; } ResumeMsg;
-
-static void resume_free(ResumeMsg *m, int n) {
-    for (int i = 0; i < n; i++) { free(m[i].role); free(m[i].text); }
-}
-
-// Newest `max` records that fit `budget` bytes, returned in chronological
-// order. A lone oversized last message is still kept: dropping it would make
-// /resume silently lose the answer the user is looking at.
-static int resume_load(SessionLog *l, int n, int max, size_t budget,
-                       ResumeMsg *out, int *full) {
-    int got = 0;
-    size_t bytes = 0;
-    if (full) *full = 0;
-    for (int i = n - 1; i >= 0 && got < max; i--) {
-        char *r = NULL, *t = NULL;
-        if (slog_read(l, i, &r, &t) != 0) { free(r); free(t); break; }
-        size_t len = strlen(t ? t : "");
-        if (got > 0 && bytes + len > budget) { free(r); free(t); break; }
-        out[got].role = r;
-        out[got].text = t;
-        got++;
-        bytes += len;
-    }
-    for (int a = 0, b = got - 1; a < b; a++, b--) {
-        ResumeMsg t = out[a]; out[a] = out[b]; out[b] = t;
-    }
-    // Starting on a tool result without its call confuses the model; fold it
-    // into the first kept turn instead.
-    int drop = 0;
-    while (drop < got - 1 && out[drop].role && !strcmp(out[drop].role, "tool")) drop++;
-    if (drop) {
-        resume_free(out, drop);
-        memmove(out, out + drop, sizeof *out * (size_t)(got - drop));
-        got -= drop;
-    }
-    // "Full" means this is the whole journal, not a tail cut by the message
-    // cap, the byte budget or a leading tool result. Only then does the live
-    // KV correspond to the journal's first token and a snapshot make sense.
-    if (full) *full = !drop && got == n;
-    return got;
-}
-
-// Render history [m, m+n) with the system prompt and the mode rules, then cut
-// the "assistant is next" header chat_prompt_mode() appends. The live KV after
-// a normal turn ends at <|im_end|>; the next turn supplies its own leading
-// newline, so keeping the header would leave an empty assistant turn.
-static char *render_resume(Chat *c, const ResumeMsg *m, int n) {
-    char *rules = mode_rules_alloc(c);
-    size_t cap = 65536;
-    if (c->sys) cap += strlen(c->sys);
-    if (rules) cap += strlen(rules);
-    for (int i = 0; i < n; i++) cap += strlen(m[i].text ? m[i].text : "") + 32;
-    for (int i = 0; i < c->ntools; i++)
-        cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
-               strlen(c->tools[i].description ? c->tools[i].description : "") +
-               strlen(c->tools[i].spec ? c->tools[i].spec : "") + 64;
-    char *sysbuf = malloc(cap), *out = malloc(cap);
-    ChatMsg *msgs = calloc((size_t)n + 1, sizeof *msgs);
-    if (!sysbuf || !out || !msgs) {
-        free(sysbuf); free(out); free(msgs); free(rules);
-        return NULL;
-    }
-    size_t sn = 0;
-    sysbuf[0] = 0;
-    if (c->sys && *c->sys)
-        sn += (size_t)snprintf(sysbuf + sn, cap - sn, "%s", c->sys);
-    if (rules)
-        sn += (size_t)snprintf(sysbuf + sn, cap - sn, "%s%s",
-                               sn ? "\n\n" : "", rules);
-    int nm = 0;
-    if (sn) msgs[nm++] = (ChatMsg){ "system", sysbuf };
-    for (int i = 0; i < n; i++) msgs[nm++] = (ChatMsg){ m[i].role, m[i].text };
-    int ok = chat_prompt_mode(msgs, nm, c->tools, c->ntools,
-                              c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                              c->think, out, cap) >= 0;
-    free(sysbuf);
-    free(msgs);
-    free(rules);
-    if (!ok) { free(out); return NULL; }
-    char *last = NULL;
-    for (char *p = out; (p = strstr(p, "<|im_start|>assistant")) != NULL; p++)
-        last = p;
-    if (last) {
-        char *cut = last;
-        if (cut > out && cut[-1] == '\n') cut--;
-        *cut = 0;
-    } else {
-        size_t l = strlen(out);
-        while (l > 0 && out[l - 1] == '\n') out[--l] = 0;
-    }
-    return out;
-}
-
-// ---- per-session KV snapshot ---------------------------------------------
-
-// The snapshot lives beside the journal: chat-....jsonl -> chat-....jsonl.kv.
-// It is a prefix of the token stream, not a copy of the transcript, so it is
-// only useful together with that exact journal file.
-static char *snap_path_for(const char *journal) {
-    if (!journal || !*journal) return NULL;
-    size_t n = strlen(journal) + 4;
-    char *p = malloc(n);
-    if (p) snprintf(p, n, "%s.kv", journal);
-    return p;
-}
-
-static void snapshot_save(Chat *c) {
-    if (c->snap_off || !c->log || c->rem) return;   // remote has no local KV
-    const char *e = getenv("KLLM_CHAT_SNAP");
-    if (e && (*e == '0' || *e == 'n' || *e == 'N')) { c->snap_off = 1; return; }
-    if (!c->cfg.snap) return;
-    RtSnap *s = rt_snapshot(c->rt);
-    if (!s) return;              // CPU-only or OOM: prefill still works
-    char *p = snap_path_for(slog_path(c->log));
-    int rc = p ? rt_snapshot_save(s, p) : -1;
-    free(p);
-    rt_snapshot_free(s);
-    if (rc == 0) { c->snap_fail = 0; c->snap_turn = c->turn_no; return; }
-    if (++c->snap_fail >= 2) {
-        c->snap_off = 1;
-        chat_log("[snapshot: %s]\n", trc("disabled after write errors",
-                                          "отключён после ошибок записи"));
-    }
-}
-
-// A snapshot of a long 4B context is tens of megabytes, so rewriting it after
-// every turn would dominate a slow disk. Save the first turns (a short session
-// is the common way to test /resume), then every few turns; the process also
-// saves once on exit. A crash in between only costs a tail prefill, which is
-// exactly the no-snapshot path.
-static int snap_every_n(const Chat *c) {
-    const char *v = getenv("KLLM_CHAT_SNAP_EVERY");
-    int n = v && *v ? atoi(v) : c->cfg.snap_every;
-    if (n < 1) n = 1;
-    if (n > 50) n = 50;
-    return n;
-}
-
-static void snapshot_maybe_save(Chat *c) {
-    if (c->snap_off || !c->log || !c->cfg.snap || c->rem) return;
-    int every = snap_every_n(c);
-    if (c->turn_no > 2 && c->turn_no - c->snap_turn < every) return;
-    snapshot_save(c);
-}
-
-static void snapshot_forget(Chat *c) {
-    char *p = c->log ? snap_path_for(slog_path(c->log)) : NULL;
-    if (p) remove(p);
-    free(p);
-}
-
-// Rebuild the token ids the live session had after the last kept turn.
-//
-// The live path never encodes one long transcript: the first turn is encoded
-// with the system prompt, every later user/tool turn is encoded as
-// "\n" + chat_prompt_mode(...), and the assistant text is fed token by token
-// followed by EOS. Encoding the whole rendered prompt in one call tokenizes
-// the seams differently (a lone newline after <|im_end|> may merge or not), so
-// the KV snapshot would never match a multi-turn journal. Mirror the per-turn
-// pieces here; the model sees the same text, in the same chunking.
-static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
-                              int *ids, int cap) {
-    if (!m || keep <= 0 || !ids || cap <= 0) return -1;
-    if (!m[0].role || strcmp(m[0].role, "user")) return -1;  // window seam
-    c->mode_dirty = 0;
-    int k = 0;
-    for (int i = 0; i < keep; ) {
-        const char *role = m[i].role ? m[i].role : "user";
-        char *piece = NULL;
-        if (!strcmp(role, "assistant")) {
-            size_t l = strlen(m[i].text ? m[i].text : "");
-            piece = malloc(l + 1);
-            if (!piece) return -1;
-            memcpy(piece, m[i].text ? m[i].text : "", l + 1);
-            i++;
-        } else if (!strcmp(role, "tool")) {
-            // Consecutive results share one envelope, as make_tool_prompt
-            // does in the live loop.
-            int j = i;
-            while (j < keep && m[j].role && !strcmp(m[j].role, "tool")) j++;
-            ChatMsg *tm = calloc((size_t)(j - i), sizeof *tm);
-            if (!tm) return -1;
-            for (int t = i; t < j; t++) {
-                tm[t - i].role = "tool";
-                tm[t - i].content = m[t].text ? m[t].text : "";
-            }
-            piece = make_tool_prompt(c, tm, j - i);
-            free(tm);
-            if (!piece) return -1;
-            i = j;
-        } else {
-            piece = make_turn_prompt(c, m[i].text ? m[i].text : "", i == 0);
-            if (!piece) return -1;
-            i++;
-        }
-        int n = rt_encode(c->rt, piece, ids + k, cap - k);
-        free(piece);
-        if (n < 0) return -1;
-        k += n;
-        if (!strcmp(role, "assistant")) {
-            int e = rt_eos(c->rt);
-            if (e < 0 || k >= cap) return -1;
-            ids[k++] = e;
-        }
-    }
-    return k;
-}
-
-static int resume_session(Chat *c, char *arg) {
-    if (c->rem) {
-        chat_log("[resume: not available with a remote engine; use /reset]\n");
-        return 0;
-    }
-    if (!*arg) {
-        chat_log("[usage: /resume N|PATH   (see /sessions)]\n");
-        return 0;
-    }
-    char path[PATH_MAX] = "";
-    SessionEntry *v = NULL;
-    int nv = session_list(&v);
-    char *end = NULL;
-    long idx = strtol(arg, &end, 10);
-    if (end && *end == 0 && idx >= 1) {
-        if (idx > nv) {
-            chat_log("[resume: %s %ld; /sessions %s %d]\n",
-                     trc("no session", "нет сессии"), idx,
-                     trc("lists", "показывает"), nv);
-            free(v);
-            return 0;
-        }
-        snprintf(path, sizeof path, "%s", v[idx - 1].path);
-    } else {
-        struct stat st;
-        if (stat(arg, &st) == 0) {
-            snprintf(path, sizeof path, "%s", arg);
-        } else {
-            char dir[PATH_MAX];
-            if (slog_default_dir(dir, sizeof dir) != 0 ||
-                snprintf(path, sizeof path, "%s/%s", dir, arg) >= (int)sizeof path) {
-                chat_log("[resume: %s]\n", trc("bad path", "неверный путь"));
-                free(v);
-                return 0;
-            }
-        }
-    }
-    free(v);
-    if (c->log && !strcmp(slog_path(c->log), path)) {
-        chat_log("[resume: %s]\n", trc("this session is already open",
-                                       "эта сессия уже открыта"));
-        return 0;
-    }
-
-    SessionLog *l = slog_open_path(path);
-    if (!l) {
-        chat_log("[resume: %s %s]\n", trc("cannot open", "не удалось открыть"), path);
-        return 0;
-    }
-    int n = slog_count(l);
-    int ctx = rt_n_ctx(c->rt);
-    SlogMeta jm;
-    int have_meta = slog_meta_read(path, &jm) == 0;
-    if (have_meta) {
-        if (jm.ctx > 0 && jm.ctx != ctx)
-            chat_log("[resume: %s %d, %s %d]\n",
-                     trc("saved with ctx", "сохранена с ctx"), jm.ctx,
-                     trc("now", "сейчас"), ctx);
-        if (jm.model[0] && c->model && strcmp(jm.model, c->model)) {
-            char a[48], b[48];
-            model_short_name(jm.model, a, sizeof a);
-            model_short_name(c->model, b, sizeof b);
-            if (strcmp(a, b))
-                chat_log("[resume: %s %s, %s %s]\n",
-                         trc("saved with", "сохранена с"), a,
-                         trc("now", "сейчас"), b);
-        }
-    }
-    if (n <= 0) {
-        if (c->log) slog_close(c->log);
-        ctx_clear(c);
-        c->log = l;
-        if (!have_meta) journal_meta_write(c);
-        c->view_end = 0;
-        c->paged = 0;
-        history_render(c);
-        chat_log("[resumed %s (0 msgs)]\n", path);
-        return 1;
-    }
-
-    int maxmsgs = 64;
-    size_t budget = ctx > 0 ? (size_t)ctx * 3 * 55 / 100 : 16384;
-    ResumeMsg *m = calloc((size_t)maxmsgs, sizeof *m);
-    if (!m) { slog_close(l); return 0; }
-    int full = 0;
-    int got = resume_load(l, n, maxmsgs, budget, m, &full);
-    if (got <= 0) {
-        free(m);
-        slog_close(l);
-        chat_log("[resume: %s]\n", trc("cannot read the journal", "не читается журнал"));
-        return 0;
-    }
-
-    int *ids = ctx > 0 ? malloc(sizeof(int) * (size_t)ctx) : NULL;
-    char *prompt = NULL;
-    int k = -1, keep = got;
-    if (ids) {
-        while (keep > 0) {
-            free(prompt);
-            prompt = render_resume(c, m + (got - keep), keep);
-            if (!prompt) { keep--; continue; }
-            k = rt_encode(c->rt, prompt, ids, ctx);
-            if (k > 0 && k < ctx && (!ctx || k <= ctx * 85 / 100)) break;
-            k = -1;
-            keep--;
-            while (keep > 0 && m[got - keep].role &&
-                   !strcmp(m[got - keep].role, "tool")) keep--;
-        }
-    }
-    // Prefer the per-turn chunking of the live session, so a snapshot can
-    // match; fall back to the single-render ids when the window starts on
-    // an assistant message or the model has no EOS token.
-    int kc = k > 0 ? resume_ids_chunked(c, m + (got - keep), keep, ids, ctx) : -1;
-    free(prompt);
-    if (kc > 0) k = kc;
-    if (k <= 0) {
-        resume_free(m, got);
-        free(m);
-        free(ids);
-        slog_close(l);
-        chat_log("[resume: %s]\n", trc("the saved tail does not fit this context; "
-                                      "use /ctx with a larger window",
-                                      "хвост сессии не влезает в контекст; "
-                                      "увеличьте /ctx"));
-        return 0;
-    }
-
-    if (c->log) slog_close(c->log);
-    ctx_clear(c);
-    c->log = l;
-    if (!have_meta) journal_meta_write(c);
-    for (int i = got - keep; i < got; i++)
-        hist_add(c, m[i].role, m[i].text);
-
-    // Restore the KV/recurrent prefix saved by the process that last used
-    // this journal. A snapshot may be older than the tail (it is taken after
-    // a whole turn), so it only has to be a prefix of the re-encoded prompt.
-    // A tail window that is not the whole journal cannot correspond to the
-    // journal's first token, so it neither restores nor overwrites a snapshot.
-    int full_window = full && keep == got;
-    int rc = -1, from_snap = 0;
-    char *kp = full_window ? snap_path_for(path) : NULL;
-    RtSnap *snap = kp ? rt_snapshot_load(c->rt, kp) : NULL;
-    free(kp);
-    if (snap) {
-        int sl = rt_snapshot_match(snap, ids, k);
-        if (sl > 0 && rt_restore(c->rt, snap) == 0) {
-            if (sl < k) {
-                if (rt_prefill(c->rt, ids + sl, k - sl) == 0) {
-                    rc = 0;
-                    from_snap = sl;
-                } else {
-                    rt_reset(c->rt);
-                }
-            } else {
-                rc = 0;
-                from_snap = sl;
-            }
-        }
-        // A stale or incompatible file only costs disk; drop it so the next
-        // turn writes a clean one.
-        if (from_snap == 0) snapshot_forget(c);
-        rt_snapshot_free(snap);
-    }
-    if (rc != 0) rc = rt_prefill(c->rt, ids, k);
-
-    c->started = rc == 0;
-    c->mode_dirty = 0;
-    // The journal changed, so snapshots are meaningful again even if an
-    // earlier /reset or compaction had turned them off in this process. A
-    // truncated window keeps them off: the live KV starts mid-journal, and
-    // saving it would only clobber the full-journal snapshot on disk.
-    c->snap_off = !full_window;
-    c->snap_fail = 0;
-    c->snap_turn = c->turn_no;
-    c->view_end = n;
-    c->paged = 0;
-    history_render(c);
-    resume_free(m, got);
-    free(m);
-    free(ids);
-    if (rc != 0)
-        chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
-                                       "журнал загружен, но контекст не собран"));
-    if (from_snap > 0 && from_snap < k)
-        chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot %d + %d]\n",
-                 path, n, keep, k, from_snap, k - from_snap);
-    else if (from_snap > 0)
-        chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot]\n",
-                 path, n, keep, k);
-    else
-        chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
-    return 1;
 }
 
 static unsigned char g_in[4096];
@@ -4790,7 +3884,7 @@ static void run_turn(Chat *c, const char *line) {
     mouse_set(c->cfg.mouse);
 }
 
-static void model_short_name(const char *path, char *out, size_t cap) {
+void model_short_name(const char *path, char *out, size_t cap) {
     // An engine handle has no filename worth showing: keep host:port whole,
     // otherwise the URL's "//" and the port's dots mangle it into "127.0.0".
     if (path && (!strncmp(path, "llama://", 8) || !strncmp(path, "http://", 7) ||

@@ -9,9 +9,83 @@
 #include "chat_config.h"
 #include "lineedit.h"
 #include "chat_ui.h"
+#include "kepler.h"
+#include "chat.h"
+#include "session_log.h"
+#include "update_check.h"
+#include "vision.h"
+#include "remote.h"
+#include "mcp.h"
+#include "tool_guard.h"
 
-// Transcript output: plain stdout when piped, the live UI when interactive.
-int chat_log(const char *fmt, ...);
+enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
+typedef struct {
+    Runtime *rt;
+    Remote *rem;                 // non-NULL: tokens come from a llama.cpp server
+    SampleParams sp;
+    int greedy, raw_greedy, think, raw, stats_on, show_all, npred, ctx;
+    char *sys, *model;
+    int started;                 // KV already holds the base + at least one turn
+    int mode_dirty;              // next turn must announce the new tool set
+    int warned_budget;           // small n_predict warning already shown
+    char model_dir[512];         // where the model picker looks for *.gguf
+
+    // agent state
+    int mode;                    // MODE_CHAT / MODE_AGENT / MODE_PLAN
+    ChatMode cmode;              // dialect detected from the model template
+    const ChatTool *tools;
+    int ntools;
+    McpSet *mcp;                 // configured MCP servers (stdio or HTTP)
+    ChatTool *tools_owned;       // local + MCP declarations, rebuilt on /mode
+    int allow_tools;             // --allow-tools: no approval prompt
+    int auto_approve;            // --auto: approve ask-level calls unless denied
+    int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
+    ToolGuard *guard;            // repeated-call detector, reset per user turn
+    unsigned approved;           // tools the user allowed for this session
+    int policy_cli_from;         // first cfg.policy rule added by --policy
+    ChatConfig cfg;              // settings file values (system + user)
+
+    // conversation history (for /save)
+    char **h_role, **h_text;
+    int n_hist, cap_hist;
+
+    // context compaction: summary covers h_*[0, summary_upto)
+    char *summary;
+    int summary_upto;
+    int compactions;
+    int force_compact;           // /compact asks for one on the next turn
+
+    // session totals
+    long tot_read, tot_gen;
+    double tot_ms, tot_dec_ms;
+    int turns;
+
+    // full conversation journal and the page of it currently on screen
+    SessionLog *log;             // NULL when persistence is off or failed
+    int view_end;                // records [view_end - page, view_end) shown
+    int page;                    // records per scrollback page
+    int paged;                   // view is not the live tail
+    int repl;                    // the interactive loop is running
+
+    // snapshot of the KV/recurrent state next to the journal, so a later
+    // /resume can skip most of the prefill
+    int snap_off;                // disabled by env, reset/compaction or write errors
+    int snap_fail;               // consecutive failed saves
+    int turn_no, snap_turn;      // completed turns vs. the last saved snapshot
+    unsigned char *gen_flags;    // per-position: 1 if the model generated it
+    int gen_cap;
+
+    // vision: the backend is chosen per image (CPU for small grids, the card
+    // above the crossing; KEPLER_VISION_GPU forces one). `mmproj` is resolved
+    // at startup (--mmproj or a mmproj*.gguf next to the model); the engine
+    // loads on the first image.
+    VisionEngine *vis;
+    char mmproj[PATH_MAX];
+    char last_err[512];      // actual reason when the last generate failed
+
+    UpdateCheck upd;             // background GitHub release check
+} Chat;
+
 
 // Voice input for --mic. `cfg` supplies asr_model / asr_cmd / asr_auto_pull;
 // environment variables override it. Models are managed explicitly with
@@ -53,5 +127,46 @@ int chat_speak_stop(void);          // 1 if something was playing or queued
 int chat_speak_busy(void);
 void chat_speak_wait(void);         // block until idle (one-shot mode)
 void chat_speak_shutdown(void);     // stop and join the worker (safe twice)
+
+
+// ---- shared chat state and helpers ----------------------------------------
+// The frontend is split by responsibility (tools/chat_*.c, PLAN-DRAFT §9).
+// Chat and the helpers shared across modules live here; engine API stays in
+// include/kepler.h.
+
+// Interface language: commands and config keys stay in English; only the
+// messages the user reads are switched.
+const char *trc(const char *en, const char *ru);
+
+// Transcript output and live UI state owned by chat.c.
+int chat_log(const char *fmt, ...);
+extern ChatUI *g_cui;
+extern int g_ui_failed;
+int ui_on(void);
+int chat_ctx(const Chat *c);
+
+size_t utf8_floor(const char *s, size_t n);
+void   model_short_name(const char *path, char *out, size_t cap);
+
+// Prompt/window helpers shared with resume.
+char *mode_rules_alloc(const Chat *c);
+char *make_turn_prompt(Chat *c, const char *user, int first);
+char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n);
+void  hist_add(Chat *c, const char *role, const char *text);
+void  ctx_clear(Chat *c);
+
+// Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
+void history_open(Chat *c);
+void history_close(Chat *c);
+void history_live(Chat *c);
+void history_after_scroll(Chat *c, int dir);
+void journal_meta_write(Chat *c);
+void sessions_command(Chat *c, const char *arg);
+void sessions_auto_prune(Chat *c);
+int  resume_session(Chat *c, char *arg);
+void snapshot_save(Chat *c);
+void snapshot_maybe_save(Chat *c);
+void snapshot_forget(Chat *c);
+
 
 #endif
