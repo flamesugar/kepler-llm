@@ -56,7 +56,7 @@ struct RtModel {
 struct Runtime {
     RtModel    *mdl;    // borrowed
     QwState    *st;
-    QwGpu      *g;      // this session's GPU state (NULL on the CPU path)
+    QwGpuState *gs;     // this session's GPU state (NULL on the CPU path)
     int         n_ctx, pos;
     int        *hist, n_hist;
     float      *logits;
@@ -218,6 +218,27 @@ static void rt_slot_register(RtModel *r, double t0) {
         snprintf(r->slot_id, sizeof r->slot_id, "%s", s.id);
 }
 
+// A weights handle is accepted only if one session's state also fits at the
+// requested context. The probe state is freed right away; each session then
+// allocates its own via qw_gpu_state_new().
+static QwGpu *rt_gpu_new_layers(QwModel *m, int max_t, int il0) {
+    QwGpu *g = qw_gpu_new_layers(m, max_t, il0);
+    if (!g) return NULL;
+    QwGpuState *s = qw_gpu_state_new(m, g, max_t);
+    if (!s) { qw_gpu_free(g); return NULL; }
+    qw_gpu_state_free(s);
+    return g;
+}
+
+static QwGpu *rt_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu) {
+    QwGpu *g = qw_gpu_new_core(m, max_t, ffn_gpu);
+    if (!g) return NULL;
+    QwGpuState *s = qw_gpu_state_new(m, g, max_t);
+    if (!s) { qw_gpu_free(g); return NULL; }
+    qw_gpu_state_free(s);
+    return g;
+}
+
 RtModel *rt_model_load(const char *path, int n_ctx) {
     if (!path) return NULL;
     double t_load0 = kllm_now_ms();
@@ -277,7 +298,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         if (gin) {
             int gl = want < 0 ? n_layer : want;      // layers wanted on the GPU
             il0 = n_layer - gl;
-            r->g = qw_gpu_new_layers(&r->m, r->n_ctx, il0);
+            r->g = rt_gpu_new_layers(&r->m, r->n_ctx, il0);
             if (!r->g) il0 = 0;
         }
         if (gin && !r->g && want < 0 && !getenv("KLLM_GPU_CORE_OFF")) {
@@ -301,7 +322,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                 fprintf(stderr, "[plan] core cpu=%llu MB (ok=%d) suffix cpu=%llu MB (ok=%d, il0=%d)\n",
                         core_cpu >> 20, core_ok, suffix_cpu >> 20, suffix_ok, il0s);
             if (core_ok && (!suffix_ok || core_cpu * 100 < suffix_cpu * 90)) {
-                r->g = qw_gpu_new_core(&r->m, r->n_ctx, ffn_gpu);
+                r->g = rt_gpu_new_core(&r->m, r->n_ctx, ffn_gpu);
                 if (r->g) {
                     int k = 0;
                     for (int il = 0; il < n_layer; il++) k += ffn_gpu[il] != 0;
@@ -333,7 +354,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                 // down a few times rather than giving up after one failure.
                 for (int attempt = 0; attempt < 5 && fit >= 512; attempt++) {
                     int cand = fit > 512 ? fit - fit / 20 : fit;   // 5% margin
-                    r->g = qw_gpu_new_layers(&r->m, cand, 0);
+                    r->g = rt_gpu_new_layers(&r->m, cand, 0);
                     if (r->g) {
                         fprintf(stderr, "runtime: ctx %d does not fit VRAM; using %d on GPU instead\n",
                                 r->n_ctx, cand);
@@ -350,7 +371,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             // giving the whole model to the CPU.
             if (pick_il0(r, path, r->n_ctx, &il0, dev_free, dev_total) == 0) {
                 for (int attempt = 0; attempt < 6 && il0 < n_layer; attempt++) {
-                    r->g = qw_gpu_new_layers(&r->m, r->n_ctx, il0);
+                    r->g = rt_gpu_new_layers(&r->m, r->n_ctx, il0);
                     if (r->g) {
                         fprintf(stderr, "runtime: partial offload: %d layers on GPU, %d on CPU "
                                         "(ctx %d)\n", n_layer - il0, il0, r->n_ctx);
@@ -368,9 +389,8 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         fprintf(stderr, "runtime: KLLM_CPU=1, using CPU (single-threaded)\n");
     }
 
-    // Turn the fully loaded handle into a weights-only template. Each session
-    // then pays for exactly one set of KV/recurrent/scratch buffers.
-    if (r->g) qw_gpu_drop_state(r->g);
+    // The handle holds weights only; each session allocates its own KV,
+    // recurrent and scratch buffers in session_new().
     r->path = strdup(path);
     r->il0 = il0;
     rt_slot_register(r, t_load0);
@@ -407,11 +427,11 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
     if (!rt->logits || !rt->hist) { why = "host logits/history buffer"; goto fail; }
 
     if (r->g) {
-        rt->g = qw_gpu_clone_state(&r->m, r->g, rt->n_ctx);
-        if (!rt->g) { why = "device KV/recurrent/scratch state"; goto fail; }
+        rt->gs = qw_gpu_state_new(&r->m, r->g, rt->n_ctx);
+        if (!rt->gs) { why = "device KV/recurrent/scratch state"; goto fail; }
         rt->il0 = r->g->il0;
     }
-    if (!rt->g || rt->il0 > 0) {
+    if (!rt->gs || rt->il0 > 0) {
         // CPU KV/state is only useful when the GPU path is not in use: at a
         // 40k context it is ~1 GiB of host RAM that the GPU path never touches.
         rt->st = qw_state_new(&r->m, rt->n_ctx);
@@ -422,8 +442,8 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         if (!rt->hx) { why = "host prefill handoff buffer"; goto fail; }
     }
 
-    rt->be = kl_backend_for(rt->g != NULL, rt->il0);
-    // Each session owns its graph set (QwGpu.graphs), so several sessions
+    rt->be = kl_backend_for(rt->gs != NULL, rt->il0);
+    // Each session owns its graph set (QwGpuState.graphs), so several sessions
     // keep the captured decode path instead of falling back to eager launches.
     r->n_sessions++;
     return rt;
@@ -448,7 +468,7 @@ fail:
         else
             rt_set_error("cannot allocate %s at ctx %d", why, rt->n_ctx);
     }
-    if (rt->g) qw_gpu_free(rt->g);
+    qw_gpu_state_free(rt->gs);
     if (rt->st) qw_state_free(rt->st, &r->m);
     free(rt->hx); free(rt->hist); free(rt->logits);
     free(rt);
@@ -468,7 +488,7 @@ Runtime *rt_new(const char *path, int n_ctx) {
 void rt_session_free(Runtime *rt) {
     if (!rt) return;
     RtModel *r = rt->mdl;
-    if (rt->g) qw_gpu_free(rt->g);
+    qw_gpu_state_free(rt->gs);
     if (rt->st) qw_state_free(rt->st, &r->m);
     free(rt->hx);
     free(rt->hist);
@@ -522,7 +542,7 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
     for (int il = 0; il < h->n_layer; il++) if (!rt->mdl->m.layers[il].is_recr) full++;
     return per_row * (size_t)h->n_head_kv * (size_t)full;
 }
-int rt_gpu_active(Runtime *rt){ return rt && rt->g; }
+int rt_gpu_active(Runtime *rt){ return rt && rt->gs; }
 int rt_eos(Runtime *rt)       { return rt ? tok_eos(rt->mdl->tok) : -1; }
 int rt_is_eog(Runtime *rt, int id) { return rt ? tok_is_eog(rt->mdl->tok, id) : 0; }
 
@@ -539,7 +559,7 @@ int rt_piece(Runtime *rt, int id, char *buf, int cap) {
 void rt_reset(Runtime *rt) {
     if (!rt) return;
     qw_state_reset(rt->st, &rt->mdl->m);
-    qw_gpu_reset(rt->g, &rt->mdl->m);
+    qw_gpu_state_reset(rt->gs, &rt->mdl->m);
     rt->pos = rt->n_hist = 0;
 }
 
@@ -600,10 +620,11 @@ static uint64_t snap_fingerprint(const Runtime *rt) {
         uint64_t meta[2] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime };
         h = snap_hash(h, meta, sizeof meta);
     }
+    const QwGpu *w = rt->mdl->g;
     int vals[] = {
         m->hp.n_layer, m->hp.n_embd, m->hp.n_head, m->hp.n_head_kv,
-        m->hp.head_dim, m->hp.n_vocab, rt->g ? rt->g->il0 : rt->il0,
-        rt->g ? rt->g->kv_ktype : 0, rt->g ? rt->g->kv_vtype : 0,
+        m->hp.head_dim, m->hp.n_vocab, w ? w->il0 : rt->il0,
+        w ? w->kv_ktype : 0, w ? w->kv_vtype : 0,
     };
     return snap_hash(h, vals, sizeof vals);
 }
@@ -637,11 +658,12 @@ static size_t snap_kv_layer_bytes(const QwModel *m, const QwGpu *g, int n, size_
 static void snap_sizes(const Runtime *rt, int n, size_t *rec, size_t *kv,
                        size_t *crec, size_t *ckv) {
     const QwModel *m = &rt->mdl->m;
-    const QwGpu *g = rt->g;
+    const QwGpu *w = rt->mdl->g;
+    const QwGpuState *s = rt->gs;
     size_t sb, cb;
     snap_layer_sizes(m, &sb, &cb);
     *rec = *kv = *crec = *ckv = 0;
-    if (!g) {
+    if (!s) {
         // Pure CPU: every layer lives in QwState, so all of it is "CPU
         // prefix" state from the snapshot's point of view.
         for (int il = 0; il < m->hp.n_layer; il++) {
@@ -651,14 +673,14 @@ static void snap_sizes(const Runtime *rt, int n, size_t *rec, size_t *kv,
         }
         return;
     }
-    for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer; il++) {
+    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer; il++) {
         if (m->layers[il].is_recr) *rec += sb + cb;
         else {
             size_t pp[4];
-            *kv += snap_kv_layer_bytes(m, g, n, pp);
+            *kv += snap_kv_layer_bytes(m, w, n, pp);
         }
     }
-    for (int il = 0; il < g->il0 && il < m->hp.n_layer; il++) {
+    for (int il = 0; il < w->il0 && il < m->hp.n_layer; il++) {
         size_t cr, ck;
         *crec += qw_state_layer_bytes(m, il, n, &cr, &ck);
         *ckv += ck;
@@ -779,16 +801,17 @@ fail:
 
 RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
     if (!rt || !path) return NULL;
-    if (rt->g && !rt->g->full_ready) return NULL;
-    if (!rt->g && !rt->st) return NULL;
+    if (rt->gs && !rt->mdl->g->full_ready) return NULL;
+    if (!rt->gs && !rt->st) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     SnapHdr h;
     if (fread(&h, sizeof h, 1, f) != 1) { fclose(f); return NULL; }
     const QwModel *m = &rt->mdl->m;
-    const int plan_il0 = rt->g ? rt->g->il0 : -1;
-    const int plan_k = rt->g ? rt->g->kv_ktype : 0;
-    const int plan_v = rt->g ? rt->g->kv_vtype : 0;
+    const QwGpu *w = rt->mdl->g;
+    const int plan_il0 = w ? w->il0 : -1;
+    const int plan_k = w ? w->kv_ktype : 0;
+    const int plan_v = w ? w->kv_vtype : 0;
     size_t rec = 0, kv = 0, crec = 0, ckv = 0;
     int ok = memcmp(h.magic, SNAP_MAGIC, 8) == 0 &&
              h.version == SNAP_VERSION && h.hdr_bytes == sizeof h &&
@@ -809,7 +832,7 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
         if (getenv("KLLM_DBG_SNAP"))
             fprintf(stderr, "[snap] reject n=%d il0=%d/%d kv=%d/%d fp=%llx/%llx "
                             "sizes %llu/%llu %llu/%llu %llu/%llu %llu/%llu\n",
-                    h.n, h.il0, rt->g->il0, h.kv_ktype, rt->g->kv_ktype,
+                    h.n, h.il0, plan_il0, h.kv_ktype, plan_k,
                     (unsigned long long)h.fp, (unsigned long long)snap_fingerprint(rt),
                     (unsigned long long)h.rec_bytes, (unsigned long long)rec,
                     (unsigned long long)h.kv_bytes, (unsigned long long)kv,
@@ -862,19 +885,20 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
 
 RtSnap *rt_snapshot(Runtime *rt) {
     if (!rt || rt->pos <= 0) return NULL;
-    if (rt->g && !rt->g->full_ready) return NULL;
-    if (!rt->g && !rt->st) return NULL;
+    if (rt->gs && !rt->mdl->g->full_ready) return NULL;
+    if (!rt->gs && !rt->st) return NULL;
     QwModel *m = &rt->mdl->m;
-    QwGpu *g = rt->g;
+    QwGpu *w = rt->mdl->g;
+    QwGpuState *gs = rt->gs;
     RtSnap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = rt->pos;
     // il0 == -1 marks a pure-CPU snapshot; GPU snapshots always have il0 >= 0,
     // so the two formats can never be restored into the wrong plan.
-    s->il0 = g ? g->il0 : -1;
+    s->il0 = w ? w->il0 : -1;
     s->fp = snap_fingerprint(rt);
-    s->kv_ktype = g ? g->kv_ktype : 0;
-    s->kv_vtype = g ? g->kv_vtype : 0;
+    s->kv_ktype = w ? w->kv_ktype : 0;
+    s->kv_vtype = w ? w->kv_vtype : 0;
     s->n_vocab = m->hp.n_vocab;
     s->n_embd = m->hp.n_embd;
     s->n_layer = m->hp.n_layer;
@@ -898,7 +922,7 @@ RtSnap *rt_snapshot(Runtime *rt) {
     }
     memcpy(s->hist, rt->hist, (size_t)s->n * sizeof(int));
 
-    if (!g) {
+    if (!gs) {
         memcpy(s->logits, rt->logits, s->logits_bytes);
         unsigned char *p = s->crec, *q = s->ckv;
         for (int il = 0; il < m->hp.n_layer; il++) {
@@ -911,31 +935,31 @@ RtSnap *rt_snapshot(Runtime *rt) {
     }
 
     int bad = 0;
-    bad |= gpu_mem_d2h(s->logits, g->d_logits, s->logits_bytes);
+    bad |= gpu_mem_d2h(s->logits, gs->d_logits, s->logits_bytes);
     unsigned char *p = s->rec;
-    for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer && !bad; il++) {
+    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
         if (!m->layers[il].is_recr) continue;
-        bad |= gpu_mem_d2h(p, (unsigned long long)(uintptr_t)g->gdn_state[il], sb);
+        bad |= gpu_mem_d2h(p, (unsigned long long)(uintptr_t)gs->gdn_state[il], sb);
         p += sb;
-        bad |= gpu_mem_d2h(p, g->layers[il].d_conv_state, cb);
+        bad |= gpu_mem_d2h(p, gs->d_conv_state[il], cb);
         p += cb;
     }
     p = s->kv;
-    for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer && !bad; il++) {
+    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
         if (m->layers[il].is_recr) continue;
-        snap_kv_layer_bytes(m, g, s->n, pp);
-        unsigned long long dst[4] = { g->d_kcache[il], g->d_vcache[il],
-                                      g->d_kscale[il], g->d_vscale[il] };
+        snap_kv_layer_bytes(m, w, s->n, pp);
+        unsigned long long dst[4] = { gs->d_kcache[il], gs->d_vcache[il],
+                                      gs->d_kscale[il], gs->d_vscale[il] };
         for (int k = 0; k < 4; k++) {
             if (!pp[k]) continue;
             bad |= gpu_mem_d2h(p, dst[k], pp[k]);
             p += pp[k];
         }
     }
-    if (g->il0 > 0 && rt->st) {
+    if (w->il0 > 0 && rt->st) {
         p = s->crec;
         unsigned char *q = s->ckv;
-        for (int il = 0; il < g->il0 && il < m->hp.n_layer && !bad; il++) {
+        for (int il = 0; il < w->il0 && il < m->hp.n_layer && !bad; il++) {
             size_t cr, ck;
             qw_state_layer_bytes(m, il, s->n, &cr, &ck);
             qw_state_copy_out(rt->st, m, il, s->n, cr ? p : NULL, ck ? q : NULL);
@@ -948,17 +972,18 @@ RtSnap *rt_snapshot(Runtime *rt) {
 
 int rt_restore(Runtime *rt, const RtSnap *s) {
     if (!rt || !s || s->n <= 0 || s->n > rt->n_ctx) return -1;
-    if (rt->g && !rt->g->full_ready) return -1;
-    if (!rt->g && !rt->st) return -1;
+    if (rt->gs && !rt->mdl->g->full_ready) return -1;
+    if (!rt->gs && !rt->st) return -1;
     QwModel *m = &rt->mdl->m;
-    QwGpu *g = rt->g;
-    const int plan_il0 = g ? g->il0 : -1;
+    QwGpu *w = rt->mdl->g;
+    QwGpuState *gs = rt->gs;
+    const int plan_il0 = w ? w->il0 : -1;
     if (s->il0 != plan_il0) return -1;
-    if (s->kv_ktype != (g ? g->kv_ktype : 0) ||
-        s->kv_vtype != (g ? g->kv_vtype : 0)) return -1;
+    if (s->kv_ktype != (w ? w->kv_ktype : 0) ||
+        s->kv_vtype != (w ? w->kv_vtype : 0)) return -1;
     if (s->fp != snap_fingerprint(rt)) return -1;
     if (!s->logits || s->logits_bytes != (size_t)m->hp.n_vocab * 4) return -1;
-    if (!g) {
+    if (!gs) {
         memcpy(rt->logits, s->logits, s->logits_bytes);
         const unsigned char *p = s->crec;
         const unsigned char *q = s->ckv;
@@ -974,35 +999,35 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     }
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
     int bad = 0;
-    bad |= gpu_mem_h2d(g->d_logits, s->logits, s->logits_bytes);
+    bad |= gpu_mem_h2d(gs->d_logits, s->logits, s->logits_bytes);
     // Sampling reads the host mirror, not the device buffer; restore both or
     // the first token after a snapshot comes from the previous reply.
     memcpy(rt->logits, s->logits, s->logits_bytes);
     const unsigned char *p = s->rec;
-    for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer && !bad; il++) {
+    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
         if (!m->layers[il].is_recr) continue;
-        bad |= gpu_mem_h2d((unsigned long long)(uintptr_t)g->gdn_state[il], p, sb);
+        bad |= gpu_mem_h2d((unsigned long long)(uintptr_t)gs->gdn_state[il], p, sb);
         p += sb;
-        bad |= gpu_mem_h2d(g->layers[il].d_conv_state, p, cb);
+        bad |= gpu_mem_h2d(gs->d_conv_state[il], p, cb);
         p += cb;
     }
     p = s->kv;
     size_t pp[4];
-    for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer && !bad; il++) {
+    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
         if (m->layers[il].is_recr) continue;
-        snap_kv_layer_bytes(m, g, s->n, pp);
-        unsigned long long dst[4] = { g->d_kcache[il], g->d_vcache[il],
-                                      g->d_kscale[il], g->d_vscale[il] };
+        snap_kv_layer_bytes(m, w, s->n, pp);
+        unsigned long long dst[4] = { gs->d_kcache[il], gs->d_vcache[il],
+                                      gs->d_kscale[il], gs->d_vscale[il] };
         for (int k = 0; k < 4; k++) {
             if (!pp[k]) continue;
             bad |= gpu_mem_h2d(dst[k], p, pp[k]);
             p += pp[k];
         }
     }
-    if (g->il0 > 0 && rt->st) {
+    if (w->il0 > 0 && rt->st) {
         p = s->crec;
         const unsigned char *q = s->ckv;
-        for (int il = 0; il < g->il0 && il < m->hp.n_layer && !bad; il++) {
+        for (int il = 0; il < w->il0 && il < m->hp.n_layer && !bad; il++) {
             size_t cr, ck;
             qw_state_layer_bytes(m, il, s->n, &cr, &ck);
             qw_state_copy_in(rt->st, m, il, s->n, cr ? p : NULL, ck ? q : NULL);
@@ -1063,13 +1088,13 @@ static int cpu_feed_embd(Runtime *rt, int token, const float *embd,
 
 static void gpu_feed(Runtime *rt, int token, int with_head) {
     if (with_head)
-        qw_forward_gpu(&rt->mdl->m, rt->st, rt->g, token, rt->pos, rt->logits);
+        qw_forward_gpu(&rt->mdl->m, rt->st, rt->mdl->g, rt->gs, token, rt->pos, rt->logits);
     else
-        qw_forward_gpu_prefill(&rt->mdl->m, rt->st, rt->g, token, rt->pos);
+        qw_forward_gpu_prefill(&rt->mdl->m, rt->st, rt->mdl->g, rt->gs, token, rt->pos);
 }
 
 static void gpu_prefill(Runtime *rt, const int *ids, int n) {
-    qw_forward_gpu_prefill_batch(&rt->mdl->m, rt->st, rt->g, ids, n, rt->pos);
+    qw_forward_gpu_prefill_batch(&rt->mdl->m, rt->st, rt->mdl->g, rt->gs, ids, n, rt->pos);
 }
 
 static int gpu_feed_embd(Runtime *rt, int token, const float *embd,
@@ -1082,9 +1107,9 @@ static int gpu_feed_embd(Runtime *rt, int token, const float *embd,
 static void hybrid_feed(Runtime *rt, int token, int with_head) {
     qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
     if (with_head)
-        qw_forward_gpu_suffix(&rt->mdl->m, rt->g, rt->hx, rt->pos, rt->logits);
+        qw_forward_gpu_suffix(&rt->mdl->m, rt->mdl->g, rt->gs, rt->hx, rt->pos, rt->logits);
     else
-        qw_forward_gpu_suffix_prefill(&rt->mdl->m, rt->g, rt->hx, rt->pos);
+        qw_forward_gpu_suffix_prefill(&rt->mdl->m, rt->mdl->g, rt->gs, rt->hx, rt->pos);
 }
 
 static void hybrid_prefill(Runtime *rt, const int *ids, int n) {
@@ -1098,7 +1123,7 @@ static void hybrid_prefill(Runtime *rt, const int *ids, int n) {
         int nb = n - done; if (nb > pb) nb = pb;
         qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
                                   rt->pos + done, rt->hx, rt->il0);
-        qw_forward_gpu_suffix_prefill_batch(&rt->mdl->m, rt->g, rt->hx,
+        qw_forward_gpu_suffix_prefill_batch(&rt->mdl->m, rt->mdl->g, rt->gs, rt->hx,
                                             rt->pos + done, nb);
         done += nb;
     }
@@ -1236,7 +1261,7 @@ static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
 
 int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
     if (!rt || !vis || !text) return -1;
-    if (rt->g) {
+    if (rt->gs) {
         rt_set_error("image input needs the CPU path (set KLLM_CPU=1)");
         return -1;
     }
@@ -1318,9 +1343,9 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     float *hx = malloc((size_t)n * E * 4);
     if (!hx) return -1;
     int ok = 0;
-    if (rt->g && rt->il0 == 0) {
-        ok = qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->g, ids, n, 0, hx) == 0;
-    } else if (rt->g) {
+    if (rt->gs && rt->il0 == 0) {
+        ok = qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->mdl->g, rt->gs, ids, n, 0, hx) == 0;
+    } else if (rt->gs) {
         // Prefix on CPU in small chunks, suffix on GPU; the same buffer holds
         // the prefix output, then the suffix overwrites it chunk by chunk.
         for (int i = 0; i < n; i += 4) {
@@ -1328,7 +1353,7 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
             qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + i, nb, i,
                                       hx + (size_t)i * E, rt->il0);
         }
-        ok = qw_forward_gpu_suffix_hidden_batch(&rt->mdl->m, rt->g, hx, 0, n, hx) == 0;
+        ok = qw_forward_gpu_suffix_hidden_batch(&rt->mdl->m, rt->mdl->g, rt->gs, hx, 0, n, hx) == 0;
     } else {
         for (int i = 0; i < n; i += 4) {
             int nb = n - i < 4 ? n - i : 4;

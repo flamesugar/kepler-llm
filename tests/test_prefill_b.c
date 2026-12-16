@@ -57,6 +57,8 @@ int main(int argc, char **argv) {
     const int ctx = ctxenv ? atoi(ctxenv) : 2048;
     QwGpu *g = qw_gpu_new(&m, ctx);
     if (!g) { fprintf(stderr, "gpu model: %s\n", gpu_last_error()); return 1; }
+    QwGpuState *gs = qw_gpu_state_new(&m, g, ctx);
+    if (!gs) { fprintf(stderr, "gpu state: %s\n", gpu_last_error()); return 1; }
     int kvb = kv_bits();
     double need = kvb == 0 ? 0.9999 : kvb == 1 ? 0.9999 : 0.99;
     double maxd = kvb == 2 ? 2.0 : 0.5;
@@ -92,13 +94,13 @@ int main(int argc, char **argv) {
         static int toks[MAXTOK];
         for (int i = 0; i < n; i++) toks[i] = 1 + (i * 37) % 500;
 
-        qw_gpu_reset(g, &m);
-        for (int i = 0; i < n - 1; i++) qw_forward_gpu_prefill(&m, NULL, g, toks[i], i);
-        qw_forward_gpu(&m, NULL, g, toks[n - 1], n - 1, la);
+        qw_gpu_state_reset(gs, &m);
+        for (int i = 0; i < n - 1; i++) qw_forward_gpu_prefill(&m, NULL, g, gs, toks[i], i);
+        qw_forward_gpu(&m, NULL, g, gs, toks[n - 1], n - 1, la);
 
-        qw_gpu_reset(g, &m);
-        qw_forward_gpu_prefill_batch(&m, NULL, g, toks, n - 1, 0);
-        qw_forward_gpu(&m, NULL, g, toks[n - 1], n - 1, lb);
+        qw_gpu_state_reset(gs, &m);
+        qw_forward_gpu_prefill_batch(&m, NULL, g, gs, toks, n - 1, 0);
+        qw_forward_gpu(&m, NULL, g, gs, toks[n - 1], n - 1, lb);
 
         double cs, md;
         int same = compare(la, lb, V, &cs, &md);

@@ -43,19 +43,21 @@ int main(int argc, char **argv) {
     if (n < 2 || n > MAXTOK || n > ctx) { printf("  SKIP n=%d (ctx %d)\n", n, ctx); return 0; }
     QwGpu *g = qw_gpu_new(&m, ctx);
     if (!g) { fprintf(stderr, "gpu model: %s\n", gpu_last_error()); return 1; }
+    QwGpuState *gs = qw_gpu_state_new(&m, g, ctx);
+    if (!gs) { fprintf(stderr, "gpu state: %s\n", gpu_last_error()); return 1; }
 
     static int toks[MAXTOK];
     for (int i = 0; i < n; i++) toks[i] = 1 + (i * 37) % 500;
 
     // One throwaway pass, then the best of three timed passes.
-    qw_gpu_reset(g, &m);
-    qw_forward_gpu_prefill_batch(&m, NULL, g, toks, n, 0);
+    qw_gpu_state_reset(gs, &m);
+    qw_forward_gpu_prefill_batch(&m, NULL, g, gs, toks, n, 0);
     gpu_ctx_sync();
     double best = 1e30;
     for (int r = 0; r < 3; r++) {
-        qw_gpu_reset(g, &m);
+        qw_gpu_state_reset(gs, &m);
         double t0 = now_ms();
-        qw_forward_gpu_prefill_batch(&m, NULL, g, toks, n, 0);
+        qw_forward_gpu_prefill_batch(&m, NULL, g, gs, toks, n, 0);
         gpu_ctx_sync();
         double ms = now_ms() - t0;
         if (ms < best) best = ms;

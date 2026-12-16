@@ -58,14 +58,17 @@ int main(int argc, char **argv) {
     float *logits = malloc((size_t)m.hp.n_vocab * 4);
 
     QwGpu *qwg = NULL;
+    QwGpuState *qgs = NULL;
     if (use_gpu) {
         if (gpu_init()) { fprintf(stderr, "gpu_init: %s\n", gpu_last_error()); return 1; }
         t0 = now_ms();
         qwg = qw_gpu_new(&m, 1024);
         if (!qwg) { fprintf(stderr, "qw_gpu_new: %s\n", gpu_last_error()); return 1; }
+        qgs = qw_gpu_state_new(&m, qwg, 1024);
+        if (!qgs) { fprintf(stderr, "qw_gpu_state_new: %s\n", gpu_last_error()); return 1; }
         fprintf(stderr, "weights on GPU in %.0f ms (max M=%d K=%d)\n", kllm_dt_ms(t0), qwg->max_m, qwg->max_k);
     }
-#define FWD(tok, pos, out) (use_gpu ? qw_forward_gpu(&m, st, qwg, tok, pos, out) : qw_forward(&m, st, tok, pos, out))
+#define FWD(tok, pos, out) (use_gpu ? qw_forward_gpu(&m, st, qwg, qgs, tok, pos, out) : qw_forward(&m, st, tok, pos, out))
 
     t0 = now_ms();
     for (int i = 0; i < r.n_tok; i++) FWD(r.tok[i], i, i == r.n_tok - 1 ? logits : NULL);
@@ -106,7 +109,7 @@ int main(int argc, char **argv) {
         double tg = now_ms();
         for (int g = 1; g < gen; g++) {
             if (use_gpu) {
-                bi = qw_forward_gpu_greedy(&m, st, qwg, tok, pos++);
+                bi = qw_forward_gpu_greedy(&m, st, qwg, qgs, tok, pos++);
             } else {
                 FWD(tok, pos++, logits);
                 bi = 0; bv = -INFINITY;

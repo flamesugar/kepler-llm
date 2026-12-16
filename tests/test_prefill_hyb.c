@@ -59,6 +59,8 @@ int main(int argc, char **argv) {
     }
     QwGpu *g = qw_gpu_new_layers(&m, ctx, il0);
     if (!g) { fprintf(stderr, "gpu model: %s\n", gpu_last_error()); return 1; }
+    QwGpuState *gs = qw_gpu_state_new(&m, g, ctx);
+    if (!gs) { fprintf(stderr, "gpu state: %s\n", gpu_last_error()); return 1; }
     QwState *st = qw_state_new(&m, ctx);
     const int E = m.hp.n_embd;
     printf("  il0=%d / %d layers, ctx=%d\n", il0, m.hp.n_layer, ctx);
@@ -86,21 +88,21 @@ int main(int argc, char **argv) {
 
         // sequential: CPU prefix + GPU suffix per token
         qw_state_reset(st, &m);
-        qw_gpu_reset(g, &m);
+        qw_gpu_state_reset(gs, &m);
         for (int i = 0; i < n - 1; i++) {
             qw_forward_cpu_part(&m, st, toks[i], i, hx + (size_t)i * E, il0);
-            qw_forward_gpu_suffix_prefill(&m, g, hx + (size_t)i * E, i);
+            qw_forward_gpu_suffix_prefill(&m, g, gs, hx + (size_t)i * E, i);
         }
         qw_forward_cpu_part(&m, st, toks[n - 1], n - 1, hxb, il0);
-        qw_forward_gpu_suffix(&m, g, hxb, n - 1, la);
+        qw_forward_gpu_suffix(&m, g, gs, hxb, n - 1, la);
 
         // batched: CPU prefix batched, GPU suffix batched
         qw_state_reset(st, &m);
-        qw_gpu_reset(g, &m);
+        qw_gpu_state_reset(gs, &m);
         qw_forward_cpu_part_batch(&m, st, toks, n - 1, 0, hxb, il0);
-        qw_forward_gpu_suffix_prefill_batch(&m, g, hxb, 0, n - 1);
+        qw_forward_gpu_suffix_prefill_batch(&m, g, gs, hxb, 0, n - 1);
         qw_forward_cpu_part(&m, st, toks[n - 1], n - 1, hxb, il0);
-        qw_forward_gpu_suffix(&m, g, hxb, n - 1, lb);
+        qw_forward_gpu_suffix(&m, g, gs, hxb, n - 1, lb);
 
         // prefix check: the two CPU prefixes must agree row by row. This is
         // not expected to be bit-exact: the sequential arm above also ran the

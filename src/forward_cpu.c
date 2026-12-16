@@ -1121,27 +1121,18 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
                 decay[hh] = expf(sp * L->ssm_a[hh]);
                 bt[hh] = 1.0f / (1.0f + expf(-beta[hh]));
             }
-            if (g) {
-                double _tgd = now_ms();
-                if (gpu_ops_gdn_host(g->gdn_state[il], cout, decay, bt, KD, VH,
-                                     h->ssm_n_group, gout)) {
-                    fprintf(stderr, "gpu gdn: %s\n", gpu_last_error());
-                }
-                prof_gdngpu += kllm_dt_ms(_tgd);
-            } else {
-                // q/k are grouped (ssm_n_group key heads), v/state are per
-                // value head (ssm_dt_rank). Normalise once per key head and
-                // let `rep` value heads share it; 0.8B has rep=1, 4B rep=2.
-                for (int hh = 0; hh < h->ssm_n_group; hh++) {
-                    l2norm(q + hh * KD, KD, h->eps);
-                    l2norm(k + hh * KD, KD, h->eps);
-                }
-                int rep = (h->ssm_n_group > 0) ? VH / h->ssm_n_group : 1;
-                if (rep < 1) rep = 1;
-                (void)rep;
-                gdn_heads_run(VH, q, k, v, decay, bt, KD, h->ssm_n_group,
-                              Sall, gout);
+            // q/k are grouped (ssm_n_group key heads), v/state are per
+            // value head (ssm_dt_rank). Normalise once per key head and
+            // let `rep` value heads share it; 0.8B has rep=1, 4B rep=2.
+            for (int hh = 0; hh < h->ssm_n_group; hh++) {
+                l2norm(q + hh * KD, KD, h->eps);
+                l2norm(k + hh * KD, KD, h->eps);
             }
+            int rep = (h->ssm_n_group > 0) ? VH / h->ssm_n_group : 1;
+            if (rep < 1) rep = 1;
+            (void)rep;
+            gdn_heads_run(VH, q, k, v, decay, bt, KD, h->ssm_n_group,
+                          Sall, gout);
             memcpy(q, gout, (size_t)VH * KD * 4);
             free(gout);
             // gated RMSNorm per head with z

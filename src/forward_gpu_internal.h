@@ -29,9 +29,10 @@ extern double _pt;
     prof_ms[c] += _t1 > _pt ? _t1 - _pt : 0; _pt = _t1; } } while (0)
 
 // One-token decode (gpu_decode.c). No host reads, safe to capture in a graph.
-int  gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
-                    float *logits, int *tok_out, int with_head);
-void gpu_emit_token(QwModel *m, QwGpu *G, int with_head);
+int  gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
+                    const float *xsrc, int pos, float *logits, int *tok_out,
+                    int with_head);
+void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head);
 
 // Batched prefill scratch (gpu_prefill.c). Stage helpers in gpu_gdn.c and
 // gpu_attn.c read it directly; it is zeroed until the first bb_ensure().
@@ -44,13 +45,13 @@ extern BatchBuf gpu_bb;
 
 // Recurrent branch (gpu_gdn.c). The projections are launched by the caller;
 // these run everything from conv_silu through the ssm_out projection.
-void gpu_gdn_decode_row(QwModel *m, QwGpu *G, int il);
-void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb);
+void gpu_gdn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il);
+void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb);
 
 // Full-attention branch (gpu_attn.c). The q/k/v projections are launched by the
 // caller; these run prep (norm+rope+KV append) and the decode attention.
-void gpu_attn_decode_row(QwModel *m, QwGpu *G, int il);
-void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0);
+void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il);
+void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, int pos0);
 
 // Prefill GEMV dispatch (gpu_prefill.c): a tiled format runs one 64-row block,
 // the rest fall back to the shared-memory width.
@@ -58,6 +59,6 @@ int  gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, 
 
 // ffn_cpu is only used by the decode graph when a layer's FFN did not fit in
 // VRAM; keep it in gpu_decode.c but let the public prefill code share nothing.
-void gpu_ffn_cpu(QwModel *m, QwGpu *G, int il);
+void gpu_ffn_cpu(QwModel *m, QwGpu *G, QwGpuState *S, int il);
 
 #endif

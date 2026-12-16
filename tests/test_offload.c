@@ -60,17 +60,19 @@ int main(int argc, char **argv) {
     if (il0 >= m.hp.n_layer) il0 = m.hp.n_layer - 1;
     QwGpu *g = qw_gpu_new_layers(&m, ctx, il0);
     if (!g) { printf("  SKIP (suffix does not fit: %s)\n", gpu_last_error()); return 0; }
+    QwGpuState *gs = qw_gpu_state_new(&m, g, ctx);
+    if (!gs) { printf("  SKIP (state does not fit: %s)\n", gpu_last_error()); return 0; }
     qw_state_reset(st, &m);
     for (int i = 0; i < n; i++) {
         qw_forward_cpu_part(&m, st, toks[i], i, hx, il0);
-        if (i == n - 1) qw_forward_gpu_suffix(&m, g, hx, i, lb);
-        else            qw_forward_gpu_suffix_prefill(&m, g, hx, i);
+        if (i == n - 1) qw_forward_gpu_suffix(&m, g, gs, hx, i, lb);
+        else            qw_forward_gpu_suffix_prefill(&m, g, gs, hx, i);
     }
 
     // 3) Same split, but the CPU prefix and GPU suffix run in prefill batches.
     // One QwGpu per process: reset both halves instead of uploading a second one.
     qw_state_reset(st, &m);
-    qw_gpu_reset(g, &m);
+    qw_gpu_state_reset(gs, &m);
     float *hxb = malloc((size_t)4 * m.hp.n_embd * 4);
     int pre = n - 1;
     const char *cbe = getenv("KLLM_TEST_CB");
@@ -80,12 +82,12 @@ int main(int argc, char **argv) {
         int nb = pre - i < CB ? pre - i : CB;
         if (nb == 3) nb = 2;
         qw_forward_cpu_part_batch(&m, st, toks + i, nb, i, hxb, il0);
-        qw_forward_gpu_suffix_prefill_batch(&m, g, hxb, i, nb);
+        qw_forward_gpu_suffix_prefill_batch(&m, g, gs, hxb, i, nb);
         i += nb;
     }
     // Last prompt token: same handoff, but it also produces the logits.
     qw_forward_cpu_part_batch(&m, st, toks + pre, 1, pre, hxb, il0);
-    qw_forward_gpu_suffix(&m, g, hxb, pre, lb);
+    qw_forward_gpu_suffix(&m, g, gs, hxb, pre, lb);
     free(hxb);
 
     double md;

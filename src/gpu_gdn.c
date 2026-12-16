@@ -6,8 +6,8 @@
 #include "forward_gpu_internal.h"
 
 // One token: conv+silu, alpha/beta prep, q/k L2 norm, the delta-rule scan,
-// the gated output norm, and the ssm_out projection into G->d_attn.
-void gpu_gdn_decode_row(QwModel *m, QwGpu *G, int il) {
+// the gated output norm, and the ssm_out projection into S->d_attn.
+void gpu_gdn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
     const QwHparams *h = &m->hp;
     QwGpuLayer *GL = &G->layers[il];
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
@@ -15,18 +15,18 @@ void gpu_gdn_decode_row(QwModel *m, QwGpu *G, int il) {
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
 
     PMARK(P_GGEMV);
-    gpu_ops_conv_silu(G->d_qkv, G->d_qkv_raw, GL->d_conv1d, GL->d_conv_state, CD);
-    gpu_ops_gdn_prep(GL->d_w_alpha, GL->d_w_beta, G->d_xn, GL->d_dt,
-                     GL->d_ssm_a, G->d_decay, G->d_bt, VH, h->n_embd);
-    gpu_ops_l2norm(G->d_qkv, KD, h->ssm_n_group, h->eps);
-    gpu_ops_l2norm(G->d_qkv + (unsigned long long)KEYD * 4, KD, h->ssm_n_group, h->eps);
+    gpu_ops_conv_silu(S->d_qkv, S->d_qkv_raw, GL->d_conv1d, S->d_conv_state[il], CD);
+    gpu_ops_gdn_prep(GL->d_w_alpha, GL->d_w_beta, S->d_xn, GL->d_dt,
+                     GL->d_ssm_a, S->d_decay, S->d_bt, VH, h->n_embd);
+    gpu_ops_l2norm(S->d_qkv, KD, h->ssm_n_group, h->eps);
+    gpu_ops_l2norm(S->d_qkv + (unsigned long long)KEYD * 4, KD, h->ssm_n_group, h->eps);
     PMARK(P_GOPS);
-    gpu_ops_gdn_dev(DPTR(G->gdn_state[il]),
-                    G->d_qkv, G->d_qkv + (unsigned long long)KEYD * 4,
-                    G->d_qkv + (unsigned long long)2 * KEYD * 4,
-                    G->d_decay, G->d_bt, KD, VH, h->ssm_n_group, G->d_out);
-    gpu_ops_gated_rmsnorm(G->d_out, G->d_z, GL->d_ssm_norm, VH, KD, h->eps);
-    gpu_gemv_dev(&GL->w_ssm_out, G->d_out, G->d_attn);
+    gpu_ops_gdn_dev(DPTR(S->gdn_state[il]),
+                    S->d_qkv, S->d_qkv + (unsigned long long)KEYD * 4,
+                    S->d_qkv + (unsigned long long)2 * KEYD * 4,
+                    S->d_decay, S->d_bt, KD, VH, h->ssm_n_group, S->d_out);
+    gpu_ops_gated_rmsnorm(S->d_out, S->d_z, GL->d_ssm_norm, VH, KD, h->eps);
+    gpu_gemv_dev(&GL->w_ssm_out, S->d_out, S->d_attn);
     PMARK(P_GGEMV);
 }
 
@@ -40,7 +40,7 @@ static double gdn_t0;
 #define GP(i) do { if (gdn_p) { gpu_stream_sync(); double _t = kllm_now_ms(); \
     gdn_t[i] += _t - gdn_t0; gdn_t0 = _t; } } while (0)
 
-void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb) {
+void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb) {
     const QwHparams *h = &m->hp;
     QwGpuLayer *GL = &G->layers[il];
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
@@ -50,7 +50,7 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb) {
     if (gdn_p < 0) gdn_p = getenv("KLLM_GDN_PROF") != NULL;
     if (gdn_p) { gpu_stream_sync(); gdn_t0 = kllm_now_ms(); }
 
-    gpu_ops_conv_silu_n(B->qkv, B->qkv_raw, GL->d_conv1d, GL->d_conv_state,
+    gpu_ops_conv_silu_n(B->qkv, B->qkv_raw, GL->d_conv1d, S->d_conv_state[il],
                         CD, nb, (unsigned long long)B->dqr * 4,
                         (unsigned long long)B->dq * 4);
     GP(0);
@@ -66,7 +66,7 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb) {
                      h->ssm_n_group, h->eps, nb,
                      (unsigned long long)B->dq * 4);
     GP(3);
-    gpu_ops_gdn_dev_n(DPTR(G->gdn_state[il]), B->qkv,
+    gpu_ops_gdn_dev_n(DPTR(S->gdn_state[il]), B->qkv,
                       B->qkv + (unsigned long long)KEYD * 4,
                       B->qkv + (unsigned long long)2 * KEYD * 4,
                       B->decay, B->bt, KD, VH, h->ssm_n_group, B->out,

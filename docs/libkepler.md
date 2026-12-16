@@ -38,16 +38,14 @@ C++-биндинги уже в дереве. Актуальные команды
 
 ## Главный разрез: модель / сессия / устройство
 
-Сейчас `QwGpu` (`include/gpu_model.h`) держит в одной структуре:
-
-- веса (`wqkv`, `wq`, `ffn_*`, `tok_embd`, `out_head`, нормы, rope);
-- состояние последовательности (KV-кэш, `gdn_state`, `d_conv_state`);
-- scratch на токен (`d_x`, `d_qkv`, `d_logits`, argmax);
-- CUDA-graph и позицию.
-
-Плюс `src/gpu.c` хранит глобальные контекст, stream, слоты графов и
-`g_x`/`g_y`. Отсюда: один процесс = одна модель = одна сессия, а `serve`
-держит один `g_rt` и сериализует запросы.
+Раньше `QwGpu` (`include/gpu_model.h`) держал в одной структуре веса
+(`wqkv`, `wq`, `ffn_*`, `tok_embd`, `out_head`, нормы, rope), состояние
+последовательности (KV-кэш, `gdn_state`, `d_conv_state`), scratch на
+токен (`d_x`, `d_qkv`, `d_logits`, argmax), CUDA-graph и позицию.
+Теперь это два типа: `QwGpu` — только веса и конфигурация, `QwGpuState` —
+всё per-session (KV/рекуррентное состояние, scores, `d_pos`, scratch,
+графы). Плюс `src/gpu.c` всё ещё хранит глобальные контекст, stream и
+`g_x`/`g_y`.
 
 Для библиотеки нужно три объекта:
 
@@ -339,40 +337,51 @@ size_t need = m.state_bytes();       // оценка памяти под сес�
 `cd` в каталог сборки. `kepler.pc` переносимый (`${pcfiledir}`), так что
 `make install PREFIX=...` не ломает пути.
 
-### 1. Разрез модели и сессии — сделано (1a)
+### 1. Разрез модели и сессии — сделано (1a + 1b)
 
 `rt_model_load()` грузит веса и токенизатор один раз, `rt_session_new()`
 открывает сессию на этой модели, `rt_session_free()` закрывает её. Модель
 переживает все свои сессии.
 
-Внутри `QwGpu` по-прежнему одна структура, но аллокатор разделён:
-`alloc_state()` выделяет KV, GDN/conv state, scores, `d_pos` и весь
-per-token scratch; `free_weights()`/`free_state()` освобождают их
-раздельно. Загрузка модели сразу вызывает `qw_gpu_drop_state()`, оставляя
-шаблон только с весами; каждая сессия получает свою копию состояния через
-`qw_gpu_clone_state()`. Поэтому два чата делят один набор весов в VRAM, а
-не копируют его.
+`QwGpu` (`include/gpu_model.h`) теперь **только веса и конфигурация**:
+тензоры слоёв, нормы, rope, `kv_ktype/vtype`, `max_t`, `il0`, `core_mode`,
+`ffn_all`, `full_ready`, `max_m/max_k`. Он не содержит KV, GDN/conv
+state, scratch, позиции или графов. Состояние сессии — отдельный тип
+`QwGpuState`: KV-кэш, `gdn_state`/`d_conv_state`, scores, split-K
+scratch, `d_pos`, per-token scratch, `GpuGraphSet` и вычисленные по
+контексту размеры (`max_t`, `attn_ng`, `kv_chunk/kv_nchunk`).
+
+API: `qw_gpu_new*()` загружает только веса; каждая сессия вызывает
+`qw_gpu_state_new(&m, g, n_ctx)`, `qw_gpu_state_reset(s, &m)` и
+`qw_gpu_state_free(s)`. Forward-функции (`qw_forward_gpu*`,
+`qw_forward_gpu_suffix*`, `qw_forward_gpu_hidden_batch`) принимают
+`QwGpu *g` и `QwGpuState *s` раздельно; `alloc_state()` и
+`free_weights()/free_state()` разнесены в `src/gpu_model.c`. Поэтому два
+чата делят один набор весов в VRAM и имеют независимые KV/scratch/графы,
+не копируя веса.
+
+`RtModel.g` — weights-only шаблон; `Runtime.gs` — состояние сессии.
+`rt_model_load()` проверяет, что под выбранный контекст влезает и
+пробное состояние (`rt_gpu_new_layers/core`), а `session_new()` выделяет
+своё. Snapshot/restore в `runtime.c` читают KV/рекуррентное состояние из
+`QwGpuState`, а fingerprints/план — из `QwGpu`.
 
 Тест `tests/test_sessions` грузит модель один раз, гоняет два разных
 промпта с чередованием токенов и сверяет логиты с прогоном каждого промпта
 в одиночку; затем `rt_reset` одной сессии и проверяет, что вторая не
 сдвинулась. Результат — точное совпадение (`cos=1.0`).
 
-Графы теперь тоже per-session: каждый `QwGpu` несёт свой `GpuGraphSet`
-(два слота — decode с головой и prefill без неё), узлы захватывают
-указатели именно этой сессии. `gpu_graph_disable()`/`gpu_graph_enable()`
-удалены, вторая сессия больше не роняет decode в eager. `test_sessions`
-показывает два независимых набора графов при `KLLM_GRAPH_DEBUG=1`.
+Графы теперь тоже per-session: каждый `QwGpuState` несёт свой
+`GpuGraphSet` (два слота — decode с головой и prefill без неё), узлы
+захватывают указатели именно этой сессии. `gpu_graph_disable()`/
+`gpu_graph_enable()` удалены, вторая сессия больше не роняет decode в
+eager. `test_sessions` показывает два независимых набора графов при
+`KLLM_GRAPH_DEBUG=1`.
 
 Ограничения, которые остаются на потом:
 
-- `QwGpuState` как отдельный тип и `kl_device` — это этап 1b/2, они
-  убирают алиасинг полей весов/состояния и глобальный `g_x/g_y`.
-
-Риск был тот же: случайно оставить общий scratch. `QwGpu` пронизывает
-`forward_gpu.c`, `gpu_prefill.c`, `gpu_decode.c`, `gpu_gdn.c`,
-`gpu_attn.c`; поэтому выделение состояния вынесено в один аллокатор, а не
-размазано по коду.
+- `kl_device` и глобальный `g_x/g_y` в `src/gpu.c` — следующий этап;
+  `QwGpuState` уже отделён от весов.
 
 ### 2. Бэкенд и `kl_caps` (2–3 дня)
 

@@ -8,11 +8,12 @@
 #include <stdint.h>
 #include <math.h>
 
-// Defined after the allocator; declared here because qw_gpu_new_impl() calls it.
-static int  alloc_state(QwGpu *g, const QwModel *m, int max_t);
-static void free_state(QwGpu *g);
+// Weight upload and state allocation are separate: qw_gpu_new*() returns a
+// weights-only handle, qw_gpu_state_new() gives each session its own state.
+static int  alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_t);
+static void free_state(QwGpuState *s);
 static void free_weights(QwGpu *g);
-static void clear_state(QwGpu *g);
+static void clear_state(QwGpuState *s);
 
 static int up(GpuTensor *g, const QTensor *t, const char *name) {
     if (gpu_upload(g, t)) {
@@ -265,11 +266,8 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
                               const unsigned char *ffn_gpu) {
     QwGpu *g = calloc(1, sizeof *g);
     if (!g) return NULL;
-    // Own every upload from the start: if any step below fails, qw_gpu_free()
-    // must release the partially uploaded weights. Setting this only after the
-    // last allocation leaked ~1.9 GB of VRAM on a failed 32-layer attempt and
-    // made every retry (and the auto partial-offload plan) fail too.
-    g->owns_weights = 1;
+    // qw_gpu_free() releases the partially uploaded weights on every failure
+    // below, so retries of an oversized plan do not leak VRAM.
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
@@ -289,10 +287,6 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
                         "this model's V); quality degrades, especially on small "
                         "models. Use kv_v=q8_0 unless memory forces q4.\n");
     g->kv_ktype = kk; g->kv_vtype = vv;
-    // 128 keys per split-K block: 4 KB of shared memory, so 8 blocks fit per SM
-    // (16 KB limited occupancy to 3 and was 2.3x slower).
-    g->kv_chunk = 128;
-    g->kv_nchunk = (max_t + g->kv_chunk - 1) / g->kv_chunk;
 
     if (gpu_ops_init()) { fprintf(stderr, "gpu_ops_init: %s\n", gpu_last_error()); goto fail; }
     if (getenv("KLLM_DBG_MEM")) {
@@ -352,11 +346,6 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         free(tab);
         if (bad) { fprintf(stderr, "rope table: %s\n", gpu_last_error()); goto fail; }
     }
-    // f16 decode still materialises one score row per query head; the q8
-    // decode keeps its running stats in registers. Batched prefill needs one
-    // row per query token, so size for attn_ng of them.
-    g->attn_ng = attn_ng(h->n_head, max_t);
-
     for (int il = core_mode ? 0 : il0; il < h->n_layer; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *G = &g->layers[il];
@@ -414,8 +403,6 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         goto fail;
     }
 
-    if (alloc_state(g, m, max_t)) goto fail;
-
     // Per-shape launch configs from include/launch_plan.h. Skipped with
     // KLLM_CFG_SHAPE=off (per-format defaults only).
     g->full_ready = 1;
@@ -441,27 +428,27 @@ fail:
 // ---- state vs weights -----------------------------------------------------
 // The weight tensors and the small fp32 weights are uploaded once and shared
 // by every session. KV caches, recurrent state, scores, the position scalar
-// and the per-token scratch are per-session: they are what a second chat must
-// not share. alloc_state() mirrors qw_gpu_layer_bytes()/qw_gpu_shared_bytes().
+// and the per-token scratch live in QwGpuState: they are what a second chat
+// must not share. alloc_state() mirrors qw_gpu_layer_bytes()/
+// qw_gpu_shared_bytes().
 
-static void clear_state(QwGpu *g) {
-    for (int il = 0; il < g->n_layer; il++) {
-        QwGpuLayer *G = &g->layers[il];
-        G->d_conv_state = 0;
-        g->gdn_state[il] = NULL;
-        g->d_kcache[il] = g->d_vcache[il] = 0;
-        g->d_kscale[il] = g->d_vscale[il] = 0;
-        g->d_apart[il] = g->d_aml[il] = 0;
+static void clear_state(QwGpuState *s) {
+    for (int il = 0; il < s->n_layer; il++) {
+        s->d_conv_state[il] = 0;
+        s->gdn_state[il] = NULL;
+        s->d_kcache[il] = s->d_vcache[il] = 0;
+        s->d_kscale[il] = s->d_vscale[il] = 0;
+        s->d_apart[il] = s->d_aml[il] = 0;
     }
-    g->d_scores = g->d_pos = 0;
-    g->d_x = g->d_xn = g->d_attn = 0;
-    g->d_qkv_raw = g->d_qkv = g->d_z = g->d_out = 0;
-    g->d_k = g->d_v = 0;
-    g->d_fg = g->d_fu = g->d_decay = g->d_bt = g->d_logits = 0;
-    g->d_arg_val = g->d_arg_idx = 0;
+    s->d_scores = s->d_pos = 0;
+    s->d_x = s->d_xn = s->d_attn = 0;
+    s->d_qkv_raw = s->d_qkv = s->d_z = s->d_out = 0;
+    s->d_k = s->d_v = 0;
+    s->d_fg = s->d_fu = s->d_decay = s->d_bt = s->d_logits = 0;
+    s->d_arg_val = s->d_arg_idx = 0;
 }
 
-static int alloc_state(QwGpu *g, const QwModel *m, int max_t) {
+static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_t) {
     const QwHparams *h = &m->hp;
     const int E = h->n_embd, F = h->n_ff;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
@@ -474,63 +461,62 @@ static int alloc_state(QwGpu *g, const QwModel *m, int max_t) {
     float *zero = calloc(1, zbytes);
     if (!zero) return 1;
 
-    const int kk = g->kv_ktype, vv = g->kv_vtype;
+    const int kk = w->kv_ktype, vv = w->kv_vtype;
     const size_t rows = (size_t)max_t * h->n_head_kv;
     const size_t kb = rows * kv_row_bytes(kk, (size_t)h->head_dim);
     const size_t vb = rows * kv_row_bytes(vv, (size_t)h->head_dim);
     const size_t ksb = rows * kv_scale_bytes(kk, (size_t)h->head_dim);
     const size_t vsb = rows * kv_scale_bytes(vv, (size_t)h->head_dim);
-    const size_t pbytes = (size_t)g->kv_nchunk * h->n_head * h->head_dim * 4;
-    const size_t mbytes = (size_t)g->kv_nchunk * h->n_head * 2 * 4;
+    const size_t pbytes = (size_t)s->kv_nchunk * h->n_head * h->head_dim * 4;
+    const size_t mbytes = (size_t)s->kv_nchunk * h->n_head * 2 * 4;
 
     int bad = 0;
-    for (int il = 0; il < h->n_layer && il < g->n_layer && !bad; il++) {
-        if (!g->layers[il].ready) continue;
-        QwGpuLayer *G = &g->layers[il];
+    for (int il = 0; il < h->n_layer && il < w->n_layer && !bad; il++) {
+        if (!w->layers[il].ready) continue;
         if (m->layers[il].is_recr) {
-            bad = gpu_ops_alloc(sbytes, (unsigned long long *)&g->gdn_state[il]);
+            bad = gpu_ops_alloc(sbytes, (unsigned long long *)&s->gdn_state[il]);
             if (!bad)
-                bad = gpu_mem_h2d((unsigned long long)(uintptr_t)g->gdn_state[il], zero, sbytes);
+                bad = gpu_mem_h2d((unsigned long long)(uintptr_t)s->gdn_state[il], zero, sbytes);
             if (!bad) {
-                bad = gpu_ops_alloc(cbytes, &G->d_conv_state);
-                if (!bad) bad = gpu_mem_h2d(G->d_conv_state, zero, cbytes);
+                bad = gpu_ops_alloc(cbytes, &s->d_conv_state[il]);
+                if (!bad) bad = gpu_mem_h2d(s->d_conv_state[il], zero, cbytes);
             }
         } else {
-            if (gpu_ops_alloc(kb, &g->d_kcache[il]) ||
-                gpu_ops_alloc(vb, &g->d_vcache[il]) ||
-                (kk != 0 && gpu_ops_alloc(ksb, &g->d_kscale[il])) ||
-                (vv != 0 && gpu_ops_alloc(vsb, &g->d_vscale[il])) ||
-                (kk != 0 && gpu_ops_alloc(pbytes, &g->d_apart[il])) ||
-                (kk != 0 && gpu_ops_alloc(mbytes, &g->d_aml[il]))) bad = 1;
+            if (gpu_ops_alloc(kb, &s->d_kcache[il]) ||
+                gpu_ops_alloc(vb, &s->d_vcache[il]) ||
+                (kk != 0 && gpu_ops_alloc(ksb, &s->d_kscale[il])) ||
+                (vv != 0 && gpu_ops_alloc(vsb, &s->d_vscale[il])) ||
+                (kk != 0 && gpu_ops_alloc(pbytes, &s->d_apart[il])) ||
+                (kk != 0 && gpu_ops_alloc(mbytes, &s->d_aml[il]))) bad = 1;
         }
     }
     free(zero);
     if (bad) { fprintf(stderr, "state alloc: %s\n", gpu_last_error()); return 1; }
 
-    if (gpu_ops_alloc((size_t)g->attn_ng * (size_t)h->n_head * (size_t)max_t * 4,
-                      &g->d_scores) ||
-        gpu_ops_alloc(4, &g->d_pos)) {
+    if (gpu_ops_alloc((size_t)s->attn_ng * (size_t)h->n_head * (size_t)max_t * 4,
+                      &s->d_scores) ||
+        gpu_ops_alloc(4, &s->d_pos)) {
         fprintf(stderr, "score/pos scratch: %s\n", gpu_last_error());
         return 1;
     }
 
     struct { unsigned long long *p; size_t n; const char *name; } bufs[] = {
-        { &g->d_x, E, "x" }, { &g->d_xn, E, "xn" }, { &g->d_attn, E, "attn" },
-        { &g->d_qkv_raw, CD, "qkv_raw" }, { &g->d_qkv, CD, "qkv" },
-        { &g->d_z, h->ssm_d_inner, "z" },
-        { &g->d_out, VEC, "out" },
-        { &g->d_k, (size_t)h->n_head_kv * h->head_dim, "k" },
-        { &g->d_v, (size_t)h->n_head_kv * h->head_dim, "v" },
-        { &g->d_fg, F, "fg" }, { &g->d_fu, F, "fu" },
-        { &g->d_decay, VH, "decay" }, { &g->d_bt, VH, "bt" },
-        { &g->d_logits, (size_t)h->n_vocab, "logits" },
+        { &s->d_x, E, "x" }, { &s->d_xn, E, "xn" }, { &s->d_attn, E, "attn" },
+        { &s->d_qkv_raw, CD, "qkv_raw" }, { &s->d_qkv, CD, "qkv" },
+        { &s->d_z, h->ssm_d_inner, "z" },
+        { &s->d_out, VEC, "out" },
+        { &s->d_k, (size_t)h->n_head_kv * h->head_dim, "k" },
+        { &s->d_v, (size_t)h->n_head_kv * h->head_dim, "v" },
+        { &s->d_fg, F, "fg" }, { &s->d_fu, F, "fu" },
+        { &s->d_decay, VH, "decay" }, { &s->d_bt, VH, "bt" },
+        { &s->d_logits, (size_t)h->n_vocab, "logits" },
     };
     for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
         if (gpu_ops_alloc(bufs[i].n * 4, bufs[i].p)) {
             fprintf(stderr, "alloc %s: %s\n", bufs[i].name, gpu_last_error());
             return 1;
         }
-    if (gpu_ops_alloc(4, &g->d_arg_val) || gpu_ops_alloc(4, &g->d_arg_idx)) {
+    if (gpu_ops_alloc(4, &s->d_arg_val) || gpu_ops_alloc(4, &s->d_arg_idx)) {
         fprintf(stderr, "alloc argmax: %s\n", gpu_last_error());
         return 1;
     }
@@ -578,22 +564,22 @@ size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
     return total;
 }
 
-static void free_state(QwGpu *g) {    for (int il = 0; il < g->n_layer; il++) {
-        QwGpuLayer *G = &g->layers[il];
-        gpu_ops_free(g->d_kcache[il]); gpu_ops_free(g->d_vcache[il]);
-        gpu_ops_free(g->d_kscale[il]); gpu_ops_free(g->d_vscale[il]);
-        gpu_ops_free(g->d_apart[il]); gpu_ops_free(g->d_aml[il]);
-        gpu_ops_free(G->d_conv_state);
-        gpu_ops_state_free(g->gdn_state[il]);
+static void free_state(QwGpuState *s) {
+    for (int il = 0; il < s->n_layer; il++) {
+        gpu_ops_free(s->d_kcache[il]); gpu_ops_free(s->d_vcache[il]);
+        gpu_ops_free(s->d_kscale[il]); gpu_ops_free(s->d_vscale[il]);
+        gpu_ops_free(s->d_apart[il]); gpu_ops_free(s->d_aml[il]);
+        gpu_ops_free(s->d_conv_state[il]);
+        gpu_ops_state_free(s->gdn_state[il]);
     }
-    gpu_ops_free(g->d_scores); gpu_ops_free(g->d_pos);
-    gpu_ops_free(g->d_k); gpu_ops_free(g->d_v);
-    gpu_ops_free(g->d_x); gpu_ops_free(g->d_xn); gpu_ops_free(g->d_attn);
-    gpu_ops_free(g->d_qkv_raw); gpu_ops_free(g->d_qkv); gpu_ops_free(g->d_z);
-    gpu_ops_free(g->d_out); gpu_ops_free(g->d_fg); gpu_ops_free(g->d_fu);
-    gpu_ops_free(g->d_decay); gpu_ops_free(g->d_bt); gpu_ops_free(g->d_logits);
-    gpu_ops_free(g->d_arg_val); gpu_ops_free(g->d_arg_idx);
-    clear_state(g);
+    gpu_ops_free(s->d_scores); gpu_ops_free(s->d_pos);
+    gpu_ops_free(s->d_k); gpu_ops_free(s->d_v);
+    gpu_ops_free(s->d_x); gpu_ops_free(s->d_xn); gpu_ops_free(s->d_attn);
+    gpu_ops_free(s->d_qkv_raw); gpu_ops_free(s->d_qkv); gpu_ops_free(s->d_z);
+    gpu_ops_free(s->d_out); gpu_ops_free(s->d_fg); gpu_ops_free(s->d_fu);
+    gpu_ops_free(s->d_decay); gpu_ops_free(s->d_bt); gpu_ops_free(s->d_logits);
+    gpu_ops_free(s->d_arg_val); gpu_ops_free(s->d_arg_idx);
+    clear_state(s);
 }
 
 static void free_weights(QwGpu *g) {
@@ -614,40 +600,36 @@ static void free_weights(QwGpu *g) {
     g->has_output = 0;
 }
 
-// Turn a fully loaded handle into a weights-only template: the state is freed
-// and the pointers cleared, so every live session allocates its own.
-void qw_gpu_drop_state(QwGpu *g) {
-    if (!g) return;
-    gpu_graph_free(&g->graphs);
-    free_state(g);
+QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t) {
+    if (!m || !w) return NULL;
+    QwGpuState *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->n_layer = w->n_layer;
+    if (max_t <= 0 || max_t > w->max_t) max_t = w->max_t;
+    // The score scratch and split-K plan are sized from the context, not the
+    // weights, so a shorter session recomputes them before allocating.
+    s->max_t = max_t;
+    // 128 keys per split-K block: 4 KB of shared memory, so 8 blocks fit per SM
+    // (16 KB limited occupancy to 3 and was 2.3x slower).
+    s->kv_chunk = 128;
+    s->kv_nchunk = (max_t + s->kv_chunk - 1) / s->kv_chunk;
+    s->attn_ng = attn_ng(m->hp.n_head, max_t);
+    if (alloc_state(s, w, m, max_t)) { qw_gpu_state_free(s); return NULL; }
+    return s;
 }
 
-QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t, int max_t) {
-    if (!m || !t) return NULL;
-    QwGpu *c = calloc(1, sizeof *c);
-    if (!c) return NULL;
-    *c = *t;                 // share weight pointers and config
-    c->owns_weights = 0;
-    clear_state(c);          // do not alias the template's state
-    memset(&c->graphs, 0, sizeof c->graphs);
-    if (max_t <= 0 || max_t > t->max_t) max_t = t->max_t;
-    // The score scratch and split-K plan are sized from the context, not the
-    // weights, so a shorter session must recompute them before allocating.
-    c->max_t = max_t;
-    c->attn_ng = attn_ng(m->hp.n_head, max_t);
-    c->kv_nchunk = (max_t + c->kv_chunk - 1) / c->kv_chunk;
-    // CUDA graph policy is the caller's: the runtime disables the shared
-    // graph slots only once a second session exists, so a lone session keeps
-    // the captured graphs.
-    if (alloc_state(c, m, max_t)) { qw_gpu_free(c); return NULL; }
-    return c;
+void qw_gpu_state_free(QwGpuState *s) {
+    if (!s) return;
+    gpu_graph_free(&s->graphs);
+    free_state(s);
+    free(s);
 }
 
 // Zero the recurrent state buffers (conv ring + delta-net state) so a new
 // sequence starts clean. KV cache needs no clearing: attention reads only
 // positions below the current one.
-void qw_gpu_reset(QwGpu *g, const QwModel *m) {
-    if (!g || !m) return;
+void qw_gpu_state_reset(QwGpuState *s, const QwModel *m) {
+    if (!s || !m) return;
     const QwHparams *h = &m->hp;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
@@ -656,21 +638,19 @@ void qw_gpu_reset(QwGpu *g, const QwModel *m) {
     size_t bytes = sbytes > cbytes ? sbytes : cbytes;
     float *zero = calloc(1, bytes);
     if (!zero) return;
-    for (int il = 0; il < h->n_layer && il < g->n_layer; il++) {
+    for (int il = 0; il < h->n_layer && il < s->n_layer; il++) {
         if (!m->layers[il].is_recr) continue;
-        if (g->gdn_state[il])
-            gpu_mem_h2d((unsigned long long)(uintptr_t)g->gdn_state[il], zero, sbytes);
-        if (g->layers[il].d_conv_state)
-            gpu_mem_h2d(g->layers[il].d_conv_state, zero, cbytes);
+        if (s->gdn_state[il])
+            gpu_mem_h2d((unsigned long long)(uintptr_t)s->gdn_state[il], zero, sbytes);
+        if (s->d_conv_state[il])
+            gpu_mem_h2d(s->d_conv_state[il], zero, cbytes);
     }
     free(zero);
 }
 
 void qw_gpu_free(QwGpu *g) {
     if (!g) return;
-    gpu_graph_free(&g->graphs);
-    if (g->owns_weights) free_weights(g);
-    free_state(g);
+    free_weights(g);
     free(g);
 }
 

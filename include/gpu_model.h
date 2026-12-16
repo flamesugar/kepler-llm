@@ -1,10 +1,12 @@
-// gpu_model.h — resident GPU copy of the weights and the per-token buffers.
+// gpu_model.h — resident GPU copy of the weights and the per-session state.
 #ifndef KLLM_GPU_MODEL_H
 #define KLLM_GPU_MODEL_H
 
 #include "model.h"
 #include "gpu.h"
 
+// Per-layer weights kept on the device. Per-sequence buffers live in
+// QwGpuState, so one weights handle can be shared by every session.
 typedef struct {
     GpuTensor wqkv, wgate, w_ssm_out;
     GpuTensor wq, wk, wv, wo;
@@ -14,32 +16,48 @@ typedef struct {
     unsigned long long d_attn_norm, d_post_norm;
     unsigned long long d_ssm_norm, d_conv1d, d_w_alpha, d_w_beta, d_dt, d_ssm_a;
     unsigned long long d_q_norm, d_k_norm;
-    unsigned long long d_conv_state;   // ring of (kernel-1) tokens
     int ready;                          // attention/GDN part is resident
     int ffn_ready;                      // FFN matrices are resident too
 } QwGpuLayer;
 
+// Uploaded once per model and shared by every session. Holds no per-sequence
+// KV/GDN/conv state, scratch, position or CUDA graphs.
 typedef struct {
     GpuTensor tok_embd;
     GpuTensor out_head;                 // untied LM head, only if m->has_output
     int has_output;
     QwGpuLayer layers[QW_MAX_LAYER];
-    void   *gdn_state[QW_MAX_LAYER];   // resident delta-net state per recurrent layer
     unsigned long long d_output_norm;
     unsigned long long d_rope;                  // [max_t][n_rot] cos|sin table
+    int kv_ktype, kv_vtype;                      // 0=f16, 1=q8, 2=q4 V, 3=q6 K+V
+
+    int max_t;                          // rope table rows (model context)
+    int n_layer;
+    int il0;                           // first layer resident on the GPU (0 = all)
+    int core_mode;                     // attention/GDN of every layer resident,
+                                       // FFN only where ffn_ready is set
+    int ffn_all;                       // every layer's FFN resident (graphs usable)
+    int max_m, max_k;
+    int full_ready;                    // set when the whole chain is resident
+} QwGpu;
+
+// One session's device state: KV caches, recurrent/conv state, position,
+// split-K scratch, the per-token scratch and this session's captured graphs.
+typedef struct {
+    void   *gdn_state[QW_MAX_LAYER];   // resident delta-net state per recurrent layer
+    unsigned long long d_conv_state[QW_MAX_LAYER]; // conv ring per recurrent layer
     unsigned long long d_kcache[QW_MAX_LAYER];
     unsigned long long d_vcache[QW_MAX_LAYER];
     unsigned long long d_kscale[QW_MAX_LAYER];   // f32 per (token,kv head[,block])
     unsigned long long d_vscale[QW_MAX_LAYER];   // f32 per (token,kv head[,block])
     unsigned long long d_apart[QW_MAX_LAYER];    // split-K partial outputs
     unsigned long long d_aml[QW_MAX_LAYER];      // split-K partial (m, l)
-    int kv_ktype, kv_vtype;                      // 0=f16, 1=q8, 2=q4 V, 3=q6 K+V
-    int kv_chunk;                                // keys per split-K block
-    int kv_nchunk;                               // chunks per head at max_t
     unsigned long long d_scores;                // batched decode score stage (attn_ng*n_head*max_t)
     unsigned long long d_pos;                   // current position (device scalar)
     int max_t;
     int attn_ng;                                 // query rows the score scratch can hold
+    int kv_chunk;                                // keys per split-K block
+    int kv_nchunk;                               // chunks per head at max_t
 
     // per-token scratch (persistent, reused every layer)
     unsigned long long d_x, d_xn, d_attn, d_qkv_raw, d_qkv, d_z, d_out;
@@ -48,15 +66,8 @@ typedef struct {
     unsigned long long d_arg_val, d_arg_idx;   // LM-head argmax on device
 
     int n_layer;
-    int il0;                           // first layer resident on the GPU (0 = all)
-    int core_mode;                     // attention/GDN of every layer resident,
-                                       // FFN only where ffn_ready is set
-    int ffn_all;                       // every layer's FFN resident (graphs usable)
-    int max_m, max_k;
-    int full_ready;                    // set when the whole chain is resident
-    int owns_weights;                  // 1 = this handle owns the weight tensors
     GpuGraphSet graphs;                // captured decode/prefill nodes for this state
-} QwGpu;
+} QwGpuState;
 
 // Upload every quantized weight. Returns NULL on failure (gpu_last_error()).
 QwGpu *qw_gpu_new(QwModel *m, int max_t);
@@ -83,20 +94,16 @@ size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_state_bytes(const QwModel *m, int max_t);
 void   qw_gpu_free(QwGpu *g);
 
-// Stage 1 split: the handle returned by qw_gpu_new* owns both the weight
-// tensors and one session's state. Drop that state to turn it into a
-// weights-only template; each live session then gets its own state with
-// qw_gpu_clone_state(). A clone shares the weight tensors (same device
-// pointers) but allocates KV, recurrent state, scratch and the position
-// scalar itself. Free a clone with qw_gpu_free(); it will not touch weights.
-void   qw_gpu_drop_state(QwGpu *g);
-// max_t == 0 uses the template's context; a smaller value gives the session
-// its own shorter KV cache and score scratch (the RoPE table is shared and
-// sized for the model, which covers any smaller context).
-QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t, int max_t);
+// Allocate one session's state against a weights handle. max_t == 0 or larger
+// than the weights' context uses the weights' rope/context bound; a smaller
+// value gives the session its own shorter KV cache and score scratch (the
+// RoPE table is shared and sized for the model, which covers any smaller
+// context). Each live session needs its own state; the weights stay shared.
+QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t);
+void        qw_gpu_state_free(QwGpuState *s);
 
 // Zero the recurrent state (conv ring + delta-net state) for a new sequence.
-void   qw_gpu_reset(QwGpu *g, const QwModel *m);
+void   qw_gpu_state_reset(QwGpuState *s, const QwModel *m);
 
 // y = W x on the GPU (falls back to the CPU path if W is F32/not resident).
 void   qw_gemv_gpu(QwGpu *g, GpuTensor *t, const float *x, float *y);

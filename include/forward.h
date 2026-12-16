@@ -8,33 +8,40 @@ QwState *qw_state_new(const QwModel *m, int max_t);
 void     qw_state_free(QwState *s, const QwModel *m);
 void     qw_forward(QwModel *m, QwState *st, int token, int pos, float *logits);
 // Same graph, but all quantized matmuls run on the GPU when `g` is non-NULL.
-void     qw_forward_gpu(QwModel *m, QwState *st, QwGpu *g, int token, int pos, float *logits);
+// `g` holds the shared weights; `s` is this session's device state.
+void     qw_forward_gpu(QwModel *m, QwState *st, QwGpu *g, QwGpuState *s,
+                        int token, int pos, float *logits);
 // Prefill step: identical to qw_forward_gpu but skips the LM head (no logits).
-void     qw_forward_gpu_prefill(QwModel *m, QwState *st, QwGpu *g, int token, int pos);
+void     qw_forward_gpu_prefill(QwModel *m, QwState *st, QwGpu *g, QwGpuState *s,
+                                int token, int pos);
 // Chunked prefill: feeds `n` tokens at [pos0, pos0+n), batching the quantized
 // projections over up to 4 tokens. Sequential state (conv/GDN/attention) is
 // still applied in order, so the result matches the per-token path.
-void     qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *g,
+void     qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *g, QwGpuState *s,
                                       const int *tokens, int n, int pos0);
 // Greedy decode step: the argmax runs on the device, only 4 bytes come back.
-int      qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *g, int token, int pos);
+int      qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *g, QwGpuState *s,
+                               int token, int pos);
 
 // Partial offload: the CPU has already produced the hidden state after layer
 // g->il0-1. These upload `x` and run the resident suffix plus the LM head.
-void     qw_forward_gpu_suffix(QwModel *m, QwGpu *g, const float *x, int pos, float *logits);
-void     qw_forward_gpu_suffix_prefill(QwModel *m, QwGpu *g, const float *x, int pos);
+void     qw_forward_gpu_suffix(QwModel *m, QwGpu *g, QwGpuState *s,
+                               const float *x, int pos, float *logits);
+void     qw_forward_gpu_suffix_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
+                                       const float *x, int pos);
 // Batched hybrid prefill: `n` CPU-prefix hidden states (row-major, n_embd each)
 // are uploaded together and the resident GPU suffix runs them B at a time.
-void     qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *g,
+void     qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *g, QwGpuState *s,
                                              const float *hx, int pos0, int n);
 // Embedding helpers: run the whole stack and copy the unnormalised last hidden
 // state of every token to hout (n rows of n_embd). Return 0 on success.
-int      qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *g, const int *tokens,
-                                     int n, int pos0, float *hout);
-int      qw_forward_gpu_suffix_hidden_batch(QwModel *m, QwGpu *g,
+int      qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *g, QwGpuState *s,
+                                     const int *tokens, int n, int pos0, float *hout);
+int      qw_forward_gpu_suffix_hidden_batch(QwModel *m, QwGpu *g, QwGpuState *s,
                                             const float *hx, int pos0, int n,
                                             float *hout);
-int      qw_forward_gpu_suffix_greedy(QwModel *m, QwGpu *g, const float *x, int pos);
+int      qw_forward_gpu_suffix_greedy(QwModel *m, QwGpu *g, QwGpuState *s,
+                                      const float *x, int pos);
 
 // Run layers [0, il_end) on the CPU and copy the resulting hidden state to
 // out_x (before the final norm). Used by the CPU/GPU split forward.
