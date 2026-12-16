@@ -94,6 +94,7 @@ tools/ref_dump
 tests/test_llama_drift
 tests/test_untied
 tests/test_gemma4
+tests/test_tok_gemma4
 tests/test_gdn
 tests/test_kl_api
 tools/fuzz_json

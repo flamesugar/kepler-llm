@@ -103,7 +103,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
@@ -218,6 +218,9 @@ tests/test_untied: tests/test_untied.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_gemma4: tests/test_gemma4.c src/gemma4.o $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_tok_gemma4: tests/test_tok_gemma4.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 # Chat rendering + tool-call parsing. CPU-only: no model or GPU needed.
@@ -673,7 +676,7 @@ benchmark: tools/bench
 # Fast, model-free unit tests: no GGUF, no reference library, and a card is
 # used only when present (GPU-specific tests live in `make test`). This is the
 # per-step and CI gate; `make test` adds the real-model correctness suite.
-FAST_TESTS := tests/test_isa tests/test_untied tests/test_gemma4 tests/test_jsongram \
+FAST_TESTS := tests/test_isa tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_jsongram \
               tests/test_think tests/test_chat tests/test_lineedit \
               tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_slots \
               tests/test_slot_pool tests/test_manifest tests/test_families \
@@ -703,6 +706,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_ops
 	./tests/test_untied
 	./tests/test_gemma4
+	./tests/test_tok_gemma4
 	./tests/test_attn
 	./tests/test_attn_q8
 	./tests/test_gdn

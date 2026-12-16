@@ -1,14 +1,14 @@
-// tokenizer.c — byte-level BPE encoder for Qwen GGUF files.
+// tokenizer.c — BPE encoders for the GGUF vocabularies we load.
 //
-// Two stages, mirroring llama.cpp's qwen35 path:
-//   1. split text into pieces with the qwen35 pre-tokenizer (ported from
-//      llama.cpp unicode_regex_split_custom_qwen35), using the generated
-//      Unicode category ranges in unicode_flags.h;
-//   2. byte-level BPE over each piece using the merge list from the GGUF.
-//
-// The merge and vocabulary strings in the file are stored in GPT-2 "byte-level
-// unicode" form (space -> U+0120 etc.). They are decoded back to raw bytes once
-// at load time, so BPE works on bytes and needs no per-encode mapping.
+// Two flavours share the merge/vocab machinery:
+//   * gpt2 (Qwen3.5): pieces come from the qwen35 pre-tokenizer (ported from
+//     llama.cpp unicode_regex_split_custom_qwen35), BPE runs over raw bytes.
+//     Vocab and merge strings are GPT-2 "byte-level unicode" in the file, so
+//     they are decoded to raw bytes once at load time.
+//   * gemma4 (Gemma 4): SPM-style BPE. Spaces are replaced by U+2581 (▁)
+//     before tokenising, the text is only split on newline runs, and BPE
+//     symbols are UTF-8 codepoints rather than bytes. Vocab strings are raw
+//     UTF-8. Unknown codepoints fall back to <0xXX> byte tokens.
 #include "tokenizer.h"
 #include "unicode_flags.h"
 #include <stdio.h>
@@ -26,9 +26,13 @@ typedef struct {
 
 struct Tokenizer {
     int n_vocab;
+    int is_gemma4;
     unsigned char **tok;   // decoded token bytes
     int *tok_len;
     int *tok_type;
+    unsigned char **disp;  // detokenized bytes (▁ -> ' ', <0xXX> -> byte)
+    int *disp_len;
+    int byte_tok[256];     // gemma4 <0xXX> id per byte, -1 when absent
     int eos, bos, unk, pad;
     int add_bos;
 
@@ -121,6 +125,21 @@ static int decode_bl(const char *s, unsigned char **out) {
     return o;
 }
 
+static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// <0xXX> -> 0..255, else -1.
+static int byte_token_value(const unsigned char *s, int n) {
+    if (n != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return -1;
+    int hi = hex_digit(s[3]), lo = hex_digit(s[4]);
+    if (hi < 0 || lo < 0) return -1;
+    return (hi << 4) | lo;
+}
+
 // ---- load ----------------------------------------------------------------
 static void vtab_insert(Tokenizer *t, const unsigned char *s, int n, int id);
 static int tok_id_len(const Tokenizer *t, const unsigned char *s, int n);
@@ -129,7 +148,8 @@ Tokenizer *tok_load(GgufFile *g) {
     if (!g) return NULL;
     init_byte_maps();
     const char *model = gguf_str(g, "tokenizer.ggml.model");
-    if (!model || strcmp(model, "gpt2")) {
+    int gemma4 = model && !strcmp(model, "gemma4");
+    if (!gemma4 && (!model || strcmp(model, "gpt2"))) {
         fprintf(stderr, "tokenizer: unsupported model %s\n", model ? model : "(none)");
         return NULL;
     }
@@ -141,11 +161,13 @@ Tokenizer *tok_load(GgufFile *g) {
     }
     Tokenizer *t = calloc(1, sizeof *t);
     if (!t) return NULL;
+    t->is_gemma4 = gemma4;
     t->n_vocab = (int)kt->arr_n;
     t->tok = calloc((size_t)t->n_vocab, sizeof *t->tok);
     t->tok_len = calloc((size_t)t->n_vocab, sizeof *t->tok_len);
     t->tok_type = calloc((size_t)t->n_vocab, sizeof *t->tok_type);
     if (!t->tok || !t->tok_len || !t->tok_type) { tok_free(t); return NULL; }
+    for (int b = 0; b < 256; b++) t->byte_tok[b] = -1;
 
     uint64_t nt = 0;
     uint32_t *types = gguf_arr_u32(g, "tokenizer.ggml.token_type", &nt);
@@ -157,11 +179,28 @@ Tokenizer *tok_load(GgufFile *g) {
 
     for (int i = 0; i < t->n_vocab; i++) {
         const char *s = kt->arr_str[i];
-        int n = decode_bl(s, &t->tok[i]);
-        if (n < 0) { tok_free(t); return NULL; }
-        t->tok_len[i] = n;
+        if (gemma4) {
+            int n = (int)strlen(s);
+            unsigned char *b = malloc((size_t)n + 1);
+            if (!b) { tok_free(t); return NULL; }
+            memcpy(b, s, (size_t)n + 1);
+            t->tok[i] = b;
+            t->tok_len[i] = n;
+        } else {
+            int n = decode_bl(s, &t->tok[i]);
+            if (n < 0) { tok_free(t); return NULL; }
+            t->tok_len[i] = n;
+        }
         t->tok_type[i] = types && (uint64_t)i < nt ? (int)types[i] : 1;
-        vtab_insert(t, t->tok[i], n, i);
+        vtab_insert(t, t->tok[i], t->tok_len[i], i);
+    }
+    if (gemma4) {
+        // Byte tokens are spelled <0xXX> in the vocab; remember their ids so
+        // unknown codepoints can fall back to them.
+        for (int i = 0; i < t->n_vocab; i++) {
+            int b = byte_token_value(t->tok[i], t->tok_len[i]);
+            if (b >= 0 && t->byte_tok[b] < 0) t->byte_tok[b] = i;
+        }
     }
 
     // merges
@@ -179,14 +218,25 @@ Tokenizer *tok_load(GgufFile *g) {
         if (ln >= (int)sizeof left || rn >= (int)sizeof right) { nskip++; continue; }
         memcpy(left, s, ln); left[ln] = 0;
         memcpy(right, sp + 1, rn + 1);
-        unsigned char *lb, *rb; char *join;
-        int lbl = decode_bl(left, &lb), rbl = decode_bl(right, &rb);
-        join = malloc((size_t)(lbl + rbl) + 1);
-        memcpy(join, lb, lbl); memcpy(join + lbl, rb, rbl); join[lbl + rbl] = 0;
-        int a = tok_id(t, (const char *)lb);      // re-uses the vocab hash on raw bytes
-        int b = tok_id(t, (const char *)rb);
-        int m = tok_id(t, join);
-        free(lb); free(rb); free(join);
+        int a, b, m;
+        if (gemma4) {
+            // Raw UTF-8 pieces: look them up directly.
+            a = tok_id_len(t, (const unsigned char *)left, ln);
+            b = tok_id_len(t, (const unsigned char *)right, rn);
+            char join[1024];
+            if (ln + rn >= (int)sizeof join) { nskip++; continue; }
+            memcpy(join, left, (size_t)ln); memcpy(join + ln, right, (size_t)rn);
+            m = tok_id_len(t, (const unsigned char *)join, ln + rn);
+        } else {
+            unsigned char *lb, *rb; char *join;
+            int lbl = decode_bl(left, &lb), rbl = decode_bl(right, &rb);
+            join = malloc((size_t)(lbl + rbl) + 1);
+            memcpy(join, lb, lbl); memcpy(join + lbl, rb, rbl); join[lbl + rbl] = 0;
+            a = tok_id(t, (const char *)lb);      // re-uses the vocab hash on raw bytes
+            b = tok_id(t, (const char *)rb);
+            m = tok_id(t, join);
+            free(lb); free(rb); free(join);
+        }
         if (a < 0 || b < 0 || m < 0) { nskip++; continue; }
         uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
         uint32_t h = (uint32_t)(key * 0x9E3779B97F4A7C15ULL >> 40) & t->mmask;
@@ -200,9 +250,10 @@ Tokenizer *tok_load(GgufFile *g) {
     }
     if (nskip) fprintf(stderr, "tokenizer: %d merges skipped\n", nskip);
 
-    // specials
+    // specials (control/user-defined; type 6 is the <0xXX> byte table and must
+    // not be matched as literal text)
     for (int i = 0; i < t->n_vocab && t->n_spec < TB_MAX_SPECIAL; i++) {
-        if (t->tok_type[i] >= 3 && t->tok_len[i] > 0) {
+        if (t->tok_type[i] >= 3 && t->tok_type[i] != 6 && t->tok_len[i] > 0) {
             t->spec_id[t->n_spec] = i;
             t->spec_text[t->n_spec] = t->tok[i];
             t->spec_len[t->n_spec] = t->tok_len[i];
@@ -225,13 +276,49 @@ Tokenizer *tok_load(GgufFile *g) {
     t->pad = gguf_u32(g, "tokenizer.ggml.padding_token_id", &v) == 0 ? (int)v : -1;
     GgufKV *kb = gguf_kv(g, "tokenizer.ggml.add_bos_token");
     t->add_bos = kb ? (int)kb->v.u : 0;
+    // Gemma 4 always prepends BOS, even when the file says otherwise.
+    if (gemma4) t->add_bos = 1;
+
+    if (gemma4) {
+        t->disp = calloc((size_t)t->n_vocab, sizeof *t->disp);
+        t->disp_len = calloc((size_t)t->n_vocab, sizeof *t->disp_len);
+        if (!t->disp || !t->disp_len) { tok_free(t); return NULL; }
+        for (int i = 0; i < t->n_vocab; i++) {
+            int b = byte_token_value(t->tok[i], t->tok_len[i]);
+            if (b >= 0) {
+                unsigned char *p = malloc(1);
+                if (!p) { tok_free(t); return NULL; }
+                p[0] = (unsigned char)b;
+                t->disp[i] = p;
+                t->disp_len[i] = 1;
+                continue;
+            }
+            // ▁ (U+2581) stands for a space in the decoded text.
+            unsigned char *p = malloc((size_t)t->tok_len[i] + 1);
+            if (!p) { tok_free(t); return NULL; }
+            int o = 0;
+            for (int k = 0; k < t->tok_len[i]; ) {
+                if (k + 2 < t->tok_len[i] && t->tok[i][k] == 0xE2 &&
+                    t->tok[i][k + 1] == 0x96 && t->tok[i][k + 2] == 0x81) {
+                    p[o++] = ' ';
+                    k += 3;
+                } else {
+                    p[o++] = t->tok[i][k++];
+                }
+            }
+            t->disp[i] = p;
+            t->disp_len[i] = o;
+        }
+    }
     return t;
 }
 
 void tok_free(Tokenizer *t) {
     if (!t) return;
     if (t->tok) for (int i = 0; i < t->n_vocab; i++) free(t->tok[i]);
+    if (t->disp) for (int i = 0; i < t->n_vocab; i++) free(t->disp[i]);
     free(t->tok); free(t->tok_len); free(t->tok_type);
+    free(t->disp); free(t->disp_len);
     free(t->vtab); free(t->mtab);
     free(t);
 }
@@ -261,17 +348,18 @@ int tok_id_len(const Tokenizer *t, const unsigned char *s, int n) {
 
 int tok_piece(const Tokenizer *t, int id, char *buf, int bufsz) {
     if (id < 0 || id >= t->n_vocab) return -1;
-    int n = t->tok_len[id];
+    const unsigned char *src = t->disp ? t->disp[id] : t->tok[id];
+    int n = t->disp ? t->disp_len[id] : t->tok_len[id];
     if (n >= bufsz) n = bufsz - 1;
-    if (n > 0) memcpy(buf, t->tok[id], (size_t)n);
+    if (n > 0) memcpy(buf, src, (size_t)n);
     if (bufsz > 0) buf[n] = 0;
     return n;
 }
 
 int tok_token_bytes(const Tokenizer *t, int id, const unsigned char **out) {
     if (!t || id < 0 || id >= t->n_vocab) return -1;
-    if (out) *out = t->tok[id];
-    return t->tok_len[id];
+    if (out) *out = t->disp ? t->disp[id] : t->tok[id];
+    return t->disp ? t->disp_len[id] : t->tok_len[id];
 }
 
 int tok_n_vocab(const Tokenizer *t) { return t->n_vocab; }
@@ -294,6 +382,15 @@ int tok_is_eog(const Tokenizer *t, int id) {
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         int m = (int)strlen(names[i]);
         if (n == m && !memcmp(s, names[i], (size_t)m)) return 1;
+    }
+    if (t->is_gemma4) {
+        // Mirrors llama.cpp's Gemma 4 end-of-generation set: the turn marker
+        // is the real stop token, <eos> also ends generation.
+        static const char *g4[] = { "<eos>", "<turn|>", "<|tool_response>" };
+        for (size_t i = 0; i < sizeof g4 / sizeof g4[0]; i++) {
+            int m = (int)strlen(g4[i]);
+            if (n == m && !memcmp(s, g4[i], (size_t)m)) return 1;
+        }
     }
     return 0;
 }
@@ -402,6 +499,107 @@ static int pre_split(const unsigned char *s, int len, Span **out) {
     return nc;
 }
 
+// ---- gemma4 tokenizer ----------------------------------------------------
+static int merge_lookup(const Tokenizer *t, int a, int b, int *mid);
+
+// Gemma 4 only splits on newline runs; everything else goes through BPE as
+// UTF-8 codepoints. Spaces were already turned into ▁ by the caller.
+static int pre_split_gemma4(const unsigned char *s, int len, Span **out) {
+    Span *spans = NULL;
+    int n = 0, cap = 0;
+    int p = 0;
+    while (p < len) {
+        int start = p;
+        if (s[p] == '\n') while (p < len && s[p] == '\n') p++;
+        else while (p < len && s[p] != '\n') p++;
+        span_push(&spans, &n, &cap, s + start, p - start);
+    }
+    *out = spans;
+    return n;
+}
+
+static int bpe_piece_gemma4(const Tokenizer *t, const unsigned char *s, int len,
+                            int *out, int max_ids) {
+    if (len <= 0) return 0;
+    // A run of newlines may be a token on its own; BPE cannot build it because
+    // no merge ever crosses a newline.
+    int only_nl = 1;
+    for (int i = 0; i < len; i++) if (s[i] != '\n') { only_nl = 0; break; }
+    if (only_nl) {
+        int id = tok_id_len(t, s, len);
+        if (id >= 0) {
+            if (max_ids < 1) return -1;
+            out[0] = id;
+            return 1;
+        }
+    }
+
+    int cap = len + 1;
+    int *sym = malloc((size_t)cap * sizeof *sym);
+    int *soff = malloc((size_t)cap * sizeof *soff);
+    int *slen = malloc((size_t)cap * sizeof *slen);
+    if (!sym || !soff || !slen) { free(sym); free(soff); free(slen); return -1; }
+    int n = 0, p = 0;
+    while (p < len) {
+        int o = p;
+        uint32_t cp;
+        utf8_decode(s, len, &p, &cp);
+        int cl = p - o;
+        sym[n] = tok_id_len(t, s + o, cl);   // -1 keeps unknown codepoints apart
+        soff[n] = o;
+        slen[n] = cl;
+        n++;
+    }
+    while (n > 1) {
+        int best = -1, best_mid = -1;
+        for (int i = 0; i + 1 < n; i++) {
+            int mid;
+            int r = merge_lookup(t, sym[i], sym[i + 1], &mid);
+            if (r >= 0 && (best < 0 || r < best)) { best = r; best_mid = mid; }
+        }
+        if (best < 0) break;
+        int w = 0;
+        for (int i = 0; i < n; ) {
+            int mid;
+            if (i + 1 < n && merge_lookup(t, sym[i], sym[i + 1], &mid) == best) {
+                sym[w] = best_mid;
+                soff[w] = soff[i];
+                slen[w] = slen[i] + slen[i + 1];
+                w++;
+                i += 2;
+            } else {
+                sym[w] = sym[i];
+                soff[w] = soff[i];
+                slen[w] = slen[i];
+                w++;
+                i++;
+            }
+        }
+        n = w;
+    }
+    // Unknown codepoints decode to one <0xXX> token per byte.
+    int need = 0;
+    for (int i = 0; i < n; i++) {
+        if (sym[i] >= 0) need++;
+        else for (int k = 0; k < slen[i]; k++)
+            if (t->byte_tok[s[soff[i] + k]] >= 0) need++;
+    }
+    if (need > max_ids) { free(sym); free(soff); free(slen); return -1; }
+    int o = 0;
+    for (int i = 0; i < n; i++) {
+        if (sym[i] >= 0) {
+            out[o++] = sym[i];
+        } else {
+            for (int k = 0; k < slen[i]; k++) {
+                int id = t->byte_tok[s[soff[i] + k]];
+                if (id >= 0) out[o++] = id;
+            }
+        }
+    }
+    free(sym); free(soff); free(slen);
+    return o;
+}
+
 // ---- BPE -----------------------------------------------------------------
 static int merge_lookup(const Tokenizer *t, int a, int b, int *mid) {
     uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
@@ -468,7 +666,28 @@ int tok_encode(const Tokenizer *t, const char *text, int *ids, int max_ids, int 
         if (matched >= 0 || p == len) {
             // flush plain chunk [chunk_start, p)
             int clen = p - chunk_start;
-            if (clen > 0) {
+            if (clen > 0 && t->is_gemma4) {
+                // SPM-style: spaces become ▁ before pre-splitting.
+                unsigned char *esc = malloc((size_t)clen * 3 + 1);
+                if (!esc) return -1;
+                int el = 0;
+                for (int i = 0; i < clen; i++) {
+                    if (s[chunk_start + i] == ' ') {
+                        esc[el++] = 0xE2; esc[el++] = 0x96; esc[el++] = 0x81;
+                    } else {
+                        esc[el++] = s[chunk_start + i];
+                    }
+                }
+                Span *spans = NULL;
+                int ns = pre_split_gemma4(esc, el, &spans);
+                for (int i = 0; i < ns; i++) {
+                    int got = bpe_piece_gemma4(t, spans[i].s, spans[i].len, ids + nout, max_ids - nout);
+                    if (got < 0) { free(spans); free(esc); return -1; }
+                    nout += got;
+                }
+                free(spans);
+                free(esc);
+            } else if (clen > 0) {
                 Span *spans = NULL;
                 int ns = pre_split(s + chunk_start, clen, &spans);
                 for (int i = 0; i < ns; i++) {

@@ -1,7 +1,10 @@
-// tokenizer.h — byte-level BPE (GPT-2 style, qwen35 pre-tokenizer) read from GGUF.
+// tokenizer.h — BPE tokenizers (GPT-2 byte-level and Gemma 4 SPM-style) read
+// from GGUF.
 //
 // The tokenizer lives entirely in the GGUF file: vocabulary, merges, special
 // token ids and the pre-tokenizer name. No external tokenizer.json is needed.
+// tok_load accepts `tokenizer.ggml.model = gpt2` (Qwen3.5) and `gemma4`
+// (Gemma 4: raw UTF-8 vocab, ▁ word marker, <0xXX> byte fallback).
 #ifndef TOKENIZER_H
 #define TOKENIZER_H
 #include "gguf.h"
