@@ -102,8 +102,9 @@ int main(void) {
 
     snprintf(cmd, sizeof cmd, "%s models --json", bin);
     out = run(cmd, &rc);
+    // Per-model entries carry "vision"; an empty model dir only has the array.
     ok(rc == 0 && out && strstr(out, "\"models\":[") &&
-       strstr(out, "\"vision\":"),
+       (strstr(out, "\"models\":[]") || strstr(out, "\"vision\":")),
        "models --json returns the model array with vision info");
     free(out);
 
