@@ -973,6 +973,14 @@ int chat_engine_reload(Chat *c, const char *model, int ctx) {
     // semantics of the old process: let the caller re-exec for those.
     if (c->rem || engine_path_remote(model)) return 1;
 
+    // Spoken replies run on a background thread that shares this process's
+    // CUDA context. Stop and join the current utterance before tearing down
+    // the old LLM tensors, or a TTS kernel can race allocator/context reuse
+    // (and hold VRAM the new model needs). The old re-exec path also cut
+    // speech off on a model/ctx switch, so this keeps the same UX.
+    chat_speak_stop();
+    chat_speak_wait();
+
     char old_model[PATH_MAX], new_model[PATH_MAX], err[512] = "";
     snprintf(old_model, sizeof old_model, "%s", c->model ? c->model : "");
     // `model` may alias c->model (e.g. /ctx reloads the current model);
