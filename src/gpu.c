@@ -326,6 +326,7 @@ static int load_driver(void) {
     GS(cuDeviceTotalMem, "cuDeviceTotalMem_v2");
     GS(cuDeviceGetAttribute, "cuDeviceGetAttribute");
     GS(cuDriverGetVersion, "cuDriverGetVersion");
+    d->cuCtxSetSharedMemConfig = dlsym(culib, "cuCtxSetSharedMemConfig");
     // Optional stream/graph/event entry points (CUDA 11+).
     d->cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
     if (!d->cuStreamCreate) d->cuStreamCreate = dlsym(culib, "cuStreamCreate");
@@ -385,6 +386,8 @@ int gpu_init(void) {
         return -1;
     }
     if (g_drv.cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
+    // 8-byte shared memory banks avoid ld.shared.v2/.v4 bank conflicts on Kepler.
+    if (g_drv.cuCtxSetSharedMemConfig) g_drv.cuCtxSetSharedMemConfig(2);
     g_dev_index = devi;
     g_dev = dev;
     g_ctx = ctx;

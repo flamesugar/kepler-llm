@@ -25,6 +25,7 @@ typedef struct GpuDriver {
     CUresult (*cuDeviceGet)(CUdevice*, int);
     CUresult (*cuCtxCreate)(CUcontext*, unsigned, CUdevice);
     CUresult (*cuCtxSetCurrent)(CUcontext);
+    CUresult (*cuCtxSetSharedMemConfig)(int);   // optional (CUDA 4+)
     CUresult (*cuModuleLoadData)(CUmodule*, const void*);
     CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
     CUresult (*cuMemAlloc)(CUdeviceptr*, size_t);

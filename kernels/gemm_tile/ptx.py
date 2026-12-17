@@ -22,30 +22,7 @@ class Emitter:
 
 
 def decode_half(e, src_reg, dst_reg, tmp):
-    """fp16 in `src_reg` -> f32 in `dst_reg`.
-
-    `tmp` is a dict of scratch registers with keys t0, t1, r0..r5.  This is the
-    same bit-exact conversion the scalar GEMV uses, so tile and row kernels
-    agree on the dequantised value.
-    """
-    sub, done = e.label("LSUB"), e.label("LDONE")
-    e(f"    and.b32 {tmp['r0']}, {src_reg}, 0x7fff;")
-    e(f"    setp.lt.u32 %p6, {tmp['r0']}, 0x400;")
-    e(f"    @%p6 bra {sub};")
-    e(f"    add.s32 {tmp['r3']}, {tmp['r0']}, 0x1c000;")
-    e(f"    shl.b32 {tmp['r3']}, {tmp['r3']}, 13;")
-    e(f"    and.b32 {tmp['r5']}, {src_reg}, 0x8000;")
-    e(f"    shl.b32 {tmp['r5']}, {tmp['r5']}, 16;")
-    e(f"    or.b32 {tmp['r3']}, {tmp['r3']}, {tmp['r5']};")
-    e(f"    mov.b32 {dst_reg}, {tmp['r3']};")
-    e(f"    bra {done};")
-    e(f"{sub}:")
-    e(f"    and.b32 {tmp['r2']}, {tmp['r0']}, 0x3ff;")
-    e(f"    cvt.rn.f32.u32 {tmp['t0']}, {tmp['r2']};")
-    e(f"    mul.f32 {tmp['t0']}, {tmp['t0']}, 0f33800000;")
-    e(f"    and.b32 {tmp['r1']}, {src_reg}, 0x8000;")
-    e(f"    setp.ne.u32 %p7, {tmp['r1']}, 0;")
-    e(f"    neg.f32 {tmp['t1']}, {tmp['t0']};")
-    e(f"    @%p7 mov.f32 {tmp['t0']}, {tmp['t1']};")
-    e(f"    mov.f32 {dst_reg}, {tmp['t0']};")
-    e(f"{done}:")
+    """fp16 in low 16 bits of `src_reg` -> f32 in `dst_reg`."""
+    hreg = tmp.get("h", "%h0")
+    e(f"    cvt.u16.u32 {hreg}, {src_reg};")
+    e(f"    cvt.f32.f16 {dst_reg}, {hreg};")

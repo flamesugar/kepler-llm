@@ -33,8 +33,8 @@ TN = 4           # columns per thread
 THREADS = 256
 # Strides are padded by 2 (not 1) so that two adjacent floats are 8-byte
 # aligned: the compute loop then loads two K values with one ld.shared.v2.
-WPAD = BK + 2    # even stride, also avoids a fixed bank pattern
-XPAD = BN + 2
+WPAD = BK + 4    # 16-byte aligned (for v4) and odd stride under 8-byte SMEM banks
+XPAD = BN + 4
 
 SMEM_W = BM * WPAD * 4
 SMEM_X = BK * XPAD * 4
@@ -60,9 +60,10 @@ def emit(fmt, out_path, sm):
     e(")")
     e("{")
     e("    .reg .u32 %r<64>;")
-    e("    .reg .u64 %rd<64>;")
-    e("    .reg .f32 %f<128>;")
-    e("    .reg .pred %p<8>;")
+    e("    .reg .u64 %rd<32>;")
+    e("    .reg .f32 %f<96>;")
+    e("    .reg .b16 %h<4>;")
+    e("    .reg .pred %p<10>;")
     e("")
     # thread / block coordinates
     e("    mov.u32 %r0, %ctaid.x;")
@@ -81,6 +82,7 @@ def emit(fmt, out_path, sm):
     e(f"    mad.lo.u32 %r8, %r0, {BM}, %r12;")
     e("    min.u32 %r8, %r8, %r24;")          # keep loads in range
     e("    shr.u32 %r10, %r7, 5;")            # nb = K/32
+    e("    shr.u32 %r15, %r9, 1;")            # group >= 2 (for q6k)
     e("")
     e("    ld.param.u64 %rd1, [q_ptr];")
     e("    ld.param.u64 %rd2, [s_ptr];")
@@ -89,13 +91,25 @@ def emit(fmt, out_path, sm):
     e("    ld.param.u64 %rd4, [y_ptr];")
     e("    mov.u32 %r20, xs;")
     e(f"    add.u32 %r21, %r20, {SMEM_W};")
-    e(f"    mul.lo.u32 %r23, %r12, {WPAD};")
     e("    mad.lo.u32 %r22, %r12, " + str(WPAD * 4) + ", %r20;")
-    # shared holds the block's local rows; %r2 is ti*TM (local), while %r4 is
-    # the absolute output row used only by the store phase.
     e("    mad.lo.u32 %r40, %r2, " + str(WPAD * 4) + ", %r20;")
     e("    shl.b32 %r23, %r5, 2;")
     e("    add.u32 %r41, %r21, %r23;")             # x tile base for this thread's cols
+    if fmt.NAME in ("q5k", "q6k"):
+        e("    shl.b32 %r36, %r9, 5;")             # group*8 floats = group*32 bytes
+        e("    shl.b32 %r37, %r9, 3;")             # group*8 bytes in q
+    else:
+        e("    shl.b32 %r36, %r9, 4;")             # group*4 floats = group*16 bytes
+        e("    shl.b32 %r37, %r9, 2;")             # group*4 bytes in q
+    e("    add.u32 %r36, %r22, %r36;")
+    # Precompute X loader coordinates: 256T = 32 cols x 8 k-groups (v4 global load)
+    e("    shr.u32 %r27, %r1, 3;")                 # col0 = tid / 8 (0..31)
+    e("    and.b32 %r28, %r1, 7;")
+    e("    shl.b32 %r28, %r28, 2;")                # k_off = 0,4,...,28
+    e(f"    mad.lo.u32 %r42, %r28, {XPAD}, %r27;")
+    e("    shl.b32 %r42, %r42, 2;")
+    e("    add.u32 %r42, %r21, %r42;")
+    e("    mad.lo.u32 %r43, %r27, %r7, %r28;")
     e("")
     for i in range(TM):
         for j in range(TN):
@@ -103,18 +117,28 @@ def emit(fmt, out_path, sm):
     e("")
     e("    mov.u32 %r14, 0;")                 # k0
     e("    shr.u32 %r13, %r7, 5;")           # stages
+    # Prologue: global load + shared store for stage 0
+    _emit_stage_global(e, fmt)
+    fmt.emit_store(e)
+    _emit_x_store(e)
+    e("    bar.sync 0;")
+    e("    add.u32 %r14, %r14, " + str(BK) + ";")
+    e("    add.s32 %r13, %r13, -1;")
+    e("    setp.eq.u32 %p4, %r13, 0;")
+    e("    @%p4 bra LAST_STAGE;")
     e("STAGE:")
-    e("    bar.sync 0;")
-    e("    shr.u32 %r11, %r14, 5;")          # chunk
-    e("    mad.lo.u32 %r11, %r8, %r10, %r11;")  # scale index = row*nb + chunk
-    fmt.emit_stage(e)
-    _emit_x_load(e)
-    e("    bar.sync 0;")
+    _emit_stage_global(e, fmt)
     _emit_compute(e)
+    e("    bar.sync 0;")
+    fmt.emit_store(e)
+    _emit_x_store(e)
+    e("    bar.sync 0;")
     e(f"    add.u32 %r14, %r14, {BK};")
     e("    add.s32 %r13, %r13, -1;")
     e("    setp.ne.u32 %p3, %r13, 0;")
     e("    @%p3 bra STAGE;")
+    e("LAST_STAGE:")
+    _emit_compute(e)
     e("    bar.sync 0;")
     _emit_store(e)
     e("    ret;")
@@ -123,62 +147,48 @@ def emit(fmt, out_path, sm):
     return out_path
 
 
-def _emit_x_load(e):
-    """Load BK x BN activations into xt, transposed to [k][col].
+def _emit_stage_global(e, fmt):
+    e("    shr.u32 %r11, %r14, 5;")
+    e("    mad.lo.u32 %r11, %r8, %r10, %r11;")
+    fmt.emit_global(e)
+    _emit_x_global(e)
 
-    BK*BN/THREADS is 8 for every tile we emit.  The old loop did one
-    ld.global followed by its dependent st.shared per iteration, so a stage
-    paid eight global-memory latencies in series while the FMA body is much
-    shorter.  Issue all eight loads into registers first, then store them:
-    one latency instead of eight.
-    """
-    n = BK * BN // THREADS
-    e("    shr.u32 %r27, %r1, 5;")            # col0 = tid / 32
-    e("    and.b32 %r28, %r1, 31;")           # kk   = tid % 32 (constant per thread)
-    e("    mad.lo.u32 %r29, %r27, %r7, %r14;")  # col0*K + k0
-    e("    add.u32 %r29, %r29, %r28;")
+
+def _emit_x_global(e):
+    """Issue two v4 global loads per thread for BK x BN activations (k-contiguous)."""
+    e("    add.u32 %r29, %r43, %r14;")
     e("    shl.b32 %r29, %r29, 2;")
-    e("    cvt.u64.u32 %rd5, %r29;")
-    e("    add.s64 %rd5, %rd3, %rd5;")
-    e("    mul.wide.u32 %rd6, %r7, 32;")      # 8 columns * K * 4 bytes
-    for i in range(n):
-        e(f"    ld.global.f32 %f{40 + i}, [%rd5];")
-        if i + 1 < n:
-            e("    add.s64 %rd5, %rd5, %rd6;")
-    e(f"    mad.lo.u32 %r29, %r28, {XPAD}, %r27;")  # shared [k][col]
-    e("    shl.b32 %r29, %r29, 2;")
-    e("    add.u32 %r29, %r21, %r29;")
-    for i in range(n):
-        e(f"    st.shared.f32 [%r29+{i * 32}], %f{40 + i};")
+    e("    cvt.u64.u32 %rd8, %r29;")
+    e("    add.s64 %rd8, %rd3, %rd8;")
+    e("    mul.wide.u32 %rd9, %r7, 128;")         # 32 cols * K * 4 bytes
+    e("    ld.global.v4.f32 {%f48, %f49, %f50, %f51}, [%rd8];")
+    e("    add.s64 %rd8, %rd8, %rd9;")
+    e("    ld.global.v4.f32 {%f52, %f53, %f54, %f55}, [%rd8];")
+
+
+def _emit_x_store(e):
+    for q in range(4):
+        e(f"    st.shared.f32 [%r42+{q * XPAD * 4}], %f{48 + q};")
+        e(f"    st.shared.f32 [%r42+{q * XPAD * 4 + 128}], %f{52 + q};")
 
 
 def _emit_compute(e):
-    """TM x TN micro-tile, two K steps at a time.
-
-    A v2 shared load fetches two adjacent K values for one weight row, and a
-    second v2 fetches two adjacent columns for one K value.  Eight loads feed
-    32 FMAs, half the shared instructions of the scalar version.  Strides are
-    even (WPAD/XPAD = BK/BN + 2) so every v2 address is 8-byte aligned.
-    """
-    for kb in range(0, BK, 2):
-        # weights: %f16..%f23 = w[row i][k = kb + kk]
+    """TM x TN micro-tile, four K steps at a time via ld.shared.v4.f32."""
+    for kb in range(0, BK, 4):
         for i in range(TM):
-            e(f"    ld.shared.v2.f32 {{%f{16 + i * 2}, %f{17 + i * 2}}}, "
+            r = [16 + i * 4 + q for q in range(4)]
+            e(f"    ld.shared.v4.f32 {{%f{r[0]}, %f{r[1]}, %f{r[2]}, %f{r[3]}}}, "
               f"[%r40+{i * WPAD * 4 + kb * 4}];")
-        # activations: %f24..%f31 = x[k = kb + kk][col j]
-        for p in range(TN // 2):
-            j = p * 2
-            e(f"    ld.shared.v2.f32 {{%f{24 + p * 2}, %f{25 + p * 2}}}, "
-              f"[%r41+{kb * XPAD * 4 + j * 4}];")
-            e(f"    ld.shared.v2.f32 {{%f{28 + p * 2}, %f{29 + p * 2}}}, "
-              f"[%r41+{(kb + 1) * XPAD * 4 + j * 4}];")
-        for kk in range(2):
+        for kk in range(4):
+            rx = [32 + kk * 4 + q for q in range(4)]
+            e(f"    ld.shared.v4.f32 {{%f{rx[0]}, %f{rx[1]}, %f{rx[2]}, %f{rx[3]}}}, "
+              f"[%r41+{(kb + kk) * XPAD * 4}];")
+        for kk in range(4):
             for i in range(TM):
                 for j in range(TN):
-                    p, c = j // 2, j % 2
                     acc = i * TN + j
-                    e(f"    fma.rn.f32 %f{acc}, %f{16 + i * 2 + kk}, "
-                      f"%f{24 + kk * 4 + p * 2 + c}, %f{acc};")
+                    e(f"    fma.rn.f32 %f{acc}, %f{16 + i * 4 + kk}, "
+                      f"%f{32 + kk * 4 + j}, %f{acc};")
 
 
 def _emit_store(e):
