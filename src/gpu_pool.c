@@ -1,12 +1,14 @@
 // gpu_pool.c — see gpu_pool.h. Pure per-device reservation ledger: no CUDA,
 // no processes, so the supervisor placement policy is testable without cards.
 #include "gpu_pool.h"
+#include "gpu.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define OWNER_MAX 64
+#define MB_BYTES (1024LL * 1024LL)
 
 typedef struct {
     int index;
@@ -387,4 +389,42 @@ int gpu_pool_release(GpuPool *p, const char *owner) {
         p->lease[i] = p->lease[--p->nlease];
     }
     return found ? 0 : -1;
+}
+
+int gpu_pool_add_caps(GpuPool *p, const GpuCaps *caps,
+                      long long headroom_mb, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!caps) {
+        set_err(err, cap, "gpu_pool: caps are required");
+        return -1;
+    }
+    long long total_mb = (long long)(caps->vram_total / (unsigned long long)MB_BYTES);
+    if (total_mb <= 0) {
+        if (err && cap)
+            snprintf(err, cap, "gpu_pool: device %d reports no VRAM", caps->index);
+        return -1;
+    }
+    return gpu_pool_add(p, caps->index, caps->name, caps->sm, total_mb, -1,
+                        headroom_mb, err, cap);
+}
+
+int gpu_pool_remove(GpuPool *p, int index, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    Device *d = find_dev(p, index);
+    if (!d) {
+        if (err && cap) snprintf(err, cap, "gpu_pool: no device %d", index);
+        return -1;
+    }
+    for (int i = 0; i < p->nlease; i++) {
+        if (p->lease[i].index == index) {
+            if (err && cap)
+                snprintf(err, cap, "gpu_pool: device %d is leased to '%s'",
+                         index, p->lease[i].owner);
+            return -1;
+        }
+    }
+    int pos = (int)(d - p->dev);
+    for (int i = pos; i + 1 < p->ndev; i++) p->dev[i] = p->dev[i + 1];
+    p->ndev--;
+    return 0;
 }

@@ -1,5 +1,6 @@
 // test_gpu_pool — per-device VRAM lease ledger for multi-GPU groups; no cards.
 #include "gpu_pool.h"
+#include "gpu.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -142,6 +143,44 @@ int main(void) {
           "empty owner rejected");
     check(gpu_pool_lease(p, "zero", one, 0, r, err, sizeof err) == -1,
           "zero-rank lease rejected");
+
+    // Capability records convert bytes to MB and apply the headroom reserve.
+    {
+        GpuCaps c;
+        memset(&c, 0, sizeof c);
+        c.index = 7;
+        c.sm = 61;
+        snprintf(c.name, sizeof c.name, "P102-100");
+        c.vram_total = 10ULL * 1024 * 1024 * 1024 + 512ULL * 1024 * 1024;
+        check(gpu_pool_add_caps(p, &c, 512, err, sizeof err) == 0 &&
+              gpu_pool_device(p, 7, &d) == 0 && d.total_mb == 10752 &&
+              d.usable_mb == 10240 && d.sm == 61 &&
+              strcmp(d.name, "P102-100") == 0,
+              "caps record added with headroom");
+        check(gpu_pool_add_caps(p, &c, 512, err, sizeof err) == -1 &&
+              strstr(err, "already present") != NULL,
+              "caps duplicate is rejected");
+        c.vram_total = 0;
+        c.index = 8;
+        check(gpu_pool_add_caps(p, &c, 512, err, sizeof err) == -1 &&
+              strstr(err, "no VRAM") != NULL,
+              "caps with zero VRAM are rejected");
+        check(gpu_pool_remove(p, 7, err, sizeof err) == 0 &&
+              gpu_pool_device(p, 7, NULL) == -1,
+              "unleased card can be removed");
+        check(gpu_pool_remove(p, 7, err, sizeof err) == -1, "removing twice fails");
+        c.vram_total = 2ULL * 1024 * 1024 * 1024;
+        c.index = 7;
+        check(gpu_pool_add_caps(p, &c, 200, err, sizeof err) == 0,
+              "re-add card for lease check");
+        check(gpu_pool_lease_on(p, "hot", (int[]){7}, one, 1, r, err, sizeof err) == 0,
+              "lease card 7");
+        check(gpu_pool_remove(p, 7, err, sizeof err) == -1 &&
+              strstr(err, "leased to 'hot'") != NULL,
+              "leased card cannot be removed");
+        gpu_pool_release(p, "hot");
+        check(gpu_pool_remove(p, 7, err, sizeof err) == 0, "released card can be removed");
+    }
 
     gpu_pool_destroy(p);
     printf(fails ? "test_gpu_pool: %d FAILED\n" : "test_gpu_pool: all checks passed\n", fails);

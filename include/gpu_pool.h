@@ -9,6 +9,7 @@
 #define KEPLER_GPU_POOL_H
 
 #include <stddef.h>
+#include "gpu.h"
 
 typedef struct {
     int index;              // CUDA ordinal (the key used by leases)
@@ -62,5 +63,21 @@ int  gpu_pool_owner_has(const GpuPool *p, const char *owner);
 int  gpu_pool_owner_ranks(const GpuPool *p, const char *owner,
                           GpuPoolRank *out, int max);
 long long gpu_pool_owner_used(const GpuPool *p, const char *owner);
+
+// Add one card from a stateless capability query (see gpu.h GpuCaps).
+// `headroom_mb` is reserved for CUDA contexts, allocator overhead and
+// fragmentation; usable = total - headroom, clamped at 0.
+int  gpu_pool_add_caps(GpuPool *p, const GpuCaps *caps,
+                       long long headroom_mb, char *err, size_t cap);
+
+// Remove a device. Refuses while any lease is active on it, so a hot-unplug
+// or inventory refresh cannot silently drop reservations.
+int  gpu_pool_remove(GpuPool *p, int index, char *err, size_t cap);
+
+// Query every CUDA device (gpu_device_count/gpu_query_caps) and register the
+// ones not already present. Cards that fail the query are skipped; a failure
+// while adding rolls back the devices added by this call. Returns the number
+// of newly added cards, or -1 with err set.
+int  gpu_pool_scan(GpuPool *p, long long headroom_mb, char *err, size_t cap);
 
 #endif
