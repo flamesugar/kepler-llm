@@ -454,6 +454,42 @@ int engine_client_session_free(EngineClient *c, int sid,
                    err, errcap);
 }
 
+int engine_client_park(EngineClient *c, const char *name,
+                       char *err, size_t errcap) {
+    return ec_str_call(c, ERPC_PARK, name, err, errcap);
+}
+
+int engine_client_resume(EngineClient *c, const char *name, int *pos,
+                         int *out_ctx, char *err, size_t errcap) {
+    if (pos) *pos = 0;
+    if (out_ctx) *out_ctx = 0;
+    size_t n = name ? strlen(name) : 0;
+    unsigned char *buf = malloc(4 + n);
+    if (!buf) {
+        set_err(err, errcap, "engine_client: out of memory");
+        return -1;
+    }
+    ErpcWriter w;
+    erpc_writer_init(&w, buf, 4 + n);
+    erpc_writer_str(&w, name);
+    unsigned char *rep = NULL;
+    uint32_t rlen = 0;
+    int rc = w.err ? -1 : ec_call(c, ERPC_RESUME, buf, (uint32_t)w.len,
+                                  ERPC_STATUS, &rep, &rlen, err, errcap);
+    if (w.err) set_err(err, errcap, "engine_client: RESUME request overflow");
+    free(buf);
+    if (rc) return -1;
+    if (rlen != 8) {
+        free(rep);
+        set_err(err, errcap, "engine_client: malformed RESUME reply");
+        return -1;
+    }
+    if (pos) *pos = (int)erpc_get_u32(rep);
+    if (out_ctx) *out_ctx = (int)erpc_get_u32(rep + 4);
+    free(rep);
+    return 0;
+}
+
 int engine_client_snapshot_save(EngineClient *c, const char *path,
                                 char *err, size_t errcap) {
     return ec_str_call(c, ERPC_SNAP_SAVE, path, err, errcap);

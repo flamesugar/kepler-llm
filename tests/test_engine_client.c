@@ -224,6 +224,37 @@ int main(int argc, char **argv) {
           engine_client_session_use(c, sid2, &p2, NULL, err, sizeof err) == -1,
           "SESSION_FREE drops the second session");
 
+    // PARK keeps a snapshot in RAM. RESUME in the same session rewinds, and a
+    // fresh session on the same model continues from the parked prefix.
+    int park_ok = -1;
+    check(engine_client_resume(c, "missing", &park_ok, NULL, err, sizeof err) == -1 &&
+          strstr(err, "no such parked") != NULL, "RESUME of an unknown name fails");
+    check(engine_client_park(c, "after-prompt", err, sizeof err) == 0,
+          "PARK stores the current state in RAM");
+    check(engine_client_feed(c, baseline, err, sizeof err) == 0,
+          "advance the first session after parking");
+    int resumed = -1;
+    check(engine_client_resume(c, "after-prompt", &resumed, NULL,
+                               err, sizeof err) == 0 && resumed == pos1,
+          "RESUME rewinds to the parked position");
+    int again2 = -1;
+    check(engine_client_greedy(c, &again2, err, sizeof err) == 0 &&
+          again2 == baseline, "RESUME reproduces the next token");
+    int sid3 = -1, ctx3 = -1, p3 = -1;
+    check(engine_client_session_new(c, 0, 5, &sid3, &ctx3, err, sizeof err) == 0 &&
+          engine_client_session_use(c, sid3, &p3, NULL, err, sizeof err) == 0 &&
+          p3 == 0, "third session starts empty");
+    check(engine_client_resume(c, "after-prompt", &p3, NULL, err, sizeof err) == 0 &&
+          p3 == pos1, "another session resumes the parked prefix");
+    int again3 = -1;
+    check(engine_client_greedy(c, &again3, err, sizeof err) == 0 &&
+          again3 == baseline, "resumed session produces the same next token");
+    check(engine_client_park(c, "after-prompt", err, sizeof err) == 0,
+          "PARK replaces an existing name");
+    check(engine_client_session_free(c, sid3, err, sizeof err) == 0 &&
+          engine_client_session_use(c, 1, &p3, NULL, err, sizeof err) == 0 &&
+          p3 == pos1, "first session state is intact after the park tests");
+
     // RESET puts the session back at zero.
     check(engine_client_reset(c, err, sizeof err) == 0 &&
           engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 && pos == 0,

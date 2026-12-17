@@ -23,12 +23,23 @@ typedef struct {
 // the weights and tokenizer through `model`; KV/recurrent state/history stay
 // per session.
 typedef struct {
+    char   *name;
+    RtSnap *snap;
+    size_t  bytes;
+    unsigned long used;   // LRU stamp
+} WParked;
+
+typedef struct {
     int      fd;
     RtModel *model;
     Runtime *rt;          // current session, NULL when none
     WSession *sess;
     int      n_sess, cap_sess;
     int      next_sid;
+    WParked *parked;      // named in-RAM snapshots, LRU by `used`
+    int      n_parked, cap_parked;
+    size_t   parked_bytes, parked_cap;
+    unsigned long park_clock;
 } Worker;
 
 static int reply_flags(Worker *w, uint32_t req, uint16_t type, uint32_t flags,
@@ -75,14 +86,27 @@ static int add_session(Worker *w, int sid, Runtime *rt) {
     return 0;
 }
 
-// Drop every session and the model. Sessions borrow the model, so they go
-// first; the model is freed last.
+static void worker_clear_parked(Worker *w) {
+    for (int i = 0; i < w->n_parked; i++) {
+        free(w->parked[i].name);
+        rt_snapshot_free(w->parked[i].snap);
+    }
+    free(w->parked);
+    w->parked = NULL;
+    w->n_parked = w->cap_parked = 0;
+    w->parked_bytes = 0;
+    w->park_clock = 0;
+}
+
+// Drop every session, its parked snapshots and the model. Sessions borrow the
+// model, so they go first; the model is freed last.
 static void worker_clear(Worker *w) {
     for (int i = 0; i < w->n_sess; i++) rt_session_free(w->sess[i].rt);
     free(w->sess);
     w->sess = NULL;
     w->n_sess = w->cap_sess = 0;
     w->rt = NULL;
+    worker_clear_parked(w);
     if (w->model) rt_model_free(w->model);
     w->model = NULL;
     w->next_sid = (int)ERPC_DEFAULT_SESSION + 1;
@@ -482,6 +506,101 @@ static int handle_session_free(Worker *w, const ErpcHeader *h, ErpcReader *r,
     return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
 }
 
+static int find_parked(const Worker *w, const char *name) {
+    for (int i = 0; i < w->n_parked; i++)
+        if (!strcmp(w->parked[i].name, name)) return i;
+    return -1;
+}
+
+static void drop_parked(Worker *w, int i) {
+    free(w->parked[i].name);
+    rt_snapshot_free(w->parked[i].snap);
+    w->parked_bytes -= w->parked[i].bytes;
+    for (int j = i + 1; j < w->n_parked; j++) w->parked[j - 1] = w->parked[j];
+    w->n_parked--;
+}
+
+static int handle_park(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                       char *err, size_t errcap) {
+    if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
+    int bad = 0;
+    char *name = read_text(r, &bad);
+    if (bad || r->err || !name || !*name) {
+        free(name);
+        return fail(w, h->request_id, "PARK needs a non-empty name", err, errcap);
+    }
+    RtSnap *s = rt_snapshot(w->rt);
+    if (!s) {
+        free(name);
+        return fail(w, h->request_id, "PARK: session is empty or not snapshotable",
+                    err, errcap);
+    }
+    size_t bytes = rt_snapshot_bytes(s);
+    if (bytes > w->parked_cap) {
+        free(name);
+        rt_snapshot_free(s);
+        return fail(w, h->request_id, "PARK: snapshot exceeds the park budget",
+                    err, errcap);
+    }
+    int i = find_parked(w, name);
+    if (i >= 0) drop_parked(w, i);
+    while (w->parked_bytes + bytes > w->parked_cap && w->n_parked > 0) {
+        int lru = 0;
+        for (int j = 1; j < w->n_parked; j++)
+            if (w->parked[j].used < w->parked[lru].used) lru = j;
+        drop_parked(w, lru);
+    }
+    if (w->n_parked == w->cap_parked) {
+        int ncap = w->cap_parked ? w->cap_parked * 2 : 4;
+        WParked *np = realloc(w->parked, (size_t)ncap * sizeof *np);
+        if (!np) {
+            free(name);
+            rt_snapshot_free(s);
+            return fail(w, h->request_id, "out of memory for parked snapshots",
+                        err, errcap);
+        }
+        w->parked = np;
+        w->cap_parked = ncap;
+    }
+    w->parked[w->n_parked].name = name;
+    w->parked[w->n_parked].snap = s;
+    w->parked[w->n_parked].bytes = bytes;
+    w->parked[w->n_parked].used = ++w->park_clock;
+    w->n_parked++;
+    w->parked_bytes += bytes;
+    return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
+}
+
+static int handle_resume(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                         char *err, size_t errcap) {
+    if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
+    int bad = 0;
+    char *name = read_text(r, &bad);
+    if (bad || r->err || !name || !*name) {
+        free(name);
+        return fail(w, h->request_id, "RESUME needs a non-empty name", err, errcap);
+    }
+    int i = find_parked(w, name);
+    if (i < 0) {
+        free(name);
+        return fail(w, h->request_id, "RESUME: no such parked snapshot", err, errcap);
+    }
+    int rc = rt_restore(w->rt, w->parked[i].snap);
+    if (rc) {
+        free(name);
+        return fail(w, h->request_id, "RESUME failed", err, errcap);
+    }
+    w->parked[i].used = ++w->park_clock;
+    free(name);
+    unsigned char buf[8];
+    ErpcWriter out;
+    erpc_writer_init(&out, buf, sizeof buf);
+    erpc_writer_u32(&out, (uint32_t)rt_pos(w->rt));
+    erpc_writer_u32(&out, (uint32_t)rt_n_ctx(w->rt));
+    return reply(w, h->request_id, ERPC_STATUS, 0, buf, (uint32_t)out.len,
+                 err, errcap);
+}
+
 static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
                   char *err, size_t errcap) {
     switch (h->type) {
@@ -508,6 +627,8 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
     case ERPC_SESSION_NEW: return handle_session_new(w, h, r, err, errcap);
     case ERPC_SESSION_USE: return handle_session_use(w, h, r, err, errcap);
     case ERPC_SESSION_FREE: return handle_session_free(w, h, r, err, errcap);
+    case ERPC_PARK:    return handle_park(w, h, r, err, errcap);
+    case ERPC_RESUME:  return handle_resume(w, h, r, err, errcap);
     case ERPC_GENERATE: return handle_generate(w, h, r, err, errcap);
     case ERPC_CANCEL:
         // A cancel frame has no reply of its own; it is only interpreted while
@@ -524,7 +645,13 @@ int engine_worker_serve(int fd, char *err, size_t errcap) {
         if (err && errcap) snprintf(err, errcap, "engine_worker: bad fd");
         return -1;
     }
-    Worker w = { .fd = fd, .rt = NULL };
+    Worker w = { .fd = fd, .rt = NULL, .parked_cap = 256u << 20 };
+    const char *cap_mb = getenv("KLLM_SNAP_CACHE_MB");
+    if (cap_mb && *cap_mb) {
+        long mb = strtol(cap_mb, NULL, 10);
+        if (mb < 0) mb = 0;
+        w.parked_cap = (size_t)mb << 20;
+    }
     int rc = 0;
     for (;;) {
         ErpcHeader h;
@@ -546,6 +673,6 @@ int engine_worker_serve(int fd, char *err, size_t errcap) {
             // needed it. Keep the session alive for the next frame.
         }
     }
-    if (w.rt) rt_free(w.rt);
+    worker_clear(&w);
     return rc;
 }

@@ -78,6 +78,14 @@ typedef struct {
 //   SESSION_FREE sid:u32                    -> OK
 //                 Drops one session. The model stays loaded; if the current
 //                 session is freed, the lowest remaining id becomes current.
+//   PARK       name:str                      -> OK
+//                 Keep an in-RAM snapshot of the current session under `name`.
+//                 Same-model sessions share the model fingerprint, so any of
+//                 them can RESUME it (prefix cache / parked agent primitive).
+//                 Re-parking a name replaces it; least-recently-used entries
+//                 are evicted to stay within the worker's park byte budget.
+//   RESUME     name:str                      -> STATUS pos:u32 n_ctx:u32
+//                 Restore a parked snapshot into the current session.
 //   ERROR      UTF-8 text:bytes (reply flag ERPC_F_ERROR)
 //
 // SampleParams fields, in order: temp:f32 top_k:i32 top_p:f32 min_p:f32
@@ -98,6 +106,7 @@ enum {
     ERPC_GENERATE, ERPC_CANCELLED,
     ERPC_CANCEL,
     ERPC_SESSION_NEW, ERPC_SESSION_USE, ERPC_SESSION_FREE,
+    ERPC_PARK, ERPC_RESUME,
     ERPC_ERROR
 };
 

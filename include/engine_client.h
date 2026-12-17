@@ -66,6 +66,14 @@ int engine_client_session_use(EngineClient *c, int sid, int *pos, int *out_ctx,
 int engine_client_session_free(EngineClient *c, int sid,
                                char *err, size_t errcap);
 
+// Named in-RAM snapshot of the current session (prefix-cache / parked-agent
+// primitive). A later RESUME, in this or any other session of the same model,
+// restores KV/recurrent state, logits and history.
+int engine_client_park(EngineClient *c, const char *name,
+                       char *err, size_t errcap);
+int engine_client_resume(EngineClient *c, const char *name, int *pos,
+                         int *out_ctx, char *err, size_t errcap);
+
 // Raw UTF-8 bytes of one token piece, NUL-terminated in `buf`. Returns the
 // piece length (which may exceed cap-1 when truncated) or -1 on error.
 int engine_client_piece(EngineClient *c, int id, char *buf, size_t cap,
