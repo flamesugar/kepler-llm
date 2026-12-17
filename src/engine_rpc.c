@@ -195,3 +195,180 @@ int erpc_read_frame(int fd, ErpcHeader *out, void **payload,
     *payload = body;
     return 1;
 }
+
+// ---- payload builders -----------------------------------------------------
+
+void erpc_writer_init(ErpcWriter *w, void *buf, size_t cap) {
+    if (!w) return;
+    w->buf = buf;
+    w->cap = cap;
+    w->len = 0;
+    w->err = buf == NULL && cap > 0;
+}
+
+static int ew_room(ErpcWriter *w, size_t n) {
+    if (!w || w->err) return 0;
+    if (n > w->cap - w->len) { w->err = 1; return 0; }
+    return 1;
+}
+
+void erpc_writer_u32(ErpcWriter *w, uint32_t v) {
+    if (!ew_room(w, 4)) return;
+    erpc_put_u32(w->buf + w->len, v);
+    w->len += 4;
+}
+
+void erpc_writer_i32(ErpcWriter *w, int32_t v) {
+    erpc_writer_u32(w, (uint32_t)v);
+}
+
+void erpc_writer_u64(ErpcWriter *w, uint64_t v) {
+    erpc_writer_u32(w, (uint32_t)(v & 0xffffffffu));
+    erpc_writer_u32(w, (uint32_t)(v >> 32));
+}
+
+void erpc_writer_f32(ErpcWriter *w, float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof bits);
+    erpc_writer_u32(w, bits);
+}
+
+void erpc_writer_bytes(ErpcWriter *w, const void *p, uint32_t n) {
+    if (!ew_room(w, (size_t)n)) return;
+    if (n && !p) { w->err = 1; return; }
+    if (n) memcpy(w->buf + w->len, p, n);
+    w->len += n;
+}
+
+void erpc_writer_str(ErpcWriter *w, const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n > UINT32_MAX) { if (w) w->err = 1; return; }
+    erpc_writer_u32(w, (uint32_t)n);
+    erpc_writer_bytes(w, s, (uint32_t)n);
+}
+
+void erpc_writer_tokens(ErpcWriter *w, const int *ids, uint32_t n) {
+    if (n > 0 && !ids) { if (w) w->err = 1; return; }
+    erpc_writer_u32(w, n);
+    for (uint32_t i = 0; i < n; i++) erpc_writer_u32(w, (uint32_t)ids[i]);
+}
+
+void erpc_reader_init(ErpcReader *r, const void *buf, size_t len) {
+    if (!r) return;
+    r->buf = buf;
+    r->len = len;
+    r->off = 0;
+    r->err = buf == NULL && len > 0;
+}
+
+static const unsigned char *er_room(ErpcReader *r, size_t n) {
+    if (!r || r->err) return NULL;
+    if (n > r->len - r->off) { r->err = 1; return NULL; }
+    const unsigned char *p = r->buf + r->off;
+    r->off += n;
+    return p;
+}
+
+uint32_t erpc_reader_u32(ErpcReader *r) {
+    const unsigned char *p = er_room(r, 4);
+    return p ? erpc_get_u32(p) : 0;
+}
+
+int32_t erpc_reader_i32(ErpcReader *r) {
+    return (int32_t)erpc_reader_u32(r);
+}
+
+uint64_t erpc_reader_u64(ErpcReader *r) {
+    uint64_t lo = erpc_reader_u32(r);
+    uint64_t hi = erpc_reader_u32(r);
+    return lo | (hi << 32);
+}
+
+float erpc_reader_f32(ErpcReader *r) {
+    uint32_t bits = erpc_reader_u32(r);
+    float v = 0;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}
+
+const unsigned char *erpc_reader_bytes(ErpcReader *r, uint32_t n) {
+    return er_room(r, (size_t)n);
+}
+
+int erpc_reader_str(ErpcReader *r, char *out, size_t outcap) {
+    uint32_t n = erpc_reader_u32(r);
+    if (!r || r->err) return 0;
+    const unsigned char *p = erpc_reader_bytes(r, n);
+    if (!p) return 0;
+    if ((size_t)n + 1 > outcap) { r->err = 1; return 0; }
+    if (memchr(p, 0, n)) { r->err = 1; return 0; }
+    if (out && outcap) {
+        memcpy(out, p, n);
+        out[n] = 0;
+    }
+    return 1;
+}
+
+int erpc_reader_tokens(ErpcReader *r, int *out, int cap) {
+    uint32_t n = erpc_reader_u32(r);
+    if (!r || r->err || n > (uint32_t)cap || (n > 0 && !out)) {
+        if (r) r->err = 1;
+        return -1;
+    }
+    for (uint32_t i = 0; i < n; i++) out[i] = (int)erpc_reader_i32(r);
+    return r->err ? -1 : (int)n;
+}
+
+int erpc_writer_sample(ErpcWriter *w, const SampleParams *p) {
+    if (!w || !p) return -1;
+    if (p->n_bias > 0 && (!p->bias_ids || !p->bias_vals)) return -1;
+    erpc_writer_f32(w, p->temp);
+    erpc_writer_i32(w, p->top_k);
+    erpc_writer_f32(w, p->top_p);
+    erpc_writer_f32(w, p->min_p);
+    erpc_writer_f32(w, p->repeat_penalty);
+    erpc_writer_i32(w, p->repeat_last);
+    erpc_writer_u64(w, p->seed);
+    erpc_writer_u32(w, (uint32_t)p->n_bias);
+    for (int i = 0; i < p->n_bias; i++) erpc_writer_i32(w, p->bias_ids[i]);
+    for (int i = 0; i < p->n_bias; i++) erpc_writer_f32(w, p->bias_vals[i]);
+    return w->err ? -1 : 0;
+}
+
+int erpc_reader_sample(ErpcReader *r, SampleParams *p) {
+    if (!r || !p) return 0;
+    memset(p, 0, sizeof *p);
+    p->temp = erpc_reader_f32(r);
+    p->top_k = erpc_reader_i32(r);
+    p->top_p = erpc_reader_f32(r);
+    p->min_p = erpc_reader_f32(r);
+    p->repeat_penalty = erpc_reader_f32(r);
+    p->repeat_last = erpc_reader_i32(r);
+    p->seed = erpc_reader_u64(r);
+    int n = (int)erpc_reader_u32(r);
+    if (r->err || n < 0) return 0;
+    if (n == 0) return 1;
+    // Reject an implausible count before allocating; each entry is two 4-byte
+    // fields, so the frame length already bounds it, but this keeps a bad
+    // peer from asking for a huge allocation.
+    if ((uint32_t)n > (r->len - r->off) / 8) { r->err = 1; return 0; }
+    int *ids = malloc((size_t)n * sizeof *ids);
+    float *vals = malloc((size_t)n * sizeof *vals);
+    if (!ids || !vals) { free(ids); free(vals); r->err = 1; return 0; }
+    for (int i = 0; i < n; i++) ids[i] = erpc_reader_i32(r);
+    for (int i = 0; i < n; i++) vals[i] = erpc_reader_f32(r);
+    if (r->err) { free(ids); free(vals); return 0; }
+    p->bias_ids = ids;
+    p->bias_vals = vals;
+    p->n_bias = n;
+    return 1;
+}
+
+void erpc_sample_free(SampleParams *p) {
+    if (!p) return;
+    free((void *)p->bias_ids);
+    free((void *)p->bias_vals);
+    p->bias_ids = NULL;
+    p->bias_vals = NULL;
+    p->n_bias = 0;
+}

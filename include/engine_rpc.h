@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "sampler.h"
 
 #define ERPC_MAGIC        0x4350524bu   // "KRPC" in little-endian bytes
 #define ERPC_VERSION      1u
@@ -37,6 +38,39 @@ typedef struct {
     uint32_t payload_len;
     uint32_t reserved;          // must be zero; rejected otherwise
 } ErpcHeader;
+
+// Command types (request -> expected reply). Payload field layouts are listed
+// next to each pair and use the ErpcWriter/ErpcReader helpers below.
+//
+//   LOAD       path:str, n_ctx:u32, seed:u64       -> LOADED n_ctx:u32 n_vocab:u32
+//                                                          gemma4:u32 backend:str
+//   FREE       -                                  -> FREED
+//   RESET      -                                  -> OK
+//   ENCODE     text:str                           -> IDS ids:[u32]
+//   PREFILL    ids:[u32]                          -> OK
+//   FEED       id:u32                             -> OK
+//   SAMPLE     SampleParams fields + bias arrays  -> TOKEN id:u32
+//   GREEDY     -                                  -> TOKEN id:u32
+//   PIECE      id:u32                             -> TEXT text:bytes
+//   POS        -                                  -> STATUS pos:u32 n_ctx:u32
+//   IS_EOG     id:u32                             -> BOOL value:u32
+//   ERROR      UTF-8 text:bytes (reply flag ERPC_F_ERROR)
+//
+// SampleParams fields, in order: temp:f32 top_k:i32 top_p:f32 min_p:f32
+// repeat_penalty:f32 repeat_last:i32 seed:u64 n_bias:u32 ids:[i32] vals:[f32].
+enum {
+    ERPC_LOAD = 1, ERPC_LOADED,
+    ERPC_FREE, ERPC_FREED,
+    ERPC_RESET, ERPC_OK,
+    ERPC_ENCODE, ERPC_IDS,
+    ERPC_PREFILL,
+    ERPC_FEED,
+    ERPC_SAMPLE, ERPC_GREEDY, ERPC_TOKEN,
+    ERPC_PIECE, ERPC_TEXT,
+    ERPC_POS, ERPC_STATUS,
+    ERPC_IS_EOG, ERPC_BOOL,
+    ERPC_ERROR
+};
 
 // Explicit little-endian scalar helpers (also used for payload fields).
 void     erpc_put_u32(unsigned char *p, uint32_t v);
@@ -61,5 +95,52 @@ int erpc_write_frame(int fd, uint16_t type, uint32_t flags, uint32_t request_id,
 //  -1  I/O error, truncated frame, or malformed header (err describes it)
 int erpc_read_frame(int fd, ErpcHeader *out, void **payload,
                     char *err, size_t errcap);
+
+// Payload builders. Writers never partially apply a value: once `err` is set
+// every later call is a no-op, and `w.len` stops changing. Readers set `r.err`
+// on truncation or malformed data and clamp `r.off` to the input length.
+typedef struct {
+    unsigned char *buf;
+    size_t cap, len;
+    int err;
+} ErpcWriter;
+
+typedef struct {
+    const unsigned char *buf;
+    size_t len, off;
+    int err;
+} ErpcReader;
+
+void erpc_writer_init(ErpcWriter *w, void *buf, size_t cap);
+void erpc_writer_u32(ErpcWriter *w, uint32_t v);
+void erpc_writer_i32(ErpcWriter *w, int32_t v);
+void erpc_writer_u64(ErpcWriter *w, uint64_t v);
+void erpc_writer_f32(ErpcWriter *w, float v);
+void erpc_writer_bytes(ErpcWriter *w, const void *p, uint32_t n);
+void erpc_writer_str(ErpcWriter *w, const char *s);       // length-prefixed
+void erpc_writer_tokens(ErpcWriter *w, const int *ids, uint32_t n);
+
+void erpc_reader_init(ErpcReader *r, const void *buf, size_t len);
+uint32_t erpc_reader_u32(ErpcReader *r);
+int32_t  erpc_reader_i32(ErpcReader *r);
+uint64_t erpc_reader_u64(ErpcReader *r);
+float    erpc_reader_f32(ErpcReader *r);
+// Borrow a byte range inside the payload (no copy); returns NULL on error.
+const unsigned char *erpc_reader_bytes(ErpcReader *r, uint32_t n);
+// Copy a length-prefixed string into `out` and NUL-terminate it. Returns 1 on
+// success, 0 on truncation or when `out` is too small. Embedded NUL bytes are
+// allowed in the wire format but rejected here because callers use C strings.
+int erpc_reader_str(ErpcReader *r, char *out, size_t outcap);
+// Read a token list into `out` (at most `cap` entries); returns the count or
+// -1 when the payload is truncated or larger than `cap`.
+int erpc_reader_tokens(ErpcReader *r, int *out, int cap);
+
+// Encode a sample request body from the sampler fields. bias_ids/bias_vals may
+// be NULL when n_bias == 0; returns 0 on success.
+int erpc_writer_sample(ErpcWriter *w, const SampleParams *p);
+// Decode into `p`. When n_bias > 0 the bias arrays are malloc'ed and the
+// caller releases them with erpc_sample_free(). Returns 1 on success.
+int erpc_reader_sample(ErpcReader *r, SampleParams *p);
+void erpc_sample_free(SampleParams *p);
 
 #endif

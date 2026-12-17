@@ -14,6 +14,7 @@ __pycache__/
 
 # Binaries
 tools/engine
+tools/engine_worker
 tools/chat
 tools/serve
 tools/kepler
@@ -67,6 +68,7 @@ tests/test_slot_pool
 tests/test_gpu_pool
 tests/test_gpu_inventory
 tests/test_engine_rpc
+tests/test_engine_worker
 tests/test_manifest
 tests/test_vision
 tests/test_audio_gemma4

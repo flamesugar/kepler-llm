@@ -421,9 +421,16 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   кадра не зависит от выравнивания и порядка байт хоста; payload-команды
   (load/prefill/decode/cancel/snapshot) добавляются поверх него, тензоры
   через транспорт не передаются.
-- `tests/test_gpu_pool`, `tests/test_gpu_inventory`, `tests/test_engine_rpc`
-  покрывают политику, сканирование карты и кадрирование, включая обрывы
-  потока и некорректные заголовки.
+- `include/engine_worker.h` и `src/engine_worker.c` — серверная сторона
+  протокола поверх `Runtime`: команды `LOAD/FREE/RESET/ENCODE/PREFILL/FEED/
+  SAMPLE/GREEDY/PIECE/POS/IS_EOG` с кодами ошибок в кадре, без передачи
+  тензоров. `tools/engine_worker --listen <unix-socket>` обслуживает одно
+  подключение и выходит — это будущий процесс-воркер супервизора.
+- `tests/test_gpu_pool`, `tests/test_gpu_inventory`, `tests/test_engine_rpc`,
+  `tests/test_engine_worker` покрывают политику, сканирование карты,
+  кадрирование (включая обрывы потока и некорректные заголовки) и реальную
+  модель в отдельном процессе: жадный поток токенов воркера побайтово
+  совпадает с `inproc`.
 
 Осталось: фейковый GPU-бэкенд, который считает без CUDA (таблица бэкендов
 пока вызывает существующие `qw_forward_*`).
