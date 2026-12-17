@@ -72,6 +72,7 @@ tests/test_engine_worker
 tests/test_engine_client
 tests/test_engine_proc
 tests/test_engine_server
+tests/test_kv_pool
 tests/test_manifest
 tests/test_vision
 tests/test_audio_gemma4
