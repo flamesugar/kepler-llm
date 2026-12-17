@@ -66,6 +66,7 @@ tests/test_slots
 tests/test_slot_pool
 tests/test_gpu_pool
 tests/test_gpu_inventory
+tests/test_engine_rpc
 tests/test_manifest
 tests/test_vision
 tests/test_audio_gemma4
