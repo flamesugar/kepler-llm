@@ -101,7 +101,7 @@ static float bf16_to_f32(uint16_t h) { uint32_t u = (uint32_t)h << 16; float r; 
 
 size_t qf_ggml_block_vals(int t) {
     switch (t) {
-        case GG_Q4_0: case GG_Q8_0: case GG_Q4_K: case GG_Q5_K: return t == GG_Q4_K || t == GG_Q5_K ? 256 : 32;
+        case GG_Q4_0: case GG_Q4_1: case GG_Q8_0: case GG_Q4_K: case GG_Q5_K: return t == GG_Q4_K || t == GG_Q5_K ? 256 : 32;
         case GG_Q6_K: return 256;
         case GG_F32: case GG_F16: case GG_BF16: return 1;
         default: return 0;
@@ -110,13 +110,13 @@ size_t qf_ggml_block_vals(int t) {
 size_t qf_ggml_block_bytes(int t) {
     switch (t) {
         case GG_F32: return 4; case GG_F16: return 2; case GG_BF16: return 2;
-        case GG_Q4_0: return 18; case GG_Q8_0: return 34;
+        case GG_Q4_0: return 18; case GG_Q4_1: return 20; case GG_Q8_0: return 34;
         case GG_Q4_K: return 144; case GG_Q5_K: return 176; case GG_Q6_K: return 210;
         default: return 0;
     }
 }
 int qf_ggml_is_matrix_type(int t) {
-    return t == GG_Q4_0 || t == GG_Q8_0 || t == GG_Q4_K || t == GG_Q5_K || t == GG_Q6_K
+    return t == GG_Q4_0 || t == GG_Q4_1 || t == GG_Q8_0 || t == GG_Q4_K || t == GG_Q5_K || t == GG_Q6_K
         || t == GG_F32 || t == GG_F16 || t == GG_BF16;
 }
 const char *qf_name(qfmt_t f) {
@@ -351,6 +351,7 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     size_t sc_bytes = 0, q_bytes = 0, rowb = 0;
     int has_mn = 0;
     if (type == GG_Q4_0)      { t->fmt = QF_Q4;  t->nb = K / 32; sc_bytes = (size_t)t->Mp * t->nb * 2; q_bytes = (size_t)t->Mp * t->nb * 16; rowb = (size_t)t->nb * 18; }
+    else if (type == GG_Q4_1) { t->fmt = QF_Q4K; t->nb = K / 32; sc_bytes = (size_t)t->Mp * t->nb * 2; q_bytes = (size_t)t->Mp * t->nb * 16; rowb = (size_t)t->nb * 20; has_mn = 1; }
     else if (type == GG_Q8_0) { t->fmt = QF_Q8;  t->nb = K / 32; sc_bytes = (size_t)t->Mp * t->nb * 2; q_bytes = (size_t)t->Mp * K;       rowb = (size_t)t->nb * 34; }
     else if (type == GG_Q4_K) { t->fmt = QF_Q4K; t->nb = K / 32; sc_bytes = (size_t)t->Mp * t->nb * 2; q_bytes = (size_t)t->Mp * t->nb * 16; rowb = (size_t)(K / 256) * 144; has_mn = 1; }
     else if (type == GG_Q5_K) { t->fmt = QF_Q5K; t->nb = K / 32; sc_bytes = (size_t)t->Mp * t->nb * 2; q_bytes = (size_t)t->Mp * K;       rowb = (size_t)(K / 256) * 176; has_mn = 1; }
@@ -378,7 +379,7 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     // already folded away. Kept in one block; the GPU path never reads it.
     // K-quants and Q6_K have K a multiple of 256, so the int8 table is a
     // whole number of 4-byte words and kdf stays 4-byte aligned.
-    if (t->fmt == QF_Q4K || t->fmt == QF_Q5K || t->fmt == QF_Q6K) {
+    if (type != GG_Q4_1 && (t->fmt == QF_Q4K || t->fmt == QF_Q5K || t->fmt == QF_Q6K)) {
         const size_t nsb = (size_t)(K / 256);
         const size_t kb = (size_t)t->Mp * t->nb;
         const size_t kdsz = (size_t)t->Mp * nsb * 4;
@@ -419,6 +420,18 @@ static int qf_convert_rows(QTensor *t, int type, const uint8_t *src, int r0, int
             for (int b = 0; b < t->nb; b++) {
                 t->sc[(size_t)r * t->nb + b] = *(const uint16_t*)(row + b*18);
                 memcpy(t->q + ((size_t)r * t->nb + b) * 16, row + b*18 + 2, 16);
+            }
+        }
+        return 0;
+    }
+
+    if (type == GG_Q4_1) {
+        for (int r = r0, rn = r0 + M; r < rn; r++) {
+            const uint8_t *row = src + (size_t)(r - r0) * rowb;
+            for (int b = 0; b < t->nb; b++) {
+                t->sc[(size_t)r * t->nb + b] = *(const uint16_t *)(row + b * 20);
+                t->mn[(size_t)r * t->nb + b] = *(const uint16_t *)(row + b * 20 + 2);
+                memcpy(t->q + ((size_t)r * t->nb + b) * 16, row + b * 20 + 4, 16);
             }
         }
         return 0;

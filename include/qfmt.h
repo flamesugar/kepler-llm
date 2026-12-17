@@ -10,7 +10,7 @@ typedef enum { QF_Q4 = 0, QF_Q4K, QF_Q5K, QF_Q6K, QF_Q8, QF_F32, QF_NFMT } qfmt_
 
 // ggml type ids we understand
 enum {
-    GG_F32 = 0, GG_F16 = 1, GG_Q4_0 = 2, GG_Q8_0 = 8,
+    GG_F32 = 0, GG_F16 = 1, GG_Q4_0 = 2, GG_Q4_1 = 3, GG_Q8_0 = 8,
     GG_Q4_K = 12, GG_Q5_K = 13, GG_Q6_K = 14, GG_BF16 = 30
 };
 
