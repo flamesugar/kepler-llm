@@ -122,7 +122,8 @@ CPU-ядрах и на CUDA-ядрах `src/onnx_gpu.c`. Операторы вы
 Умолчания видов пайплайнов — переменные окружения, имена файлов и
 исторические установленные каталоги — живут в одном реестре
 `src/pipelines.c`; адаптеры и автопоиск берут их оттуда, а неизвестный
-`kind` отвергается. Формат общий для TTS, ASR и vision (`src/manifest.c`),
+`kind` отвергается. Формат общий для TTS, ASR, vision и audio
+(`src/manifest.c`),
 исторические имена остаются умолчаниями, поэтому новый чекпоинт того же
 семейства добавляется данными. Vision тоже ищется в
 `~/.local/share/kepler/vision` по `kepler.json` (`mmproj`), если
@@ -131,6 +132,9 @@ CPU-ядрах и на CUDA-ядрах `src/onnx_gpu.c`. Операторы вы
 а каталог чужой модальности отвергается до открытия GGUF. Автопоиск
 проектора сверяет и ширину (`projection_dim` с `embedding_length`), и
 архитектуру (`qwen3vl_merger` для qwen35, `gemma4v` для gemma4).
+Аудио Gemma 4 (`gemma4a`) идёт тем же форматом: `kind: "audio"`,
+`family: "gemma4a"`, ключ `mmproj` (по умолчанию `mmproj.gguf`),
+`KEPLER_AUDIO_MMPROJ` и автопоиск в `~/.local/share/kepler/audio`.
 Скорость — контракт: `make perf-baseline` снимает точку, `make perf-gate`
 сравнивает с ней по prompt/prefill/decode и падает при просадке сверх
 допуска. У звука свой гейт: `make perf-audio-baseline` синтезирует одну
@@ -238,6 +242,7 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/backend_ops.c` | реестр именованных f32-операций: CPU-эталоны и CUDA-запускалки общих ядер (`layer_norm`, `gelu`, `softmax`, `add`, `matmul`) |
 | `src/vision_gpu.c` | башня CLIP и проектор на карте (авто с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
 | `src/vision_gemma4.c` | Gemma 4 vision (CPU): patch-embedding 48×48, 2D RoPE, 3×3 average pool, проектор с GELU |
+| `src/audio.c`, `src/audio_gemma4.c` | Gemma 4 audio (`gemma4a`, CPU): манифест/загрузка, 128-bin log-mel, Conformer и проектор; `rt_feed_audio` в `src/runtime.c` |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/pipeline.c` | общая обёртка ONNX-пайплайна: `kepler.json`, граф, исполнитель, выбор бэкенда |
 | `src/pipelines.c` | реестр видов пайплайнов: env-переменные, имена файлов, исторические каталоги, автопоиск |

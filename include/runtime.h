@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "sampler.h"
 #include "vision.h"
+#include "audio.h"
 
 typedef struct Runtime Runtime;
 typedef struct RtModel RtModel;
@@ -67,6 +68,15 @@ int      rt_is_eog(Runtime *rt, int id);
 // runtime must be on the CPU path and `vis` must match the model embedding
 // width. Returns 0 on success, -1 on error (rt_last_error has the reason).
 int      rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text);
+
+// Inline audio works the same way: wrap a WAV path as RT_AUD_OPEN path
+// RT_AUD_CLOSE and pass the prompt to rt_feed_audio. Each marker becomes
+// <|audio> + one embedding per encoder token + <audio|> (Gemma 4 audio, CPU
+// only; the WAV must be 16 kHz PCM16 mono/stereo). The last token goes through
+// the LM head.
+#define RT_AUD_OPEN  "\x02AUD:"
+#define RT_AUD_CLOSE "\x02"
+int      rt_feed_audio(Runtime *rt, const AudioEngine *aud, const char *text);
 
 int      rt_encode(Runtime *rt, const char *text, int *ids, int max_ids);
 int      rt_piece(Runtime *rt, int id, char *buf, int cap);

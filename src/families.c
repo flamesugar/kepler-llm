@@ -15,7 +15,7 @@ static const KllmFamily families[] = {
       "chat MODEL.gguf, or kepler run MODEL.gguf" },
     { "llm", "gemma4", "experimental",
       "Gemma 4 text backbone (sliding/full attention, PLE) on the CPU path; "
-      "E2B/E4B chat and tool calls checked, images/audio not wired yet",
+      "E2B/E4B chat and tool calls checked, images via gemma4v, audio via gemma4a",
       "chat MODEL.gguf (CPU)" },
     { "tts", "vits", "supported",
       "VITS: MMS-TTS-RUS and ru_vits grapheme exports",
@@ -29,6 +29,9 @@ static const KllmFamily families[] = {
     { "vision", "gemma4v", "experimental",
       "Gemma 4 vision tower + gemma4v projector (CPU; 3x3 patch pooling)",
       "vision_probe DIR out.bin W H pattern; chat --mmproj DIR" },
+    { "audio", "gemma4a", "experimental",
+      "Gemma 4 audio Conformer + gemma4a projector (CPU; 128-bin log-mel)",
+      "audio_load/audio_encode + rt_feed_audio (library API; no CLI flag yet)" },
 };
 
 int kllm_family_count(void) {

@@ -18,6 +18,8 @@ static const KllmPipelineKind kinds[] = {
       "graph", "v4_ctc.int8.onnx", NULL, NULL },
     { "vision", "vision", "KEPLER_VISION_MMPROJ", "KEPLER_VISION_MANIFEST",
       "KEPLER_VISION_GPU", "mmproj", "mmproj.gguf", NULL, NULL },
+    { "audio", "audio", "KEPLER_AUDIO_MMPROJ", "KEPLER_AUDIO_MANIFEST",
+      "KEPLER_AUDIO_GPU", "mmproj", "mmproj.gguf", NULL, NULL },
 };
 
 int kllm_pipeline_count(void) {

@@ -211,7 +211,7 @@ More options and troubleshooting: [INSTALL.md](INSTALL.md).
 Text LLMs are standard GGUF files with `general.architecture = qwen35` (the
 Qwen3.5 family, GPU/CPU/hybrid) or `gemma4` (the Gemma 4 text backbone: E2B is
 checked, CPU-only for now and experimental; Gemma 4 image inputs via a
-`gemma4v` `mmproj` are wired, audio is not yet). TTS/ASR models are separate ONNX
+`gemma4v` `mmproj` and audio via a `gemma4a` `mmproj` are wired). TTS/ASR models are separate ONNX
 graphs (optionally with a `kepler.json` manifest), and vision uses a separate
 `mmproj*.gguf`. Models are not bundled in the repository or the release
 archive. The fastest way to get a text model:
@@ -240,7 +240,11 @@ GigaAM-v4 from the Hugging Face cache or `~/.local/share/kepler/asr`, and
 vision uses `mmproj*.gguf` next to the model (or in its immediate
 subdirectories) or an installed model under `~/.local/share/kepler/vision`
 via `kepler.json`; the projector must match the text model embedding width
-and architecture (`qwen3vl` or `gemma4v`).
+and architecture (`qwen3vl` or `gemma4v`). Gemma 4 audio (`gemma4a`) is
+library-only for now (`audio_load`/`audio_encode` and `rt_feed_audio`):
+the audio `mmproj*.gguf` comes from `KEPLER_AUDIO_MMPROJ` or
+`~/.local/share/kepler/audio` via `kepler.json`; the WAV must be 16 kHz
+PCM16 mono or stereo.
 Check discovered pipelines
 with `tools/model_info --scan ~/.local/share/kepler`; step-by-step notes are
 in [docs/kepler-cli.md](docs/kepler-cli.md) and

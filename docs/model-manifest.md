@@ -12,10 +12,10 @@
 |---|---|
 | каталог `DIR` | `DIR/kepler.json` |
 | файл `model.onnx` | `kepler.json` рядом с файлом |
-| `KEPLER_TTS_MANIFEST`, `KEPLER_ASR_MANIFEST`, `KEPLER_VISION_MANIFEST` | явный путь (приоритет) |
+| `KEPLER_TTS_MANIFEST`, `KEPLER_ASR_MANIFEST`, `KEPLER_VISION_MANIFEST`, `KEPLER_AUDIO_MANIFEST` | явный путь (приоритет) |
 
-Правила общие для TTS, ASR и vision (`src/model_dir.c`). Пути, названные в
-манифесте (`graph`, `vocab`, `mel`, `mmproj`), разрешаются относительно
+Правила общие для TTS, ASR, vision и audio (`src/model_dir.c`). Пути,
+названные в манифесте (`graph`, `vocab`, `mel`, `mmproj`), разрешаются относительно
 каталога модели — даже если сам `graph` лежит в подкаталоге; абсолютные пути
 берутся как есть.
 
@@ -31,7 +31,7 @@
 - затем сам каталог `<kind>`, если в нём лежит подходящий `kepler.json`;
 - затем остальные подкаталоги в лексикографическом порядке, но только с
   `kepler.json`, где `kind` совпадает, `family` известна сборке (если
-  указана), а файл `graph` (или `mmproj` для vision) существует. Битый
+  указана), а файл `graph` (или `mmproj` для vision/audio) существует. Битый
   манифест, чужой `kind`, неизвестное семейство и каталог без графа
   пропускаются — автопоиск не прячет ошибку в случайный соседний каталог.
 
@@ -42,9 +42,12 @@ TTS возвращает найденный каталог, поэтому гр�
 `mmproj.gguf`) и подставляется в `chat`, если рядом с текстовой моделью (или
 в её непосредственных подкаталогах) нет совместимого `mmproj*.gguf`:
 ширина проектора должна совпадать с `embedding_length` модели.
-`KEPLER_VISION_MMPROJ` задаёт путь или каталог явно. Явный
-аргумент, `KEPLER_TTS_ONNX`/`KEPLER_ASR_ONNX`/`KEPLER_VISION_MMPROJ` и
-`KEPLER_*_MANIFEST` всегда имеют приоритет. Умолчания всех трёх пайплайнов
+`KEPLER_VISION_MMPROJ` задаёт путь или каталог явно. Audio использует
+`~/.local/share/kepler/audio` (по `mmproj`, по умолчанию `mmproj.gguf`) и
+`KEPLER_AUDIO_MMPROJ`; `rt_feed_audio` подключает его к Gemma 4.
+Явный аргумент, `KEPLER_TTS_ONNX`/`KEPLER_ASR_ONNX`/`KEPLER_VISION_MMPROJ`/
+`KEPLER_AUDIO_MMPROJ` и `KEPLER_*_MANIFEST` всегда имеют приоритет.
+Умолчания всех пайплайнов
 (переменные, имена файлов, исторические каталоги) собраны в одной таблице
 `src/pipelines.c`; неизвестный `kind` — ошибка, а не догадка. Тот же выбор
 каталогов можно проверить заранее: `tools/model_info --scan
@@ -66,10 +69,10 @@ TTS возвращает найденный каталог, поэтому гр�
 
 | ключ | пайплайн | смысл | умолчание |
 |---|---|---|---|
-| `kind` | все | `tts`, `asr`, `vision` | не проверяется |
-| `family` | все | `vits`, `gigaam`, `qwen3vl`, `gemma4v` | не проверяется |
+| `kind` | все | `tts`, `asr`, `vision`, `audio` | не проверяется |
+| `family` | все | `vits`, `gigaam`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
 | `graph` | tts, asr | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx` |
-| `mmproj` | vision | файл проектора в каталоге | `mmproj.gguf` |
+| `mmproj` | vision, audio | файл проектора в каталоге | `mmproj.gguf` |
 | `vocab` | asr | словарь CTC | кэш Hugging Face |
 | `mel` | asr | матрица мел-фильтров | `~/.local/share/kepler/asr/gigaam_v4_mel.f32` |
 | `audio_input` | asr | вход мел-признаков | `features` |
@@ -128,6 +131,17 @@ Vision-модель:
 {
   "kind": "vision",
   "family": "gemma4v",
+  "mmproj": "gemma-4-E2B-it-mmproj-F16.gguf"
+}
+```
+
+Audio-проектор Gemma 4 (`gemma4a`); звук подаётся через `audio_load` /
+`audio_encode` и `rt_feed_audio` (отдельного CLI-флага пока нет):
+
+```json
+{
+  "kind": "audio",
+  "family": "gemma4a",
   "mmproj": "gemma-4-E2B-it-mmproj-F16.gguf"
 }
 ```

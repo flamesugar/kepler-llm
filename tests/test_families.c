@@ -47,6 +47,9 @@ int main(void) {
     const KllmFamily *gv = kllm_family_find("vision", "gemma4v");
     check(gv && !strcmp(gv->status, "experimental"),
           "gemma4v is listed as an experimental vision family");
+    const KllmFamily *ga = kllm_family_find("audio", "gemma4a");
+    check(ga && !strcmp(ga->status, "experimental"),
+          "gemma4a is listed as an experimental audio family");
     check(kllm_family_find("tts", "qwen35") == NULL,
           "lookup is kind-specific");
     check(kllm_family_find("llm", "no-such-family") == NULL,

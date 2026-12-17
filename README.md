@@ -206,7 +206,7 @@ make install               # PREFIX=~/.local по умолчанию
 Текстовая LLM читает обычные GGUF с `general.architecture = qwen35`
 (семейство Qwen3.5, GPU/CPU/гибрид) или `gemma4` (текстовый бэкбон Gemma 4:
 проверен E2B, пока только CPU-путь и experimental; изображения через
-`gemma4v` `mmproj` подключены, аудио ещё нет). Голосовые модели TTS/ASR — отдельные
+`gemma4v` и звук через `gemma4a` `mmproj` подключены). Голосовые модели TTS/ASR — отдельные
 ONNX-графы (при необходимости с манифестом `kepler.json`), зрение —
 отдельный `mmproj*.gguf`. Модели в
 репозиторий и релизный архив не входят. Текстовую модель быстрее всего
@@ -234,6 +234,10 @@ kepler pull --list            # встроенный список
 рядом с моделью (или в её подкаталогах) либо в
 `~/.local/share/kepler/vision` по `kepler.json`; проектор обязан совпадать с
 embedding текстовой модели и её архитектурой (`qwen3vl` или `gemma4v`).
+Звук Gemma 4 (`gemma4a`) пока доступен только через библиотеку
+(`audio_load`/`audio_encode` и `rt_feed_audio`): `mmproj*.gguf` с аудио-башней
+берётся по `KEPLER_AUDIO_MMPROJ` или из `~/.local/share/kepler/audio` по
+`kepler.json`; WAV обязан быть 16 кГц PCM16 (моно или стерео).
 Проверить найденные пайплайны: `tools/model_info --scan
 ~/.local/share/kepler`; пошагово — [docs/kepler-cli.md](docs/kepler-cli.md)
 и [docs/model-manifest.md](docs/model-manifest.md).
@@ -442,7 +446,11 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   K/V, PLE, родной chat-template и DSL для tool-calls (`<|tool_call>`).
 - Gemma 4 vision (experimental, CPU): башня `gemma4v` (patch 48, 3×3
   average pooling, проектор с GELU) через отдельный `mmproj`, маркеры
-  `<|image>`/`<image|>`; звук Gemma 4 пока не подключён.
+  `<|image>`/`<image|>`.
+- Gemma 4 audio (experimental, CPU): Conformer-энкодер `gemma4a` со своим
+  128-бинным log-mel фронтендом (16 кГц WAV), маркеры
+  `<|audio>`/`<audio|>`; API `audio.h` и `rt_feed_audio` (маркеры
+  `\x02AUD:путь\x02`), отдельного CLI-флага пока нет.
 - Кванты: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 для матриц, F16/F32 для норм и
   мелких тензоров; типы GGUF перепаковываются в GPU-нативные раскладки при
   загрузке.

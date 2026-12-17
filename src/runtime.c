@@ -1226,7 +1226,7 @@ static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
         if (rt->gs || rt->be->feed_embd != cpu_feed_embd) {
-            rt_set_error("Gemma 4 image input needs the CPU backend");
+            rt_set_error("Gemma 4 multimodal input needs the CPU backend");
             return -1;
         }
         if (gemma4_forward_embd(&rt->mdl->gm4, rt->st4, embd, rt->pos,
@@ -1414,6 +1414,105 @@ int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
         char *after = img + strlen(img) + 1;
         int last = (*after == 0);
         if (rt_feed_image(rt, vis, img, vs, vp, ve, last)) { rc = -1; break; }
+        if (last) break;
+        p = after;
+    }
+    free(buf);
+    free(ids);
+    return rc;
+}
+
+// Feed one audio file: <|audio>, one embedding per encoder token in the
+// text model's embedding space (sequential positions), then <audio|>.
+static int rt_feed_audio_file(Runtime *rt, const AudioEngine *aud, const char *path,
+                              int tok_start, int tok_end, int with_head) {
+    float *samples = NULL;
+    size_t ns = 0;
+    int rate = 0;
+    if (audio_wav_load(path, &samples, &ns, &rate)) {
+        rt_set_error("cannot read audio %s: %s", path, audio_last_error());
+        return -1;
+    }
+    if (rate != audio_sample_rate(aud)) {
+        free(samples);
+        rt_set_error("audio %s is %d Hz, need %d Hz", path, rate,
+                     audio_sample_rate(aud));
+        return -1;
+    }
+    float *emb = NULL;
+    int nt = 0;
+    if (audio_encode(aud, samples, ns, &emb, &nt)) {
+        free(samples);
+        rt_set_error("audio encode failed: %s", audio_last_error());
+        return -1;
+    }
+    free(samples);
+    const int E = rt_m_embd(rt->mdl);
+    if (nt <= 0 || E != audio_text_dim(aud)) {
+        free(emb);
+        rt_set_error("audio embedding width mismatch (model %d, projector %d)",
+                     E, audio_text_dim(aud));
+        return -1;
+    }
+    int rc = 0;
+    if (rt_feed_prefill(rt, tok_start)) rc = -1;
+    for (int j = 0; j < nt && !rc; j++) {
+        // Gemma 4 has no audio-pad token between the embeddings; record 0 in
+        // the history and feed each row at its own sequential position.
+        if (rt_feed_prefill_embd(rt, 0, emb + (size_t)j * E, NULL)) rc = -1;
+    }
+    free(emb);
+    if (!rc) {
+        if (with_head) rc = rt_feed(rt, tok_end) ? -1 : 0;
+        else           rc = rt_feed_prefill(rt, tok_end) ? -1 : 0;
+    }
+    return rc;
+}
+
+int rt_feed_audio(Runtime *rt, const AudioEngine *aud, const char *text) {
+    if (!rt || !aud || !text) return -1;
+    if (rt->gs) {
+        rt_set_error("audio input needs the CPU path (set KLLM_CPU=1)");
+        return -1;
+    }
+    if (!rt_is_g4(rt) || audio_arch(aud) != AUDIO_ARCH_GEMMA4A) {
+        rt_set_error("audio input currently supports Gemma 4 with a gemma4a projector");
+        return -1;
+    }
+    const int as = rt_special_id(rt, "<|audio>");
+    const int ae = rt_special_id(rt, "<audio|>");
+    if (as < 0 || ae < 0) {
+        rt_set_error("tokenizer has no <|audio>/<audio|> tokens; not an audio-capable Gemma 4 vocabulary");
+        return -1;
+    }
+    char *buf = strdup(text);
+    int *ids = malloc(sizeof(int) * (size_t)rt->n_ctx);
+    if (!buf || !ids) {
+        free(buf); free(ids);
+        rt_set_error("out of memory");
+        return -1;
+    }
+    int rc = 0;
+    char *p = buf;
+    while (rc == 0) {
+        char *m = strstr(p, RT_AUD_OPEN);
+        char *apath = NULL;
+        if (m) {
+            *m = 0;
+            apath = m + strlen(RT_AUD_OPEN);
+            char *c = strchr(apath, RT_AUD_CLOSE[0]);
+            if (!c) { m = NULL; apath = NULL; }   // malformed: keep as text
+            else *c = 0;
+        }
+        if (*p) {
+            int n = rt_encode(rt, p, ids, rt->n_ctx);
+            if (n <= 0 || rt_prefill(rt, ids, n)) { rc = -1; break; }
+        }
+        if (!m) break;
+        // Audio followed by more text must not end on the LM head yet.
+        char *after = apath + strlen(apath) + 1;
+        int last = (*after == 0);
+        if (rt_feed_audio_file(rt, aud, apath, as, ae, last)) { rc = -1; break; }
         if (last) break;
         p = after;
     }

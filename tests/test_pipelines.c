@@ -87,7 +87,8 @@ int main(void) {
     const KllmPipelineKind *tts = kllm_pipeline_find("tts");
     const KllmPipelineKind *asr = kllm_pipeline_find("asr");
     const KllmPipelineKind *vis = kllm_pipeline_find("vision");
-    check(tts && asr && vis, "tts, asr and vision are registered");
+    const KllmPipelineKind *aud = kllm_pipeline_find("audio");
+    check(tts && asr && vis && aud, "tts, asr, vision and audio are registered");
     check(tts && !strcmp(tts->env_model, "KEPLER_TTS_ONNX") &&
           !strcmp(tts->file_key, "graph") &&
           !strcmp(tts->default_file, "model.onnx") &&
@@ -101,6 +102,10 @@ int main(void) {
           !strcmp(vis->file_key, "mmproj") &&
           !strcmp(vis->default_file, "mmproj.gguf") && !vis->alt_file,
           "vision defaults match the documented historical names");
+    check(aud && !strcmp(aud->env_model, "KEPLER_AUDIO_MMPROJ") &&
+          !strcmp(aud->file_key, "mmproj") &&
+          !strcmp(aud->default_file, "mmproj.gguf") && !aud->alt_file,
+          "audio defaults match the documented historical names");
 
     // Installed discovery runs through the record: a manifest-declared
     // directory outside historical names is found, a broken one is skipped.

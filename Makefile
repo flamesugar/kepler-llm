@@ -28,6 +28,7 @@ CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -
 # tree stays at -O2.
 src/qfmt.o src/qfmt.pic.o src/qfmt_gemv.o src/qfmt_gemv.pic.o: CFLAGS += -O3
 src/vision.o src/vision.pic.o src/vision_gpu.o src/vision_gpu.pic.o src/vision_gemma4.o src/vision_gemma4.pic.o: CFLAGS += -O3
+src/audio.o src/audio.pic.o src/audio_gemma4.o src/audio_gemma4.pic.o: CFLAGS += -O3
 CXXFLAGS += -Iinclude -Wall -Wextra
 LDLIBS  += -ldl -lm -pthread
 
@@ -49,7 +50,7 @@ R ?= 4
 W ?= 4
 
 SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c
-SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c src/vision_gemma4.c
+SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c src/vision_gemma4.c src/audio.c src/audio_gemma4.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # Terminal line editing is chat frontend code, not engine code: it links into
@@ -103,7 +104,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_audio_gemma4 tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
@@ -392,6 +393,9 @@ tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_vision_gpu: tests/test_vision_gpu.c src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_audio_gemma4: tests/test_audio_gemma4.c src/audio.o src/audio_gemma4.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_families: tests/test_families.c src/families.o
@@ -686,7 +690,7 @@ FAST_TESTS := tests/test_isa tests/test_untied tests/test_gemma4 tests/test_tok_
               tests/test_tool_guard tests/test_ngram tests/test_audio \
               tests/test_front tests/test_onnx tests/test_onnx_exec \
               tests/test_tts tests/test_speak tests/test_sampler \
-              tests/test_vision tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_sessions_cli tests/test_chat_oneshot tests/test_debug_cli tests/test_kepler_cpp
+              tests/test_vision tests/test_audio_gemma4 tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_sessions_cli tests/test_chat_oneshot tests/test_debug_cli tests/test_kepler_cpp
 
 test-fast: all tests/test_kepler_cpp
 	@for t in $(FAST_TESTS); do \
@@ -721,6 +725,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_manifest
 	./tests/test_vision
 	./tests/test_vision_gpu
+	./tests/test_audio_gemma4
 	./tests/test_families
 	./tests/test_gemm_f32
 	KLLM_CPU_ISA=sse41 ./tests/test_gemm_f32
@@ -816,7 +821,7 @@ install: all lib
 	    test -d "$$d" || continue; \
 	    mkdir -p "$(LIBDIR)/$$d"; cp "$$d"/*.ptx "$(LIBDIR)/$$d/"; \
 	done
-	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h $(LIBDIR)/include/
+	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h include/vision.h include/audio.h $(LIBDIR)/include/
 	@for f in $(notdir $(LIB_SO)) $(notdir $(LIB_A)); do \
 	    cp "lib/$$f" "$(LIBDIR)/lib/.$$f.new" && \
 	    mv -f "$(LIBDIR)/lib/.$$f.new" "$(LIBDIR)/lib/$$f" || exit 1; \
