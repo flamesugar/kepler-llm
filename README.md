@@ -444,9 +444,10 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 - Гибридный forward Qwen3.5: full attention + gated delta-net (GDN).
 - Gemma 4 text backbone (experimental, CPU): sliding/full attention с общим
   K/V, PLE, родной chat-template и DSL для tool-calls (`<|tool_call>`).
-- Gemma 4 vision (experimental, CPU): башня `gemma4v` (patch 48, 3×3
+- Gemma 4 vision (experimental, CPU/GPU): башня `gemma4v` (patch 48, 3×3
   average pooling, проектор с GELU) через отдельный `mmproj`, маркеры
-  `<|image>`/`<image|>`.
+  `<|image>`/`<image|>`; энкодер сам выбирает CPU или GPU по размеру сетки
+  патчей (карта — с 256 патч-токенов, `KEPLER_VISION_GPU=1/0` форсирует).
 - Gemma 4 audio (experimental, CPU): Conformer-энкодер `gemma4a` со своим
   128-бинным log-mel фронтендом (16 кГц WAV), маркеры
   `<|audio>`/`<audio|>`; API `audio.h` и `rt_feed_audio` (маркеры
@@ -478,7 +479,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   onnxruntime. `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
   `/v1/audio/transcriptions` и `input_audio` в `/v1/chat/completions`,
   `tools/asr_native` (в дереве исходников).
-- Зрение: Qwen3.5-VL и экспериментально Gemma 4 (изображения, CPU) через
+- Зрение: Qwen3.5-VL и экспериментально Gemma 4 (изображения) через
   отдельный `mmproj*.gguf` (свои энкодеры, без llama.cpp; preview).
   `chat --image фото.png --mmproj mmproj.gguf -p "что здесь?"` (или
   `--image` с установленной vision-моделью). `chat` подбирает `mmproj`
@@ -487,8 +488,10 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   Qwen3.5-VL-энкодер сам выбирает CPU или GPU по размеру сетки патчей
   (карта — начиная с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует
   выбор), эмбеддинги патчей подставляются вместо `<|image_pad|>` с
-  mrope-позициями ряд/колонка. У Gemma 4 путь только CPU, эмбеддинги
-  идут между `<|image>` и `<image|>` без pad-токена. В `agent`-режиме
+  mrope-позициями ряд/колонка. Энкодер Gemma 4 тоже умеет считать на GPU
+  (авто с 256 патч-токенов, та же переменная `KEPLER_VISION_GPU`), но
+  текстовая модель для картинок пока идёт по CPU-пути (`KLLM_CPU=1`);
+  эмбеддинги идут между `<|image>` и `<image|>` без pad-токена. В `agent`-режиме
   доступны инструменты `view_image` и `screenshot`.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
   инструментами, MCP-серверами, автосжатием контекста, журналом и
@@ -512,7 +515,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 
 - Qwen3.5-0.8B/2B/4B в GGUF (Q4/Q5/Q6/Q8) — на GPU, CPU или гибридно, когда
   веса не влезают в VRAM; экспериментально Gemma 4 E2B (текст, чат,
-  tool-calls и изображения через `mmproj`) на CPU-пути;
+  tool-calls и изображения через `mmproj`, в том числе GPU-энкодер зрения)
+  с текстовым CPU-путём;
 - `serve` как OpenAI/Ollama-совместимый endpoint для скриптов и приложений;
 - `kepler chat`: режимы chat/agent/plan, выбор модели, история, настройки,
   MCP-инструменты, автосжатие контекста, журнал/`/resume` и удалённый
@@ -532,7 +536,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 - API, формат `chat.conf` и набор флагов ещё могут меняться;
 - голос и зрение — preview: проверены на `ru_vits`/MMS, GigaAM-v4 и
   Qwen3.5-VL и Gemma 4, но генерации изображений и музыки пока нет, а зрение
-  обкатано меньше текста; у Gemma 4 пока нет GPU-пути и аудио;
+  обкатано меньше текста; у Gemma 4 текст и звук только на CPU (звук пока
+  библиотечный), хотя башня зрения уже считает и на GPU;
 - промышленных гарантий нет: бэкапы, проверка ответов и собственные тесты
   остаются на пользователе.
 

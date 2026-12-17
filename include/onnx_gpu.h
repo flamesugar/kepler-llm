@@ -156,6 +156,24 @@ int og_vision_add(unsigned long long o, unsigned long long a,
 int og_vision_qkv_rope(unsigned long long qkv, unsigned long long bias,
                        unsigned long long cs, unsigned long long sn,
                        int H, int D, int total, float scale);
+// Gemma 4 vision tower helpers (RMSNorm weighted/weightless, clamp, position
+// add, GEGLU, 2D NEOX RoPE, 3x3 average pool, strided softmax). All are
+// in-place-safe and return 0 on success, -1 on a launch error.
+int og_g4_rmsnorm(unsigned long long o, unsigned long long a,
+                  unsigned long long w, int rows, int cols, float eps,
+                  int weighted);
+int og_g4_clamp(unsigned long long o, unsigned long long a, int n,
+                float lo, float hi);
+int og_g4_pos_add(unsigned long long x, unsigned long long px,
+                  unsigned long long py, int total, int C, int Wp);
+int og_g4_geglu(unsigned long long o, unsigned long long gate,
+                unsigned long long up, int n);
+int og_g4_rope2d(unsigned long long x, unsigned long long cosx,
+                 unsigned long long sinx, unsigned long long cosy,
+                 unsigned long long siny, int Wp, int H, int D, int total);
+int og_g4_pool(unsigned long long o, unsigned long long a, int total, int C,
+               int Wp, int out_x, int M, float scale);
+int og_g4_softmax(unsigned long long p, int rows, int cols, int stride);
 // Gather along one axis; indices are 1-D or scalar, int32 or int64.
 int og_gather(unsigned long long o, unsigned long long a,
               unsigned long long idx, int outer, int axis_dim, int inner,

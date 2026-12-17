@@ -27,7 +27,7 @@ CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -
 # GEMV goes from ~1.0x to ~1.3x (Q4_0) / ~1.6x (Q8) over -O2. The rest of the
 # tree stays at -O2.
 src/qfmt.o src/qfmt.pic.o src/qfmt_gemv.o src/qfmt_gemv.pic.o: CFLAGS += -O3
-src/vision.o src/vision.pic.o src/vision_gpu.o src/vision_gpu.pic.o src/vision_gemma4.o src/vision_gemma4.pic.o: CFLAGS += -O3
+src/vision.o src/vision.pic.o src/vision_gpu.o src/vision_gpu.pic.o src/vision_gemma4.o src/vision_gemma4.pic.o src/vision_gemma4_gpu.o src/vision_gemma4_gpu.pic.o: CFLAGS += -O3
 src/audio.o src/audio.pic.o src/audio_gemma4.o src/audio_gemma4.pic.o: CFLAGS += -O3
 CXXFLAGS += -Iinclude -Wall -Wextra
 LDLIBS  += -ldl -lm -pthread
@@ -50,7 +50,7 @@ R ?= 4
 W ?= 4
 
 SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c
-SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c src/vision_gemma4.c src/audio.c src/audio_gemma4.c
+SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/vision.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # Terminal line editing is chat frontend code, not engine code: it links into
@@ -389,7 +389,7 @@ tests/test_slot_pool: tests/test_slot_pool.c src/slot_pool.o
 tests/test_manifest: tests/test_manifest.c src/manifest.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision_gpu.o src/vision_gemma4.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
+tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_vision_gpu: tests/test_vision_gpu.c src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
@@ -443,7 +443,7 @@ tools/serve: tools/serve.c tools/serve_http.c tools/serve_http.h $(OBJ_MODEL) $(
 tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_gpu.o src/vision_gemma4.o
+tools/kepler: tools/kepler.c tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c $(OBJ_CORE)

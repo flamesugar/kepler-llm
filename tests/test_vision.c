@@ -1,4 +1,5 @@
-// test_vision — the Qwen3.5-VL CLIP tower on a deterministic fixture.
+// test_vision — the Qwen3.5-VL CLIP and Gemma 4 vision towers on
+// deterministic fixtures (including CPU/GPU parity when a card is present).
 //
 // The encoder was checked against llama.cpp when it was written, but that
 // comparison lived outside the repo. A model file is not in git either, so
@@ -9,6 +10,7 @@
 // different images (a constant encoder would otherwise look healthy).
 #include "vision.h"
 #include "vision_find.h"
+#include "onnx_gpu.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -236,7 +238,23 @@ static float *planar_pattern(int w, int h, int variant) {
     return pix;
 }
 
+static double emb_rel(const float *a, const float *b, size_t n) {
+    double ss = 0.0, se = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)a[i] - b[i];
+        ss += (double)a[i] * a[i];
+        se += d * d;
+    }
+    return ss > 0 ? sqrt(se / ss) : (se == 0 ? 0.0 : 1e9);
+}
+
 static void gemma4_checks(const char *mmproj) {
+    // The structural checks below run on the CPU reference; the GPU tower is
+    // compared against them explicitly when a card is available.
+    char envsave[16] = "";
+    const char *ge = getenv("KEPLER_VISION_GPU");
+    if (ge) snprintf(envsave, sizeof envsave, "%s", ge);
+    setenv("KEPLER_VISION_GPU", "0", 1);
     int pd = -1, pa = -1;
     char err[256] = "";
     check(vision_peek_dim(mmproj, &pd, err, sizeof err) == 0 && pd == 1536,
@@ -291,6 +309,26 @@ static void gemma4_checks(const char *mmproj) {
               n96 == (96 / 48) * (96 / 48) &&
               all_finite(e96, (size_t)n96 * 1536),
               "gemma4 96x96 gives a 2x2 grid of merged tokens");
+        if (og_init() == 0) {
+            setenv("KEPLER_VISION_GPU", "1", 1);
+            float *g0 = NULL, *g96 = NULL;
+            int gn0 = 0, gn96 = 0;
+            check(vision_encode(v, p48a, 48, 48, &g0, &gn0) == 0 &&
+                  gn0 == 1 && g0 && all_finite(g0, 1536),
+                  "gemma4 gpu 48x48 matches shape");
+            check(vision_encode(v, p96, 96, 96, &g96, &gn96) == 0 &&
+                  gn96 == 4 && g96 && all_finite(g96, 4 * 1536),
+                  "gemma4 gpu 96x96 matches shape");
+            double r0 = (e0 && g0 && gn0 == 1) ? emb_rel(e0, g0, 1536) : 1e9;
+            double r96 = (e96 && g96 && gn96 == 4)
+                             ? emb_rel(e96, g96, 4 * 1536) : 1e9;
+            check(r0 < 1e-4, "gemma4 gpu 48x48 close to CPU");
+            check(r96 < 1e-4, "gemma4 gpu 96x96 close to CPU");
+            if (r0 >= 1e-4 || r96 >= 1e-4)
+                printf("  gpu rel L2: 48x48 %.3e, 96x96 %.3e\n", r0, r96);
+            free(g0); free(g96);
+            setenv("KEPLER_VISION_GPU", "0", 1);
+        }
         float *bad = NULL;
         int nbad = 0;
         check(vision_encode(v, p96, 50, 50, &bad, &nbad) != 0 &&
@@ -300,6 +338,8 @@ static void gemma4_checks(const char *mmproj) {
     }
     free(p48a); free(p48b); free(p96);
     vision_free(v);
+    if (ge) setenv("KEPLER_VISION_GPU", envsave, 1);
+    else unsetenv("KEPLER_VISION_GPU");
 
     // Discovery matches the projector architecture, not just the output
     // width: a Gemma 4 model must skip a qwen3vl_merger projector even when

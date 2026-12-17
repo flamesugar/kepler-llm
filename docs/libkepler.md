@@ -460,8 +460,8 @@ make kernel-packs SM_PACKS="30 50 61 75 86"
 ## Чего не делаем
 
 - обучение, файнтюн, мульти-GPU, тензорный параллелизм;
-- другие архитектуры кроме qwen35/GDN и Gemma 4 (CPU-путь: текст,
-  изображения через `gemma4v` и звук через `gemma4a`; Qwen3.8 на arch
+- другие архитектуры кроме qwen35/GDN и Gemma 4 (текст и звук на CPU,
+  изображения через `gemma4v` с CPU/GPU-башней; Qwen3.8 на arch
   qwen35 с `output_gate_type=swish` и untied head поддержана; Gemma 4 MoE,
   Qwen4/QSA — нет);
 - стабильный ABI 1.0 до разреза модели/сессии;

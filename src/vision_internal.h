@@ -18,7 +18,33 @@ typedef struct {
     float *down_w, *down_b;    // [C, F], [C]
 } VL;
 
-typedef struct VisionGemma4 VisionGemma4;
+// Gemma 4 vision tower weights (vision_gemma4.c loads/frees; the CPU and GPU
+// encoders both read them).
+typedef struct {
+    float in_min, in_max, out_min, out_max;
+} G4Clamp;
+
+typedef struct {
+    float *ln1_w;                    // [C]
+    float *q_w, *k_w, *v_w, *out_w; // [C, C]
+    G4Clamp q_cl, k_cl, v_cl, out_cl;
+    float *q_norm, *k_norm;          // [D]
+    float *attn_post_norm;           // [C]
+    float *ln2_w;                    // [C]
+    float *gate_w, *up_w;            // [F, C]
+    float *down_w;                   // [C, F]
+    G4Clamp gate_cl, up_cl, down_cl;
+    float *ffn_post_norm;            // [C]
+} G4Layer;
+
+typedef struct VisionGemma4 {
+    float *patch_w;          // [C, 3*patch*patch]
+    float *pos_x, *pos_y;    // [pos_n, C] each (one allocation at pos_x)
+    int pos_n;
+    G4Layer *layers;         // [L]
+    float *mm_w;             // [proj, C]
+    G4Clamp mm_cl;
+} VisionGemma4;
 
 struct VisionEngine {
     int arch;
@@ -66,5 +92,9 @@ int  vision_gemma4_load(struct VisionEngine *v, GgufFile *g);
 void vision_gemma4_free(struct VisionEngine *v);
 int  vision_gemma4_encode(const struct VisionEngine *v, const float *pix,
                           int tw, int th, float **out, int *n_tokens);
+// GPU tower (vision_gemma4_gpu.c): same result as the CPU encoder, or 1 when
+// the card is unavailable/a launch fails, leaving the caller on the CPU.
+int  vision_gemma4_encode_gpu(const struct VisionEngine *v, const float *pix,
+                              int tw, int th, float **out, int *n_tokens);
 
 #endif

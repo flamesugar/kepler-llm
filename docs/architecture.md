@@ -198,6 +198,25 @@ GEMM по пикселям, и пересылать их на карту дор�
 прогоняет один узор обоими бэкендами на 12/48/192 токенах и сверяет
 эмбеддинги (`rel L2` ≤ 1e-3, факт 3.5e-6…2.6e-5); без mmproj — skip.
 
+Башня Gemma 4 (`src/vision_gemma4_gpu.c`) устроена так же: patch-сборка и
+cos/sin-таблицы для реальных `Wp`/`Hp` готовятся на хосте, веса грузятся и
+освобождаются по слою, скретч возвращается через `og_pool_trim`. На GT 740M
+загрузка слоёв фиксированная, поэтому авто-порог выше — 256 патч-токенов
+(примерно 16×16); `KEPLER_VISION_GPU=1/0` форсирует карту/CPU. Каждый
+ViT-слой — это RMSNorm, клип `in/out` вокруг q/k/v/out/gate/up/down,
+per-head RMSNorm Q/K/V, 2D NEOX RoPE (x для первой половины головы, y для
+второй), полное двунаправленное внимание блоками по 64 запроса
+(строка score дополняется до кратности 4, `g4_softmax` читает шаг строки),
+tanh-GEGLU и post-RMSNorm с residual. Внимание отдаёт `mm_f32_nt`/`mm_f32_nn`,
+остальное — отдельные ядра `g4_rmsnorm` (weighted/weightless), `g4_clamp`,
+`g4_pos_add`, `g4_geglu`, `g4_rope2d`, `g4_pool` (3×3 average pool,
+свёрнутый с `sqrt(C)`), `g4_softmax`. Сверка CPU↔GPU на Gemma 4 mmproj:
+`rel L2 ≈ 2.7e-6` (192×192 -> 288×432, 81 токен), укладывается в допуск
+1e-3; `tests/test_vision` проверяет 48×48 и 96×96 при наличии карты.
+Текстовая модель Gemma 4 при этом остаётся CPU-only
+(`rt_feed_embd_impl` требует CPU-бэкенд), так что GPU-башня работает под
+`vision_encode`/`vision_probe`/`chat --image` с `KLLM_CPU=1`.
+
 ## Общие операции
 
 `src/backend_ops.c` — реестр именованных f32-операций (`layer_norm`, `gelu`,
@@ -241,7 +260,8 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
 | `src/backend_ops.c` | реестр именованных f32-операций: CPU-эталоны и CUDA-запускалки общих ядер (`layer_norm`, `gelu`, `softmax`, `add`, `matmul`) |
 | `src/vision_gpu.c` | башня CLIP и проектор на карте (авто с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
-| `src/vision_gemma4.c` | Gemma 4 vision (CPU): patch-embedding 48×48, 2D RoPE, 3×3 average pool, проектор с GELU |
+| `src/vision_gemma4.c` | Gemma 4 vision (CPU-эталон): patch-embedding 48×48, 2D RoPE, 3×3 average pool, проектор с GELU |
+| `src/vision_gemma4_gpu.c` | башня и проектор Gemma 4 на карте (авто с 256 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
 | `src/audio.c`, `src/audio_gemma4.c` | Gemma 4 audio (`gemma4a`, CPU): манифест/загрузка, 128-bin log-mel, Conformer и проектор; `rt_feed_audio` в `src/runtime.c` |
 | `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
 | `src/pipeline.c` | общая обёртка ONNX-пайплайна: `kepler.json`, граф, исполнитель, выбор бэкенда |

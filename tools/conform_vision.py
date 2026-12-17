@@ -7,10 +7,13 @@ projector on both backends, then compares the embeddings. The CPU path is the
 reference, the GPU path is `KEPLER_VISION_GPU=1`. A machine without a working
 device reports a skip: there is nothing to compare against.
 
-    conform_vision.py [--size 256x192] [--max-rel 1e-3]
+    conform_vision.py [--mmproj PATH] [--size 256x192] [--max-rel 1e-3]
 
-The CPU encode takes seconds, so this is an opt-in target
-(`make conform-vision`), not part of `make test`.
+Works for both vision families (qwen3vl and gemma4v); pass the Gemma 4
+mmproj with --mmproj or KEPLER_VISION_MMPROJ. Gemma 4 snaps small inputs up
+to its minimum pixel budget (e.g. 192x192 becomes 432x432), so its CPU run
+can take tens of seconds. The CPU encode is slow, so this is an opt-in
+target (`make conform-vision`), not part of `make test`.
 """
 import argparse
 import math

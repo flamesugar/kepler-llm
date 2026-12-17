@@ -449,9 +449,10 @@ same machine).
 - Gemma 4 text backbone (experimental, CPU): sliding/full attention with
   shared K/V, PLE, its native chat template and a tool-call DSL
   (`<|tool_call>`).
-- Gemma 4 vision (experimental, CPU): a `gemma4v` tower (patch 48, 3×3
+- Gemma 4 vision (experimental, CPU/GPU): a `gemma4v` tower (patch 48, 3×3
   average pooling, GELU projector) through a separate `mmproj`, with
-  `<|image>`/`<image|>` markers; Gemma 4 audio is not wired yet.
+  `<|image>`/`<image|>` markers; the encoder picks CPU or GPU from the patch
+  grid (the card from 256 patch tokens, `KEPLER_VISION_GPU=1/0` forces it).
 - Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 for matrices, F16/F32 for norms
   and other small tensors; GGUF tensor types are repacked into GPU-native
   layouts at load time.
@@ -476,7 +477,7 @@ same machine).
   `Ctrl+G` in chat (streamed dictation), `--mic`/`--mic-file`,
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,
   `tools/asr_native` (in the source tree).
-- Vision: Qwen3.5-VL and (experimentally) Gemma 4 images on CPU via a
+- Vision: Qwen3.5-VL and (experimentally) Gemma 4 images via a
   separate `mmproj*.gguf` (our own encoders, no llama.cpp; preview).
   `chat --image photo.png --mmproj mmproj.gguf -p "what is this?"` (or
   `--image` with an installed vision model). `chat` picks a `mmproj` whose
@@ -484,8 +485,11 @@ same machine).
   and suggests a matching model on a mismatch. The Qwen3.5-VL encoder
   chooses CPU or GPU from the patch grid (the card from 96 patch tokens;
   `KEPLER_VISION_GPU=1/0` forces the choice); patch embeddings replace
-  `<|image_pad|>` with mrope row/column positions. Gemma 4 is CPU-only and
-  its embeddings sit between `<|image>` and `<image|>` without a pad token.
+  `<|image_pad|>` with mrope row/column positions. The Gemma 4 encoder can
+  use the GPU too (auto from 256 patch tokens, same `KEPLER_VISION_GPU`),
+  while its text model still runs on the CPU path for images
+  (`KLLM_CPU=1`); its embeddings sit between `<|image>` and `<image|>`
+  without a pad token.
   In `agent` mode `view_image` and `screenshot` tools are available.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, session journal/`/resume`, remote
@@ -509,7 +513,8 @@ What works today:
 
 - Qwen3.5-0.8B/2B/4B in GGUF (Q4/Q5/Q6/Q8) on GPU, CPU, or hybrid when
   weights do not fit in VRAM; experimental Gemma 4 E2B (text, chat, tool
-  calls and images via `mmproj`) on the CPU path;
+  calls and images via `mmproj`, including the GPU vision encoder) with the
+  text path on CPU;
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools, automatic context compaction, session journal/`/resume` and a
@@ -529,8 +534,9 @@ Where it is still rough:
 - the API, `chat.conf` format and flags may still change;
 - voice and vision are previews: verified on `ru_vits`/MMS, GigaAM-v4,
   Qwen3.5-VL and Gemma 4, but there is no image or music generation yet, and
-  vision has seen less testing than text; Gemma 4 has no GPU path or audio
-  yet;
+  vision has seen less testing than text; Gemma 4 text and audio are
+  CPU-only for now (audio is library-only), although its vision tower
+  already runs on the GPU;
 - there are no production guarantees: backups, output checks and your own
   tests remain your responsibility.
 

@@ -17,32 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    float in_min, in_max, out_min, out_max;
-} G4Clamp;
-
-typedef struct {
-    float *ln1_w;                    // [C]
-    float *q_w, *k_w, *v_w, *out_w; // [C, C]
-    G4Clamp q_cl, k_cl, v_cl, out_cl;
-    float *q_norm, *k_norm;          // [D]
-    float *attn_post_norm;           // [C]
-    float *ln2_w;                    // [C]
-    float *gate_w, *up_w;            // [F, C]
-    float *down_w;                   // [C, F]
-    G4Clamp gate_cl, up_cl, down_cl;
-    float *ffn_post_norm;            // [C]
-} G4Layer;
-
-struct VisionGemma4 {
-    float *patch_w;          // [C, 3*patch*patch]
-    float *pos_x, *pos_y;    // [pos_n, C] each (one allocation at pos_x)
-    int pos_n;
-    G4Layer *layers;         // [L]
-    float *mm_w;             // [proj, C]
-    G4Clamp mm_cl;
-};
-
 static void g4_clamp_unbounded(G4Clamp *c) {
     c->in_min = -FLT_MAX; c->in_max = FLT_MAX;
     c->out_min = -FLT_MAX; c->out_max = FLT_MAX;
@@ -346,6 +320,27 @@ int vision_gemma4_encode(const struct VisionEngine *v, const float *pix,
     const size_t nc = (size_t)n * (size_t)C;
     const int half = D / 4;
     const int qblk = n < G4_ATTN_QBLK ? n : G4_ATTN_QBLK;
+
+    // GPU tower. KEPLER_VISION_GPU=1 forces the card, =0 forces the CPU, and
+    // unset lets the encoder choose; a device failure falls back here. On the
+    // GT 740M the per-layer upload cost only pays off from ~16x16 patches,
+    // so smaller images stay on the CPU unless the GPU is forced.
+    const char *gpu_env = getenv("KEPLER_VISION_GPU");
+    int use_gpu = gpu_env ? strcmp(gpu_env, "0") != 0 : n >= 256;
+    if (use_gpu) {
+        float *gres = NULL;
+        int gnt = 0;
+        if (vision_gemma4_encode_gpu(v, pix, tw, th, &gres, &gnt) == 0 && gres) {
+            *out = gres;
+            if (n_tokens) *n_tokens = gnt;
+            return 0;
+        }
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            fprintf(stderr, "[vision] Gemma 4 GPU path unavailable; encoding on the CPU\n");
+        }
+    }
 
     float *pf = NULL, *x = NULL, *norm = NULL, *q = NULL, *k = NULL, *vb = NULL;
     float *attn = NULL, *proj = NULL, *ff = NULL, *up = NULL;

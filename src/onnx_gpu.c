@@ -24,6 +24,8 @@ static void *fn_layernorm;
 static void *fn_mm_f32_nt, *fn_mm_f32_nn;
 static void *fn_vision_gelu, *fn_vision_bias, *fn_vision_add;
 static void *fn_vision_qkv_rope;
+static void *fn_g4_rmsnorm, *fn_g4_clamp, *fn_g4_pos_add, *fn_g4_geglu;
+static void *fn_g4_rope2d, *fn_g4_pool, *fn_g4_softmax;
 static void *fn_cast_i32_f32, *fn_cast_u8_f32, *fn_cast_i8_f32;
 static void *fn_cast_bool_f32, *fn_cast_i64_f32;
 static void *fn_cast_f32_i32, *fn_cast_f32_u8, *fn_cast_f32_i8;
@@ -64,6 +66,8 @@ int og_init(void) {
         "mm_f32_nt", "mm_f32_nn", "vision_gelu", "vision_bias",
         "vision_add",
         "vision_qkv_rope",
+        "g4_rmsnorm", "g4_clamp", "g4_pos_add", "g4_geglu",
+        "g4_rope2d", "g4_pool", "g4_softmax",
         "scopy_1", "scopy_2", "scopy_4", "scopy_8",
     };
     static void *ptrs[] = {
@@ -89,6 +93,8 @@ int og_init(void) {
         &fn_mm_f32_nt, &fn_mm_f32_nn, &fn_vision_gelu, &fn_vision_bias,
         &fn_vision_add,
         &fn_vision_qkv_rope,
+        &fn_g4_rmsnorm, &fn_g4_clamp, &fn_g4_pos_add, &fn_g4_geglu,
+        &fn_g4_rope2d, &fn_g4_pool, &fn_g4_softmax,
         &fn_scopy[0], &fn_scopy[1], &fn_scopy[2], &fn_scopy[3],
     };
     char path[512];
@@ -776,6 +782,63 @@ int og_vision_qkv_rope(unsigned long long qkv, unsigned long long bias,
     unsigned gx = (unsigned)((total + 255) / 256);
     void *args[] = { &qkv, &bias, &cs, &sn, &H, &D, &total, &scale };
     return gpu_kernel_launch(fn_vision_qkv_rope, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_rmsnorm(unsigned long long o, unsigned long long a,
+                  unsigned long long w, int rows, int cols, float eps,
+                  int weighted) {
+    if (rows < 0 || cols <= 0) return -1;
+    unsigned gx = (unsigned)((rows + 255) / 256);
+    int has_w = weighted ? 1 : 0;
+    void *args[] = { &o, &a, &w, &rows, &cols, &eps, &has_w };
+    return gpu_kernel_launch(fn_g4_rmsnorm, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_clamp(unsigned long long o, unsigned long long a, int n,
+                float lo, float hi) {
+    if (n <= 0) return 0;
+    unsigned gx = (unsigned)(((size_t)n + 255) / 256);
+    void *args[] = { &o, &a, &n, &lo, &hi };
+    return gpu_kernel_launch(fn_g4_clamp, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_pos_add(unsigned long long x, unsigned long long px,
+                  unsigned long long py, int total, int C, int Wp) {
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)(((size_t)total + 255) / 256);
+    void *args[] = { &x, &px, &py, &total, &C, &Wp };
+    return gpu_kernel_launch(fn_g4_pos_add, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_geglu(unsigned long long o, unsigned long long gate,
+                unsigned long long up, int n) {
+    if (n <= 0) return 0;
+    unsigned gx = (unsigned)(((size_t)n + 255) / 256);
+    void *args[] = { &o, &gate, &up, &n };
+    return gpu_kernel_launch(fn_g4_geglu, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_rope2d(unsigned long long x, unsigned long long cosx,
+                 unsigned long long sinx, unsigned long long cosy,
+                 unsigned long long siny, int Wp, int H, int D, int total) {
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)(((size_t)total + 255) / 256);
+    void *args[] = { &x, &cosx, &sinx, &cosy, &siny, &Wp, &H, &D, &total };
+    return gpu_kernel_launch(fn_g4_rope2d, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_pool(unsigned long long o, unsigned long long a, int total, int C,
+               int Wp, int out_x, int M, float scale) {
+    if (total <= 0) return 0;
+    unsigned gx = (unsigned)(((size_t)total + 255) / 256);
+    void *args[] = { &o, &a, &total, &C, &Wp, &out_x, &M, &scale };
+    return gpu_kernel_launch(fn_g4_pool, gx, 1, 1, 256, 1, 1, 0, args);
+}
+
+int og_g4_softmax(unsigned long long p, int rows, int cols, int stride) {
+    if (rows <= 0 || cols <= 0 || stride < cols) return -1;
+    void *args[] = { &p, &rows, &cols, &stride };
+    return gpu_kernel_launch(fn_g4_softmax, (unsigned)rows, 1, 1, 256, 1, 1, 0, args);
 }
 
 int og_gather(unsigned long long o, unsigned long long a,
