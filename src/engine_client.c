@@ -432,3 +432,113 @@ int engine_client_snapshot_load(EngineClient *c, const char *path, int *pos,
     free(rep);
     return 0;
 }
+
+int engine_client_generate(EngineClient *c, const SampleParams *p, int max_new,
+                           int stop_on_eog, EcTokenFn on_token, void *ud,
+                           int *generated, int *cancelled,
+                           char *err, size_t errcap) {
+    if (generated) *generated = 0;
+    if (cancelled) *cancelled = 0;
+    if (err && errcap) err[0] = 0;
+    if (!c || c->fd < 0) {
+        set_err(err, errcap, "engine_client: connection is closed");
+        return -1;
+    }
+    if (!p || max_new <= 0) {
+        set_err(err, errcap, "engine_client: invalid GENERATE arguments");
+        return -1;
+    }
+    int nb = p->n_bias > 0 ? p->n_bias : 0;
+    size_t cap = 8 + 64 + (size_t)nb * 8;
+    unsigned char *buf = malloc(cap);
+    if (!buf) {
+        set_err(err, errcap, "engine_client: out of memory");
+        return -1;
+    }
+    ErpcWriter w;
+    erpc_writer_init(&w, buf, cap);
+    erpc_writer_u32(&w, (uint32_t)max_new);
+    erpc_writer_u32(&w, stop_on_eog ? 1u : 0u);
+    if (erpc_writer_sample(&w, p) != 0) w.err = 1;
+    if (w.err) {
+        free(buf);
+        set_err(err, errcap, "engine_client: GENERATE request overflow");
+        return -1;
+    }
+    uint32_t req = c->next_id++;
+    if (c->next_id == 0) c->next_id = 1;
+    if (erpc_write_frame(c->fd, ERPC_GENERATE, 0, req, buf, (uint32_t)w.len,
+                         err, errcap)) {
+        free(buf);
+        return -1;
+    }
+    free(buf);
+
+    int count = 0, cancel_sent = 0;
+    for (;;) {
+        ErpcHeader h;
+        void *body = NULL;
+        int rr = erpc_read_frame(c->fd, &h, &body, err, errcap);
+        if (rr == 0) {
+            set_err(err, errcap, "engine_client: worker closed the connection");
+            return -1;
+        }
+        if (rr < 0) return -1;
+        if (h.request_id != req || !(h.flags & ERPC_F_REPLY)) {
+            if (err && errcap)
+                snprintf(err, errcap,
+                         "engine_client: unexpected frame type %u req %u flags %u",
+                         h.type, h.request_id, h.flags);
+            free(body);
+            return -1;
+        }
+        if (h.flags & ERPC_F_ERROR) {
+            size_t n = h.payload_len;
+            if (err && errcap) {
+                size_t copy = n < errcap - 1 ? n : errcap - 1;
+                if (copy && body) memcpy(err, body, copy);
+                err[copy] = 0;
+                if (copy == 0) snprintf(err, errcap, "worker reported an error");
+            }
+            free(body);
+            return -1;
+        }
+        int more = (h.flags & ERPC_F_MORE) != 0;
+        if (h.type == ERPC_TOKEN && more) {
+            if (h.payload_len != 4) {
+                free(body);
+                set_err(err, errcap, "engine_client: malformed TOKEN frame");
+                return -1;
+            }
+            int tok = (int)erpc_get_u32(body);
+            free(body);
+            count++;
+            if (on_token && on_token(tok, ud) && !cancel_sent) {
+                // A CANCEL frame carries the target request id and has no
+                // reply of its own; the terminal CANCELLED frame answers the
+                // GENERATE request.
+                if (erpc_write_frame(c->fd, ERPC_CANCEL, 0, req, NULL, 0,
+                                     err, errcap))
+                    return -1;
+                cancel_sent = 1;
+            }
+            continue;
+        }
+        free(body);
+        if (!more && h.type == ERPC_OK) {
+            if (generated) *generated = count;
+            if (cancelled) *cancelled = 0;
+            return 0;
+        }
+        if (!more && h.type == ERPC_CANCELLED) {
+            if (generated) *generated = count;
+            if (cancelled) *cancelled = 1;
+            return 0;
+        }
+        if (err && errcap)
+            snprintf(err, errcap,
+                     "engine_client: unexpected stream frame type %u flags %u",
+                     h.type, h.flags);
+        return -1;
+    }
+}

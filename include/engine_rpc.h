@@ -58,6 +58,13 @@ typedef struct {
 //   PING       -                                  -> OK
 //   SNAP_SAVE  path:str                           -> OK (snapshot of current state)
 //   SNAP_LOAD  path:str                           -> STATUS pos:u32 n_ctx:u32
+//   GENERATE   max_new:u32, stop_on_eog:u32, then SAMPLE fields
+//              -> zero or more TOKEN frames with ERPC_F_MORE (id:u32 each),
+//                 then one terminal OK or CANCELLED reply without ERPC_F_MORE.
+//                 Each emitted token is appended to the session history.
+//   CANCEL     request_id = id of the active GENERATE; no reply of its own.
+//                 The worker polls for it between generated tokens and ends
+//                 the stream with a CANCELLED terminal reply.
 //   ERROR      UTF-8 text:bytes (reply flag ERPC_F_ERROR)
 //
 // SampleParams fields, in order: temp:f32 top_k:i32 top_p:f32 min_p:f32
@@ -75,6 +82,8 @@ enum {
     ERPC_IS_EOG, ERPC_BOOL,
     ERPC_PING,
     ERPC_SNAP_SAVE, ERPC_SNAP_LOAD,
+    ERPC_GENERATE, ERPC_CANCELLED,
+    ERPC_CANCEL,
     ERPC_ERROR
 };
 

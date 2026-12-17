@@ -16,6 +16,19 @@
 
 static int fails;
 
+typedef struct {
+    int toks[128];
+    int n;
+    int cancel_at;      // index (0-based) at which the callback asks to cancel, -1 = never
+} GenCtx;
+
+static int gen_cb(int tok, void *ud) {
+    GenCtx *g = ud;
+    if (g->n < (int)(sizeof g->toks / sizeof g->toks[0])) g->toks[g->n] = tok;
+    g->n++;
+    return g->cancel_at >= 0 && g->n - 1 == g->cancel_at;
+}
+
 static void check(int ok, const char *what) {
     if (!ok) { printf("FAIL %s\n", what); fails++; }
     else     printf("ok   %s\n", what);
@@ -131,6 +144,56 @@ int main(int argc, char **argv) {
     check(engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 &&
           pos == nids + 1, "failed SNAP_LOAD leaves the session intact");
 
+    // GENERATE streams tokens and feeds them; the same state restored from a
+    // snapshot yields the identical sequence through the manual loop.
+    char snap2[256];
+    snprintf(snap2, sizeof snap2, "/tmp/kllm_snap2_%ld_XXXXXX", (long)getpid());
+    int sfd2 = mkstemp(snap2);
+    if (sfd2 >= 0) { close(sfd2); unlink(snap2); }
+    check(sfd2 >= 0, "create second snapshot path");
+    check(engine_client_snapshot_save(c, snap2, err, sizeof err) == 0,
+          "SNAP_SAVE before GENERATE succeeds");
+    SampleParams gp;
+    sp_defaults(&gp);
+    gp.temp = 0.0f;
+    GenCtx g;
+    memset(&g, 0, sizeof g);
+    g.cancel_at = -1;
+    int ng = -1, was_cancelled = -1;
+    check(engine_client_generate(c, &gp, 4, 0, gen_cb, &g,
+                                 &ng, &was_cancelled, err, sizeof err) == 0 &&
+          was_cancelled == 0 && ng == 4 && g.n == 4,
+          "GENERATE streams the requested tokens");
+    check(engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 &&
+          pos == nids + 1 + ng, "GENERATE feeds emitted tokens into history");
+
+    check(engine_client_snapshot_load(c, snap2, &restored, err, sizeof err) == 0 &&
+          restored == nids + 1, "SNAP_LOAD restores the pre-GENERATE state");
+    int manual_ok = 1;
+    for (int i = 0; i < g.n; i++) {
+        int mt = -1;
+        if (engine_client_greedy(c, &mt, err, sizeof err) || mt != g.toks[i]) {
+            manual_ok = 0;
+            break;
+        }
+        if (engine_client_feed(c, mt, err, sizeof err)) { manual_ok = 0; break; }
+    }
+    check(manual_ok, "manual greedy loop matches the GENERATE stream");
+
+    check(engine_client_snapshot_load(c, snap2, &restored, err, sizeof err) == 0,
+          "SNAP_LOAD before the cancellation test succeeds");
+    GenCtx gc;
+    memset(&gc, 0, sizeof gc);
+    gc.cancel_at = 1;
+    int ncancel = -1, wcancel = -1;
+    check(engine_client_generate(c, &gp, 64, 0, gen_cb, &gc,
+                                 &ncancel, &wcancel, err, sizeof err) == 0 &&
+          wcancel == 1 && ncancel >= 2 && ncancel < 64 && gc.n == ncancel,
+          "CANCEL ends a long GENERATE stream early");
+    check(engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 &&
+          pos == nids + 1 + ncancel,
+          "cancelled GENERATE leaves history at the emitted prefix");
+
     // RESET puts the session back at zero.
     check(engine_client_reset(c, err, sizeof err) == 0 &&
           engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 && pos == 0,
@@ -148,6 +211,7 @@ int main(int argc, char **argv) {
     check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "worker exits cleanly");
 
     unlink(snap);
+    unlink(snap2);
     free(ids);
     printf(fails ? "test_engine_client: %d FAILED\n"
                  : "test_engine_client: all checks passed\n", fails);

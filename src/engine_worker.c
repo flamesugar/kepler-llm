@@ -8,6 +8,7 @@
 #include "runtime.h"
 
 #include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,10 +18,16 @@ typedef struct {
     Runtime *rt;
 } Worker;
 
+static int reply_flags(Worker *w, uint32_t req, uint16_t type, uint32_t flags,
+                       const void *payload, uint32_t len,
+                       char *err, size_t errcap) {
+    return erpc_write_frame(w->fd, type, flags, req, payload, len, err, errcap);
+}
+
 static int reply(Worker *w, uint32_t req, uint16_t type, int is_error,
                  const void *payload, uint32_t len, char *err, size_t errcap) {
     uint32_t flags = ERPC_F_REPLY | (is_error ? ERPC_F_ERROR : 0);
-    return erpc_write_frame(w->fd, type, flags, req, payload, len, err, errcap);
+    return reply_flags(w, req, type, flags, payload, len, err, errcap);
 }
 
 static int fail(Worker *w, uint32_t req, const char *msg, char *err, size_t errcap) {
@@ -226,6 +233,87 @@ static int handle_is_eog(Worker *w, const ErpcHeader *h, ErpcReader *r,
     return reply(w, h->request_id, ERPC_BOOL, 0, buf, sizeof buf, err, errcap);
 }
 
+// Poll the connection between tokens for a CANCEL aimed at `req`. Returns 1
+// when cancelled, 0 otherwise, and -1 on a transport/protocol error. A frame
+// that is not CANCEL during GENERATE is a protocol error: the client must not
+// have another request outstanding while consuming a token stream.
+static int poll_cancel(Worker *w, uint32_t req, char *err, size_t errcap) {
+    struct pollfd pfd = { .fd = w->fd, .events = POLLIN };
+    int pr = poll(&pfd, 1, 0);
+    if (pr <= 0) return 0;
+    if (!(pfd.revents & POLLIN)) {
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            snprintf(err, errcap, "connection closed during GENERATE");
+            return -1;
+        }
+        return 0;
+    }
+    ErpcHeader h;
+    void *body = NULL;
+    int rr = erpc_read_frame(w->fd, &h, &body, err, errcap);
+    if (rr <= 0) {
+        if (rr == 0) snprintf(err, errcap, "connection closed during GENERATE");
+        return -1;
+    }
+    free(body);
+    if (h.type == ERPC_CANCEL && h.request_id == req) return 1;
+    snprintf(err, errcap, "unexpected frame type %u during GENERATE", h.type);
+    return -1;
+}
+
+static int handle_generate(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                           char *err, size_t errcap) {
+    if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
+    uint32_t max_new = erpc_reader_u32(r);
+    int stop_eog = erpc_reader_u32(r) ? 1 : 0;
+    SampleParams p;
+    int ok = erpc_reader_sample(r, &p);
+    if (!ok || r->err) {
+        erpc_sample_free(&p);
+        return fail(w, h->request_id, "GENERATE parameters are malformed",
+                    err, errcap);
+    }
+    if (max_new > (uint32_t)INT_MAX) {
+        erpc_sample_free(&p);
+        return fail(w, h->request_id, "GENERATE length is too large", err, errcap);
+    }
+    int rc = 0;
+    unsigned emitted = 0;
+    for (uint32_t i = 0; i < max_new; i++) {
+        int pc = poll_cancel(w, h->request_id, err, errcap);
+        if (pc < 0) { rc = -1; break; }
+        if (pc > 0) {
+            rc = reply(w, h->request_id, ERPC_CANCELLED, 0, NULL, 0,
+                       err, errcap);
+            erpc_sample_free(&p);
+            return rc;
+        }
+        int tok = rt_sample(w->rt, &p);
+        if (tok < 0) {
+            rc = fail(w, h->request_id, "GENERATE sampling failed", err, errcap);
+            break;
+        }
+        unsigned char tb[4];
+        erpc_put_u32(tb, (uint32_t)tok);
+        if (reply_flags(w, h->request_id, ERPC_TOKEN,
+                        ERPC_F_REPLY | ERPC_F_MORE, tb, sizeof tb,
+                        err, errcap)) {
+            rc = -1;
+            break;
+        }
+        emitted++;
+        if (rt_feed(w->rt, tok)) {
+            rc = fail(w, h->request_id, "GENERATE feed failed", err, errcap);
+            break;
+        }
+        if (stop_eog && rt_is_eog(w->rt, tok)) break;
+    }
+    erpc_sample_free(&p);
+    if (rc) return rc;
+    (void)emitted;
+    return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
+}
+
 static int handle_snap_save(Worker *w, const ErpcHeader *h, ErpcReader *r,
                             char *err, size_t errcap) {
     if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
@@ -289,6 +377,11 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
         return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
     case ERPC_SNAP_SAVE: return handle_snap_save(w, h, r, err, errcap);
     case ERPC_SNAP_LOAD: return handle_snap_load(w, h, r, err, errcap);
+    case ERPC_GENERATE: return handle_generate(w, h, r, err, errcap);
+    case ERPC_CANCEL:
+        // A cancel frame has no reply of its own; it is only interpreted while
+        // a GENERATE is polling the socket between tokens. Idle: consume it.
+        return 0;
     default:
         return fail(w, h->request_id, "unknown engine command", err, errcap);
     }

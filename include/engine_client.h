@@ -58,6 +58,19 @@ int engine_client_pos(EngineClient *c, int *pos, int *n_ctx,
                       char *err, size_t errcap);
 int engine_client_is_eog(EngineClient *c, int id, int *is_eog,
                          char *err, size_t errcap);
+// Stream up to max_new tokens from the current session state, feeding every
+// emitted token back into the session. on_token is called for each token in
+// order; returning non-zero asks the client to send CANCEL and drain the
+// stream. On success returns 0, sets *generated to the number of tokens
+// received and *cancelled to 1 when the worker ended the stream with
+// CANCELLED (including when cancellation lost the race and generation
+// finished normally: then *cancelled stays 0). on_token may be NULL.
+typedef int (*EcTokenFn)(int token, void *ud);
+int engine_client_generate(EngineClient *c, const SampleParams *p, int max_new,
+                           int stop_on_eog, EcTokenFn on_token, void *ud,
+                           int *generated, int *cancelled,
+                           char *err, size_t errcap);
+
 int engine_client_snapshot_save(EngineClient *c, const char *path,
                                 char *err, size_t errcap);
 // Restores the snapshot; on success *pos receives the restored length.
