@@ -1,0 +1,67 @@
+// engine_client.h — synchronous client for the framed engine worker protocol.
+//
+// One EngineClient owns one connected socket to a worker (or to the worker
+// side of a socketpair in tests). Calls are serialized: each function sends
+// one request and waits for its reply, including a detailed error string when
+// the worker reports ERPC_F_ERROR. This is the building block for the
+// supervisor and for a future Runtime transport; it does not create threads
+// or a second event loop.
+#ifndef KEPLER_ENGINE_CLIENT_H
+#define KEPLER_ENGINE_CLIENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "sampler.h"
+
+typedef struct EngineClient EngineClient;
+
+typedef struct {
+    int  n_ctx;
+    int  n_vocab;
+    int  gemma4;
+    char backend[32];
+} EcLoaded;
+
+// Adopt an already-connected stream. On success the client owns `fd` (closing
+// the client closes it). Returns NULL on allocation failure.
+EngineClient *engine_client_new(int fd);
+
+// Connect to a Unix-domain socket, retrying every 20 ms until `timeout_ms`
+// elapses (a freshly spawned worker may not have bound the socket yet).
+EngineClient *engine_client_connect(const char *path, int timeout_ms,
+                                    char *err, size_t errcap);
+void          engine_client_close(EngineClient *c);
+// The underlying descriptor, for poll(2) based callers; -1 when closed.
+int           engine_client_fd(const EngineClient *c);
+
+// All calls return 0 on success and -1 on failure with a human-readable
+// message in `err`. Server-side command errors leave the connection usable.
+int engine_client_ping(EngineClient *c, char *err, size_t errcap);
+int engine_client_load(EngineClient *c, const char *path, int n_ctx,
+                       uint64_t seed, EcLoaded *info, char *err, size_t errcap);
+int engine_client_free(EngineClient *c, char *err, size_t errcap);
+int engine_client_reset(EngineClient *c, char *err, size_t errcap);
+// On success *ids is malloc'ed with *n entries and must be freed by the caller.
+int engine_client_encode(EngineClient *c, const char *text, int **ids, int *n,
+                         char *err, size_t errcap);
+int engine_client_prefill(EngineClient *c, const int *ids, int n,
+                          char *err, size_t errcap);
+int engine_client_feed(EngineClient *c, int id, char *err, size_t errcap);
+int engine_client_greedy(EngineClient *c, int *tok, char *err, size_t errcap);
+int engine_client_sample(EngineClient *c, const SampleParams *p, int *tok,
+                         char *err, size_t errcap);
+// Raw UTF-8 bytes of one token piece, NUL-terminated in `buf`. Returns the
+// piece length (which may exceed cap-1 when truncated) or -1 on error.
+int engine_client_piece(EngineClient *c, int id, char *buf, size_t cap,
+                        char *err, size_t errcap);
+int engine_client_pos(EngineClient *c, int *pos, int *n_ctx,
+                      char *err, size_t errcap);
+int engine_client_is_eog(EngineClient *c, int id, int *is_eog,
+                         char *err, size_t errcap);
+int engine_client_snapshot_save(EngineClient *c, const char *path,
+                                char *err, size_t errcap);
+// Restores the snapshot; on success *pos receives the restored length.
+int engine_client_snapshot_load(EngineClient *c, const char *path, int *pos,
+                                char *err, size_t errcap);
+
+#endif

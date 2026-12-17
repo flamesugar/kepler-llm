@@ -1,0 +1,155 @@
+// test_engine_client — synchronous client against a worker over a socketpair.
+//
+// Covers the request/reply wrapper, server error passthrough, the snapshot
+// save/load commands, and that restoring a snapshot reproduces the exact next
+// greedy tokens from the prefill point.
+#include "engine_client.h"
+#include "engine_worker.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int fails;
+
+static void check(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); fails++; }
+    else     printf("ok   %s\n", what);
+}
+
+int main(int argc, char **argv) {
+    const char *model = argc > 1 ? argv[1] : getenv("KLLM_TEST_MODEL");
+    if (!model || !*model) return 2;
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { perror("socketpair"); return 2; }
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 2; }
+    if (pid == 0) {
+        close(sv[0]);
+        signal(SIGPIPE, SIG_IGN);
+        char werr[256];
+        int rc = engine_worker_serve(sv[1], werr, sizeof werr);
+        if (rc) fprintf(stderr, "worker: %s\n", werr);
+        close(sv[1]);
+        _exit(rc ? 1 : 0);
+    }
+    close(sv[1]);
+    signal(SIGPIPE, SIG_IGN);
+    alarm(300);
+
+    EngineClient *c = engine_client_new(sv[0]);
+    check(c != NULL && engine_client_fd(c) == sv[0], "client adopts the stream");
+    char err[512];
+    err[0] = 0;
+
+    check(engine_client_ping(c, err, sizeof err) == 0, "PING succeeds");
+
+    int tok = -1;
+    check(engine_client_greedy(c, &tok, err, sizeof err) == -1 &&
+          strstr(err, "no model") != NULL,
+          "GREEDY before LOAD reports a server error");
+
+    EcLoaded info;
+    const int ctx = 512;
+    check(engine_client_load(c, model, ctx, 12345, &info, err, sizeof err) == 0,
+          "LOAD succeeds");
+    check(info.n_ctx >= ctx && info.n_vocab > 0 && info.backend[0] != 0,
+          "LOADED info is populated");
+    printf("     client: ctx %d, vocab %d, backend %s\n",
+           info.n_ctx, info.n_vocab, info.backend);
+
+    const char *prompt = "The capital of France is";
+    int *ids = NULL, nids = 0;
+    check(engine_client_encode(c, prompt, &ids, &nids, err, sizeof err) == 0 &&
+          nids > 0, "ENCODE returns ids");
+    check(engine_client_prefill(c, ids, nids, err, sizeof err) == 0,
+          "PREFILL succeeds");
+
+    int pos = -1, nctx = -1;
+    check(engine_client_pos(c, &pos, &nctx, err, sizeof err) == 0 &&
+          pos == nids && nctx == info.n_ctx, "POS reflects prefill");
+
+    int t0 = -1;
+    check(engine_client_greedy(c, &t0, err, sizeof err) == 0 && t0 >= 0,
+          "GREEDY at the prompt yields a token");
+
+    SampleParams sp;
+    sp_defaults(&sp);
+    sp.temp = 0.0f;
+    int ts = -1;
+    check(engine_client_sample(c, &sp, &ts, err, sizeof err) == 0 && ts == t0,
+          "SAMPLE with temp=0 matches GREEDY");
+
+    char piece[256];
+    int plen = engine_client_piece(c, t0, piece, sizeof piece, err, sizeof err);
+    check(plen > 0 && piece[0] != 0, "PIECE returns text for the token");
+    printf("     first piece: %s\n", piece);
+
+    int is_eog = -1;
+    check(engine_client_is_eog(c, t0, &is_eog, err, sizeof err) == 0 &&
+          (is_eog == 0 || is_eog == 1), "IS_EOG returns a boolean");
+
+    // Snapshot the state after the prompt, advance, then restore and check
+    // that the same deterministic tokens come out again.
+    char snap[256];
+    snprintf(snap, sizeof snap, "/tmp/kllm_snap_%ld_XXXXXX", (long)getpid());
+    int sfd = mkstemp(snap);
+    if (sfd >= 0) { close(sfd); unlink(snap); }
+    check(sfd >= 0, "create snapshot path");
+    check(engine_client_snapshot_save(c, snap, err, sizeof err) == 0,
+          "SNAP_SAVE succeeds");
+
+    check(engine_client_feed(c, t0, err, sizeof err) == 0, "FEED succeeds");
+    int t1 = -1;
+    check(engine_client_greedy(c, &t1, err, sizeof err) == 0 && t1 >= 0,
+          "GREEDY after FEED yields a token");
+    check(engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 &&
+          pos == nids + 1, "POS advanced after FEED");
+
+    int restored = -1;
+    check(engine_client_snapshot_load(c, snap, &restored, err, sizeof err) == 0 &&
+          restored == nids, "SNAP_LOAD restores the saved position");
+    check(engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 && pos == nids,
+          "POS matches snapshot after restore");
+
+    int r0 = -1, r1 = -1;
+    check(engine_client_greedy(c, &r0, err, sizeof err) == 0 && r0 == t0,
+          "restored state reproduces the first token");
+    check(engine_client_feed(c, r0, err, sizeof err) == 0 &&
+          engine_client_greedy(c, &r1, err, sizeof err) == 0 && r1 == t1,
+          "restored state reproduces the continuation");
+
+    // A failed load leaves the live session untouched.
+    check(engine_client_snapshot_load(c, "/nonexistent/kllm-snapshot",
+                                      &restored, err, sizeof err) == -1 &&
+          err[0] != 0, "SNAP_LOAD of a missing file reports an error");
+    check(engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 &&
+          pos == nids + 1, "failed SNAP_LOAD leaves the session intact");
+
+    // RESET puts the session back at zero.
+    check(engine_client_reset(c, err, sizeof err) == 0 &&
+          engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 && pos == 0,
+          "RESET clears the session position");
+
+    check(engine_client_free(c, err, sizeof err) == 0, "FREE succeeds");
+    check(engine_client_greedy(c, &tok, err, sizeof err) == -1,
+          "GREEDY after FREE reports an error");
+    check(engine_client_snapshot_save(c, snap, err, sizeof err) == -1,
+          "SNAP_SAVE without a model reports an error");
+
+    engine_client_close(c);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "worker exits cleanly");
+
+    unlink(snap);
+    free(ids);
+    printf(fails ? "test_engine_client: %d FAILED\n"
+                 : "test_engine_client: all checks passed\n", fails);
+    return fails ? 1 : 0;
+}

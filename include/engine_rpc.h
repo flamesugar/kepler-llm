@@ -9,7 +9,8 @@
 //
 // The framing layer carries no model tensors: the worker owns tokenization,
 // KV cache, sampling and snapshots. Payload formats for individual message
-// types are built on the helpers here.
+// types are built on the helpers here. PIECE/TEXT carries the raw UTF-8 bytes
+// of one token piece as the whole payload (the header length delimits it).
 #ifndef KEPLER_ENGINE_RPC_H
 #define KEPLER_ENGINE_RPC_H
 
@@ -54,6 +55,9 @@ typedef struct {
 //   PIECE      id:u32                             -> TEXT text:bytes
 //   POS        -                                  -> STATUS pos:u32 n_ctx:u32
 //   IS_EOG     id:u32                             -> BOOL value:u32
+//   PING       -                                  -> OK
+//   SNAP_SAVE  path:str                           -> OK (snapshot of current state)
+//   SNAP_LOAD  path:str                           -> STATUS pos:u32 n_ctx:u32
 //   ERROR      UTF-8 text:bytes (reply flag ERPC_F_ERROR)
 //
 // SampleParams fields, in order: temp:f32 top_k:i32 top_p:f32 min_p:f32
@@ -69,6 +73,8 @@ enum {
     ERPC_PIECE, ERPC_TEXT,
     ERPC_POS, ERPC_STATUS,
     ERPC_IS_EOG, ERPC_BOOL,
+    ERPC_PING,
+    ERPC_SNAP_SAVE, ERPC_SNAP_LOAD,
     ERPC_ERROR
 };
 

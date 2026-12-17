@@ -226,6 +226,46 @@ static int handle_is_eog(Worker *w, const ErpcHeader *h, ErpcReader *r,
     return reply(w, h->request_id, ERPC_BOOL, 0, buf, sizeof buf, err, errcap);
 }
 
+static int handle_snap_save(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                            char *err, size_t errcap) {
+    if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
+    int bad = 0;
+    char *path = read_text(r, &bad);
+    if (bad || r->err || !path || !*path) {
+        free(path);
+        return fail(w, h->request_id, "SNAP_SAVE needs a non-empty path", err, errcap);
+    }
+    RtSnap *s = rt_snapshot(w->rt);
+    int rc = s ? rt_snapshot_save(s, path) : -1;
+    rt_snapshot_free(s);
+    free(path);
+    if (rc) return fail(w, h->request_id, "SNAP_SAVE failed", err, errcap);
+    return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
+}
+
+static int handle_snap_load(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                            char *err, size_t errcap) {
+    if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
+    int bad = 0;
+    char *path = read_text(r, &bad);
+    if (bad || r->err || !path || !*path) {
+        free(path);
+        return fail(w, h->request_id, "SNAP_LOAD needs a non-empty path", err, errcap);
+    }
+    RtSnap *s = rt_snapshot_load(w->rt, path);
+    free(path);
+    int rc = s ? rt_restore(w->rt, s) : -1;
+    rt_snapshot_free(s);
+    if (rc) return fail(w, h->request_id, "SNAP_LOAD failed", err, errcap);
+    unsigned char buf[8];
+    ErpcWriter out;
+    erpc_writer_init(&out, buf, sizeof buf);
+    erpc_writer_u32(&out, (uint32_t)rt_pos(w->rt));
+    erpc_writer_u32(&out, (uint32_t)rt_n_ctx(w->rt));
+    return reply(w, h->request_id, ERPC_STATUS, 0, buf, (uint32_t)out.len,
+                 err, errcap);
+}
+
 static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
                   char *err, size_t errcap) {
     switch (h->type) {
@@ -245,6 +285,10 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
     case ERPC_PIECE:   return handle_piece(w, h, r, err, errcap);
     case ERPC_POS:     return handle_pos(w, h, r, err, errcap);
     case ERPC_IS_EOG:  return handle_is_eog(w, h, r, err, errcap);
+    case ERPC_PING:
+        return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
+    case ERPC_SNAP_SAVE: return handle_snap_save(w, h, r, err, errcap);
+    case ERPC_SNAP_LOAD: return handle_snap_load(w, h, r, err, errcap);
     default:
         return fail(w, h->request_id, "unknown engine command", err, errcap);
     }
