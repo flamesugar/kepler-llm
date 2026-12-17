@@ -86,6 +86,8 @@ int main(int argc, char **argv) {
     int pos = -1, nctx = -1;
     check(engine_client_pos(c, &pos, &nctx, err, sizeof err) == 0 &&
           pos == nids && nctx == info.n_ctx, "POS reflects prefill");
+    check(engine_client_park(c, "prompt", err, sizeof err) == 0,
+          "PARK the rendered prompt prefix");
 
     int t0 = -1;
     check(engine_client_greedy(c, &t0, err, sizeof err) == 0 && t0 >= 0,
@@ -251,8 +253,39 @@ int main(int argc, char **argv) {
           again3 == baseline, "resumed session produces the same next token");
     check(engine_client_park(c, "after-prompt", err, sizeof err) == 0,
           "PARK replaces an existing name");
-    check(engine_client_session_free(c, sid3, err, sizeof err) == 0 &&
-          engine_client_session_use(c, 1, &p3, NULL, err, sizeof err) == 0 &&
+
+    // PREFILL_AUTO picks the parked prompt prefix and only computes the tail.
+    int *ext = malloc((size_t)(nids + 1) * sizeof *ext);
+    int cached = -1, paux = -1, auto_ok = 0;
+    if (ext) {
+        memcpy(ext, ids, (size_t)nids * sizeof *ext);
+        ext[nids] = t0;
+        auto_ok = engine_client_prefill_auto(c, ext, nids + 1, &cached, &paux,
+                                             err, sizeof err) == 0 &&
+                  cached == nids && paux == nids + 1;
+    }
+    check(auto_ok, "PREFILL_AUTO reuses the parked prefix");
+    int next_auto = -1;
+    check(engine_client_greedy(c, &next_auto, err, sizeof err) == 0 &&
+          next_auto == t1, "auto-prefilled tail matches the manual continuation");
+    free(ext);
+
+    // With no parked match and no live prefix, PREFILL_AUTO simply prefills.
+    int sid4 = -1, ctx4 = -1, p4 = -1, cached4 = -1;
+    int *q4 = NULL, qn4 = 0;
+    check(engine_client_session_new(c, 0, 11, &sid4, &ctx4, err, sizeof err) == 0 &&
+          engine_client_session_use(c, sid4, &p4, NULL, err, sizeof err) == 0 &&
+          engine_client_encode(c, "9 - 4 =", &q4, &qn4, err, sizeof err) == 0 &&
+          qn4 > 0 && engine_client_prefill_auto(c, q4, qn4, &cached4, &p4,
+                                                err, sizeof err) == 0 &&
+          cached4 == 0 && p4 == qn4,
+          "PREFILL_AUTO without a match prefills from scratch");
+    check(engine_client_session_free(c, sid4, err, sizeof err) == 0,
+          "free the auto-prefill test session");
+    free(q4);
+    check(engine_client_session_free(c, sid3, err, sizeof err) == 0,
+          "free the prefix-resume session");
+    check(engine_client_session_use(c, 1, &p3, NULL, err, sizeof err) == 0 &&
           p3 == pos1, "first session state is intact after the park tests");
 
     // RESET puts the session back at zero.

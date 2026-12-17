@@ -285,6 +285,42 @@ int engine_client_prefill(EngineClient *c, const int *ids, int n,
     return rc;
 }
 
+int engine_client_prefill_auto(EngineClient *c, const int *ids, int n,
+                               int *cached, int *pos,
+                               char *err, size_t errcap) {
+    if (cached) *cached = 0;
+    if (pos) *pos = 0;
+    if (n < 0 || (n > 0 && !ids)) {
+        set_err(err, errcap, "engine_client: invalid PREFILL_AUTO token list");
+        return -1;
+    }
+    size_t blen = 4 + (size_t)n * 4;
+    unsigned char *buf = malloc(blen ? blen : 1);
+    if (!buf) {
+        set_err(err, errcap, "engine_client: out of memory");
+        return -1;
+    }
+    ErpcWriter w;
+    erpc_writer_init(&w, buf, blen);
+    erpc_writer_tokens(&w, ids, (uint32_t)n);
+    unsigned char *rep = NULL;
+    uint32_t rlen = 0;
+    int rc = w.err ? -1 : ec_call(c, ERPC_PREFILL_AUTO, buf, (uint32_t)w.len,
+                                  ERPC_STATUS, &rep, &rlen, err, errcap);
+    if (w.err) set_err(err, errcap, "engine_client: PREFILL_AUTO request overflow");
+    free(buf);
+    if (rc) return -1;
+    if (rlen != 8) {
+        free(rep);
+        set_err(err, errcap, "engine_client: malformed PREFILL_AUTO reply");
+        return -1;
+    }
+    if (cached) *cached = (int)erpc_get_u32(rep);
+    if (pos) *pos = (int)erpc_get_u32(rep + 4);
+    free(rep);
+    return 0;
+}
+
 int engine_client_feed(EngineClient *c, int id, char *err, size_t errcap) {
     unsigned char buf[4];
     erpc_put_u32(buf, (uint32_t)id);

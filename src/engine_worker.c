@@ -221,6 +221,54 @@ static int handle_encode(Worker *w, const ErpcHeader *h, ErpcReader *r,
     return rc;
 }
 
+static int handle_prefill_auto(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                               char *err, size_t errcap) {
+    if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
+    uint32_t n = erpc_reader_u32(r);
+    if (r->err || n > (uint32_t)rt_n_ctx(w->rt))
+        return fail(w, h->request_id, "PREFILL_AUTO token count is invalid",
+                    err, errcap);
+    int *ids = n ? malloc((size_t)n * sizeof *ids) : NULL;
+    if (n && !ids)
+        return fail(w, h->request_id, "out of memory for PREFILL_AUTO", err, errcap);
+    for (uint32_t i = 0; i < n; i++) ids[i] = (int)erpc_reader_i32(r);
+    if (r->err) {
+        free(ids);
+        return fail(w, h->request_id, "PREFILL_AUTO payload is malformed",
+                    err, errcap);
+    }
+    int ni = (int)n;
+    int best = rt_reusable_prefix(w->rt, ids, ni);
+    int best_i = -1;
+    for (int i = 0; i < w->n_parked; i++) {
+        int m = rt_snapshot_match(w->parked[i].snap, ids, ni);
+        if (m > best) { best = m; best_i = i; }
+    }
+    int rc = 0;
+    if (best_i >= 0) {
+        if (rt_restore(w->rt, w->parked[best_i].snap)) {
+            free(ids);
+            return fail(w, h->request_id, "PREFILL_AUTO: restore failed",
+                        err, errcap);
+        }
+        w->parked[best_i].used = ++w->park_clock;
+    }
+    if (best < ni && rt_prefill(w->rt, ids + best, ni - best)) {
+        free(ids);
+        return fail(w, h->request_id, "PREFILL_AUTO failed", err, errcap);
+    }
+    free(ids);
+    unsigned char buf[8];
+    ErpcWriter out;
+    erpc_writer_init(&out, buf, sizeof buf);
+    erpc_writer_u32(&out, (uint32_t)best);
+    erpc_writer_u32(&out, (uint32_t)rt_pos(w->rt));
+    if (out.err)
+        return fail(w, h->request_id, "PREFILL_AUTO reply overflow", err, errcap);
+    return reply(w, h->request_id, ERPC_STATUS, 0, buf, (uint32_t)out.len,
+                 err, errcap);
+}
+
 static int handle_prefill(Worker *w, const ErpcHeader *h, ErpcReader *r,
                           char *err, size_t errcap) {
     if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
@@ -629,6 +677,7 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
     case ERPC_SESSION_FREE: return handle_session_free(w, h, r, err, errcap);
     case ERPC_PARK:    return handle_park(w, h, r, err, errcap);
     case ERPC_RESUME:  return handle_resume(w, h, r, err, errcap);
+    case ERPC_PREFILL_AUTO: return handle_prefill_auto(w, h, r, err, errcap);
     case ERPC_GENERATE: return handle_generate(w, h, r, err, errcap);
     case ERPC_CANCEL:
         // A cancel frame has no reply of its own; it is only interpreted while

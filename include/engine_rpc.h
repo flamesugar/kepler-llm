@@ -86,6 +86,11 @@ typedef struct {
 //                 are evicted to stay within the worker's park byte budget.
 //   RESUME     name:str                      -> STATUS pos:u32 n_ctx:u32
 //                 Restore a parked snapshot into the current session.
+//   PREFILL_AUTO n:u32 ids:i32*n             -> STATUS cached:u32 pos:u32
+//                 Feed a prompt choosing the longest reusable prefix among the
+//                 current session state and every PARK snapshot. If a parked
+//                 snapshot wins, it is restored first; only the remaining
+//                 tokens go through prefill. `cached` is the reused length.
 //   ERROR      UTF-8 text:bytes (reply flag ERPC_F_ERROR)
 //
 // SampleParams fields, in order: temp:f32 top_k:i32 top_p:f32 min_p:f32
@@ -106,7 +111,7 @@ enum {
     ERPC_GENERATE, ERPC_CANCELLED,
     ERPC_CANCEL,
     ERPC_SESSION_NEW, ERPC_SESSION_USE, ERPC_SESSION_FREE,
-    ERPC_PARK, ERPC_RESUME,
+    ERPC_PARK, ERPC_RESUME, ERPC_PREFILL_AUTO,
     ERPC_ERROR
 };
 

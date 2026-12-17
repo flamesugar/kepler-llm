@@ -66,6 +66,14 @@ int engine_client_session_use(EngineClient *c, int sid, int *pos, int *out_ctx,
 int engine_client_session_free(EngineClient *c, int sid,
                                char *err, size_t errcap);
 
+// Feed a prompt reusing the longest prefix available from the current session
+// or any parked snapshot (restoring it when a parked one wins), then prefill
+// only the remainder. *cached receives the reused token count, *pos the new
+// session position.
+int engine_client_prefill_auto(EngineClient *c, const int *ids, int n,
+                               int *cached, int *pos,
+                               char *err, size_t errcap);
+
 // Named in-RAM snapshot of the current session (prefix-cache / parked-agent
 // primitive). A later RESUME, in this or any other session of the same model,
 // restores KV/recurrent state, logits and history.
