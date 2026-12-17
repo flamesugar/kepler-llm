@@ -16,15 +16,31 @@
 
 int main(int argc, char **argv) {
     const char *path = NULL;
+    int inherited_fd = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--listen") && i + 1 < argc) path = argv[++i];
-        else {
-            fprintf(stderr, "usage: %s --listen /path/to/socket\n", argv[0]);
+        else if (!strcmp(argv[i], "--fd") && i + 1 < argc) {
+            inherited_fd = atoi(argv[++i]);
+            if (inherited_fd < 0) {
+                fprintf(stderr, "engine_worker: bad --fd\n");
+                return 2;
+            }
+        } else {
+            fprintf(stderr, "usage: %s --listen /path/to/socket | --fd N\n",
+                    argv[0]);
             return 2;
         }
     }
+    signal(SIGPIPE, SIG_IGN);
+    if (inherited_fd >= 0) {
+        char err[512];
+        int rc = engine_worker_serve(inherited_fd, err, sizeof err);
+        if (rc) fprintf(stderr, "engine_worker: %s\n", err);
+        close(inherited_fd);
+        return rc ? 1 : 0;
+    }
     if (!path || !*path) {
-        fprintf(stderr, "usage: %s --listen /path/to/socket\n", argv[0]);
+        fprintf(stderr, "usage: %s --listen /path/to/socket | --fd N\n", argv[0]);
         return 2;
     }
     struct sockaddr_un sa;
@@ -35,7 +51,6 @@ int main(int argc, char **argv) {
         return 2;
     }
     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
-    signal(SIGPIPE, SIG_IGN);
 
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (lfd < 0) { perror("engine_worker: socket"); return 1; }

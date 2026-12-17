@@ -423,9 +423,11 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   через транспорт не передаются.
 - `include/engine_worker.h` и `src/engine_worker.c` — серверная сторона
   протокола поверх `Runtime`: команды `LOAD/FREE/RESET/ENCODE/PREFILL/FEED/
-  SAMPLE/GREEDY/PIECE/POS/IS_EOG` с кодами ошибок в кадре, без передачи
-  тензоров. `tools/engine_worker --listen <unix-socket>` обслуживает одно
-  подключение и выходит — это будущий процесс-воркер супервизора.
+  SAMPLE/GREEDY/PIECE/POS/IS_EOG/PING`, снимки (`SNAP_SAVE`/`SNAP_LOAD`) и
+  потоковая генерация (`GENERATE`/`CANCEL`) с кодами ошибок в кадре, без
+  передачи тензоров. `tools/engine_worker --listen <unix-socket>` (или
+  `--fd N` для сокета, унаследованного от супервизора) обслуживает одно
+  подключение и выходит — это процесс-воркер супервизора.
 - `include/engine_client.h` и `src/engine_client.c` — синхронный клиент
   воркера: подключение к Unix-сокету с ожиданием готовности, запрос/ответ
   с `request_id`, передача текста ошибки сервера, обёртки над load/free/
@@ -442,6 +444,14 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   `OK`/`CANCELLED`, а `CANCEL` (без отдельного ответа) опрашивается между
   токенами; `engine_client_generate()` отдаёт токены колбэку и умеет
   остановить поток по его запросу.
+- `include/engine_proc.h` и `src/engine_proc.c` — жизненный цикл локального
+  воркера: `engine_proc_spawn()` создаёт `socketpair`, форкает и `exec`-ает
+  `engine_worker --fd 3`, ждёт `PING` с таймаутом и отдаёт `EngineClient` +
+  pid; `engine_proc_stop()` закрывает сокет и добивает процесс
+  (`SIGTERM`→`SIGKILL`). Форк делается до создания CUDA-контекста в
+  родителе, поэтому память и GPU-состояние в ребёнка не копируются.
+  `tests/test_engine_proc` проверяет спавн настоящего бинарника, загрузку
+  модели, генерацию и корректное завершение.
 
 Осталось: фейковый GPU-бэкенд, который считает без CUDA (таблица бэкендов
 пока вызывает существующие `qw_forward_*`).
