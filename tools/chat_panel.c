@@ -600,7 +600,22 @@ void open_settings(Chat *c) {
         else
             chat_log("[%s place %s ...]\n", trc("reloading with", "перезапуск с"),
                      c->cfg.place);
-        reexec_self(c, m, nc);
+        // A device-layout change reshapes the global place profile, so it
+        // still needs a fresh process. Model/ctx reload the engine in place
+        // and keep the shell, transcript and journal alive.
+        if (reload_place) {
+            reexec_self(c, m, nc);
+        } else {
+            int r = chat_engine_reload(c, m, nc);
+            if (r == 1) {
+                reexec_self(c, m, nc);
+            } else if (r < 0 && (reload_model || reload_ctx)) {
+                if (reload_model)
+                    snprintf(c->cfg.model, sizeof c->cfg.model, "%s", old_model);
+                if (reload_ctx) c->cfg.ctx = old_ctx;
+                if (changed && saved) chatc_save(&c->cfg);
+            }
+        }
     }
     chat_apply_cfg(c);
     if (ui_on()) cui_redraw(g_cui);

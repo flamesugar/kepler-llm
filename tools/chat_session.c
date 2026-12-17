@@ -6,6 +6,7 @@
 #include "oneshot.h"
 #include "clocksub.h"
 #include "runtime.h"
+#include "vision_find.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -934,6 +935,149 @@ void ctx_clear(Chat *c) {
     c->force_compact = 0;
     if (c->gen_flags && c->gen_cap > 0) memset(c->gen_flags, 0, (size_t)c->gen_cap);
     if (ui_on()) cui_set_context_used(g_cui, chat_pos(c));
+}
+
+static int engine_path_remote(const char *m) {
+    return m && (!strncmp(m, "llama://", 8) || !strncmp(m, "http://", 7) ||
+                 !strncmp(m, "https://", 8));
+}
+
+// Re-resolve the vision projector and the KLLM_CPU pin for a model. The pin
+// is only undone when chat itself added it for the previous model; an
+// explicit KLLM_CPU / backend=cpu from the user stays in force.
+static void model_vision_env(Chat *c, const char *model) {
+    if (c->cpu_auto_vision) {
+        unsetenv("KLLM_CPU");
+        c->cpu_auto_vision = 0;
+    }
+    c->mmproj[0] = 0;
+    const char *menv = getenv("KEPLER_VISION_MMPROJ");
+    const char *explicit = c->mmproj_arg[0] ? c->mmproj_arg
+                         : (menv && *menv ? menv : NULL);
+    char why[512] = "";
+    int mdim = vision_peek_model_dim(model);
+    if (vision_find_for_model(model, mdim, explicit, c->mmproj, sizeof c->mmproj,
+                              why, sizeof why) != 0)
+        c->mmproj[0] = 0;
+    const char *vo = getenv("KLLM_VISION");
+    int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
+    if (c->mmproj[0] && vision_on) {
+        if (!getenv("KLLM_CPU")) c->cpu_auto_vision = 1;
+        setenv("KLLM_CPU", "1", 1);
+    }
+}
+
+int chat_engine_reload(Chat *c, const char *model, int ctx) {
+    if (!c || !model || !*model) return -1;
+    // Remote engines have their own transport and keep the fatal-failure
+    // semantics of the old process: let the caller re-exec for those.
+    if (c->rem || engine_path_remote(model)) return 1;
+
+    char old_model[PATH_MAX], new_model[PATH_MAX], err[512] = "";
+    snprintf(old_model, sizeof old_model, "%s", c->model ? c->model : "");
+    // `model` may alias c->model (e.g. /ctx reloads the current model);
+    // keep a private copy before the old name is freed below.
+    snprintf(new_model, sizeof new_model, "%s", model);
+    int old_ctx = c->ctx > 0 ? c->ctx : chat_ctx(c);
+
+    Runtime *old = c->rt;
+    c->rt = NULL;
+    vision_free(c->vis);
+    c->vis = NULL;
+    if (old) rt_free(old);
+
+    model_vision_env(c, new_model);
+    Runtime *nrt = rt_new(new_model, ctx > 0 ? ctx : 0);
+    if (!nrt) {
+        snprintf(err, sizeof err, "%s", rt_last_error());
+        if (old_model[0]) {
+            model_vision_env(c, old_model);
+            c->rt = rt_new(old_model, old_ctx > 0 ? old_ctx : 0);
+        }
+        if (!c->rt) {
+            chat_log("[error: %s]\n", err[0] ? err : "failed to load model");
+            chat_log("[engine: %s %s]\n", trc("cannot restore", "не удалось вернуть"),
+                     old_model);
+            return -1;
+        }
+        chat_log("[error: %s]\n", err[0] ? err : "failed to load model");
+        chat_log("[engine: %s]\n", trc("kept the previous model",
+                                       "оставлена прежняя модель"));
+        return -1;
+    }
+
+    free(c->model);
+    c->model = strdup(new_model);
+    c->rt = nrt;
+    c->ctx = rt_n_ctx(nrt);
+    rt_seed(c->rt, c->sp.seed);
+    c->last_err[0] = 0;
+
+    c->cmode = CHAT_MODE_GENERIC;
+    ChatMsg probe[1] = {{ "user", "hi" }};
+    char pb[4096];
+    if (rt_chat_prompt(c->rt, probe, 1, pb, sizeof pb, 0) > 0)
+        c->cmode = chat_detect_mode(pb);
+
+    // The old KV snapshot belongs to the previous model; the journal now
+    // describes the new one. Re-prefill the visible transcript when it fits.
+    snapshot_forget(c);
+    c->snap_off = 0;
+    c->snap_fail = 0;
+    c->snap_turn = c->turn_no;
+    journal_meta_write(c);
+
+    c->started = 0;
+    c->mode_dirty = 1;
+    int ctxn = rt_n_ctx(c->rt);
+    int total = c->n_hist;
+    int keep = total, k = -1;
+    int *ids = ctxn > 0 ? malloc(sizeof(int) * (size_t)ctxn) : NULL;
+    ResumeMsg *m = total > 0 ? calloc((size_t)total, sizeof *m) : NULL;
+    if (ids && m) {
+        for (int i = 0; i < total; i++) {
+            m[i].role = c->h_role[i];
+            m[i].text = c->h_text[i];
+        }
+        while (keep > 0) {
+            const char *r0 = m[total - keep].role;
+            if (!r0 || strcmp(r0, "user")) { keep--; continue; }
+            k = resume_ids_chunked(c, m + (total - keep), keep, ids, ctxn);
+            if (k > 0 && k < ctxn && k <= ctxn * 85 / 100) break;
+            k = -1;
+            keep--;
+        }
+        if (k > 0 && rt_prefill(c->rt, ids, k) == 0) {
+            c->started = 1;
+            c->mode_dirty = 0;
+        } else {
+            rt_reset(c->rt);
+        }
+    }
+    free(ids);
+    free(m);
+
+    char mname[128];
+    model_short_name(c->model, mname, sizeof mname);
+    if (ui_on()) {
+        cui_set_meta(g_cui, mname, chat_backend(c), mode_name(c->mode), chat_ctx(c));
+        cui_set_context_used(g_cui, chat_pos(c));
+    }
+    if (c->started) {
+        chat_log("[%s %s (%s, ctx %d, %d msgs, %d tokens)]\n",
+                 trc("reloaded", "перезапущено"), mname, chat_backend(c),
+                 chat_ctx(c), keep, k);
+    } else if (total > 0) {
+        chat_log("[%s %s (%s, ctx %d); %s]\n",
+                 trc("reloaded", "перезапущено"), mname, chat_backend(c),
+                 chat_ctx(c), trc("history does not fit, context starts fresh",
+                                  "история не влезает, контекст с чистого листа"));
+    } else {
+        chat_log("[%s %s (%s, ctx %d)]\n",
+                 trc("reloaded", "перезапущено"), mname, chat_backend(c),
+                 chat_ctx(c));
+    }
+    return 0;
 }
 
 void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb) {

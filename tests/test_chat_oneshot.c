@@ -164,6 +164,34 @@ int main(void) {
         unlink(pconf);
     }
 
+    // In-process engine reload: /ctx reloads the model without re-execing
+    // (the startup banner appears once), and a failed /model keeps the old
+    // engine alive and answering.
+    char rconf[] = "/tmp/kllm-rel-XXXXXX";
+    int rfd = mkstemp(rconf);
+    if (rfd >= 0) {
+        close(rfd);
+        unlink(rconf);
+        snprintf(cmd, sizeof cmd,
+                 "printf 'Reply with one word: alpha\\n/ctx 512\\n"
+                 "/model /tmp/kllm-no-such-model.gguf\\n"
+                 "Reply with one word: gamma\\n/exit\\n' | "
+                 "KLLM_CHAT_CONFIG=%s %s -m %s --ctx 1024 --repl --mode chat "
+                 "-n 16 --no-stats 2>/dev/null",
+                 rconf, chat, model);
+        out = run(cmd, &rc);
+        int banners = 0;
+        if (out)
+            for (const char *p = out; (p = strstr(p, "kepler-llm chat")) != NULL; p++)
+                banners++;
+        ok(rc == 0 && out && banners == 1 &&
+           (strstr(out, "reloaded") || strstr(out, "перезапущено")) &&
+           (strstr(out, "kept the previous model") ||
+            strstr(out, "оставлена прежняя модель")),
+           "/ctx reloads in place; failed /model restores the old engine");
+        free(out);
+    }
+
     printf("\ntest_chat_oneshot: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }

@@ -321,8 +321,11 @@ system note plus the current tool schemas.
 With no model argument and no configured default, `kepler chat` opens the
 model picker right away; the chosen model is saved to
 `~/.config/kepler/chat.conf`. Switch models inside the chat with `/model`
-(no argument opens the picker) or `/model path/to/model.gguf`. If the path
-or the context size (`/ctx`) is unchanged, the engine is not restarted. The
+(no argument opens the picker) or `/model path/to/model.gguf`. The engine is
+swapped inside the running chat: the interface, journal and history stay
+(history is re-prefilled into the new context when it fits). `/ctx` reloads
+the engine with the new context size the same way; an unchanged path or size
+does nothing. A failed load restores the previous model. The
 interface language is `/lang en|ru`; the `/settings` panel also has `ctx`
 and `language` rows.
 

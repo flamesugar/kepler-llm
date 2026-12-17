@@ -138,6 +138,7 @@ int main(int argc, char **argv) {
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
     snprintf(c.model_dir, sizeof c.model_dir, "%s", kc.model_dir);
+    if (mmproj_path) snprintf(c.mmproj_arg, sizeof c.mmproj_arg, "%s", mmproj_path);
     sp_defaults(&c.sp);
     c.mode = MODE_CHAT;
     c.max_steps = 0;
@@ -366,7 +367,10 @@ int main(int argc, char **argv) {
             c.mmproj[0] = 0;
         const char *vo = getenv("KLLM_VISION");
         int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
-        if (c.mmproj[0] && vision_on) setenv("KLLM_CPU", "1", 1);
+        if (c.mmproj[0] && vision_on) {
+            if (!getenv("KLLM_CPU")) c.cpu_auto_vision = 1;
+            setenv("KLLM_CPU", "1", 1);
+        }
     }
     if (image_path) {
         if (is_engine) {

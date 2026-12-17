@@ -319,8 +319,10 @@ int same_model(const char *a, const char *b) {
     return !strcmp(a, b);
 }
 
-// Replace the process with a fresh one carrying the current settings. A second
-// in-process CUDA init corrupts the GPU path, so /model and /ctx re-exec.
+// Replace the process with a fresh one carrying the current settings. Model
+// and context switches reload the engine in place via chat_engine_reload();
+// this remains the fallback for remote engines, device-layout changes and a
+// failed in-process reload of the process-wide CUDA state.
 void reexec_self(Chat *c, const char *model, int ctx) {
     static char nb[16], cb[16], tb[32], kb[16], pb[16], mb[16], rb[16], lb[16], sb[24];
     static char ms[16];
@@ -535,17 +537,27 @@ int handle_cmd(Chat *c, char *line) {
                 if (same_model(chosen, c->model)) {
                     chat_log("[%s %s]\n", trc("already using", "уже используется"), c->model);
                 } else {
+                    char prev[sizeof c->cfg.model];
+                    snprintf(prev, sizeof prev, "%s", c->cfg.model);
                     snprintf(c->cfg.model, sizeof c->cfg.model, "%s", chosen);
                     chatc_save(&c->cfg);
                     chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), chosen);
-                    reexec_self(c, chosen, c->ctx);
+                    // 0 = engine swapped in place, 1 = needs a fresh process,
+                    // -1 = load failed and the old engine was restored.
+                    int r = chat_engine_reload(c, chosen, c->ctx);
+                    if (r == 1) reexec_self(c, chosen, c->ctx);
+                    else if (r < 0) {
+                        snprintf(c->cfg.model, sizeof c->cfg.model, "%s", prev);
+                        chatc_save(&c->cfg);
+                    }
                 }
             }
         } else if (same_model(arg, c->model)) {
             chat_log("[%s %s]\n", trc("already using", "уже используется"), c->model);
         } else {
             chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), arg);
-            reexec_self(c, arg, c->ctx);
+            int r = chat_engine_reload(c, arg, c->ctx);
+            if (r == 1) reexec_self(c, arg, c->ctx);
         }
     } else if (!strcmp(cmd, "ctx")) {
         int v = atoi(arg);
@@ -553,7 +565,8 @@ int handle_cmd(Chat *c, char *line) {
             chat_log("[ctx %s %d]\n", trc("already", "уже"), c->ctx);
         } else if (v > 1) {
             chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), v);
-            reexec_self(c, c->model, v);
+            int r = chat_engine_reload(c, c->model, v);
+            if (r == 1) reexec_self(c, c->model, v);
         } else {
             chat_log("[usage: /ctx <tokens>]\n");
         }

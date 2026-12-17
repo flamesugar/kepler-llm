@@ -82,6 +82,8 @@ typedef struct {
     // loads on the first image.
     VisionEngine *vis;
     char mmproj[PATH_MAX];
+    char mmproj_arg[PATH_MAX];   // explicit --mmproj path, re-resolved on reload
+    int cpu_auto_vision;         // chat set KLLM_CPU=1 for the old model's mmproj
     char last_err[512];      // actual reason when the last generate failed
 
     UpdateCheck upd;             // background GitHub release check
@@ -159,6 +161,11 @@ void  ctx_clear(Chat *c);
 // Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
 void history_open(Chat *c);
 void history_close(Chat *c);
+// Swap the model/runtime underneath a live REPL: the frontend, transcript
+// and journal stay, the engine is recreated and the history is re-prefilled.
+// Returns 0 on success, 1 when the caller should re-exec (remote/unsupported),
+// -1 when loading failed (the old runtime is restored when possible).
+int  chat_engine_reload(Chat *c, const char *model, int ctx);
 void history_live(Chat *c);
 void history_after_scroll(Chat *c, int dir);
 void journal_meta_write(Chat *c);
