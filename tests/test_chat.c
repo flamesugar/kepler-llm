@@ -183,6 +183,14 @@ static void test_prompt(void) {
     check(count_of(buf, "<|im_start|>user") == 2, "prompt: consecutive tool results share a turn");
     check(contains(buf, "<tool_response>\na\n</tool_response>\n<tool_response>\nb\n</tool_response><|im_end|>"),
           "prompt: two responses joined");
+    {
+        // Qwen tool results need no Gemma call names; NULL names must work.
+        ChatMsg one_tool[1] = {{"tool", "smoke-ok"}};
+        int tn = chat_prompt_tool_results(one_tool, 1, NULL, 0, CHAT_MODE_QWEN,
+                                          buf, sizeof buf);
+        check(tn > 0 && contains(buf, "<tool_response>\nsmoke-ok\n</tool_response>"),
+              "prompt: qwen tool results accept no call names");
+    }
 
     // Dialect detection: the model's own render decides.
     check(chat_detect_mode(buf) == CHAT_MODE_QWEN, "detect: chatml is qwen");

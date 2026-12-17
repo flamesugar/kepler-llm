@@ -609,9 +609,10 @@ fail:
 
 int chat_prompt_tool_results(const ChatMsg *msgs, int n, const char *const *names, int nn,
                              ChatMode m, char *out, size_t cap) {
-    if (!msgs || n <= 0 || !out || cap == 0 || !names || nn < 0) return -1;
+    if (!msgs || n <= 0 || !out || cap == 0) return -1;
     if (m != CHAT_MODE_GEMMA4)
         return chat_prompt_mode(msgs, n, NULL, 0, m, 0, out, cap);
+    if (!names || nn < 0) return -1;
     SB b = {0};
     b.p = malloc(256);
     b.cap = b.p ? 256 : 0;
