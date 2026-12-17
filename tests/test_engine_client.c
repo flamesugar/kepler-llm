@@ -194,6 +194,36 @@ int main(int argc, char **argv) {
           pos == nids + 1 + ncancel,
           "cancelled GENERATE leaves history at the emitted prefix");
 
+    // A second session on the same model starts empty and shares weights.
+    int baseline = -1, pos1 = -1;
+    check(engine_client_greedy(c, &baseline, err, sizeof err) == 0 &&
+          baseline >= 0 && engine_client_pos(c, &pos1, NULL, err, sizeof err) == 0 &&
+          pos1 == nids + 1 + ncancel, "baseline next token in the first session");
+    int sid2 = -1, ctx2 = -1;
+    check(engine_client_session_new(c, 0, 99, &sid2, &ctx2,
+                                    err, sizeof err) == 0 &&
+          sid2 == 2 && ctx2 == info.n_ctx,
+          "SESSION_NEW creates a second session");
+    int p2 = -1;
+    check(engine_client_session_use(c, sid2, &p2, NULL, err, sizeof err) == 0 &&
+          p2 == 0, "new session starts at position 0");
+    int *q = NULL, qn = 0;
+    check(engine_client_encode(c, "1 + 1 =", &q, &qn, err, sizeof err) == 0 &&
+          qn > 0 && engine_client_prefill(c, q, qn, err, sizeof err) == 0,
+          "prefill the second session");
+    int qtok = -1;
+    check(engine_client_greedy(c, &qtok, err, sizeof err) == 0 && qtok >= 0,
+          "second session samples independently");
+    check(engine_client_session_use(c, 1, &p2, NULL, err, sizeof err) == 0 &&
+          p2 == pos1,
+          "switching back restores the first session's position");
+    int again = -1;
+    check(engine_client_greedy(c, &again, err, sizeof err) == 0 && again == baseline,
+          "first session state is untouched by the second");
+    check(engine_client_session_free(c, sid2, err, sizeof err) == 0 &&
+          engine_client_session_use(c, sid2, &p2, NULL, err, sizeof err) == -1,
+          "SESSION_FREE drops the second session");
+
     // RESET puts the session back at zero.
     check(engine_client_reset(c, err, sizeof err) == 0 &&
           engine_client_pos(c, &pos, NULL, err, sizeof err) == 0 && pos == 0,
@@ -213,6 +243,7 @@ int main(int argc, char **argv) {
     unlink(snap);
     unlink(snap2);
     free(ids);
+    free(q);
     printf(fails ? "test_engine_client: %d FAILED\n"
                  : "test_engine_client: all checks passed\n", fails);
     return fails ? 1 : 0;

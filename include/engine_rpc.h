@@ -22,6 +22,9 @@
 #define ERPC_VERSION      1u
 #define ERPC_HEADER_BYTES 24u
 #define ERPC_MAX_PAYLOAD  (64u * 1024u * 1024u)
+// LOAD always installs the default session under this id; extra sessions get
+// ids 2, 3, ... from the worker.
+#define ERPC_DEFAULT_SESSION 1u
 
 // Header flags. The message type itself is caller-defined for now so the
 // worker can add commands without changing the frame definition.
@@ -65,6 +68,16 @@ typedef struct {
 //   CANCEL     request_id = id of the active GENERATE; no reply of its own.
 //                 The worker polls for it between generated tokens and ends
 //                 the stream with a CANCELLED terminal reply.
+//   SESSION_NEW n_ctx:u32, seed:u64         -> STATUS sid:u32 n_ctx:u32
+//                 A second (third, ...) session on the same loaded model.
+//                 Sessions share weights and the tokenizer; each has its own
+//                 KV cache, recurrent state, history and sampler position.
+//                 LOAD creates the default session, id ERPC_DEFAULT_SESSION.
+//   SESSION_USE sid:u32                     -> STATUS pos:u32 n_ctx:u32
+//                 Makes `sid` the session every other command operates on.
+//   SESSION_FREE sid:u32                    -> OK
+//                 Drops one session. The model stays loaded; if the current
+//                 session is freed, the lowest remaining id becomes current.
 //   ERROR      UTF-8 text:bytes (reply flag ERPC_F_ERROR)
 //
 // SampleParams fields, in order: temp:f32 top_k:i32 top_p:f32 min_p:f32
@@ -84,6 +97,7 @@ enum {
     ERPC_SNAP_SAVE, ERPC_SNAP_LOAD,
     ERPC_GENERATE, ERPC_CANCELLED,
     ERPC_CANCEL,
+    ERPC_SESSION_NEW, ERPC_SESSION_USE, ERPC_SESSION_FREE,
     ERPC_ERROR
 };
 

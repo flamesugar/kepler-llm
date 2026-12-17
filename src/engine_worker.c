@@ -14,8 +14,21 @@
 #include <string.h>
 
 typedef struct {
-    int fd;
+    int      id;
     Runtime *rt;
+} WSession;
+
+// One model, possibly several sessions. Every command except LOAD/FREE and
+// the SESSION_* family operates on the current session (`rt`). Sessions share
+// the weights and tokenizer through `model`; KV/recurrent state/history stay
+// per session.
+typedef struct {
+    int      fd;
+    RtModel *model;
+    Runtime *rt;          // current session, NULL when none
+    WSession *sess;
+    int      n_sess, cap_sess;
+    int      next_sid;
 } Worker;
 
 static int reply_flags(Worker *w, uint32_t req, uint16_t type, uint32_t flags,
@@ -38,7 +51,41 @@ static int fail(Worker *w, uint32_t req, const char *msg, char *err, size_t errc
 }
 
 static int no_runtime(Worker *w, uint32_t req, char *err, size_t errcap) {
-    return fail(w, req, "no model is loaded", err, errcap);
+    return fail(w, req, w->model ? "no active session" : "no model is loaded",
+                err, errcap);
+}
+
+static int find_session(const Worker *w, int sid) {
+    for (int i = 0; i < w->n_sess; i++)
+        if (w->sess[i].id == sid) return i;
+    return -1;
+}
+
+static int add_session(Worker *w, int sid, Runtime *rt) {
+    if (w->n_sess == w->cap_sess) {
+        int ncap = w->cap_sess ? w->cap_sess * 2 : 4;
+        WSession *ns = realloc(w->sess, (size_t)ncap * sizeof *ns);
+        if (!ns) return -1;
+        w->sess = ns;
+        w->cap_sess = ncap;
+    }
+    w->sess[w->n_sess].id = sid;
+    w->sess[w->n_sess].rt = rt;
+    w->n_sess++;
+    return 0;
+}
+
+// Drop every session and the model. Sessions borrow the model, so they go
+// first; the model is freed last.
+static void worker_clear(Worker *w) {
+    for (int i = 0; i < w->n_sess; i++) rt_session_free(w->sess[i].rt);
+    free(w->sess);
+    w->sess = NULL;
+    w->n_sess = w->cap_sess = 0;
+    w->rt = NULL;
+    if (w->model) rt_model_free(w->model);
+    w->model = NULL;
+    w->next_sid = (int)ERPC_DEFAULT_SESSION + 1;
 }
 
 // Borrow a length-prefixed byte range and make a NUL-terminated copy. Returns
@@ -70,18 +117,34 @@ static int handle_load(Worker *w, const ErpcHeader *h, ErpcReader *r,
         free(path);
         return fail(w, h->request_id, "LOAD context is too large", err, errcap);
     }
-    Runtime *nrt = rt_new(path, (int)n_ctx);
+    RtModel *nm = rt_model_load(path, (int)n_ctx);
     free(path);
-    if (!nrt) {
+    if (!nm) {
         const char *why = rt_last_error();
         char msg[512];
         snprintf(msg, sizeof msg, "cannot load model: %s",
                  why && *why ? why : "unknown error");
         return fail(w, h->request_id, msg, err, errcap);
     }
-    if (w->rt) rt_free(w->rt);
+    Runtime *nrt = rt_session_new(nm);
+    if (!nrt) {
+        const char *why = rt_last_error();
+        rt_model_free(nm);
+        char msg[512];
+        snprintf(msg, sizeof msg, "cannot create session: %s",
+                 why && *why ? why : "unknown error");
+        return fail(w, h->request_id, msg, err, errcap);
+    }
+    rt_seed(nrt, seed);
+    worker_clear(w);
+    w->model = nm;
+    if (add_session(w, (int)ERPC_DEFAULT_SESSION, nrt)) {
+        rt_session_free(nrt);
+        rt_model_free(nm);
+        w->model = NULL;
+        return fail(w, h->request_id, "out of memory for session table", err, errcap);
+    }
     w->rt = nrt;
-    rt_seed(w->rt, seed);
 
     unsigned char buf[512];
     ErpcWriter out;
@@ -354,12 +417,77 @@ static int handle_snap_load(Worker *w, const ErpcHeader *h, ErpcReader *r,
                  err, errcap);
 }
 
+static int handle_session_new(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                              char *err, size_t errcap) {
+    if (!w->model) return no_runtime(w, h->request_id, err, errcap);
+    uint32_t n_ctx = erpc_reader_u32(r);
+    uint64_t seed = erpc_reader_u64(r);
+    if (r->err || n_ctx > (uint32_t)INT_MAX)
+        return fail(w, h->request_id, "SESSION_NEW payload is malformed", err, errcap);
+    if (w->next_sid <= 0 || w->next_sid == INT_MAX)
+        return fail(w, h->request_id, "session id space is exhausted", err, errcap);
+    Runtime *nrt = rt_session_new_ctx(w->model, (int)n_ctx);
+    if (!nrt) {
+        const char *why = rt_last_error();
+        char msg[512];
+        snprintf(msg, sizeof msg, "cannot create session: %s",
+                 why && *why ? why : "unknown error");
+        return fail(w, h->request_id, msg, err, errcap);
+    }
+    rt_seed(nrt, seed);
+    int sid = w->next_sid;
+    if (add_session(w, sid, nrt)) {
+        rt_session_free(nrt);
+        return fail(w, h->request_id, "out of memory for session table", err, errcap);
+    }
+    w->next_sid++;
+    unsigned char buf[8];
+    ErpcWriter out;
+    erpc_writer_init(&out, buf, sizeof buf);
+    erpc_writer_u32(&out, (uint32_t)sid);
+    erpc_writer_u32(&out, (uint32_t)rt_n_ctx(nrt));
+    return reply(w, h->request_id, ERPC_STATUS, 0, buf, (uint32_t)out.len,
+                 err, errcap);
+}
+
+static int handle_session_use(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                              char *err, size_t errcap) {
+    uint32_t sid = erpc_reader_u32(r);
+    if (r->err) return fail(w, h->request_id, "SESSION_USE payload is malformed",
+                            err, errcap);
+    int i = find_session(w, (int)sid);
+    if (i < 0) return fail(w, h->request_id, "unknown session id", err, errcap);
+    w->rt = w->sess[i].rt;
+    unsigned char buf[8];
+    ErpcWriter out;
+    erpc_writer_init(&out, buf, sizeof buf);
+    erpc_writer_u32(&out, (uint32_t)rt_pos(w->rt));
+    erpc_writer_u32(&out, (uint32_t)rt_n_ctx(w->rt));
+    return reply(w, h->request_id, ERPC_STATUS, 0, buf, (uint32_t)out.len,
+                 err, errcap);
+}
+
+static int handle_session_free(Worker *w, const ErpcHeader *h, ErpcReader *r,
+                               char *err, size_t errcap) {
+    uint32_t sid = erpc_reader_u32(r);
+    if (r->err) return fail(w, h->request_id, "SESSION_FREE payload is malformed",
+                            err, errcap);
+    int i = find_session(w, (int)sid);
+    if (i < 0) return fail(w, h->request_id, "unknown session id", err, errcap);
+    int was_current = w->rt == w->sess[i].rt;
+    rt_session_free(w->sess[i].rt);
+    for (int j = i + 1; j < w->n_sess; j++) w->sess[j - 1] = w->sess[j];
+    w->n_sess--;
+    if (was_current) w->rt = w->n_sess > 0 ? w->sess[0].rt : NULL;
+    return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
+}
+
 static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
                   char *err, size_t errcap) {
     switch (h->type) {
     case ERPC_LOAD:    return handle_load(w, h, r, err, errcap);
     case ERPC_FREE:
-        if (w->rt) { rt_free(w->rt); w->rt = NULL; }
+        worker_clear(w);
         return reply(w, h->request_id, ERPC_FREED, 0, NULL, 0, err, errcap);
     case ERPC_RESET:
         if (!w->rt) return no_runtime(w, h->request_id, err, errcap);
@@ -377,6 +505,9 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
         return reply(w, h->request_id, ERPC_OK, 0, NULL, 0, err, errcap);
     case ERPC_SNAP_SAVE: return handle_snap_save(w, h, r, err, errcap);
     case ERPC_SNAP_LOAD: return handle_snap_load(w, h, r, err, errcap);
+    case ERPC_SESSION_NEW: return handle_session_new(w, h, r, err, errcap);
+    case ERPC_SESSION_USE: return handle_session_use(w, h, r, err, errcap);
+    case ERPC_SESSION_FREE: return handle_session_free(w, h, r, err, errcap);
     case ERPC_GENERATE: return handle_generate(w, h, r, err, errcap);
     case ERPC_CANCEL:
         // A cancel frame has no reply of its own; it is only interpreted while

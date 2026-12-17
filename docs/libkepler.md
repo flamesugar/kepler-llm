@@ -425,7 +425,10 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   протокола поверх `Runtime`: команды `LOAD/FREE/RESET/ENCODE/PREFILL/FEED/
   SAMPLE/GREEDY/PIECE/POS/IS_EOG/PING`, снимки (`SNAP_SAVE`/`SNAP_LOAD`) и
   потоковая генерация (`GENERATE`/`CANCEL`) с кодами ошибок в кадре, без
-  передачи тензоров. `tools/engine_worker --listen <unix-socket>` (или
+  передачи тензоров. `LOAD` поднимает модель и дефолтную сессию (id 1);
+  `SESSION_NEW/USE/FREE` добавляют сессии на той же модели — веса и
+  токенизатор одни, KV/рекуррентное состояние/история у каждой свои.
+  `tools/engine_worker --listen <unix-socket>` (или
   `--fd N` для сокета, унаследованного от супервизора) обслуживает одно
   подключение и выходит — это процесс-воркер супервизора.
 - `include/engine_client.h` и `src/engine_client.c` — синхронный клиент
@@ -443,7 +446,9 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   `GENERATE` шлёт кадры `TOKEN` с флагом `ERPC_F_MORE` и завершает поток
   `OK`/`CANCELLED`, а `CANCEL` (без отдельного ответа) опрашивается между
   токенами; `engine_client_generate()` отдаёт токены колбэку и умеет
-  остановить поток по его запросу.
+  остановить поток по его запросу. `engine_client_session_new/use/free`
+  управляют сессиями одного воркера; тест проверяет, что вторая сессия
+  стартует с позиции 0, считает свой промпт, а состояние первой не меняется.
 - `include/engine_proc.h` и `src/engine_proc.c` — жизненный цикл локального
   воркера: `engine_proc_spawn()` создаёт `socketpair`, форкает и `exec`-ает
   `engine_worker --fd 3`, ждёт `PING` с таймаутом и отдаёт `EngineClient` +

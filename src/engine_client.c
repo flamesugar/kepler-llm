@@ -400,6 +400,60 @@ int engine_client_is_eog(EngineClient *c, int id, int *is_eog,
     return 0;
 }
 
+int engine_client_session_new(EngineClient *c, int n_ctx, uint64_t seed,
+                              int *sid, int *out_ctx,
+                              char *err, size_t errcap) {
+    if (sid) *sid = 0;
+    if (out_ctx) *out_ctx = 0;
+    unsigned char req[12];
+    erpc_put_u32(req, n_ctx < 0 ? 0u : (uint32_t)n_ctx);
+    for (int i = 0; i < 8; i++) req[4 + i] = (unsigned char)(seed >> (8 * i));
+    unsigned char *rep = NULL;
+    uint32_t rlen = 0;
+    if (ec_call(c, ERPC_SESSION_NEW, req, sizeof req, ERPC_STATUS, &rep, &rlen,
+                err, errcap))
+        return -1;
+    if (rlen != 8) {
+        free(rep);
+        set_err(err, errcap, "engine_client: malformed SESSION_NEW reply");
+        return -1;
+    }
+    if (sid) *sid = (int)erpc_get_u32(rep);
+    if (out_ctx) *out_ctx = (int)erpc_get_u32(rep + 4);
+    free(rep);
+    return 0;
+}
+
+int engine_client_session_use(EngineClient *c, int sid, int *pos, int *out_ctx,
+                              char *err, size_t errcap) {
+    if (pos) *pos = 0;
+    if (out_ctx) *out_ctx = 0;
+    unsigned char req[4];
+    erpc_put_u32(req, (uint32_t)sid);
+    unsigned char *rep = NULL;
+    uint32_t rlen = 0;
+    if (ec_call(c, ERPC_SESSION_USE, req, sizeof req, ERPC_STATUS, &rep, &rlen,
+                err, errcap))
+        return -1;
+    if (rlen != 8) {
+        free(rep);
+        set_err(err, errcap, "engine_client: malformed SESSION_USE reply");
+        return -1;
+    }
+    if (pos) *pos = (int)erpc_get_u32(rep);
+    if (out_ctx) *out_ctx = (int)erpc_get_u32(rep + 4);
+    free(rep);
+    return 0;
+}
+
+int engine_client_session_free(EngineClient *c, int sid,
+                               char *err, size_t errcap) {
+    unsigned char req[4];
+    erpc_put_u32(req, (uint32_t)sid);
+    return ec_call(c, ERPC_SESSION_FREE, req, sizeof req, ERPC_OK, NULL, NULL,
+                   err, errcap);
+}
+
 int engine_client_snapshot_save(EngineClient *c, const char *path,
                                 char *err, size_t errcap) {
     return ec_str_call(c, ERPC_SNAP_SAVE, path, err, errcap);

@@ -12,6 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "sampler.h"
+#ifndef ERPC_DEFAULT_SESSION
+#define ERPC_DEFAULT_SESSION 1u
+#endif
 
 typedef struct EngineClient EngineClient;
 
@@ -50,6 +53,19 @@ int engine_client_feed(EngineClient *c, int id, char *err, size_t errcap);
 int engine_client_greedy(EngineClient *c, int *tok, char *err, size_t errcap);
 int engine_client_sample(EngineClient *c, const SampleParams *p, int *tok,
                          char *err, size_t errcap);
+// Extra session on the loaded model (LOAD installs ERPC_DEFAULT_SESSION = 1;
+// new ones get ids 2, 3, ...). `n_ctx` <= 0 means the model's context. On
+// success *sid is the new id and *out_ctx its clamped context size.
+int engine_client_session_new(EngineClient *c, int n_ctx, uint64_t seed,
+                              int *sid, int *out_ctx,
+                              char *err, size_t errcap);
+// Make `sid` the session subsequent commands operate on; *pos/*out_ctx
+// report that session's state.
+int engine_client_session_use(EngineClient *c, int sid, int *pos, int *out_ctx,
+                              char *err, size_t errcap);
+int engine_client_session_free(EngineClient *c, int sid,
+                               char *err, size_t errcap);
+
 // Raw UTF-8 bytes of one token piece, NUL-terminated in `buf`. Returns the
 // piece length (which may exceed cap-1 when truncated) or -1 on error.
 int engine_client_piece(EngineClient *c, int id, char *buf, size_t cap,
