@@ -747,7 +747,19 @@ test-fast: all tests/test_kepler_cpp
 
 # The C++ wrapper test needs a C++17 compiler, so it is not part of the
 # default build: `make`/`make install` must work with a C compiler alone.
-test: all tests/test_kepler_cpp tests/test_config
+# Every binary the `test` recipe runs must be rebuilt before it runs: a stale
+# test linked against an older libkepler can pass or crash for unrelated reasons.
+TEST_BINS := \
+  tests/bench_prefill tests/test_agent_tools tests/test_attn tests/test_attn_q8 tests/test_audio tests/test_audio_gemma4 tests/test_backend_ops tests/test_chat \
+  tests/test_chat_config tests/test_chat_ui tests/test_config tests/test_decode_cpu tests/test_embed tests/test_engine_client tests/test_engine_proc tests/test_engine_server \
+  tests/test_engine_worker tests/test_families tests/test_front tests/test_gdn tests/test_gemma4 tests/test_gemm_f32 tests/test_gemv_b tests/test_gemv_cpu_b \
+  tests/test_gpu_inventory tests/test_gpu_pool tests/test_isa tests/test_jsongram tests/test_jstr tests/test_kepler_cpp tests/test_kl_api tests/test_kl_cpu \
+  tests/test_kl_err tests/test_lineedit tests/test_longrun tests/test_manifest tests/test_matrix tests/test_mcp tests/test_model_dir tests/test_ngram \
+  tests/test_onnx tests/test_onnx_exec tests/test_ops tests/test_pipeline tests/test_pipelines tests/test_prefill_b tests/test_prefill_hyb tests/test_sampler \
+  tests/test_session_log tests/test_sessions tests/test_slot_pool tests/test_slots tests/test_snapshot tests/test_speak tests/test_specdecode tests/test_specloop \
+  tests/test_think tests/test_tok_gemma4 tests/test_tool_guard tests/test_tts tests/test_untied tests/test_vision tests/test_vision_gpu
+
+test: all $(TEST_BINS)
 	./tests/test_isa
 	./tests/test_matrix "$(MODEL)"
 	./tests/test_gemv_b "$(MODEL)"
