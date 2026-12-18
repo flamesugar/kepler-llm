@@ -594,6 +594,7 @@ TTS/ASR, preview-зрение, полноэкранный чат, MCP-серве
 | `KLLM_SM_PACK=N` | форсировать `kernels/sm_<N>` вместо SM карты |
 | `KLLM_KERNELS=DIR` | явный каталог ядер (отключает выбор SM-пакета) |
 | `KLLM_GPU_LAYERS=N` | сколько слоёв держать на GPU (`0` = только CPU) |
+| `KLLM_STREAM=N` | host-RAM streaming: N слоёв резидентно в VRAM, остальные грузятся по слою из pinned RAM в два VRAM-слота (все слои считает GPU) |
 | `KLLM_PREFILL_B=N` | размер CPU-чанка prefill (1..16) |
 | `KLLM_GBATCH_B=N` | ширина GPU-батча prefill, по умолчанию 64 (1..64) |
 | `KLLM_GBATCH=1/0` | форс GPU-батча prefill |

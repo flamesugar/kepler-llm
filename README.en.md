@@ -593,6 +593,7 @@ its own port and model.
 | `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
 | `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
+| `KLLM_STREAM=N` | host-RAM streaming: N layers resident in VRAM, the rest copied layer by layer from pinned RAM into two VRAM slots (all layers still run on the GPU) |
 | `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..16) |
 | `KLLM_GBATCH_B=N` | GPU prefill batch width, default 64 (1..64) |
 | `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |

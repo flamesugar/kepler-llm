@@ -51,6 +51,7 @@ tests/test_think
 tests/test_jsongram
 tests/test_gemv_b
 tests/test_snapshot
+tests/test_stream
 tests/test_sessions
 tests/test_prefill_b
 tests/test_prefill_hyb

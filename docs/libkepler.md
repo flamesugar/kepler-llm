@@ -522,6 +522,25 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   промах первого токена, длину 1 и черновик из 17 токенов (переход через
   границу блока LM-head). Черновики n-грамм уже даёт `ngram.c`; следующий
   шаг — MTP-верификация и вызов из цикла генерации.
+- `src/gpu_stream.c` (+ поля `QwGpu`/`QwGpuLayer` в `include/gpu_model.h`) —
+  host-RAM streaming слоёв: `qw_gpu_new_stream(m, max_t, resident_layers)`
+  держит слои `[0, resident)` резидентно в VRAM, а большие матрицы слоёв
+  `[resident, n_layer)` пакует в pinned host slab в том же байтовом формате,
+  что читают ядра (`gpu_tensor_sbytes/qbytes/pack_host` в `gpu.c`), и
+  копирует в один из двух VRAM-слотов. Копи-стрим (`cuStreamWaitEvent` +
+  события `ready`/`used`, новые точки в `GpuDriver`/`KlDeviceOps`) перекрывает
+  копию следующего слоя с вычислением текущего; нормы и мелкие f32-векторы
+  остаются резидентами. Слой-стриминг отключает CUDA-графы (eager), хуки
+  `qw_gpu_stream_pass_begin/layer_begin/layer_end` стоят в decode и
+  prefill-циклах, при сбое prefetch есть синхронный fallback на compute-стриме.
+  В рантайме включается `KLLM_STREAM=<resident layers>` (все слои считает
+  GPU; отчёт `rt_gpu_weight_bytes` учитывает resident-слои + 2 слота).
+  `tests/test_stream` (в `make test`) сравнивает streamed-хендл с полностью
+  резидентным: логиты после батчевого prefill и декода бит-в-бит совпадают
+  (maxdiff 0) для half-resident и all-streamed режимов, проверяет реальные
+  копии/слоты/host-slabs, а также end-to-end greedy-продолжение через
+  `KLLM_STREAM=12`. В `qw_gpu_free` заодно освобождаются `wq`/`wk` dense-слоёв
+  (раньше они терялись при выгрузке dense-модели).
 - `tools/budget` дополнительно печатает pre-flight бюджет VRAM по реальным
   картам (`qw_gpu_*` размеры + `gpu_pool_scan`, запас 512 МБ): общие буферы,
   все слои, состояние сессии на ctx 1k/4k/16k и вердикт FITS/NO FIT с

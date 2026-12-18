@@ -106,6 +106,98 @@ int gpu_stream_sync(void) {
     return 0;
 }
 
+// ---- cross-stream copy support (host-RAM layer streaming) ----------------
+void *gpu_compute_stream(void) { return g_stream; }
+
+int gpu_copy_stream_create(void **out) {
+    if (!out) return -1;
+    *out = NULL;
+    int r = -1;
+    if (GD->stream_create_nb) r = GD->stream_create_nb(&g_drv, out);
+    if (r == -1) r = GD->stream_create(&g_drv, out);
+    if (r == -1) { snprintf(errbuf, sizeof errbuf, "no stream support"); return -1; }
+    if (r) { snprintf(errbuf, sizeof errbuf, "copy stream create(%d)", r); return -1; }
+    return 0;
+}
+
+void gpu_stream_destroy(void *stream) {
+    if (stream && GD->stream_destroy) GD->stream_destroy(&g_drv, stream);
+}
+
+int gpu_mem_h2d_on(unsigned long long dst, const void *src, size_t n, void *stream) {
+    int r = GD->h2d_async(&g_drv, dst, src, n, stream ? stream : g_stream);
+    if (r == -1) r = GD->h2d(&g_drv, dst, src, n);
+    if (r) { snprintf(errbuf, sizeof errbuf, "H2D_on(%zu)=%d", n, r); return -1; }
+    return 0;
+}
+
+int gpu_event_record_on(void *ev, void *stream) {
+    if (!ev) return -1;
+    int r = GD->event_record(&g_drv, ev, stream ? stream : g_stream);
+    if (r == -1) return -1;
+    if (r) { snprintf(errbuf, sizeof errbuf, "eventRecord(%d)", r); return -1; }
+    return 0;
+}
+
+int gpu_stream_wait_event(void *stream, void *ev) {
+    if (!stream || !ev || !GD->stream_wait_event) return -1;
+    int r = GD->stream_wait_event(&g_drv, stream, ev);
+    if (r == -1) return -1;
+    if (r) { snprintf(errbuf, sizeof errbuf, "streamWaitEvent(%d)", r); return -1; }
+    return 0;
+}
+
+// Exact quantities gpu_upload() transfers for a tensor and a host packer that
+// fills the same byte layout. Host-RAM streaming copies from such a pinned
+// slab into a VRAM slot without going through per-tensor upload logic.
+size_t gpu_tensor_sbytes(const QTensor *t) {
+    if (!t || t->M <= 0 || t->K <= 0 || t->fmt == QF_F32) return 0;
+    return (size_t)t->Mp * (size_t)t->nb * (t->mn ? 4 : 2);
+}
+
+size_t gpu_tensor_qbytes(const QTensor *t) {
+    if (!t || t->M <= 0 || t->K <= 0) return 0;
+    if (t->fmt == QF_F32) return (size_t)t->Mp * t->K * 4;
+    size_t nb = (size_t)t->nb;
+    if (t->fmt == QF_Q4 || t->fmt == QF_Q4K)
+        return (size_t)t->Mp * nb * 16;
+    return (size_t)t->Mp * t->K;
+}
+
+int gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q) {
+    if (!t || !dst_q) return -1;
+    if (t->fmt == QF_F32) {
+        size_t qb = gpu_tensor_qbytes(t);
+        const void *src = t->f32_il ? t->f32_il : t->f32;
+        if (!src || !qb) return -1;
+        memcpy(dst_q, src, qb);
+        return 0;
+    }
+    size_t nb = (size_t)t->nb;
+    const uint16_t *sc_src = t->sc;
+    const uint16_t *mn_src = t->mn;
+    const uint8_t  *q_src  = t->q;
+    if (t->raw_il) {
+        size_t scb = (size_t)t->Mp * nb * 2;
+        sc_src = (const uint16_t *)t->raw_il;
+        mn_src = t->mn ? (const uint16_t *)((const char *)t->raw_il + scb) : NULL;
+        q_src  = (const uint8_t *)t->raw_il + scb * (t->mn ? 2 : 1);
+    }
+    size_t sb = gpu_tensor_sbytes(t), qb = gpu_tensor_qbytes(t);
+    if (!dst_s || !sb || !qb || !sc_src || !q_src) return -1;
+    if (t->mn) {
+        if (!mn_src) return -1;
+        size_t n = (size_t)t->Mp * nb;
+        uint32_t *sm = (uint32_t *)dst_s;
+        for (size_t i = 0; i < n; i++)
+            sm[i] = (uint32_t)sc_src[i] | ((uint32_t)mn_src[i] << 16);
+    } else {
+        memcpy(dst_s, sc_src, sb);
+    }
+    memcpy(dst_q, q_src, qb);
+    return 0;
+}
+
 static CUdeviceptr g_x, g_y;
 // Per-format launch config. Measured on GT 740M (2 SM) after the unroll work:
 // every K-quant prefers 4 rows/warp; only Q8_0 gains from 8 (its 8-bit body is
@@ -332,6 +424,7 @@ static int load_driver(void) {
     if (!d->cuStreamCreate) d->cuStreamCreate = dlsym(culib, "cuStreamCreate");
     d->cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
     d->cuStreamSynchronize = dlsym(culib, "cuStreamSynchronize");
+    d->cuStreamWaitEvent = dlsym(culib, "cuStreamWaitEvent");
     d->cuMemcpyHtoDAsync = dlsym(culib, "cuMemcpyHtoDAsync_v2");
     d->cuMemcpyDtoHAsync = dlsym(culib, "cuMemcpyDtoHAsync_v2");
     d->cuMemAllocHost = dlsym(culib, "cuMemAllocHost_v2");

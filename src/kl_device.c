@@ -183,6 +183,24 @@ static int dev_event_ms(const GpuDriver *d, void *a, void *b, double *ms) {
     return 0;
 }
 
+static int dev_stream_create_nb(const GpuDriver *d, void **stream) {
+    if (!d || !stream || !d->cuStreamCreate) return -1;
+    CUstream s = NULL;
+    CUresult r = d->cuStreamCreate(&s, 1 /* CU_STREAM_NON_BLOCKING */);
+    if (r) return r;
+    *stream = s;
+    return 0;
+}
+
+static void dev_stream_destroy(const GpuDriver *d, void *stream) {
+    if (d && stream && d->cuStreamDestroy) d->cuStreamDestroy((CUstream)stream);
+}
+
+static int dev_stream_wait_event(const GpuDriver *d, void *stream, void *ev) {
+    if (!d || !stream || !ev || !d->cuStreamWaitEvent) return -1;
+    return d->cuStreamWaitEvent((CUstream)stream, ev, 0);
+}
+
 static const KlDeviceOps g_dev_cuda = {
     "cuda", dev_mem_alloc, dev_mem_free, dev_host_alloc, dev_host_free,
     dev_h2d, dev_d2h, dev_d2d, dev_h2d_async, dev_d2h_async,
@@ -190,7 +208,8 @@ static const KlDeviceOps g_dev_cuda = {
     dev_stream_create, dev_capture_begin, dev_capture_end,
     dev_graph_instantiate, dev_graph_launch, dev_graph_exec_free, dev_graph_free,
     dev_fn_attr, dev_event_create, dev_event_destroy, dev_event_record,
-    dev_event_sync, dev_event_ms
+    dev_event_sync, dev_event_ms,
+    dev_stream_create_nb, dev_stream_destroy, dev_stream_wait_event
 };
 
 const KlDeviceOps *kl_device_for(const GpuDriver *d) {

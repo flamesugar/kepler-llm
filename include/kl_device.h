@@ -58,6 +58,12 @@ typedef struct KlDeviceOps {
     int  (*event_record)(const GpuDriver *d, void *ev, void *stream);
     int  (*event_sync)(const GpuDriver *d, void *ev);
     int  (*event_ms)(const GpuDriver *d, void *a, void *b, double *ms);
+    // Cross-stream ordering for a prefetch copy stream: non-blocking stream,
+    // copy stream waits for an event recorded on the compute stream, and
+    // compute waits for an event recorded on the copy stream.
+    int  (*stream_create_nb)(const GpuDriver *d, void **stream);
+    void (*stream_destroy)(const GpuDriver *d, void *stream);
+    int  (*stream_wait_event)(const GpuDriver *d, void *stream, void *ev);
 } KlDeviceOps;
 
 // Resolve the ops for a driver table. The table itself is static; a driver

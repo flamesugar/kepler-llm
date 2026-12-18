@@ -90,7 +90,7 @@ static void install_launch_plan(void) {
 QwGpu *qw_gpu_new(QwModel *m, int max_t) { return qw_gpu_new_layers(m, max_t, 0); }
 
 static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
-                              const unsigned char *ffn_gpu);
+                              const unsigned char *ffn_gpu, int stream_from);
 
 // ---- exact VRAM accounting ------------------------------------------------
 //
@@ -255,15 +255,22 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
 }
 
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
-    return qw_gpu_new_impl(m, max_t, il0, 0, NULL);
+    return qw_gpu_new_impl(m, max_t, il0, 0, NULL, m ? m->hp.n_layer : 0);
 }
 
 QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu) {
-    return qw_gpu_new_impl(m, max_t, 0, 1, ffn_gpu);
+    return qw_gpu_new_impl(m, max_t, 0, 1, ffn_gpu, m ? m->hp.n_layer : 0);
+}
+
+QwGpu *qw_gpu_new_stream(QwModel *m, int max_t, int resident_layers) {
+    if (!m) return NULL;
+    if (resident_layers < 0) resident_layers = 0;
+    if (resident_layers > m->hp.n_layer) resident_layers = m->hp.n_layer;
+    return qw_gpu_new_impl(m, max_t, 0, 0, NULL, resident_layers);
 }
 
 static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
-                              const unsigned char *ffn_gpu) {
+                              const unsigned char *ffn_gpu, int stream_from) {
     QwGpu *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     // qw_gpu_free() releases the partially uploaded weights on every failure
@@ -276,6 +283,12 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     if (il0 < 0) il0 = 0;
     if (il0 > h->n_layer) il0 = h->n_layer;
     g->il0 = il0;
+    if (stream_from < 0) stream_from = 0;
+    if (stream_from > h->n_layer) stream_from = h->n_layer;
+    g->stream_from = stream_from;
+    g->streamed = stream_from < h->n_layer;
+    g->stream_prefetch_il = -1;
+    g->stream_prefetch_slot = -1;
     g->core_mode = core_mode;
     g->ffn_all = 1;
     g->max_t = max_t;
@@ -349,16 +362,16 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     for (int il = core_mode ? 0 : il0; il < h->n_layer; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *G = &g->layers[il];
+        int streamed = il >= g->stream_from;
+        GpuTensor *mats[QW_STREAM_MAX_ITEMS];
+        QTensor *srcs[QW_STREAM_MAX_ITEMS];
+        const char *names[QW_STREAM_MAX_ITEMS];
+        int nm = 0;
         int want_ffn = core_mode ? (ffn_gpu && ffn_gpu[il]) : 1;
         if (want_ffn) {
-            GpuTensor *mats[] = { &G->w_ffn_gate, &G->w_ffn_up, &G->w_ffn_down };
-            QTensor *src[] = { &L->w_ffn_gate, &L->w_ffn_up, &L->w_ffn_down };
-            const char *names[] = { "ffn_gate", "ffn_up", "ffn_down" };
-            for (int i = 0; i < 3; i++) {
-                if (up_maybe_q4(mats[i], src[i], names[i])) goto fail;
-                if (mats[i]->Mlog > g->max_m) g->max_m = mats[i]->Mlog;
-                if (mats[i]->K > g->max_k) g->max_k = mats[i]->K;
-            }
+            mats[nm] = &G->w_ffn_gate; srcs[nm] = &L->w_ffn_gate; names[nm++] = "ffn_gate";
+            mats[nm] = &G->w_ffn_up;   srcs[nm] = &L->w_ffn_up;   names[nm++] = "ffn_up";
+            mats[nm] = &G->w_ffn_down; srcs[nm] = &L->w_ffn_down; names[nm++] = "ffn_down";
             G->ffn_ready = 1;
         } else {
             g->ffn_all = 0;
@@ -367,15 +380,9 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
             upf(&G->d_post_norm, L->post_attention_norm, E, "post_norm")) goto fail;
 
         if (L->is_recr) {
-            if (up_maybe_q4(&G->wqkv, &L->wqkv, "attn_qkv") ||
-                up_maybe_q4(&G->wgate, &L->wgate, "attn_gate") ||
-                up_maybe_q4(&G->w_ssm_out, &L->w_ssm_out, "ssm_out")) goto fail;
-            GpuTensor *mm[] = { &G->wqkv, &G->wgate, &G->w_ssm_out };
-            for (int i = 0; i < 3; i++) {
-                if (mm[i]->Mlog > g->max_m) g->max_m = mm[i]->Mlog;
-                if (mm[i]->K > g->max_k) g->max_k = mm[i]->K;
-            }
-
+            mats[nm] = &G->wqkv;     srcs[nm] = &L->wqkv;     names[nm++] = "attn_qkv";
+            mats[nm] = &G->wgate;    srcs[nm] = &L->wgate;    names[nm++] = "attn_gate";
+            mats[nm] = &G->w_ssm_out; srcs[nm] = &L->w_ssm_out; names[nm++] = "ssm_out";
             if (upf(&G->d_ssm_norm, L->ssm_norm, KD, "ssm_norm") ||
                 upf(&G->d_conv1d, L->conv1d, (size_t)h->ssm_conv_kernel * CD, "conv1d") ||
                 upf(&G->d_dt, L->ssm_dt, VH, "ssm_dt") ||
@@ -385,18 +392,33 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         } else {
             // For dense (F32) exports wq.f32_il holds the interleaved GGUF
             // order, which is what the attention kernels expect.
-            if (up(&G->wq, &L->wq, "attn_q") || up(&G->wk, &L->wk, "attn_k") ||
-                up(&G->wv, &L->wv, "attn_v") || up(&G->wo, &L->wo, "attn_output")) goto fail;
-            GpuTensor *mm[] = { &G->wq, &G->wk, &G->wv, &G->wo };
-            for (int i = 0; i < 4; i++) {
-                if (mm[i]->Mlog > g->max_m) g->max_m = mm[i]->Mlog;
-                if (mm[i]->K > g->max_k) g->max_k = mm[i]->K;
-            }
+            mats[nm] = &G->wq; srcs[nm] = &L->wq; names[nm++] = "attn_q";
+            mats[nm] = &G->wk; srcs[nm] = &L->wk; names[nm++] = "attn_k";
+            mats[nm] = &G->wv; srcs[nm] = &L->wv; names[nm++] = "attn_v";
+            mats[nm] = &G->wo; srcs[nm] = &L->wo; names[nm++] = "attn_output";
             if (upf(&G->d_q_norm, L->q_norm, h->head_dim, "q_norm") ||
                 upf(&G->d_k_norm, L->k_norm, h->head_dim, "k_norm")) goto fail;
         }
+        if (streamed) {
+            if (qw_gpu_stream_pack_layer(g, il, mats, srcs, names, nm)) goto fail;
+            // The shared g_x/g_y scratch buffers must also cover the streamed
+            // layer shapes, not just the resident ones.
+            for (int i = 0; i < nm; i++) {
+                if (mats[i]->Mlog > g->max_m) g->max_m = mats[i]->Mlog;
+                if (mats[i]->K > g->max_k) g->max_k = mats[i]->K;
+            }
+            G->streamed = 1;
+        } else {
+            for (int i = 0; i < nm; i++) {
+                if (up_maybe_q4(mats[i], srcs[i], names[i])) goto fail;
+                if (mats[i]->Mlog > g->max_m) g->max_m = mats[i]->Mlog;
+                if (mats[i]->K > g->max_k) g->max_k = mats[i]->K;
+            }
+        }
         G->ready = 1;
     }
+
+    if (g->streamed && qw_gpu_stream_init(g)) goto fail;
 
     if (gpu_alloc_xy(g->max_k, g->max_m)) {
         fprintf(stderr, "gpu_alloc_xy(%d,%d): %s\n", g->max_k, g->max_m, gpu_last_error());
@@ -587,9 +609,12 @@ static void free_weights(QwGpu *g) {
     if (g->has_output) gpu_free_tensor(&g->out_head);
     for (int il = 0; il < g->n_layer; il++) {
         QwGpuLayer *G = &g->layers[il];
-        gpu_free_tensor(&G->wqkv); gpu_free_tensor(&G->wgate); gpu_free_tensor(&G->w_ssm_out);
-        gpu_free_tensor(&G->wv); gpu_free_tensor(&G->wo);
-        gpu_free_tensor(&G->w_ffn_gate); gpu_free_tensor(&G->w_ffn_up); gpu_free_tensor(&G->w_ffn_down);
+        if (!G->streamed) {
+            gpu_free_tensor(&G->wqkv); gpu_free_tensor(&G->wgate); gpu_free_tensor(&G->w_ssm_out);
+            gpu_free_tensor(&G->wq); gpu_free_tensor(&G->wk);
+            gpu_free_tensor(&G->wv); gpu_free_tensor(&G->wo);
+            gpu_free_tensor(&G->w_ffn_gate); gpu_free_tensor(&G->w_ffn_up); gpu_free_tensor(&G->w_ffn_down);
+        }
         gpu_ops_free(G->d_attn_norm); gpu_ops_free(G->d_post_norm);
         gpu_ops_free(G->d_ssm_norm); gpu_ops_free(G->d_conv1d);
         gpu_ops_free(G->d_w_alpha); gpu_ops_free(G->d_w_beta);
@@ -650,6 +675,7 @@ void qw_gpu_state_reset(QwGpuState *s, const QwModel *m) {
 
 void qw_gpu_free(QwGpu *g) {
     if (!g) return;
+    qw_gpu_stream_free(g);
     free_weights(g);
     free(g);
 }

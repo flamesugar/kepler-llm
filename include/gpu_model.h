@@ -5,6 +5,19 @@
 #include "model.h"
 #include "gpu.h"
 
+#define QW_STREAM_SLOTS 2
+#define QW_STREAM_MAX_ITEMS 8
+
+// One big matrix of a streamed layer: its bytes live in a pinned host slab at
+// [soff, soff+sbytes) + [qoff, qoff+qbytes) and are copied into the same
+// offsets of whichever VRAM slot is active for the layer.
+typedef struct {
+    GpuTensor *t;
+    size_t soff, qoff;
+    size_t sbytes, qbytes;
+    int has_s;
+} QwStreamItem;
+
 // Per-layer weights kept on the device. Per-sequence buffers live in
 // QwGpuState, so one weights handle can be shared by every session.
 typedef struct {
@@ -18,6 +31,7 @@ typedef struct {
     unsigned long long d_q_norm, d_k_norm;
     int ready;                          // attention/GDN part is resident
     int ffn_ready;                      // FFN matrices are resident too
+    int streamed;                       // matrices live in a host slab + VRAM slot
 } QwGpuLayer;
 
 // Uploaded once per model and shared by every session. Holds no per-sequence
@@ -39,6 +53,30 @@ typedef struct {
     int ffn_all;                       // every layer's FFN resident (graphs usable)
     int max_m, max_k;
     int full_ready;                    // set when the whole chain is resident
+
+    // ---- host-RAM layer streaming (qw_gpu_new_stream) ---------------------
+    // Layers [stream_from, n_layer) keep their big matrices in a pinned host
+    // slab and copy them into one of QW_STREAM_SLOTS VRAM slots before use;
+    // norms and other small f32 vectors stay resident. One forward pass at a
+    // time may use a weights handle (all sessions are serialized by the
+    // process), so the double-buffer state lives here.
+    int stream_from;                   // == n_layer when nothing is streamed
+    int streamed;                      // 1 when at least one layer is streamed
+    size_t stream_slot_bytes;          // largest layer pack copied into a slot
+    unsigned long long d_stream_slot[QW_STREAM_SLOTS];
+    void *stream_host[QW_MAX_LAYER];   // pinned (or plain) host slab per layer
+    size_t stream_host_bytes[QW_MAX_LAYER];
+    unsigned char stream_host_pinned[QW_MAX_LAYER];
+    int stream_items_n[QW_MAX_LAYER];
+    QwStreamItem stream_items[QW_MAX_LAYER][QW_STREAM_MAX_ITEMS];
+    void *stream_copy;                 // non-blocking H2D prefetch stream
+    void *stream_ready[QW_STREAM_SLOTS];   // copy -> compute: slot filled
+    void *stream_used[QW_STREAM_SLOTS];    // compute -> copy: slot free
+    int stream_used_valid[QW_STREAM_SLOTS];
+    int stream_prefetch_il;            // layer already prefetched, or -1
+    int stream_prefetch_slot;
+    unsigned long long stream_bytes_moved;
+    unsigned long long stream_copies;
 } QwGpu;
 
 // One session's device state: KV caches, recurrent/conv state, position,
@@ -81,6 +119,22 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0);
 // can use VRAM for the parts that need to stay together instead of losing a
 // whole suffix of layers to one oversized FFN.
 QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu);
+// Host-RAM streaming: layers [0, resident_layers) live fully in VRAM, layers
+// [resident_layers, n_layer) run on the GPU too but their big matrices are
+// kept in pinned host RAM and prefetched layer-by-layer into two VRAM slots
+// (double buffering: the next layer copies while the current one computes).
+// resident_layers >= n_layer is equivalent to qw_gpu_new().
+QwGpu *qw_gpu_new_stream(QwModel *m, int max_t, int resident_layers);
+// Streaming hooks used by the decode/prefill layer loops (no-ops when no
+// layers are streamed): pass_begin before the layer loop, layer_begin before
+// a layer's kernels, layer_end after they are enqueued.
+void   qw_gpu_stream_pass_begin(QwGpu *g);
+void   qw_gpu_stream_layer_begin(QwGpu *g, int il);
+void   qw_gpu_stream_layer_end(QwGpu *g, int il);
+int    qw_gpu_stream_pack_layer(QwGpu *g, int il, GpuTensor **mats,
+                                QTensor **srcs, const char **names, int n);
+int    qw_gpu_stream_init(QwGpu *g);
+void   qw_gpu_stream_free(QwGpu *g);
 // Exact device bytes for the resident shared buffers and for one layer, using
 // the same layout gpu_upload() allocates. The loader plans the CPU/GPU split
 // from these instead of averaging GGUF file bytes (see gpu_model.c).

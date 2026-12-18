@@ -43,9 +43,11 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
     const int E = h->n_embd, F = h->n_ff;
 
     if (prof_on) { gpu_stream_sync(); _pt = kllm_now_ms(); }
+    qw_gpu_stream_pass_begin(G);
     for (int il = G->il0; il < h->n_layer; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
+        qw_gpu_stream_layer_begin(G, il);
 
         gpu_ops_rmsnorm(S->d_x, GL->d_attn_norm, S->d_xn, E, h->eps);
 
@@ -79,6 +81,7 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
             gpu_ffn_cpu(m, G, S, il);
         }
         PMARK(P_FFN);
+        qw_gpu_stream_layer_end(G, il);
     }
 
     if (with_head) {
@@ -109,8 +112,10 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
         if (pv && atoi(pv) >= 2) { prof_on = 1; no_graph = 1; }
     }
     // A CPU FFN inside the chain does host round-trips, which cannot be
-    // captured into a CUDA graph, so that mode always runs eagerly.
-    if (!G->ffn_all) no_graph = 1;
+    // captured into a CUDA graph, so that mode always runs eagerly. Streamed
+    // layers issue host-side copies and pointer updates per layer, so they
+    // are eager too.
+    if (!G->ffn_all || G->streamed) no_graph = 1;
 
     if (xsrc) {
         gpu_mem_h2d_async(S->d_x, xsrc, (size_t)E * 4);

@@ -116,6 +116,21 @@ int  gpu_graph_launch(GpuGraphSet *s, int slot);
 int  gpu_graph_active(const GpuGraphSet *s, int slot);
 void gpu_graph_free(GpuGraphSet *s);
 int  gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n);
+// Cross-stream copy support for host-RAM layer streaming: a non-blocking
+// copy stream, a compute-stream getter, event recording on an explicit stream
+// and waiting for an event on a stream.
+void *gpu_compute_stream(void);
+int  gpu_copy_stream_create(void **out);
+void gpu_stream_destroy(void *stream);
+int  gpu_mem_h2d_on(unsigned long long dst, const void *src, size_t n, void *stream);
+int  gpu_event_record_on(void *ev, void *stream);
+int  gpu_stream_wait_event(void *stream, void *ev);
+// Exact device byte layout of a tensor (what gpu_upload transfers) and a host
+// packer that produces it; used by the streaming path for pinned slabs.
+size_t gpu_tensor_sbytes(const QTensor *t);
+size_t gpu_tensor_qbytes(const QTensor *t);
+int  gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q);
+
 // Page-locked host memory (cuMemAllocHost).
 int  gpu_host_alloc(size_t bytes, void **out);
 void gpu_host_free(void *p);

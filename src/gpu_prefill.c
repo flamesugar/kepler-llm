@@ -121,9 +121,11 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
     const int E = h->n_embd, F = h->n_ff;
     BatchBuf *B = &gpu_bb;
 
+    qw_gpu_stream_pass_begin(G);
     for (int il = il_start; il < h->n_layer; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
+        qw_gpu_stream_layer_begin(G, il);
 
         for (int j = 0; j < nb; j++)
             gpu_ops_rmsnorm(B->x + (size_t)j * B->dx * 4, GL->d_attn_norm,
@@ -163,6 +165,7 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
         for (int j = 0; j < nb; j++)
             gpu_ops_add(B->x + (size_t)j * B->dx * 4, B->x + (size_t)j * B->dx * 4,
                         B->attn + (size_t)j * B->dattn * 4, E);
+        qw_gpu_stream_layer_end(G, il);
     }
 
     if (prof_on) {

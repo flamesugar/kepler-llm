@@ -56,6 +56,8 @@ struct RtModel {
     int        il0;                    // first layer on the GPU (suffix plan)
     int        gpu_partial;            // core plan left some FFN on the CPU
     unsigned char *ffn_gpu;            // core plan mask, for the reported VRAM
+    int        streamed;               // layers streamed from host RAM
+    int        stream_from;            // first streamed layer (KLLM_STREAM)
 };
 
 struct Runtime {
@@ -207,6 +209,12 @@ static unsigned long long rt_gpu_weight_bytes(const RtModel *r) {
     if (!r->g) return 0;
     unsigned long long b = qw_gpu_shared_bytes(&r->m, r->n_ctx);
     int n = r->m.hp.n_layer;
+    if (r->streamed) {
+        for (int il = 0; il < r->stream_from && il < n; il++)
+            b += qw_gpu_layer_bytes(&r->m, il, r->n_ctx);
+        b += (unsigned long long)QW_STREAM_SLOTS * r->g->stream_slot_bytes;
+        return b;
+    }
     if (r->ffn_gpu) {
         for (int il = 0; il < n; il++) {
             b += qw_gpu_layer_core_bytes(&r->m, il, r->n_ctx);
@@ -253,6 +261,15 @@ static QwGpu *rt_gpu_new_layers(QwModel *m, int max_t, int il0) {
 
 static QwGpu *rt_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu) {
     QwGpu *g = qw_gpu_new_core(m, max_t, ffn_gpu);
+    if (!g) return NULL;
+    QwGpuState *s = qw_gpu_state_new(m, g, max_t);
+    if (!s) { qw_gpu_free(g); return NULL; }
+    qw_gpu_state_free(s);
+    return g;
+}
+
+static QwGpu *rt_gpu_new_stream(QwModel *m, int max_t, int resident_layers) {
+    QwGpu *g = qw_gpu_new_stream(m, max_t, resident_layers);
     if (!g) return NULL;
     QwGpuState *s = qw_gpu_state_new(m, g, max_t);
     if (!s) { qw_gpu_free(g); return NULL; }
@@ -334,10 +351,35 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         unsigned long long dev_free = 0, dev_total = 0;
         if (gin && gpu_mem_info(&dev_free, &dev_total)) dev_free = dev_total = 0;
         if (gin) {
-            int gl = want < 0 ? n_layer : want;      // layers wanted on the GPU
-            il0 = n_layer - gl;
-            r->g = rt_gpu_new_layers(&r->m, r->n_ctx, il0);
-            if (!r->g) il0 = 0;
+            // Opt-in host-RAM streaming (KLLM_STREAM=resident layer count):
+            // all layers run on the GPU, the non-resident ones are prefetched
+            // layer by layer from pinned host slabs into two VRAM slots.
+            const char *se = getenv("KLLM_STREAM");
+            if (se && *se && !getenv("KLLM_CPU")) {
+                int resident = atoi(se);
+                if (resident < 0) resident = 0;
+                if (resident > n_layer) resident = n_layer;
+                r->g = rt_gpu_new_stream(&r->m, r->n_ctx, resident);
+                if (r->g) {
+                    il0 = 0;
+                    r->streamed = 1;
+                    r->stream_from = resident;
+                    if (resident < n_layer)
+                        fprintf(stderr, "runtime: host-RAM streaming: %d layers resident on GPU, "
+                                        "%d streamed from host RAM (slot %.1f MB)\n",
+                                resident, n_layer - resident,
+                                r->g->stream_slot_bytes / 1048576.0);
+                } else {
+                    fprintf(stderr, "runtime: KLLM_STREAM=%s failed (%s); using the normal plan\n",
+                            se, gpu_last_error());
+                }
+            }
+            if (!r->g) {
+                int gl = want < 0 ? n_layer : want;      // layers wanted on the GPU
+                il0 = n_layer - gl;
+                r->g = rt_gpu_new_layers(&r->m, r->n_ctx, il0);
+                if (!r->g) il0 = 0;
+            }
         }
         if (gin && !r->g && want < 0 && !getenv("KLLM_GPU_CORE_OFF")) {
             // Full layers do not fit. Compare two plans before allocating:
