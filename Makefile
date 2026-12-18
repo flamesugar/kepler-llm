@@ -104,7 +104,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_stream tests/test_split tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_chat_oneshot tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_host_budget tests/test_idle_gate tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_engine_worker tests/test_engine_client tests/test_engine_proc tests/test_engine_server tests/test_specdecode tests/test_specloop tests/test_kv_pool tests/test_gpu_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_audio_gemma4 tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_stream tests/test_split tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_chat_oneshot tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_host_budget tests/test_idle_gate tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_engine_worker tests/test_engine_client tests/test_engine_proc tests/test_engine_server tests/test_specdecode tests/test_specloop tests/test_kv_pool tests/test_gpu_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_gpu_paged_forward tests/test_paged_guards tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_audio_gemma4 tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
@@ -440,6 +440,12 @@ tests/test_gpu_kv_pool: tests/test_gpu_kv_pool.c src/gpu_ops.o $(OBJ_CORE)
 tests/test_paged_attn_gpu: tests/test_paged_attn_gpu.c src/gpu_ops.o $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_gpu_paged_forward: tests/test_gpu_paged_forward.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_paged_guards: tests/test_paged_guards.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tests/test_manifest: tests/test_manifest.c src/manifest.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -737,7 +743,7 @@ benchmark: tools/bench
 FAST_TESTS := tests/test_isa tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_jsongram \
               tests/test_think tests/test_chat tests/test_lineedit \
               tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_slots \
-              tests/test_slot_pool tests/test_host_budget tests/test_idle_gate tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_kv_pool tests/test_gpu_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_manifest tests/test_families \
+              tests/test_slot_pool tests/test_host_budget tests/test_idle_gate tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_kv_pool tests/test_gpu_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_gpu_paged_forward tests/test_manifest tests/test_families \
               tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir \
               tests/test_pipeline tests/test_pipelines tests/test_chat_ui \
               tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr \
@@ -766,7 +772,7 @@ TEST_BINS := \
   tests/test_kl_err tests/test_lineedit tests/test_longrun tests/test_manifest tests/test_matrix tests/test_mcp tests/test_model_dir tests/test_ngram \
   tests/test_onnx tests/test_onnx_exec tests/test_ops tests/test_pipeline tests/test_pipelines tests/test_prefill_b tests/test_prefill_hyb tests/test_sampler \
   tests/test_session_log tests/test_sessions tests/test_slot_pool tests/test_slots tests/test_host_budget tests/test_idle_gate tests/test_snapshot tests/test_speak tests/test_specdecode tests/test_specloop \
-  tests/test_think tests/test_tok_gemma4 tests/test_tool_guard tests/test_tts tests/test_untied tests/test_vision tests/test_vision_gpu
+  tests/test_think tests/test_tok_gemma4 tests/test_tool_guard tests/test_tts tests/test_untied tests/test_vision tests/test_vision_gpu tests/test_gpu_paged_forward tests/test_paged_guards
 
 test: all $(TEST_BINS)
 	./tests/test_isa
@@ -779,6 +785,8 @@ test: all $(TEST_BINS)
 	./tests/test_tok_gemma4
 	./tests/test_attn
 	./tests/test_attn_q8
+	./tests/test_gpu_paged_forward "$(MODEL)"
+	./tests/test_paged_guards "$(MODEL)"
 	./tests/test_gdn
 	./tests/test_jsongram
 	./tests/test_think

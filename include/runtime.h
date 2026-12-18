@@ -52,6 +52,9 @@ int      rt_pos(Runtime *rt);
 const int *rt_hist(const Runtime *rt, int *n);
 size_t   rt_kv_bytes_per_token(Runtime *rt);
 int      rt_gpu_active(Runtime *rt);
+// 1 when this session's full-attention layers use the paged KV cache
+// (KLLM_PAGED=1 accepted by the model plan); 0 for the dense path.
+int      rt_paged_active(const Runtime *rt);
 // Compute backend selected for this session: "cpu", "cuda" or "hybrid".
 const char *rt_backend_name(const Runtime *rt);
 int      rt_eos(Runtime *rt);

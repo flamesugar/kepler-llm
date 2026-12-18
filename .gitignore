@@ -82,6 +82,8 @@ tests/test_kv_pool
 tests/test_gpu_kv_pool
 tests/test_paged_attn
 tests/test_paged_attn_gpu
+tests/test_gpu_paged_forward
+tests/test_paged_guards
 tests/test_manifest
 tests/test_vision
 tests/test_audio_gemma4

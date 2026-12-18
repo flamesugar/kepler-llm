@@ -144,7 +144,11 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
     gpu_mem_h2d_async(S->d_mpos, mp, 12);
 
     int slot = with_head ? 0 : 1;
-    if (no_graph) {
+    if (S->paged) {
+        // Paged KV writes go through per-token page tables and the phase-1
+        // path is eager; do not capture it into the dense replay graph.
+        gpu_emit_token(m, G, S, with_head);
+    } else if (no_graph) {
         gpu_emit_token(m, G, S, with_head);
     } else {
         if (!gpu_graph_active(&S->graphs, slot)) {

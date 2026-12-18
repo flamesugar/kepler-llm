@@ -4,6 +4,7 @@
 
 #include "model.h"
 #include "gpu.h"
+#include "kv_pool.h"
 
 #define QW_STREAM_SLOTS 2
 #define QW_STREAM_MAX_ITEMS 8
@@ -94,6 +95,19 @@ typedef struct {
     unsigned long long d_vscale[QW_MAX_LAYER];   // f32 per (token,kv head[,block])
     unsigned long long d_apart[QW_MAX_LAYER];    // split-K partial outputs
     unsigned long long d_aml[QW_MAX_LAYER];      // split-K partial (m, l)
+    // Paged KV cache (opt-in KLLM_PAGED=1): per full-attention layer one GPU
+    // page pool per K/V plus the sequence table and its device copy. When
+    // `paged` is set the dense KV buffers above stay zero.
+    int paged;
+    int paged_kind;                              // 0 = f32 rows, 1 = packed q8
+    int paged_bpb;                               // tokens per page
+    int paged_max_blocks;
+    KvPool *kpool[QW_MAX_LAYER];
+    KvPool *vpool[QW_MAX_LAYER];
+    KvSeq  *kseq[QW_MAX_LAYER];
+    KvSeq  *vseq[QW_MAX_LAYER];
+    unsigned long long d_ktbl[QW_MAX_LAYER];
+    unsigned long long d_vtbl[QW_MAX_LAYER];
     unsigned long long d_scores;                // batched decode score stage (attn_ng*n_head*max_t)
     unsigned long long d_pos;                   // current position (device scalar)
     unsigned long long d_mpos;                  // (t, h, w) mrope positions on device
@@ -167,8 +181,15 @@ size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
 // every layer is resident (the full-offload case); a partial split is smaller.
 size_t qw_gpu_state_bytes(const QwModel *m, int max_t);
 // State bytes for a contiguous layer range [il0, il1); a split stage owns
-// only its layers' KV/recurrent buffers plus the common scratch.
+// only its layers' KV/recurrent buffers plus the common scratch. This is the
+// planning form: it assumes a full resident plan and decides paged vs dense
+// from the environment alone.
 size_t qw_gpu_state_range_bytes(const QwModel *m, int il0, int il1, int max_t);
+// The same accounting for an already uploaded weights handle. Pass the real
+// QwGpu so a streamed/partial plan that falls back to the dense KV cache is
+// not charged the paged pool size.
+size_t qw_gpu_state_plan_bytes(const QwModel *m, const QwGpu *w,
+                               int il0, int il1, int max_t);
 void   qw_gpu_free(QwGpu *g);
 
 // Allocate one session's state against a weights handle. max_t == 0 or larger

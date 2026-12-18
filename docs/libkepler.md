@@ -550,6 +550,26 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   страниц, таблицы) и сверяет f32/q8 paged attention, читающий K/V прямо из
   device-страниц без перезагрузки на каждый вызов, с CPU-эталоном
   (maxdiff ~2e-7, включая swish-гейт).
+- `KLLM_PAGED=1` (фаза 1, opt-in): runtime переводит полный резидентный
+  однокарточный q8/q8-план на страничный KV в `QwGpuState` (`kpool/vpool`,
+  `kseq/vseq`, device-таблицы на слой; dense KV-буферы не выделяются).
+  `KLLM_PAGED_F32=1` выбирает f32-строки для сверки. Новые prep-ядра
+  `attn_prep_paged_f32`/`attn_prep_paged_q8` пишут K/V прямо в строку
+  страницы по `d_pos`/таблице, чтение идёт `gpu_ops_attn_paged_f32/q8`
+  при B=1; decode при `S->paged` работает eager без CUDA-графа. В фазе 1
+  paged включается только для q8/q8 на полном резидентном плане: f16/q4/q6,
+  partial offload, layer split и host streaming остаются dense с
+  предупреждением `[paged] KLLM_PAGED ignored: ...`. На paged-сессии
+  `KLLM_SPEC` игнорируется, `rt_snapshot()` возвращает NULL,
+  `rt_restore()`/`rt_verify_draft()` отказывают, а `rt_kv_bytes_per_token()`
+  считает страничную строку. `rt_paged_active()` сообщает выбранный режим.
+  Учёт состояния `rt_model_state_bytes()` использует
+  `qw_gpu_state_plan_bytes()` с фактическим `QwGpu`, поэтому fallback-план
+  не получает paged-объём. `tests/test_gpu_paged_forward` проверяет prep-ядра
+  без модели и живое совпадение dense/paged (q8 64 шага, f16/f32 16 шагов);
+  `tests/test_paged_guards` — пересечения: q6/q4/f16-fallback, streamed/
+  partial/split-план, spec/snapshot-отказы, две сессии на общем `RtModel` и
+  учёт state bytes.
 - `include/paged_attn.h` и `src/paged_attn.c` — точный CPU-эталон paged
   attention для батчевого декода: B запросов (по строке на последовательность),
   каждая читает K/V своей последовательности через таблицу страниц `KvSeq`

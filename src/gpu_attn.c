@@ -6,6 +6,68 @@
 // the same place as before the split.
 #include "forward_gpu_internal.h"
 
+// ---- paged KV path (KLLM_PAGED=1, phase 1 full resident models) ----------
+// Prep normalises+rotates Q in place and writes K/V straight into the page
+// row resolved by the device page table at the current S->d_pos. The read-out
+// is the paged attention kernel over those device pages (B = 1 per token).
+static void gpu_attn_paged_prep(QwModel *m, QwGpu *G, QwGpuState *S, int il,
+                                unsigned long long dq, unsigned long long dk,
+                                unsigned long long dv) {
+    const QwHparams *h = &m->hp;
+    QwGpuLayer *GL = &G->layers[il];
+    KvPool *kp = S->kpool[il], *vp = S->vpool[il];
+    if (!kp || !vp) return;
+    const unsigned long long kb = kv_pool_device_base(kp);
+    const unsigned long long vb = kv_pool_device_base(vp);
+    const unsigned long long kps = kv_pool_block_bytes(kp);
+    const unsigned long long vps = kv_pool_block_bytes(vp);
+    const unsigned long long rs = kv_pool_row_bytes(kp);
+    if (S->paged_kind == 0) {
+        gpu_ops_attn_prep_paged_f32(dq, dk, dv, kb, vb, S->d_ktbl[il],
+                                    S->d_vtbl[il], GL->d_q_norm, GL->d_k_norm,
+                                    G->d_rope, S->d_pos,
+                                    h->imrope ? S->d_mpos : 0,
+                                    h->rope_sections[0], h->rope_sections[1],
+                                    h->rope_sections[2], h->head_dim, h->n_rot,
+                                    h->n_head, h->n_head_kv, S->paged_bpb,
+                                    kps, vps, rs, h->eps);
+    } else {
+        gpu_ops_attn_prep_paged_q8(dq, dk, dv, kb, vb, S->d_ktbl[il],
+                                   S->d_vtbl[il], GL->d_q_norm, GL->d_k_norm,
+                                   G->d_rope, S->d_pos,
+                                   h->imrope ? S->d_mpos : 0,
+                                   h->rope_sections[0], h->rope_sections[1],
+                                   h->rope_sections[2], h->head_dim, h->n_rot,
+                                   h->n_head, h->n_head_kv, S->paged_bpb,
+                                   kps, vps, rs, h->eps);
+    }
+}
+
+static void gpu_attn_paged_read(QwModel *m, QwGpuState *S, int il,
+                                unsigned long long dq, unsigned long long dout) {
+    const QwHparams *h = &m->hp;
+    KvPool *kp = S->kpool[il], *vp = S->vpool[il];
+    if (!kp || !vp) return;
+    const unsigned long long kb = kv_pool_device_base(kp);
+    const unsigned long long vb = kv_pool_device_base(vp);
+    const unsigned long long kps = kv_pool_block_bytes(kp);
+    const unsigned long long vps = kv_pool_block_bytes(vp);
+    const unsigned long long rs = kv_pool_row_bytes(kp);
+    const int D = h->head_dim, H = h->n_head, KVH = h->n_head_kv;
+    const float scale = 1.0f / sqrtf((float)D);
+    if (S->paged_kind == 0) {
+        gpu_ops_attn_paged_f32(dq, kb, vb, S->d_ktbl[il], S->d_vtbl[il],
+                               dout, S->d_scores, S->d_pos, 1, S->paged_max_blocks,
+                               S->max_t, D, KVH, H / KVH, H, S->paged_bpb,
+                               kps, vps, rs, scale, h->output_gate_type);
+    } else {
+        gpu_ops_attn_paged_q8(dq, kb, vb, S->d_ktbl[il], S->d_vtbl[il],
+                              dout, S->d_scores, S->d_pos, 1, S->paged_max_blocks,
+                              S->max_t, D, KVH, H / KVH, H, S->paged_bpb,
+                              kps, vps, rs, scale, h->output_gate_type);
+    }
+}
+
 // One token: norm+rope+KV append, then the attention read-out into S->d_out.
 // KV may be f16 or q8; q8 has a split-kernel variant for long contexts.
 void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
@@ -15,6 +77,14 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
     unsigned long long dqg = S->d_qkv;
     unsigned long long dkk = S->d_k;
     unsigned long long dvv = S->d_v;
+
+    if (S->paged) {
+        gpu_attn_paged_prep(m, G, S, il, dqg, dkk, dvv);
+        PMARK(P_GGEMV);
+        gpu_attn_paged_read(m, S, il, dqg, S->d_out);
+        PMARK(P_GOPS);
+        return;
+    }
 
     if (G->kv_ktype == 0) {
         gpu_ops_attn_prep_mrope(dqg, dkk, dvv, S->d_kcache[il], S->d_vcache[il],
@@ -77,6 +147,24 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, 
         int p = pos0 + j;
         pos_h[j] = p;
         mpos_h[j][0] = mpos_h[j][1] = mpos_h[j][2] = p;
+    }
+    if (S->paged) {
+        for (int j = 0; j < nb; j++) {
+            gpu_mem_h2d_async(S->d_pos, &pos_h[j], 4);
+            gpu_mem_h2d_async(S->d_mpos, mpos_h[j], 12);
+            unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
+            unsigned long long kj = gpu_bb.k + (size_t)j * gpu_bb.dkk * 4;
+            unsigned long long vj = gpu_bb.v + (size_t)j * gpu_bb.dvv * 4;
+            gpu_attn_paged_prep(m, G, S, il, qj, kj, vj);
+            if (!skipd) {
+                unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
+                gpu_attn_paged_read(m, S, il, qj, oj);
+            }
+        }
+        PMARK(P_GOPS);
+        return;
+    }
+    for (int j = 0; j < nb; j++) {
         gpu_mem_h2d_async(S->d_pos, &pos_h[j], 4);
         gpu_mem_h2d_async(S->d_mpos, mpos_h[j], 12);
         unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;

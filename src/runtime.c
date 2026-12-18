@@ -987,7 +987,11 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
     // safe to enable behind an internal env switch (KLLM_SPEC=ngram / 1).
     {
         const char *sp = getenv("KLLM_SPEC");
-        if (sp && *sp && strcmp(sp, "0") && strcmp(sp, "off")) {
+        int paged = rt->gs && rt->gs->paged;
+        if (paged && sp && *sp && strcmp(sp, "0") && strcmp(sp, "off"))
+            fprintf(stderr, "[paged] KLLM_SPEC ignored: speculative rollback "
+                            "uses dense KV snapshots\n");
+        if (!paged && sp && *sp && strcmp(sp, "0") && strcmp(sp, "off")) {
             int ctx = 4, k = 8;
             const char *sc = getenv("KLLM_SPEC_CTX");
             const char *sk = getenv("KLLM_SPEC_K");
@@ -1016,7 +1020,7 @@ fail:
                     fr >> 20, tot >> 20);
         if (r->g)
             fprintf(stderr, "runtime:   one session needs about %zu MB at ctx %d\n",
-                    qw_gpu_state_bytes(&r->m, rt->n_ctx) >> 20, rt->n_ctx);
+                    rt_model_state_bytes(r, rt->n_ctx) >> 20, rt->n_ctx);
         fprintf(stderr, "runtime: lower --ctx or the number of sessions\n");
         if (tot)
             rt_set_error("cannot allocate %s at ctx %d: GPU is using %llu of %llu MB; "
@@ -1091,11 +1095,12 @@ size_t rt_model_state_bytes(RtModel *m, int n_ctx) {
     if (m->n_stages > 1) {
         size_t total = 0;
         for (int i = 0; i < m->n_stages; i++)
-            total += qw_gpu_state_range_bytes(&m->m, m->stage_il0[i],
-                                              m->stage_il1[i], n_ctx);
+            total += qw_gpu_state_plan_bytes(&m->m, m->sg[i],
+                                             m->stage_il0[i],
+                                             m->stage_il1[i], n_ctx);
         return total;
     }
-    return qw_gpu_state_bytes(&m->m, n_ctx);
+    return qw_gpu_state_plan_bytes(&m->m, m->g, 0, m->m.hp.n_layer, n_ctx);
 }
 int rt_pos(Runtime *rt)       { return rt_eff_pos(rt); }
 
@@ -1124,13 +1129,23 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
     int vv = getenv("KLLM_KV_V") ? atoi(getenv("KLLM_KV_V")) : kk;
     kv_normalize(&kk, &vv, (size_t)h->head_dim);
     size_t hd = (size_t)h->head_dim;
-    size_t per_row = kv_row_bytes(kk, hd) + kv_row_bytes(vv, hd) +
-                     kv_scale_bytes(kk, hd) + kv_scale_bytes(vv, hd);
     int full = 0;
     for (int il = 0; il < h->n_layer; il++) if (!rt->mdl->m.layers[il].is_recr) full++;
+    if (rt->gs && rt->gs->paged) {
+        size_t nkv = (size_t)h->n_head_kv;
+        size_t row = rt->gs->paged_kind == 0
+                   ? nkv * hd * 4
+                   : ((nkv * 4 + nkv * hd + 3) & ~(size_t)3);
+        return 2 * row * (size_t)full;
+    }
+    size_t per_row = kv_row_bytes(kk, hd) + kv_row_bytes(vv, hd) +
+                     kv_scale_bytes(kk, hd) + kv_scale_bytes(vv, hd);
     return per_row * (size_t)h->n_head_kv * (size_t)full;
 }
 int rt_gpu_active(Runtime *rt){ return rt && rt->gs; }
+int rt_paged_active(const Runtime *rt) {
+    return rt && rt->gs && rt->gs->paged;
+}
 int rt_eos(Runtime *rt)       { return rt ? tok_eos(rt->mdl->tok) : -1; }
 int rt_is_eog(Runtime *rt, int id) { return rt ? tok_is_eog(rt->mdl->tok, id) : 0; }
 
@@ -1696,6 +1711,9 @@ RtSnap *rt_snapshot(Runtime *rt) {
     if (spec_settle(rt)) return NULL;
     if (rt->pos <= 0) return NULL;
     int is_split = rt->split && rt->mdl->n_stages > 1;
+    // Phase 1 paged KV uses fixed page pools without a host-page snapshot
+    // format; snapshots/prefix caches simply stay unavailable in this mode.
+    if (!is_split && rt->gs && rt->gs->paged) return NULL;
     if (is_split) {
         for (int i = 0; i < rt->mdl->n_stages; i++)
             if (!rt->mdl->sg[i] || !rt->mdl->sg[i]->full_ready) return NULL;
@@ -1844,6 +1862,7 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     int rt_split = rt->split && rt->mdl->n_stages > 1;
     int s_split = s->n_stages >= 2;
     if (rt_split != s_split) return -1;
+    if (!rt_split && rt->gs && rt->gs->paged) return -1;
     if (!rt_split) {
         if (rt->gs && !rt->mdl->g->full_ready) return -1;
         if (!rt->gs && !rt->st) return -1;
@@ -2612,6 +2631,10 @@ static int spec_logits_rows(Runtime *rt, const float *hx, int k, float *xn,
 static int rt_verify_draft_snap(Runtime *rt, const int *draft, int k,
                                 int *bonus, RtSnap *snap) {
     if (!rt || !draft || k <= 0 || k > 64 || !bonus) return -1;
+    if (rt->gs && rt->gs->paged) {
+        rt_set_error("paged KV cache does not support draft verification");
+        return -1;
+    }
     const int V = rt_m_vocab(rt->mdl);
     for (int i = 0; i < k; i++)
         if (draft[i] < 0 || draft[i] >= V) {
