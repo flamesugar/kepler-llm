@@ -27,7 +27,7 @@ static size_t up256(size_t v) { return (v + 255u) & ~(size_t)255u; }
 
 int qw_gpu_stream_pack_layer(QwGpu *g, int il, GpuTensor **mats,
                              QTensor **srcs, const char **names, int n) {
-    if (!g || il < 0 || il >= g->n_layer || il >= QW_MAX_LAYER || n <= 0 ||
+    if (!g || il < g->il0 || il >= g->il1 || il >= QW_MAX_LAYER || n <= 0 ||
         n > QW_STREAM_MAX_ITEMS)
         return -1;
     if (g->stream_host[il]) {   // a layer is packed once
@@ -139,7 +139,7 @@ void qw_gpu_stream_free(QwGpu *g) {
         g->stream_used_valid[i] = 0;
     }
     if (g->stream_copy) { gpu_stream_destroy(g->stream_copy); g->stream_copy = NULL; }
-    for (int il = 0; il < g->n_layer && il < QW_MAX_LAYER; il++) {
+    for (int il = g->il0; il < g->il1 && il < QW_MAX_LAYER; il++) {
         if (g->stream_host[il]) {
             if (g->stream_host_pinned[il]) gpu_host_free(g->stream_host[il]);
             else free(g->stream_host[il]);
@@ -157,7 +157,7 @@ void qw_gpu_stream_free(QwGpu *g) {
 // for the compute event that released this slot (if it was used before), and
 // a ready event is recorded on the copy stream after the transfer.
 static int stream_prefetch(QwGpu *g, int il, int slot) {
-    if (il < 0 || il >= g->n_layer) return 0;
+    if (il < g->il0 || il >= g->il1) return 0;
     if (slot < 0 || slot >= QW_STREAM_SLOTS) return -1;
     if (!g->stream_copy || !g->stream_ready[slot] || !g->d_stream_slot[slot])
         return -1;
@@ -187,7 +187,7 @@ void qw_gpu_stream_pass_begin(QwGpu *g) {
     if (!g || !g->streamed) return;
     g->stream_prefetch_il = -1;
     g->stream_prefetch_slot = -1;
-    if (g->stream_from < g->n_layer && g->stream_host[g->stream_from])
+    if (g->stream_from < g->il1 && g->stream_host[g->stream_from])
         stream_prefetch(g, g->stream_from, 0);
 }
 
@@ -210,7 +210,7 @@ static void stream_load_sync(QwGpu *g, int il, int slot) {
 }
 
 void qw_gpu_stream_layer_begin(QwGpu *g, int il) {
-    if (!g || !g->streamed || il < g->stream_from || il >= g->n_layer) return;
+    if (!g || !g->streamed || il < g->stream_from || il >= g->il1) return;
     int slot = (il - g->stream_from) % QW_STREAM_SLOTS;
     int async = (g->stream_prefetch_il == il && g->stream_prefetch_slot == slot);
     if (!async) stream_load_sync(g, il, slot);
@@ -234,7 +234,7 @@ void qw_gpu_stream_layer_begin(QwGpu *g, int il) {
     // layer's compute because the copy stream only waits for the event that
     // freed that other slot.
     int next = il + 1;
-    if (next < g->n_layer && g->stream_host[next]) {
+    if (next < g->il1 && g->stream_host[next]) {
         int nslot = (next - g->stream_from) % QW_STREAM_SLOTS;
         if (!stream_prefetch(g, next, nslot))
             ;   // on failure layer_begin(next) falls back to stream_load_sync
@@ -242,7 +242,7 @@ void qw_gpu_stream_layer_begin(QwGpu *g, int il) {
 }
 
 void qw_gpu_stream_layer_end(QwGpu *g, int il) {
-    if (!g || !g->streamed || il < g->stream_from || il >= g->n_layer) return;
+    if (!g || !g->streamed || il < g->stream_from || il >= g->il1) return;
     int slot = (il - g->stream_from) % QW_STREAM_SLOTS;
     if (gpu_event_record_on(g->stream_used[slot], gpu_compute_stream()))
         fprintf(stderr, "stream used layer %d: %s\n", il, gpu_last_error());

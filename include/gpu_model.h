@@ -48,6 +48,10 @@ typedef struct {
     int max_t;                          // rope table rows (model context)
     int n_layer;
     int il0;                           // first layer resident on the GPU (0 = all)
+    int il1;                           // one past the last resident layer
+    int dev_slot;                      // logical device slot owning this upload
+    int has_head;                      // LM head / output norm uploaded here
+    int ffn_batch_ok;                  // narrow batch width is profitable
     int core_mode;                     // attention/GDN of every layer resident,
                                        // FFN only where ffn_ready is set
     int ffn_all;                       // every layer's FFN resident (graphs usable)
@@ -104,6 +108,7 @@ typedef struct {
     unsigned long long d_arg_val, d_arg_idx;   // LM-head argmax on device
 
     int n_layer;
+    int dev_slot;
     GpuGraphSet graphs;                // captured decode/prefill nodes for this state
 } QwGpuState;
 
@@ -125,6 +130,13 @@ QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu);
 // (double buffering: the next layer copies while the current one computes).
 // resident_layers >= n_layer is equivalent to qw_gpu_new().
 QwGpu *qw_gpu_new_stream(QwModel *m, int max_t, int resident_layers);
+// Layer split: layers [il0, il1) live on device slot `dev_slot`. Only the
+// stage that owns the LM head uploads token_embd/output/output_norm; every
+// stage uploads its own layer weights, norms and the RoPE table.
+QwGpu *qw_gpu_new_range(QwModel *m, int max_t, int il0, int il1,
+                        int dev_slot, int has_head);
+// Select a weights handle's device slot/context on the calling thread.
+int    qw_gpu_select(const QwGpu *g);
 // Streaming hooks used by the decode/prefill layer loops (no-ops when no
 // layers are streamed): pass_begin before the layer loop, layer_begin before
 // a layer's kernels, layer_end after they are enqueued.
@@ -139,6 +151,9 @@ void   qw_gpu_stream_free(QwGpu *g);
 // the same layout gpu_upload() allocates. The loader plans the CPU/GPU split
 // from these instead of averaging GGUF file bytes (see gpu_model.c).
 size_t qw_gpu_shared_bytes(const QwModel *m, int max_t);
+// Shared bytes one split stage needs: `has_head` false leaves out the LM head
+// / output norm, which only the last stage uploads.
+size_t qw_gpu_stage_shared_bytes(const QwModel *m, int max_t, int has_head);
 size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
@@ -146,6 +161,9 @@ size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
 // caches, GDN/conv state, scores, position and the per-token scratch. Assumes
 // every layer is resident (the full-offload case); a partial split is smaller.
 size_t qw_gpu_state_bytes(const QwModel *m, int max_t);
+// State bytes for a contiguous layer range [il0, il1); a split stage owns
+// only its layers' KV/recurrent buffers plus the common scratch.
+size_t qw_gpu_state_range_bytes(const QwModel *m, int il0, int il1, int max_t);
 void   qw_gpu_free(QwGpu *g);
 
 // Allocate one session's state against a weights handle. max_t == 0 or larger

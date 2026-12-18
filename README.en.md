@@ -571,9 +571,16 @@ newer cards (with a matching newer driver). Only `sm_30` is validated on real
 hardware here; reports from other cards are very welcome.
 
 On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
-`KLLM_DEVICE` selects. One process drives one card (`--device N` or
-`KLLM_DEVICE=N`); run one server per card to use several at once, each with
-its own port and model.
+`KLLM_DEVICE` selects. By default one process drives one card (`--device N` or
+`KLLM_DEVICE=N`); run one server per card to use several as independent
+replicas, each with its own port and model. For one model across several cards
+there is **layer split / pipeline**: `KLLM_DEVICES=0,1` partitions layers over
+the listed devices (one CUDA context per slot), `KLLM_SPLIT=8,16` sets layer
+boundaries explicitly, and without `KLLM_SPLIT` the plan is sized in
+proportion to each card's free VRAM (works for mixed card sets). There is no
+tensor parallelism: on Pascal/P102 without NVLink it is not planned. Repeating
+an index (`KLLM_DEVICES=0,0`) creates virtual slots on one card for testing
+the split path.
 
 ## Environment variables
 
@@ -590,6 +597,9 @@ its own port and model.
 | `KLLM_PROF=1` / `2` | token time / per-stage profile |
 | `KLLM_SM=30` | override the probed PTX target (`35`/`50`/`52`/`61`/`75`/`86`) |
 | `KLLM_DEVICE=N` | CUDA device index to use (default 0) |
+| `KLLM_DEVICES=0,1` | layer split over the device list: one slot (own CUDA context) per device; repeat an index (`0,0`) for virtual slots used in tests; boundaries auto-sized by VRAM |
+| `KLLM_SPLIT=8,16` | explicit layer boundaries for `KLLM_DEVICES` (n-1 cuts for n slots, e.g. `12` for `0,0`) |
+| `KLLM_NOPIPE=1` | disable layer-split pipelined prefill (keep the sequential stage handoff) |
 | `KLLM_SPEC=ngram` | greedy speculative decoding with n-gram drafts (`1` is an alias): `rt_greedy`/`rt_feed` verify a draft in one batch (optional `KLLM_SPEC_CTX=N`, default 4; `KLLM_SPEC_K=N`, default 8; tokens are bit-identical to non-speculative decoding) |
 | `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
 | `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |

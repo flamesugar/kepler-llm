@@ -7,6 +7,7 @@
 #include "gemma4.h"
 #include "forward.h"
 #include "gpu_model.h"
+#include "gpu_split.h"
 #include "gpu.h"
 #include "kv_fmt.h"
 #include "qfmt.h"
@@ -23,6 +24,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+
+// Per-session compute backend (CPU / full GPU / hybrid / layer split).
+struct KlBackend {
+    const char *name;
+    void (*feed)(Runtime *rt, int token, int with_head);
+    void (*prefill)(Runtime *rt, const int *ids, int n);
+    int  (*feed_embd)(Runtime *rt, int token, const float *embd,
+                      const int mpos[3], int with_head);
+};
 
 // Last load/session failure, for callers that do not read stderr (libkepler).
 static char g_rt_error[256];
@@ -46,7 +56,10 @@ struct RtModel {
     QwModel    m;
     Gm4Model   gm4;    // only for RT_ARCH_GEMMA4; `m` is empty then
     int        arch;
-    QwGpu     *g;       // weight tensors; state lives in each session
+    QwGpu     *g;       // stage 0 weights (single-device handle)
+    QwGpu     *sg[GPU_MAX_SLOTS];  // layer-split stages; sg[0] == g
+    int        n_stages;           // 1 = single device / hybrid / CPU
+    int        stage_il0[GPU_MAX_SLOTS], stage_il1[GPU_MAX_SLOTS];
     Tokenizer *tok;
     char      *path;    // model file, for the snapshot fingerprint
     int        n_ctx;
@@ -65,7 +78,9 @@ struct Runtime {
     RtModel    *mdl;    // borrowed
     QwState    *st;
     Gm4State   *st4;    // RT_ARCH_GEMMA4 session state
-    QwGpuState *gs;     // this session's GPU state (NULL on the CPU path)
+    QwGpuState *gs;     // stage 0 state (NULL on the CPU path)
+    QwGpuState *sgs[GPU_MAX_SLOTS]; // layer-split states; sgs[0] == gs
+    GpuSplit   *split;  // non-NULL when the model is split across devices
     int         n_ctx, pos;
     int        *hist, n_hist;
     float      *logits;
@@ -104,6 +119,8 @@ static int rt_eff_pos(const Runtime *rt) {
         pos -= rt->spec_n_pending - rt->spec_confirmed;
     return pos;
 }
+
+static const KlBackend g_be_split;
 
 static void spec_pending_discard(Runtime *rt) {
     if (!rt) return;
@@ -301,6 +318,16 @@ static int pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *
 // planner uses for the upload (shared tensors + the layers that went to GPU).
 static unsigned long long rt_gpu_weight_bytes(const RtModel *r) {
     if (!r->g) return 0;
+    if (r->n_stages > 1) {
+        unsigned long long b = 0;
+        for (int i = 0; i < r->n_stages; i++) {
+            int last = i == r->n_stages - 1;
+            b += qw_gpu_stage_shared_bytes(&r->m, r->n_ctx, last);
+            for (int il = r->stage_il0[i]; il < r->stage_il1[i]; il++)
+                b += qw_gpu_layer_bytes(&r->m, il, r->n_ctx);
+        }
+        return b;
+    }
     unsigned long long b = qw_gpu_shared_bytes(&r->m, r->n_ctx);
     int n = r->m.hp.n_layer;
     if (r->streamed) {
@@ -369,6 +396,192 @@ static QwGpu *rt_gpu_new_stream(QwModel *m, int max_t, int resident_layers) {
     if (!s) { qw_gpu_free(g); return NULL; }
     qw_gpu_state_free(s);
     return g;
+}
+
+
+// ---- layer split across device slots (KLLM_DEVICES) ------------------------
+// Internal experiment switch: KLLM_DEVICES="0,1" assigns contiguous layer
+// ranges to one CUDA context per listed device (the same index may repeat:
+// "0,0" creates two virtual GPU slots on one card for testing). KLLM_SPLIT,
+// when set, gives explicit layer boundaries ("8,16" = 3 stages).
+static int split_parse_devices(const char *env, int *devs, int max) {
+    if (!env || !*env) return 0;
+    int n = 0;
+    const char *p = env;
+    while (*p && n < max) {
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p || v < 0 || v > 1000) return -1;
+        devs[n++] = (int)v;
+        if (*end == ',') p = end + 1;
+        else if (*end == 0) break;
+        else return -1;
+    }
+    return n;
+}
+
+static int split_parse_bounds(const char *env, int n_layer, int *cuts, int max) {
+    if (!env || !*env) return -1;
+    int n = 0;
+    const char *p = env;
+    while (*p && n < max - 1) {
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p || v <= 0 || v >= n_layer) return -1;
+        if (n > 0 && v <= cuts[n - 1]) return -1;
+        cuts[n++] = (int)v;
+        if (*end == ',') p = end + 1;
+        else if (*end == 0) break;
+        else return -1;
+    }
+    return n;
+}
+
+// Create stage contexts and pick layer boundaries for `devs[0..nd-1]`.
+static int rt_gpu_new_split(RtModel *r, const char *dev_env) {
+    const QwModel *m = &r->m;
+    const QwHparams *h = &m->hp;
+    const int n = h->n_layer;
+    int devs[GPU_MAX_SLOTS];
+    int nd = split_parse_devices(dev_env, devs, GPU_MAX_SLOTS);
+    if (nd < 2) {
+        fprintf(stderr, "runtime: KLLM_DEVICES needs at least two devices (got %d)\n", nd);
+        return -1;
+    }
+    int cuts[GPU_MAX_SLOTS];
+    int ncut = 0;
+    const char *se = getenv("KLLM_SPLIT");
+    if (se && *se) {
+        ncut = split_parse_bounds(se, n, cuts, GPU_MAX_SLOTS);
+        if (ncut <= 0 || ncut != nd - 1) {
+            fprintf(stderr, "runtime: KLLM_SPLIT=%s does not match %d device(s) for %d layers\n",
+                    se, nd, n);
+            return -1;
+        }
+    }
+    // Initialise one slot per stage and record each slot's available VRAM.
+    unsigned long long free_b[GPU_MAX_SLOTS], total_b[GPU_MAX_SLOTS];
+    int dup[GPU_MAX_SLOTS];
+    for (int i = 0; i < nd; i++) {
+        if (gpu_slot_init(i, devs[i])) {
+            fprintf(stderr, "runtime: GPU slot %d (device %d): %s\n", i, devs[i],
+                    gpu_last_error());
+            return -1;
+        }
+        dup[i] = 0;
+        for (int j = 0; j < i; j++) if (devs[j] == devs[i]) dup[i]++;
+        for (int j = i + 1; j < nd; j++) if (devs[j] == devs[i]) dup[i]++;
+        if (gpu_slot_select(i)) return -1;
+        free_b[i] = total_b[i] = 0;
+        if (gpu_mem_info(&free_b[i], &total_b[i])) {
+            fprintf(stderr, "runtime: GPU slot %d memory query failed: %s\n", i,
+                    gpu_last_error());
+            return -1;
+        }
+        // Several slots on one physical device share its free memory; give
+        // each a fair share when planning.
+        if (dup[i] > 0) free_b[i] /= (unsigned long long)(dup[i] + 1);
+    }
+    // Per-layer device bytes (weights + KV/recurrent state) and per-stage
+    // fixed bytes (shared tensors, scratch, head, driver margin).
+    unsigned long long eff[QW_MAX_LAYER];
+    unsigned long long total_eff = 0;
+    for (int il = 0; il < n; il++) {
+        unsigned long long lb = qw_gpu_layer_bytes(m, il, r->n_ctx);
+        unsigned long long s0 = qw_gpu_state_range_bytes(m, 0, 0, r->n_ctx);
+        unsigned long long s1 = qw_gpu_state_range_bytes(m, il, il + 1, r->n_ctx);
+        eff[il] = lb + (s1 > s0 ? s1 - s0 : 0);
+        total_eff += eff[il];
+    }
+    unsigned long long usable[GPU_MAX_SLOTS], fixed[GPU_MAX_SLOTS];
+    unsigned long long reserve = 64ULL << 20;
+    unsigned long long capsum = 0;
+    for (int i = 0; i < nd; i++) {
+        int last = i == nd - 1;
+        fixed[i] = qw_gpu_stage_shared_bytes(m, r->n_ctx, last) + reserve;
+        usable[i] = free_b[i] > fixed[i] ? free_b[i] - fixed[i] : 0;
+        capsum += usable[i];
+        if (getenv("KLLM_DBG_PLAN"))
+            fprintf(stderr, "[plan] stage %d dev=%d: free=%llu MB fixed=%llu MB "
+                            "cap=%llu MB\n", i, devs[i], free_b[i] >> 20,
+                    fixed[i] >> 20, usable[i] >> 20);
+    }
+    int il0[GPU_MAX_SLOTS], il1[GPU_MAX_SLOTS];
+    if (ncut > 0) {
+        il0[0] = 0;
+        for (int i = 0; i < nd; i++) {
+            il1[i] = i < ncut ? cuts[i] : n;
+            il0[i + 1] = il1[i];
+        }
+    } else {
+        if (!capsum) {
+            fprintf(stderr, "runtime: layer split: no usable VRAM across %d slots\n", nd);
+            return -1;
+        }
+        // Allocate layer weight roughly in proportion to each slot's capacity.
+        int il = 0;
+        unsigned long long acc_cap = 0, acc_eff = 0;
+        for (int i = 0; i < nd; i++) {
+            il0[i] = il;
+            if (i == nd - 1) { il1[i] = n; il = n; break; }
+            acc_cap += usable[i];
+            unsigned long long target = (unsigned long long)
+                ((long double)total_eff * (long double)acc_cap / (long double)capsum);
+            int max_end = n - (nd - 1 - i);   // leave one layer per later stage
+            int end = i == 0 ? 0 : il;
+            while (end < max_end) {
+                unsigned long long next = acc_eff + eff[end];
+                if (end >= il + 1 && next > target + (eff[end] / 2)) break;
+                acc_eff = next;
+                end++;
+            }
+            if (end <= il) end = il + 1;
+            if (end > max_end) end = max_end;
+            il1[i] = end;
+            il = end;
+        }
+    }
+    // Validate the plan against each slot's usable capacity.
+    int bad = 0;
+    for (int i = 0; i < nd; i++) {
+        unsigned long long need = 0;
+        int a = il0[i], b = il1[i];
+        if (b <= a || a < 0 || b > n) { bad = 1; break; }
+        for (int il = a; il < b; il++) need += eff[il];
+        if (getenv("KLLM_DBG_PLAN"))
+            fprintf(stderr, "[plan] stage %d layers [%d,%d): need=%llu MB "
+                            "(weights+state), cap=%llu MB\n", i, a, b,
+                    need >> 20, usable[i] >> 20);
+        if (need > usable[i]) bad = 1;
+    }
+    if (bad) {
+        fprintf(stderr, "runtime: layer split plan does not fit the selected devices\n");
+        return -1;
+    }
+    // Upload one QwGpu per stage. Only the last stage owns the LM head.
+    r->n_stages = nd;
+    for (int i = 0; i < nd; i++) {
+        r->stage_il0[i] = il0[i];
+        r->stage_il1[i] = il1[i];
+        r->sg[i] = qw_gpu_new_range(&r->m, r->n_ctx, il0[i], il1[i], i, i == nd - 1);
+        if (!r->sg[i]) {
+            fprintf(stderr, "runtime: GPU stage %d (layers [%d,%d)) upload failed: %s\n",
+                    i, il0[i], il1[i], gpu_last_error());
+            for (int j = 0; j < i; j++) {
+                qw_gpu_free(r->sg[j]);
+                r->sg[j] = NULL;
+            }
+            r->n_stages = 0;
+            return -1;
+        }
+        if (getenv("KLLM_DBG_PLAN"))
+            fprintf(stderr, "runtime: layer split stage %d on device %d: layers [%d,%d)\n",
+                    i, devs[i], il0[i], il1[i]);
+    }
+    r->g = r->sg[0];
+    // Leave the calling thread on stage 0; per-call entry points switch slots.
+    if (gpu_slot_select(r->sg[0]->dev_slot)) return -1;
+    return 0;
 }
 
 RtModel *rt_model_load(const char *path, int n_ctx) {
@@ -440,6 +653,17 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     int n_layer = r->m.hp.n_layer;
     int il0 = 0;
     if (!getenv("KLLM_CPU") && want != 0) {
+      const char *dev_env = getenv("KLLM_DEVICES");
+      if (dev_env && *dev_env && r->arch == RT_ARCH_QWEN) {
+        if (rt_gpu_new_split(r, dev_env)) {
+            rt_set_error("layer split across KLLM_DEVICES=%s failed", dev_env);
+            qw_free(&r->m);
+            tok_free(r->tok);
+            free(r);
+            return NULL;
+        }
+        il0 = 0;
+      } else {
         int gin = gpu_init() == 0;
         if (!gin) fprintf(stderr, "runtime: gpu_init failed: %s\n", gpu_last_error());
         unsigned long long dev_free = 0, dev_total = 0;
@@ -559,6 +783,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             fprintf(stderr, "runtime: GPU path unavailable at ctx %d; FALLING BACK TO CPU "
                             "(single-threaded, ~1 tok/s). Lower --ctx / [model] ctx to fit VRAM "
                             "or set KLLM_GPU_LAYERS.\n", r->n_ctx);
+      }
     } else {
         fprintf(stderr, "runtime: KLLM_CPU=1, using CPU (single-threaded)\n");
     }
@@ -575,7 +800,11 @@ void rt_model_free(RtModel *r) {
     if (!r) return;
     slot_unregister(r->slot_id);
     free(r->ffn_gpu);
-    qw_gpu_free(r->g);
+    if (r->n_stages > 1) {
+        for (int i = 0; i < r->n_stages; i++) qw_gpu_free(r->sg[i]);
+    } else {
+        qw_gpu_free(r->g);
+    }
     if (r->arch == RT_ARCH_GEMMA4) gemma4_free(&r->gm4);
     else qw_free(&r->m);
     tok_free(r->tok);
@@ -609,12 +838,21 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         return rt;
     }
 
-    if (r->g) {
+    if (r->n_stages > 1) {
+        rt->il0 = 0;
+        for (int i = 0; i < r->n_stages; i++) {
+            rt->sgs[i] = qw_gpu_state_new(&r->m, r->sg[i], rt->n_ctx);
+            if (!rt->sgs[i]) { why = "split-stage KV/recurrent/scratch state"; goto fail; }
+        }
+        rt->gs = rt->sgs[0];
+        rt->split = gpu_split_new(&r->m, r->n_stages, r->sg, rt->sgs);
+        if (!rt->split) { why = "split-stage handoff buffers"; goto fail; }
+    } else if (r->g) {
         rt->gs = qw_gpu_state_new(&r->m, r->g, rt->n_ctx);
         if (!rt->gs) { why = "device KV/recurrent/scratch state"; goto fail; }
         rt->il0 = r->g->il0;
     }
-    if (!rt->gs || rt->il0 > 0) {
+    if (!rt->split && (!rt->gs || rt->il0 > 0)) {
         // CPU KV/state is only useful when the GPU path is not in use: at a
         // 40k context it is ~1 GiB of host RAM that the GPU path never touches.
         rt->st = qw_state_new(&r->m, rt->n_ctx);
@@ -625,7 +863,7 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         if (!rt->hx) { why = "host prefill handoff buffer"; goto fail; }
     }
 
-    rt->be = kl_backend_for(rt->gs != NULL, rt->il0);
+    rt->be = rt->split ? &g_be_split : kl_backend_for(rt->gs != NULL, rt->il0);
     // Optional greedy speculative decoding with n-gram drafts. Drafts only
     // change the verification schedule, never the emitted tokens, so it is
     // safe to enable behind an internal env switch (KLLM_SPEC=ngram / 1).
@@ -669,7 +907,12 @@ fail:
         else
             rt_set_error("cannot allocate %s at ctx %d", why, rt->n_ctx);
     }
-    qw_gpu_state_free(rt->gs);
+    if (rt->split) gpu_split_free(rt->split);
+    if (r->n_stages > 1) {
+        for (int i = 0; i < r->n_stages; i++) qw_gpu_state_free(rt->sgs[i]);
+    } else {
+        qw_gpu_state_free(rt->gs);
+    }
     if (rt->st) qw_state_free(rt->st, &r->m);
     gemma4_state_free(rt->st4);
     free(rt->hx); free(rt->hist); free(rt->logits);
@@ -691,7 +934,12 @@ void rt_session_free(Runtime *rt) {
     if (!rt) return;
     RtModel *r = rt->mdl;
     spec_disable(rt);
-    qw_gpu_state_free(rt->gs);
+    if (rt->split) gpu_split_free(rt->split);
+    if (r && r->n_stages > 1) {
+        for (int i = 0; i < r->n_stages; i++) qw_gpu_state_free(rt->sgs[i]);
+    } else {
+        qw_gpu_state_free(rt->gs);
+    }
     if (rt->st) qw_state_free(rt->st, &r->m);
     gemma4_state_free(rt->st4);
     free(rt->hx);
@@ -722,6 +970,13 @@ long long rt_vram_mb(const Runtime *rt) { return rt && rt->mdl ? rt->mdl->slot_v
 size_t rt_model_state_bytes(RtModel *m, int n_ctx) {
     if (!m || !m->g) return 0;
     if (n_ctx <= 0 || n_ctx > m->n_ctx) n_ctx = m->n_ctx;
+    if (m->n_stages > 1) {
+        size_t total = 0;
+        for (int i = 0; i < m->n_stages; i++)
+            total += qw_gpu_state_range_bytes(&m->m, m->stage_il0[i],
+                                              m->stage_il1[i], n_ctx);
+        return total;
+    }
     return qw_gpu_state_bytes(&m->m, n_ctx);
 }
 int rt_pos(Runtime *rt)       { return rt_eff_pos(rt); }
@@ -776,6 +1031,9 @@ void rt_reset(Runtime *rt) {
     spec_discard(rt);
     if (rt->mdl->arch == RT_ARCH_GEMMA4) {
         gemma4_state_reset(rt->st4);
+    } else if (rt->split) {
+        for (int i = 0; i < rt->mdl->n_stages; i++)
+            qw_gpu_state_reset(rt->sgs[i], &rt->mdl->m);
     } else {
         qw_state_reset(rt->st, &rt->mdl->m);
         qw_gpu_state_reset(rt->gs, &rt->mdl->m);
@@ -823,6 +1081,12 @@ struct RtSnap {
     unsigned char *crec; size_t crec_bytes;     // CPU prefix recurrent state
     unsigned char *ckv;  size_t ckv_bytes;      // CPU prefix KV cache
     float *logits;       size_t logits_bytes;   // logits of the last prompt token
+    // Layer-split snapshots keep one KV/recurrent slice per stage; the single
+    // plan leaves n_stages 0 and uses rec/kv above.
+    int n_stages;
+    int stage_il0[GPU_MAX_SLOTS], stage_il1[GPU_MAX_SLOTS];
+    unsigned char *srec[GPU_MAX_SLOTS]; size_t srec_bytes[GPU_MAX_SLOTS];
+    unsigned char *skv[GPU_MAX_SLOTS];  size_t skv_bytes[GPU_MAX_SLOTS];
 };
 
 // Fingerprint ties a snapshot to one model file and one execution plan. It is
@@ -851,7 +1115,19 @@ static uint64_t snap_fingerprint(const Runtime *rt) {
         m->hp.head_dim, m->hp.n_vocab, w ? w->il0 : rt->il0,
         w ? w->kv_ktype : 0, w ? w->kv_vtype : 0,
     };
-    return snap_hash(h, vals, sizeof vals);
+    h = snap_hash(h, vals, sizeof vals);
+    int ns = rt->split ? rt->mdl->n_stages : 0;
+    if (ns > 1) {
+        int info[1 + 3 * GPU_MAX_SLOTS];
+        info[0] = ns;
+        for (int i = 0; i < ns; i++) {
+            info[1 + 3 * i] = rt->mdl->stage_il0[i];
+            info[2 + 3 * i] = rt->mdl->stage_il1[i];
+            info[3 + 3 * i] = gpu_slot_device_index(rt->mdl->sg[i]->dev_slot);
+        }
+        h = snap_hash(h, info, (size_t)(1 + 3 * ns) * sizeof(int));
+    }
+    return h;
 }
 
 static void snap_layer_sizes(const QwModel *m, size_t *sbytes, size_t *cbytes) {
@@ -912,18 +1188,41 @@ static void snap_sizes(const Runtime *rt, int n, size_t *rec, size_t *kv,
     }
 }
 
+// Sizes of one layer-split stage's snapshot slice.
+static void snap_split_sizes(const Runtime *rt, int n, int stage,
+                             size_t *rec, size_t *kv) {
+    const QwModel *m = &rt->mdl->m;
+    const QwGpu *g = rt->mdl->sg[stage];
+    size_t sb, cb, pp[4];
+    snap_layer_sizes(m, &sb, &cb);
+    *rec = *kv = 0;
+    int il0 = rt->mdl->stage_il0[stage];
+    int il1 = rt->mdl->stage_il1[stage];
+    for (int il = il0; il < il1 && il < m->hp.n_layer; il++) {
+        if (m->layers[il].is_recr) *rec += sb + cb;
+        else *kv += snap_kv_layer_bytes(m, g, n, pp);
+    }
+}
+
 void rt_snapshot_free(RtSnap *s) {
     if (!s) return;
     free(s->hist); free(s->rec); free(s->kv);
-    free(s->crec); free(s->ckv); free(s->logits); free(s);
+    free(s->crec); free(s->ckv); free(s->logits);
+    for (int i = 0; i < GPU_MAX_SLOTS; i++) {
+        free(s->srec[i]); free(s->skv[i]);
+    }
+    free(s);
 }
 
 int rt_snapshot_len(const RtSnap *s) { return s ? s->n : 0; }
 
 size_t rt_snapshot_bytes(const RtSnap *s) {
     if (!s) return 0;
-    return sizeof *s + (size_t)s->n * sizeof(int) + s->rec_bytes + s->kv_bytes +
-           s->crec_bytes + s->ckv_bytes + s->logits_bytes;
+    size_t b = sizeof *s + (size_t)s->n * sizeof(int) + s->rec_bytes + s->kv_bytes +
+               s->crec_bytes + s->ckv_bytes + s->logits_bytes;
+    for (int i = 0; i < s->n_stages && i < GPU_MAX_SLOTS; i++)
+        b += s->srec_bytes[i] + s->skv_bytes[i];
+    return b;
 }
 
 int rt_snapshot_match(const RtSnap *s, const int *ids, int n) {
@@ -950,6 +1249,30 @@ typedef struct {
     uint64_t payload_sum;
 } SnapHdr;
 
+// Version 2: layer-split snapshots (one KV/recurrent slice per stage). Single
+// device and CPU snapshots keep writing v1 so existing caches remain readable.
+#define SNAP_VERSION2 2u
+typedef struct {
+    uint64_t rec_bytes, kv_bytes;
+    int32_t  il0, il1;
+    int32_t  kv_ktype, kv_vtype;
+    int32_t  pad[2];
+} SnapStageHdr;
+
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t hdr_bytes;
+    uint64_t fp;
+    int32_t  n, n_stages;
+    int32_t  n_vocab, n_embd, n_layer, n_ctx;
+    int32_t  kv_ktype, kv_vtype;
+    int32_t  pad[2];
+    uint64_t hist_bytes, logits_bytes;
+    uint64_t payload_sum;
+    SnapStageHdr st[GPU_MAX_SLOTS];
+} SnapHdrV2;
+
 static int snap_put(FILE *f, const void *p, size_t n, uint64_t *sum) {
     if (!n) return 0;
     if (fwrite(p, 1, n, f) != n) return -1;
@@ -966,26 +1289,54 @@ static int snap_get(FILE *f, void *p, size_t n, uint64_t *sum) {
 
 int rt_snapshot_save(const RtSnap *s, const char *path) {
     if (!s || !path || !*path || s->n <= 0) return -1;
+    int v2 = s->n_stages >= 2;
     SnapHdr h;
+    SnapHdrV2 h2;
     memset(&h, 0, sizeof h);
-    memcpy(h.magic, SNAP_MAGIC, 8);
-    h.version = SNAP_VERSION;
-    h.hdr_bytes = sizeof h;
-    h.fp = s->fp;
-    h.n = s->n;
-    h.il0 = s->il0;
-    h.kv_ktype = s->kv_ktype;
-    h.kv_vtype = s->kv_vtype;
-    h.n_vocab = s->n_vocab;
-    h.n_embd = s->n_embd;
-    h.n_layer = s->n_layer;
-    h.n_ctx = s->n_ctx;
-    h.hist_bytes = (uint64_t)s->n * sizeof(int);
-    h.logits_bytes = s->logits_bytes;
-    h.rec_bytes = s->rec_bytes;
-    h.kv_bytes = s->kv_bytes;
-    h.crec_bytes = s->crec_bytes;
-    h.ckv_bytes = s->ckv_bytes;
+    memset(&h2, 0, sizeof h2);
+    if (!v2) {
+        memcpy(h.magic, SNAP_MAGIC, 8);
+        h.version = SNAP_VERSION;
+        h.hdr_bytes = sizeof h;
+        h.fp = s->fp;
+        h.n = s->n;
+        h.il0 = s->il0;
+        h.kv_ktype = s->kv_ktype;
+        h.kv_vtype = s->kv_vtype;
+        h.n_vocab = s->n_vocab;
+        h.n_embd = s->n_embd;
+        h.n_layer = s->n_layer;
+        h.n_ctx = s->n_ctx;
+        h.hist_bytes = (uint64_t)s->n * sizeof(int);
+        h.logits_bytes = s->logits_bytes;
+        h.rec_bytes = s->rec_bytes;
+        h.kv_bytes = s->kv_bytes;
+        h.crec_bytes = s->crec_bytes;
+        h.ckv_bytes = s->ckv_bytes;
+    } else {
+        memcpy(h2.magic, SNAP_MAGIC, 8);
+        h2.version = SNAP_VERSION2;
+        h2.hdr_bytes = sizeof h2;
+        h2.fp = s->fp;
+        h2.n = s->n;
+        h2.n_stages = s->n_stages;
+        h2.n_vocab = s->n_vocab;
+        h2.n_embd = s->n_embd;
+        h2.n_layer = s->n_layer;
+        h2.n_ctx = s->n_ctx;
+        h2.kv_ktype = s->kv_ktype;
+        h2.kv_vtype = s->kv_vtype;
+        h2.hist_bytes = (uint64_t)s->n * sizeof(int);
+        h2.logits_bytes = s->logits_bytes;
+        for (int i = 0; i < s->n_stages && i < GPU_MAX_SLOTS; i++) {
+            h2.st[i].rec_bytes = s->srec_bytes[i];
+            h2.st[i].kv_bytes = s->skv_bytes[i];
+            h2.st[i].il0 = s->stage_il0[i];
+            h2.st[i].il1 = s->stage_il1[i];
+            h2.st[i].kv_ktype = s->kv_ktype;
+            h2.st[i].kv_vtype = s->kv_vtype;
+        }
+    }
     // Write to a per-process temp file and rename it into place. A crash in the
     // middle of a save then leaves the previous cache intact; only a full,
     // fsynced file ever replaces it. The checksum still guards torn writes on
@@ -1001,16 +1352,31 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
     (void)fchmod(fd, 0600);
     FILE *f = fdopen(fd, "wb");
     if (!f) { close(fd); remove(tmp); free(tmp); return -1; }
-    if (fwrite(&h, sizeof h, 1, f) != 1) goto fail;
+    if (!v2) {
+        if (fwrite(&h, sizeof h, 1, f) != 1) goto fail;
+    } else {
+        if (fwrite(&h2, sizeof h2, 1, f) != 1) goto fail;
+    }
     uint64_t sum = 0xcbf29ce484222325ull;
-    if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
-        snap_put(f, s->logits, s->logits_bytes, &sum) ||
-        snap_put(f, s->rec, s->rec_bytes, &sum) ||
-        snap_put(f, s->kv, s->kv_bytes, &sum) ||
-        snap_put(f, s->crec, s->crec_bytes, &sum) ||
-        snap_put(f, s->ckv, s->ckv_bytes, &sum)) goto fail;
-    h.payload_sum = sum;
-    if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&h, sizeof h, 1, f) != 1) goto fail;
+    if (!v2) {
+        if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
+            snap_put(f, s->logits, s->logits_bytes, &sum) ||
+            snap_put(f, s->rec, s->rec_bytes, &sum) ||
+            snap_put(f, s->kv, s->kv_bytes, &sum) ||
+            snap_put(f, s->crec, s->crec_bytes, &sum) ||
+            snap_put(f, s->ckv, s->ckv_bytes, &sum)) goto fail;
+        h.payload_sum = sum;
+        if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&h, sizeof h, 1, f) != 1) goto fail;
+    } else {
+        if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
+            snap_put(f, s->logits, s->logits_bytes, &sum)) goto fail;
+        for (int i = 0; i < s->n_stages && i < GPU_MAX_SLOTS; i++) {
+            if (snap_put(f, s->srec[i], s->srec_bytes[i], &sum) ||
+                snap_put(f, s->skv[i], s->skv_bytes[i], &sum)) goto fail;
+        }
+        h2.payload_sum = sum;
+        if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&h2, sizeof h2, 1, f) != 1) goto fail;
+    }
     if (fflush(f) != 0 || fsync(fileno(f)) != 0) goto fail;
     if (fclose(f) != 0) { f = NULL; goto fail; }
     f = NULL;
@@ -1026,20 +1392,119 @@ fail:
 
 RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
     if (!rt || !path) return NULL;
-    if (rt->gs && !rt->mdl->g->full_ready) return NULL;
+    int rt_split = rt->split && rt->mdl->n_stages > 1;
+    if (!rt_split && rt->gs && !rt->mdl->g->full_ready) return NULL;
     if (!rt->gs && !rt->st) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    SnapHdr h;
-    if (fread(&h, sizeof h, 1, f) != 1) { fclose(f); return NULL; }
+    char magic[8];
+    uint32_t ver = 0, hb = 0;
+    if (fread(magic, 1, 8, f) != 8 || fread(&ver, 4, 1, f) != 1 ||
+        fread(&hb, 4, 1, f) != 1 || memcmp(magic, SNAP_MAGIC, 8) != 0) {
+        fclose(f);
+        return NULL;
+    }
     const QwModel *m = &rt->mdl->m;
+
+    if (ver == SNAP_VERSION2) {
+        SnapHdrV2 h;
+        memset(&h, 0, sizeof h);
+        memcpy(h.magic, magic, 8);
+        h.version = ver;
+        h.hdr_bytes = hb;
+        if (hb != sizeof h ||
+            fread((char *)&h + 16, 1, sizeof h - 16, f) != sizeof h - 16) {
+            fclose(f);
+            return NULL;
+        }
+        int ok = rt_split && h.n_stages >= 2 && h.n_stages <= GPU_MAX_SLOTS &&
+                 h.n_stages == rt->mdl->n_stages &&
+                 h.fp == snap_fingerprint(rt) &&
+                 h.kv_ktype == (rt->mdl->sg[0] ? rt->mdl->sg[0]->kv_ktype : 0) &&
+                 h.kv_vtype == (rt->mdl->sg[0] ? rt->mdl->sg[0]->kv_vtype : 0) &&
+                 h.n > 0 && h.n <= rt->n_ctx &&
+                 h.n_vocab == m->hp.n_vocab && h.n_embd == m->hp.n_embd &&
+                 h.n_layer == m->hp.n_layer &&
+                 h.hist_bytes == (uint64_t)h.n * sizeof(int) &&
+                 h.logits_bytes == (uint64_t)m->hp.n_vocab * 4;
+        if (ok) {
+            for (int i = 0; i < h.n_stages; i++) {
+                size_t rec = 0, kv = 0;
+                snap_split_sizes(rt, h.n, i, &rec, &kv);
+                if (h.st[i].rec_bytes != rec || h.st[i].kv_bytes != kv ||
+                    h.st[i].il0 != rt->mdl->stage_il0[i] ||
+                    h.st[i].il1 != rt->mdl->stage_il1[i] ||
+                    h.st[i].kv_ktype != h.kv_ktype ||
+                    h.st[i].kv_vtype != h.kv_vtype) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            if (getenv("KLLM_DBG_SNAP"))
+                fprintf(stderr, "[snap] reject v2 n=%d stages=%d/%d fp=%llx/%llx\n",
+                        h.n, h.n_stages, rt->mdl->n_stages,
+                        (unsigned long long)h.fp,
+                        (unsigned long long)snap_fingerprint(rt));
+            fclose(f);
+            return NULL;
+        }
+        RtSnap *s = calloc(1, sizeof *s);
+        if (!s) { fclose(f); return NULL; }
+        s->n = h.n;
+        s->n_stages = h.n_stages;
+        s->il0 = 0;
+        s->fp = h.fp;
+        s->kv_ktype = h.kv_ktype;
+        s->kv_vtype = h.kv_vtype;
+        s->logits_bytes = (size_t)h.logits_bytes;
+        s->hist = malloc((size_t)s->n * sizeof(int));
+        s->logits = malloc(s->logits_bytes);
+        int alloc_ok = s->hist && s->logits;
+        for (int i = 0; i < s->n_stages && alloc_ok; i++) {
+            s->stage_il0[i] = rt->mdl->stage_il0[i];
+            s->stage_il1[i] = rt->mdl->stage_il1[i];
+            s->srec_bytes[i] = (size_t)h.st[i].rec_bytes;
+            s->skv_bytes[i] = (size_t)h.st[i].kv_bytes;
+            s->srec[i] = s->srec_bytes[i] ? malloc(s->srec_bytes[i]) : NULL;
+            s->skv[i] = s->skv_bytes[i] ? malloc(s->skv_bytes[i]) : NULL;
+            if ((s->srec_bytes[i] && !s->srec[i]) ||
+                (s->skv_bytes[i] && !s->skv[i])) alloc_ok = 0;
+        }
+        if (!alloc_ok) { fclose(f); rt_snapshot_free(s); return NULL; }
+        uint64_t sum = 0xcbf29ce484222325ull;
+        int bad = snap_get(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
+                  snap_get(f, s->logits, s->logits_bytes, &sum);
+        for (int i = 0; i < s->n_stages && !bad; i++) {
+            bad = snap_get(f, s->srec[i], s->srec_bytes[i], &sum) ||
+                  snap_get(f, s->skv[i], s->skv_bytes[i], &sum);
+        }
+        fclose(f);
+        if (bad || sum != h.payload_sum) {
+            rt_snapshot_free(s);
+            return NULL;
+        }
+        return s;
+    }
+
+    if (ver != SNAP_VERSION) { fclose(f); return NULL; }
+    SnapHdr h;
+    memset(&h, 0, sizeof h);
+    memcpy(h.magic, magic, 8);
+    h.version = ver;
+    h.hdr_bytes = hb;
+    if (hb != sizeof h ||
+        fread((char *)&h + 16, 1, sizeof h - 16, f) != sizeof h - 16) {
+        fclose(f);
+        return NULL;
+    }
     const QwGpu *w = rt->mdl->g;
     const int plan_il0 = w ? w->il0 : -1;
     const int plan_k = w ? w->kv_ktype : 0;
     const int plan_v = w ? w->kv_vtype : 0;
     size_t rec = 0, kv = 0, crec = 0, ckv = 0;
-    int ok = memcmp(h.magic, SNAP_MAGIC, 8) == 0 &&
-             h.version == SNAP_VERSION && h.hdr_bytes == sizeof h &&
+    int ok = !rt_split &&
              h.fp == snap_fingerprint(rt) &&
              h.il0 == plan_il0 &&
              h.kv_ktype == plan_k && h.kv_vtype == plan_v &&
@@ -1112,17 +1577,24 @@ RtSnap *rt_snapshot(Runtime *rt) {
     if (!rt || rt->pos <= 0) return NULL;
     if (spec_settle(rt)) return NULL;
     if (rt->pos <= 0) return NULL;
-    if (rt->gs && !rt->mdl->g->full_ready) return NULL;
-    if (!rt->gs && !rt->st) return NULL;
+    int is_split = rt->split && rt->mdl->n_stages > 1;
+    if (is_split) {
+        for (int i = 0; i < rt->mdl->n_stages; i++)
+            if (!rt->mdl->sg[i] || !rt->mdl->sg[i]->full_ready) return NULL;
+    } else {
+        if (rt->gs && !rt->mdl->g->full_ready) return NULL;
+        if (!rt->gs && !rt->st) return NULL;
+    }
     QwModel *m = &rt->mdl->m;
     QwGpu *w = rt->mdl->g;
     QwGpuState *gs = rt->gs;
     RtSnap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n = rt->pos;
+    s->n_stages = is_split ? rt->mdl->n_stages : 0;
     // il0 == -1 marks a pure-CPU snapshot; GPU snapshots always have il0 >= 0,
     // so the two formats can never be restored into the wrong plan.
-    s->il0 = w ? w->il0 : -1;
+    s->il0 = is_split ? 0 : (w ? w->il0 : -1);
     s->fp = snap_fingerprint(rt);
     s->kv_ktype = w ? w->kv_ktype : 0;
     s->kv_vtype = w ? w->kv_vtype : 0;
@@ -1131,6 +1603,62 @@ RtSnap *rt_snapshot(Runtime *rt) {
     s->n_layer = m->hp.n_layer;
     s->n_ctx = rt->n_ctx;
     s->hist = malloc((size_t)s->n * sizeof(int));
+    s->logits_bytes = (size_t)m->hp.n_vocab * 4;
+    s->logits = malloc(s->logits_bytes);
+    if (!s->hist || !s->logits) { rt_snapshot_free(s); return NULL; }
+    memcpy(s->hist, rt->hist, (size_t)s->n * sizeof(int));
+
+    if (is_split) {
+        size_t sb, cb, pp[4];
+        snap_layer_sizes(m, &sb, &cb);
+        for (int i = 0; i < s->n_stages; i++) {
+            s->stage_il0[i] = rt->mdl->stage_il0[i];
+            s->stage_il1[i] = rt->mdl->stage_il1[i];
+            snap_split_sizes(rt, s->n, i, &s->srec_bytes[i], &s->skv_bytes[i]);
+            s->srec[i] = s->srec_bytes[i] ? malloc(s->srec_bytes[i]) : NULL;
+            s->skv[i] = s->skv_bytes[i] ? malloc(s->skv_bytes[i]) : NULL;
+            if ((s->srec_bytes[i] && !s->srec[i]) ||
+                (s->skv_bytes[i] && !s->skv[i])) {
+                rt_snapshot_free(s);
+                return NULL;
+            }
+        }
+        int bad = 0;
+        for (int i = 0; i < s->n_stages && !bad; i++) {
+            const QwGpu *g = rt->mdl->sg[i];
+            QwGpuState *sg = rt->sgs[i];
+            if (gpu_slot_select(sg->dev_slot)) { bad = 1; break; }
+            unsigned char *p = s->srec[i];
+            int a = rt->mdl->stage_il0[i], b = rt->mdl->stage_il1[i];
+            for (int il = a; il < b && il < m->hp.n_layer && !bad; il++) {
+                if (!m->layers[il].is_recr) continue;
+                bad |= gpu_mem_d2h(p, (unsigned long long)(uintptr_t)sg->gdn_state[il], sb);
+                p += sb;
+                bad |= gpu_mem_d2h(p, sg->d_conv_state[il], cb);
+                p += cb;
+            }
+            p = s->skv[i];
+            for (int il = a; il < b && il < m->hp.n_layer && !bad; il++) {
+                if (m->layers[il].is_recr) continue;
+                snap_kv_layer_bytes(m, g, s->n, pp);
+                unsigned long long src[4] = { sg->d_kcache[il], sg->d_vcache[il],
+                                              sg->d_kscale[il], sg->d_vscale[il] };
+                for (int k = 0; k < 4; k++) {
+                    if (!pp[k]) continue;
+                    bad |= gpu_mem_d2h(p, src[k], pp[k]);
+                    p += pp[k];
+                }
+            }
+        }
+        QwGpuState *last = rt->sgs[s->n_stages - 1];
+        if (!bad && gpu_slot_select(last->dev_slot) == 0)
+            bad |= gpu_mem_d2h(s->logits, last->d_logits, s->logits_bytes);
+        else
+            bad = 1;
+        if (bad) { rt_snapshot_free(s); return NULL; }
+        return s;
+    }
+
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
     snap_sizes(rt, s->n, &s->rec_bytes, &s->kv_bytes, &s->crec_bytes, &s->ckv_bytes);
     size_t pp[4];
@@ -1138,16 +1666,11 @@ RtSnap *rt_snapshot(Runtime *rt) {
     s->kv = s->kv_bytes ? malloc(s->kv_bytes) : NULL;
     s->crec = s->crec_bytes ? malloc(s->crec_bytes) : NULL;
     s->ckv = s->ckv_bytes ? malloc(s->ckv_bytes) : NULL;
-    // The logits of the last prompt token are part of the restorable state:
-    // skipping the prefill after a restore is only correct if they come back.
-    s->logits_bytes = (size_t)m->hp.n_vocab * 4;
-    s->logits = malloc(s->logits_bytes);
-    if (!s->hist || (s->rec_bytes && !s->rec) || (s->kv_bytes && !s->kv) ||
-        (s->crec_bytes && !s->crec) || (s->ckv_bytes && !s->ckv) || !s->logits) {
+    if ((s->rec_bytes && !s->rec) || (s->kv_bytes && !s->kv) ||
+        (s->crec_bytes && !s->crec) || (s->ckv_bytes && !s->ckv)) {
         rt_snapshot_free(s);
         return NULL;
     }
-    memcpy(s->hist, rt->hist, (size_t)s->n * sizeof(int));
 
     if (!gs) {
         memcpy(s->logits, rt->logits, s->logits_bytes);
@@ -1164,7 +1687,7 @@ RtSnap *rt_snapshot(Runtime *rt) {
     int bad = 0;
     bad |= gpu_mem_d2h(s->logits, gs->d_logits, s->logits_bytes);
     unsigned char *p = s->rec;
-    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
+    for (int il = w->il0; il < gs->n_layer && !bad; il++) {
         if (!m->layers[il].is_recr) continue;
         bad |= gpu_mem_d2h(p, (unsigned long long)(uintptr_t)gs->gdn_state[il], sb);
         p += sb;
@@ -1172,7 +1695,7 @@ RtSnap *rt_snapshot(Runtime *rt) {
         p += cb;
     }
     p = s->kv;
-    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
+    for (int il = w->il0; il < gs->n_layer && !bad; il++) {
         if (m->layers[il].is_recr) continue;
         snap_kv_layer_bytes(m, w, s->n, pp);
         unsigned long long dst[4] = { gs->d_kcache[il], gs->d_vcache[il],
@@ -1199,9 +1722,72 @@ RtSnap *rt_snapshot(Runtime *rt) {
 
 int rt_restore(Runtime *rt, const RtSnap *s) {
     if (!rt || !s || s->n <= 0 || s->n > rt->n_ctx) return -1;
-    if (rt->gs && !rt->mdl->g->full_ready) return -1;
-    if (!rt->gs && !rt->st) return -1;
+    int rt_split = rt->split && rt->mdl->n_stages > 1;
+    int s_split = s->n_stages >= 2;
+    if (rt_split != s_split) return -1;
+    if (!rt_split) {
+        if (rt->gs && !rt->mdl->g->full_ready) return -1;
+        if (!rt->gs && !rt->st) return -1;
+    }
     QwModel *m = &rt->mdl->m;
+
+    if (rt_split) {
+        const int ns = rt->mdl->n_stages;
+        QwGpu *w = rt->mdl->g;
+        if (s->il0 != 0 || s->n_stages != ns) return -1;
+        if (s->kv_ktype != (w ? w->kv_ktype : 0) ||
+            s->kv_vtype != (w ? w->kv_vtype : 0)) return -1;
+        if (s->fp != snap_fingerprint(rt)) return -1;
+        if (!s->logits || s->logits_bytes != (size_t)m->hp.n_vocab * 4) return -1;
+        size_t sb, cb, pp[4];
+        snap_layer_sizes(m, &sb, &cb);
+        for (int i = 0; i < ns; i++) {
+            size_t rec = 0, kv = 0;
+            snap_split_sizes(rt, s->n, i, &rec, &kv);
+            if (s->srec_bytes[i] != rec || s->skv_bytes[i] != kv ||
+                (rec && !s->srec[i]) || (kv && !s->skv[i])) return -1;
+        }
+        spec_discard(rt);
+        int bad = 0;
+        for (int i = 0; i < ns && !bad; i++) {
+            const QwGpu *g = rt->mdl->sg[i];
+            QwGpuState *sg = rt->sgs[i];
+            if (gpu_slot_select(sg->dev_slot)) { bad = 1; break; }
+            const unsigned char *p = s->srec[i];
+            int a = rt->mdl->stage_il0[i], b = rt->mdl->stage_il1[i];
+            for (int il = a; il < b && il < m->hp.n_layer && !bad; il++) {
+                if (!m->layers[il].is_recr) continue;
+                bad |= gpu_mem_h2d((unsigned long long)(uintptr_t)sg->gdn_state[il], p, sb);
+                p += sb;
+                bad |= gpu_mem_h2d(sg->d_conv_state[il], p, cb);
+                p += cb;
+            }
+            p = s->skv[i];
+            for (int il = a; il < b && il < m->hp.n_layer && !bad; il++) {
+                if (m->layers[il].is_recr) continue;
+                snap_kv_layer_bytes(m, g, s->n, pp);
+                unsigned long long dst[4] = { sg->d_kcache[il], sg->d_vcache[il],
+                                              sg->d_kscale[il], sg->d_vscale[il] };
+                for (int k = 0; k < 4; k++) {
+                    if (!pp[k]) continue;
+                    bad |= gpu_mem_h2d(dst[k], p, pp[k]);
+                    p += pp[k];
+                }
+            }
+        }
+        if (bad) return -1;
+        QwGpuState *last = rt->sgs[ns - 1];
+        if (gpu_slot_select(last->dev_slot) ||
+            gpu_mem_h2d(last->d_logits, s->logits, s->logits_bytes)) return -1;
+        memcpy(rt->logits, s->logits, s->logits_bytes);
+        if (rt->mdl->sg[0]) gpu_slot_select(rt->mdl->sg[0]->dev_slot);
+        rt->pos = rt->n_hist = s->n;
+        memcpy(rt->hist, s->hist, (size_t)s->n * sizeof(int));
+        if (rt->spec_learned > rt->n_hist) rt->spec_learned = rt->n_hist;
+        rt->spec_ready = 1;
+        return 0;
+    }
+
     QwGpu *w = rt->mdl->g;
     QwGpuState *gs = rt->gs;
     const int plan_il0 = w ? w->il0 : -1;
@@ -1234,7 +1820,7 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     // the first token after a snapshot comes from the previous reply.
     memcpy(rt->logits, s->logits, s->logits_bytes);
     const unsigned char *p = s->rec;
-    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
+    for (int il = w->il0; il < gs->n_layer && !bad; il++) {
         if (!m->layers[il].is_recr) continue;
         bad |= gpu_mem_h2d((unsigned long long)(uintptr_t)gs->gdn_state[il], p, sb);
         p += sb;
@@ -1243,7 +1829,7 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     }
     p = s->kv;
     size_t pp[4];
-    for (int il = w->il0; il < m->hp.n_layer && il < w->n_layer && !bad; il++) {
+    for (int il = w->il0; il < gs->n_layer && !bad; il++) {
         if (m->layers[il].is_recr) continue;
         snap_kv_layer_bytes(m, w, s->n, pp);
         unsigned long long dst[4] = { gs->d_kcache[il], gs->d_vcache[il],
@@ -1277,13 +1863,6 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
 // The forward path is selected once per session. Keeping it in a table means
 // the rest of the runtime does not branch on GPU/partial/CPU per token, and a
 // future backend (another API, a reference implementation) plugs in here.
-struct KlBackend {
-    const char *name;
-    void (*feed)(Runtime *rt, int token, int with_head);
-    void (*prefill)(Runtime *rt, const int *ids, int n);
-    int  (*feed_embd)(Runtime *rt, int token, const float *embd,
-                      const int mpos[3], int with_head);
-};
 
 static int prefill_chunk(int def) {
     const char *e = getenv("KLLM_PREFILL_B");
@@ -1369,6 +1948,27 @@ static const KlBackend g_be_cuda = {
 };
 static const KlBackend g_be_hybrid = {
     "hybrid", hybrid_feed, hybrid_prefill, gpu_feed_embd
+};
+
+static void split_feed(Runtime *rt, int token, int with_head) {
+    if (gpu_split_step(rt->split, token, rt->pos, rt->logits, with_head) && with_head)
+        rt_set_error("layer-split forward failed");
+}
+
+static void split_prefill(Runtime *rt, const int *ids, int n) {
+    if (gpu_split_prefill(rt->split, ids, n, rt->pos))
+        rt_set_error("layer-split prefill failed");
+}
+
+static int split_feed_embd(Runtime *rt, int token, const float *embd,
+                           const int mpos[3], int with_head) {
+    (void)rt; (void)token; (void)embd; (void)mpos; (void)with_head;
+    rt_set_error("image input needs the CPU backend (set KLLM_CPU=1)");
+    return -1;
+}
+
+static const KlBackend g_be_split = {
+    "split", split_feed, split_prefill, split_feed_embd
 };
 
 const KlBackend *kl_backend_for(int has_gpu, int il0) {
@@ -1902,7 +2502,7 @@ static int rt_verify_draft_snap(Runtime *rt, const int *draft, int k,
     }
 
     int accepted = 1, mismatch = 0, bonus_full = -1, rc = -1;
-    int use_batch = !rt_is_g4(rt) && rt->gs && rt->mdl->g &&
+    int use_batch = !rt_is_g4(rt) && rt->gs && rt->mdl->g && !rt->split &&
                     rt->mdl->g->full_ready && rt->il0 == 0;
     if (use_batch) {
         const QwModel *m = &rt->mdl->m;
@@ -2034,7 +2634,9 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     float *hx = malloc((size_t)n * E * 4);
     if (!hx) return -1;
     int ok = 0;
-    if (rt->gs && rt->il0 == 0) {
+    if (rt->split) {
+        ok = gpu_split_embed(rt->split, ids, n, 0, hx) == 0;
+    } else if (rt->gs && rt->il0 == 0) {
         ok = qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->mdl->g, rt->gs, ids, n, 0, hx) == 0;
     } else if (rt->gs) {
         // Prefix on CPU in small chunks, suffix on GPU; the same buffer holds

@@ -63,7 +63,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, 
     QwGpuLayer *GL = &G->layers[il];
     const float scale = 1.0f / sqrtf((float)D);
     const int gt = h->output_gate_type;
-    static int skipd = -1;
+    static _Thread_local int skipd = -1;
     if (skipd < 0) skipd = getenv("KLLM_SKIP_ATTN_DEC") != NULL;
 
     for (int j = 0; j < nb; j++) {

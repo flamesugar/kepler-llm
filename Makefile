@@ -50,7 +50,7 @@ R ?= 4
 W ?= 4
 
 SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
-SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/ngram.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/gpu_stream.c src/vision.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c
+SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/ngram.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/gpu_stream.c src/gpu_split.c src/vision.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # Terminal line editing is chat frontend code, not engine code: it links into
@@ -104,7 +104,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_stream tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_chat_oneshot tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_engine_worker tests/test_engine_client tests/test_engine_proc tests/test_engine_server tests/test_specdecode tests/test_specloop tests/test_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_audio_gemma4 tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_stream tests/test_split tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_chat_oneshot tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_engine_worker tests/test_engine_client tests/test_engine_proc tests/test_engine_server tests/test_specdecode tests/test_specloop tests/test_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_audio_gemma4 tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
@@ -328,6 +328,9 @@ tests/test_offload: tests/test_offload.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_stream: tests/test_stream.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_split: tests/test_split.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_snapshot: tests/test_snapshot.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -819,6 +822,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_decode_cpu "$(MODEL)"
 	./tests/test_offload "$(MODEL)"
 	./tests/test_stream "$(MODEL)"
+	./tests/test_split "$(MODEL)"
 
 # 240-token comparison against llama.cpp itself. Needs a libllama build
 # (GGML_DIR); kept out of `make test` so the normal build has no dependency on

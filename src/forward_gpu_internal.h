@@ -41,7 +41,8 @@ typedef struct {
     unsigned long long x, xn, attn, qkv_raw, qkv, z, out, fg, fu, decay, bt, q, k, v;
     size_t dx, dxn, dattn, dqr, dq, dz, dout, dfg, dfu, ddec, dbt, dqq, dkk, dvv;
 } BatchBuf;
-extern BatchBuf gpu_bb;
+BatchBuf *gpu_bb_slot(void);
+#define gpu_bb (*gpu_bb_slot())
 
 // Recurrent branch (gpu_gdn.c). The projections are launched by the caller;
 // these run everything from conv_silu through the ssm_out projection.

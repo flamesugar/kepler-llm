@@ -11,7 +11,18 @@ typedef struct {
     int ready;
 } GpuTensor;
 
+#define GPU_MAX_SLOTS 8
+
 int  gpu_init(void);
+// Multiple logical device slots in one process. A slot owns its own CUDA
+// context, stream, kernel caches and scratch, so slots on different devices
+// run stages of one model in parallel (layer split). Two slots may point at
+// the same physical device (separate contexts), which is how the virtual
+// multi-GPU tests exercise the layer-split path on one card.
+int  gpu_slot_init(int slot, int dev_index);
+int  gpu_slot_select(int slot);          // switch this thread's active slot
+int  gpu_slot_current(void);
+int  gpu_slot_device_index(int slot);
 // Directory that holds the generated *.ptx files (resolved from the exe path).
 const char *kllm_kernels_dir(void);
 int  gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b);

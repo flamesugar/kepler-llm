@@ -11,13 +11,22 @@
 #define KLLM_KERNELS_DIR "kernels"
 #endif
 
-static void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
-static void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
-static void *fn_atile, *fn_apaged;
-static int inited;
+// Kernel handles are tied to the CUDA context that loaded them. Each device
+// slot keeps its own module handles (plus the small legacy staging buffers).
+typedef struct {
+    void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
+    void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
+    void *fn_atile, *fn_apaged;
+    int inited;
+    unsigned long long d_qkv, d_out, d_decay, d_beta;
+    size_t cap_qkv, cap_out, cap_heads;
+} OpsSlot;
+static OpsSlot g_ops[GPU_MAX_SLOTS];
+#define OS (&g_ops[gpu_slot_current()])
 
 int gpu_ops_init(void) {
-    if (inited) return 0;
+    if (gpu_slot_current() < 0 || gpu_slot_current() >= GPU_MAX_SLOTS) return -1;
+    if (OS->inited) return 0;
     static const char *names[] = {
         "gdn", "l2norm_heads", "rmsnorm_w", "conv_silu", "gdn_prep",
         "gated_rmsnorm", "silu_mul", "vadd", "attn_prep", "attn_decode",
@@ -25,16 +34,16 @@ int gpu_ops_init(void) {
         "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
         "attn_paged_f32",
     };
-    static void *fns[] = {
-        &fn_gdn, &fn_l2, &fn_rms, &fn_conv, &fn_prep, &fn_grms, &fn_smul,
-        &fn_add, &fn_aprep, &fn_adec, &fn_aprep8, &fn_adec8, &fn_argmax,
-        &fn_apart8, &fn_amerge8, &fn_atile, &fn_apaged,
+    void *fns[] = {
+        &OS->fn_gdn, &OS->fn_l2, &OS->fn_rms, &OS->fn_conv, &OS->fn_prep, &OS->fn_grms, &OS->fn_smul,
+        &OS->fn_add, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
+        &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
     if (gpu_load_module_multi(path, names, fns, (int)(sizeof names / sizeof names[0]))) return -1;
-    if (getenv("KLLM_DBG_FN")) fprintf(stderr, "[ops] aprep8=%p adec8=%p\n", fn_aprep8, fn_adec8);
-    inited = 1;
+    if (getenv("KLLM_DBG_FN")) fprintf(stderr, "[ops slot=%d] aprep8=%p adec8=%p\n", gpu_slot_current(), OS->fn_aprep8, OS->fn_adec8);
+    OS->inited = 1;
     return 0;
 }
 
@@ -44,7 +53,7 @@ void gpu_ops_free(unsigned long long p) { gpu_mem_free(p); }
 int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long long out,
                     int n, float eps) {
     void *args[] = { &x, &w, &out, &n, &eps };
-    return gpu_kernel_launch(fn_rms, 1, 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_rms, 1, 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_conv_silu_n(unsigned long long out, unsigned long long xin,
@@ -53,7 +62,7 @@ int gpu_ops_conv_silu_n(unsigned long long out, unsigned long long xin,
                         unsigned long long ostride) {
     unsigned grid = (unsigned)((cd + 255) / 256);
     void *args[] = { &out, &xin, &w, &hist, &cd, &ntok, &xstride, &ostride };
-    return gpu_kernel_launch(fn_conv, grid, 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_conv, grid, 1, 1, 256, 1, 1, 0, args);
 }
 int gpu_ops_conv_silu(unsigned long long out, unsigned long long xin,
                       unsigned long long w, unsigned long long hist, int cd) {
@@ -67,7 +76,7 @@ int gpu_ops_gdn_prep_n(unsigned long long wa, unsigned long long wb, unsigned lo
                        unsigned long long dstride) {
     void *args[] = { &wa, &wb, &x, &dt, &sa, &decay, &bt, &m, &k,
                      &xstride, &dstride };
-    return gpu_kernel_launch(fn_prep, (unsigned)m, (unsigned)ntok, 1, 32, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_prep, (unsigned)m, (unsigned)ntok, 1, 32, 1, 1, 0, args);
 }
 int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long long x,
                      unsigned long long dt, unsigned long long sa,
@@ -78,7 +87,7 @@ int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long
 int gpu_ops_l2norm_n(unsigned long long x, int kdim, int nheads, float eps,
                      int ntok, unsigned long long stride) {
     void *args[] = { &x, &kdim, &nheads, &eps, &stride };
-    return gpu_kernel_launch(fn_l2, (unsigned)nheads, (unsigned)ntok, 1, 32, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_l2, (unsigned)nheads, (unsigned)ntok, 1, 32, 1, 1, 0, args);
 }
 int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps) {
     return gpu_ops_l2norm_n(x, kdim, nheads, eps, 1, 0);
@@ -94,7 +103,7 @@ int gpu_ops_gdn_dev_n(unsigned long long state, unsigned long long q, unsigned l
     void *args[] = { &state, &q, &k, &v, &decay, &bt, &out,
                      &kdim, &nheads, &nkgroup, &wpb, &bph, &oscale,
                      &ntok, &qstride, &dstride, &ostride };
-    return gpu_kernel_launch(fn_gdn, (unsigned)(nheads * bph), 1, 1,
+    return gpu_kernel_launch(OS->fn_gdn, (unsigned)(nheads * bph), 1, 1,
                              (unsigned)(wpb * 32), 1, 1, 0, args);
 }
 int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
@@ -109,7 +118,7 @@ int gpu_ops_gated_rmsnorm_n(unsigned long long out, unsigned long long z,
                             int ntok, unsigned long long ostride,
                             unsigned long long zstride) {
     void *args[] = { &out, &z, &w, &hd, &eps, &ostride, &zstride };
-    return gpu_kernel_launch(fn_grms, (unsigned)nheads, (unsigned)ntok, 1, 32, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_grms, (unsigned)nheads, (unsigned)ntok, 1, 32, 1, 1, 0, args);
 }
 int gpu_ops_gated_rmsnorm(unsigned long long out, unsigned long long z, unsigned long long w,
                           int nheads, int hd, float eps) {
@@ -119,19 +128,19 @@ int gpu_ops_gated_rmsnorm(unsigned long long out, unsigned long long z, unsigned
 int gpu_ops_silu_mul(unsigned long long fg, unsigned long long fu, int n) {
     unsigned grid = (unsigned)((n + 255) / 256);
     void *args[] = { &fg, &fu, &n };
-    return gpu_kernel_launch(fn_smul, grid, 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_smul, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_add(unsigned long long dst, unsigned long long a, unsigned long long b, int n) {
     unsigned grid = (unsigned)((n + 255) / 256);
     void *args[] = { &dst, &a, &b, &n };
-    return gpu_kernel_launch(fn_add, grid, 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_add, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_argmax(unsigned long long x, unsigned long long val_out,
                    unsigned long long idx_out, int n) {
     void *args[] = { &x, &val_out, &idx_out, &n };
-    return gpu_kernel_launch(fn_argmax, 1, 1, 1, 32, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_argmax, 1, 1, 1, 32, 1, 1, 0, args);
 }
 
 int gpu_ops_attn_prep(unsigned long long q, unsigned long long k, unsigned long long v,
@@ -141,7 +150,7 @@ int gpu_ops_attn_prep(unsigned long long q, unsigned long long k, unsigned long 
                       int nhead, int nkv, float eps) {
     void *args[] = { &q, &k, &v, &kc, &vc, &qw, &kw, &rope,
                      &pos_ptr, &hd, &nrot, &nhead, &nkv, &eps };
-    return gpu_kernel_launch(fn_aprep, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_aprep, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned long long vc,
@@ -151,7 +160,7 @@ int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned lo
     unsigned grid = (unsigned)((nhead + 7) / 8);
     unsigned gt = (unsigned)gate_type;
     void *args[] = { &q, &kc, &vc, &out, &scores, &pos_ptr, &hd, &nkv, &rep, &nhead, &smax, &scale, &gt };
-    return gpu_kernel_launch(fn_adec, grid, 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_adec, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned long long v,
@@ -162,7 +171,7 @@ int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned lo
                          int nhead, int nkv, int vtype, int ktype, float eps) {
     void *args[] = { &q, &k, &v, &kc, &ks, &vc, &vs, &qw, &kw, &rope,
                      &pos_ptr, &hd, &nrot, &nhead, &nkv, &vtype, &ktype, &eps };
-    return gpu_kernel_launch(fn_aprep8, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_aprep8, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
@@ -176,11 +185,11 @@ int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, un
     unsigned gt = (unsigned)gate_type;
     void *a1[] = { &q, &kc, &ks, &vc, &vs, &part, &ml, &pos_ptr,
                    &hd, &nkv, &rep, &nhead, &smax, &vtype, &ktype, &scale, &chunk, &gt };
-    int rc = gpu_kernel_launch(fn_apart8, nch, groups, 1, 256, 1, 1, 0, a1);
+    int rc = gpu_kernel_launch(OS->fn_apart8, nch, groups, 1, 256, 1, 1, 0, a1);
     if (rc) return rc;
     unsigned nc = nch;
     void *a2[] = { &part, &ml, &out, &hd, &nhead, &nc };
-    return gpu_kernel_launch(fn_amerge8, (unsigned)nhead, 1, 1, 256, 1, 1, 0, a2);
+    return gpu_kernel_launch(OS->fn_amerge8, (unsigned)nhead, 1, 1, 256, 1, 1, 0, a2);
 }
 
 int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
@@ -193,7 +202,7 @@ int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned
     void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &scores, &pos_ptr,
                      &pos0, &zero, &zero, &zero,
                      &hd, &nkv, &rep, &nhead, &smax, &vtype, &ktype, &scale, &gt };
-    return gpu_kernel_launch(fn_adec8, grid, 1, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_adec8, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
 // Batched variant for prompt prefill: one launch decodes ntok queries against
@@ -217,7 +226,7 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
     void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &scores, &dummy_pos,
                      &p0, &qs, &ss, &os,
                      &hd, &nkv, &rep, &nhead, &smax, &vtype, &ktype, &scale, &gt };
-    return gpu_kernel_launch(fn_adec8, grid, (unsigned)ntok, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_adec8, grid, (unsigned)ntok, 1, 256, 1, 1, 0, args);
 }
 
 // FlashAttention-style read-out for prefill: one block per query token, all
@@ -233,11 +242,10 @@ int gpu_ops_attn_prefill_tile(unsigned long long q, unsigned long long kc,
     float sc = scale;
     unsigned gt = (unsigned)gate_type;
     void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &p0, &qs, &os, &sc, &gt };
-    return gpu_kernel_launch(fn_atile, 1, (unsigned)ntok, 1, 256, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_atile, 1, (unsigned)ntok, 1, 256, 1, 1, 0, args);
 }
 
 // ---------------------------------------------------------------- legacy -----
-static unsigned long long d_qkv, d_out, d_decay, d_beta;
 void *gpu_ops_state_alloc(size_t bytes) {
     unsigned long long p = 0;
     if (gpu_mem_alloc(bytes, &p)) return NULL;
@@ -252,32 +260,31 @@ int gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,
     const size_t nq = (size_t)kdim * nkgroup;
     const size_t nv = (size_t)kdim * nheads;
     const size_t nqkv = 2 * nq + nv;
-    static size_t cap_qkv, cap_out, cap_heads;
-    if (cap_qkv < nqkv) {
-        if (d_qkv) gpu_mem_free(d_qkv);
-        if (gpu_mem_alloc(nqkv * 4, &d_qkv)) { cap_qkv = 0; return -1; }
-        cap_qkv = nqkv;
+    if (OS->cap_qkv < nqkv) {
+        if (OS->d_qkv) gpu_mem_free(OS->d_qkv);
+        if (gpu_mem_alloc(nqkv * 4, &OS->d_qkv)) { OS->cap_qkv = 0; return -1; }
+        OS->cap_qkv = nqkv;
     }
-    if (cap_out < nv) {
-        if (d_out) gpu_mem_free(d_out);
-        if (gpu_mem_alloc(nv * 4, &d_out)) { cap_out = 0; return -1; }
-        cap_out = nv;
+    if (OS->cap_out < nv) {
+        if (OS->d_out) gpu_mem_free(OS->d_out);
+        if (gpu_mem_alloc(nv * 4, &OS->d_out)) { OS->cap_out = 0; return -1; }
+        OS->cap_out = nv;
     }
-    if (cap_heads < (size_t)nheads) {
-        if (d_decay) gpu_mem_free(d_decay);
-        if (d_beta) gpu_mem_free(d_beta);
-        if (gpu_mem_alloc((size_t)nheads * 4, &d_decay)) { cap_heads = 0; return -1; }
-        if (gpu_mem_alloc((size_t)nheads * 4, &d_beta)) { cap_heads = 0; return -1; }
-        cap_heads = (size_t)nheads;
+    if (OS->cap_heads < (size_t)nheads) {
+        if (OS->d_decay) gpu_mem_free(OS->d_decay);
+        if (OS->d_beta) gpu_mem_free(OS->d_beta);
+        if (gpu_mem_alloc((size_t)nheads * 4, &OS->d_decay)) { OS->cap_heads = 0; return -1; }
+        if (gpu_mem_alloc((size_t)nheads * 4, &OS->d_beta)) { OS->cap_heads = 0; return -1; }
+        OS->cap_heads = (size_t)nheads;
     }
-    if (gpu_mem_h2d(d_qkv, qkv, nqkv * 4)) return -1;
-    if (gpu_mem_h2d(d_decay, decay, (size_t)nheads * 4)) return -1;
-    if (gpu_mem_h2d(d_beta, beta, (size_t)nheads * 4)) return -1;
-    if (gpu_ops_l2norm(d_qkv, kdim, nkgroup, 1e-6f)) return -1;
-    if (gpu_ops_l2norm(d_qkv + nq * 4, kdim, nkgroup, 1e-6f)) return -1;
-    if (gpu_ops_gdn_dev((unsigned long long)(uintptr_t)state, d_qkv, d_qkv + nq * 4,
-                        d_qkv + 2 * nq * 4, d_decay, d_beta, kdim, nheads, nkgroup, d_out)) return -1;
-    if (gpu_mem_d2h(out, d_out, nv * 4)) return -1;
+    if (gpu_mem_h2d(OS->d_qkv, qkv, nqkv * 4)) return -1;
+    if (gpu_mem_h2d(OS->d_decay, decay, (size_t)nheads * 4)) return -1;
+    if (gpu_mem_h2d(OS->d_beta, beta, (size_t)nheads * 4)) return -1;
+    if (gpu_ops_l2norm(OS->d_qkv, kdim, nkgroup, 1e-6f)) return -1;
+    if (gpu_ops_l2norm(OS->d_qkv + nq * 4, kdim, nkgroup, 1e-6f)) return -1;
+    if (gpu_ops_gdn_dev((unsigned long long)(uintptr_t)state, OS->d_qkv, OS->d_qkv + nq * 4,
+                        OS->d_qkv + 2 * nq * 4, OS->d_decay, OS->d_beta, kdim, nheads, nkgroup, OS->d_out)) return -1;
+    if (gpu_mem_d2h(out, OS->d_out, nv * 4)) return -1;
     return 0;
 }
 
@@ -291,7 +298,7 @@ int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
                            unsigned long long vpage_stride,
                            unsigned long long row_stride, float scale,
                            int gate_type) {
-    if (!fn_apaged || B <= 0 || nhead <= 0 || hd <= 0 || rep <= 0 ||
+    if (!OS->fn_apaged || B <= 0 || nhead <= 0 || hd <= 0 || rep <= 0 ||
         nkv <= 0 || nhead != nkv * rep || bpb <= 0 || max_blocks <= 0 ||
         hd > 256)
         return -1;
@@ -300,5 +307,5 @@ int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
                      &qpos, &kpage_stride, &vpage_stride, &row_stride,
                      &B, &max_blocks, &max_t, &hd, &nkv, &rep, &nhead, &bpb,
                      &gate_type, &scale };
-    return gpu_kernel_launch(fn_apaged, grid, 1, 1, 32, 1, 1, 0, args);
+    return gpu_kernel_launch(OS->fn_apaged, grid, 1, 1, 32, 1, 1, 0, args);
 }

@@ -13,13 +13,23 @@ void gpu_ffn_cpu(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
     const QwHparams *h = &m->hp;
     const int E = h->n_embd, F = h->n_ff;
     QwLayer *L = &m->layers[il];
-    static float *x, *xn, *fg, *fu, *y;
-    static int capE, capF;
-    if (capE < E) { free(x); free(xn); free(y); x = malloc((size_t)E * 4);
-                    xn = malloc((size_t)E * 4); y = malloc((size_t)E * 4);
-                    capE = (x && xn && y) ? E : 0; }
-    if (capF < F) { free(fg); free(fu); fg = malloc((size_t)F * 4);
-                    fu = malloc((size_t)F * 4); capF = (fg && fu) ? F : 0; }
+    // Per-slot host scratch: a pipelined stage runs on a worker thread, and
+    // ephemeral threads must not own heap allocations that would leak on exit.
+    static float *xs[GPU_MAX_SLOTS], *xns[GPU_MAX_SLOTS], *fgs[GPU_MAX_SLOTS];
+    static float *fus[GPU_MAX_SLOTS], *ys[GPU_MAX_SLOTS];
+    static int capEs[GPU_MAX_SLOTS], capFs[GPU_MAX_SLOTS];
+    int sl = gpu_slot_current();
+    if (sl < 0 || sl >= GPU_MAX_SLOTS) sl = 0;
+    if (capEs[sl] < E) { free(xs[sl]); free(xns[sl]); free(ys[sl]);
+                         xs[sl] = malloc((size_t)E * 4);
+                         xns[sl] = malloc((size_t)E * 4);
+                         ys[sl] = malloc((size_t)E * 4);
+                         capEs[sl] = (xs[sl] && xns[sl] && ys[sl]) ? E : 0; }
+    if (capFs[sl] < F) { free(fgs[sl]); free(fus[sl]);
+                         fgs[sl] = malloc((size_t)F * 4);
+                         fus[sl] = malloc((size_t)F * 4);
+                         capFs[sl] = (fgs[sl] && fus[sl]) ? F : 0; }
+    float *x = xs[sl], *xn = xns[sl], *y = ys[sl], *fg = fgs[sl], *fu = fus[sl];
     if (!x || !xn || !y || !fg || !fu) return;
     gpu_stream_sync();
     if (gpu_mem_d2h(x, S->d_x, (size_t)E * 4)) return;
@@ -44,7 +54,7 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
 
     if (prof_on) { gpu_stream_sync(); _pt = kllm_now_ms(); }
     qw_gpu_stream_pass_begin(G);
-    for (int il = G->il0; il < h->n_layer; il++) {
+    for (int il = G->il0; il < G->il1; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
         qw_gpu_stream_layer_begin(G, il);
@@ -84,7 +94,7 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
         qw_gpu_stream_layer_end(G, il);
     }
 
-    if (with_head) {
+    if (with_head && G->has_head) {
         gpu_ops_rmsnorm(S->d_x, G->d_output_norm, S->d_xn, E, h->eps);
         GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
         gpu_gemv_dev(head, S->d_xn, S->d_logits);
@@ -102,10 +112,14 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
     const int E = h->n_embd;
     double _t0 = kllm_now_ms();
 
-    static float *xh;
-    static int pos_src;
-    static int no_graph = -1;
-    if (!xh) xh = malloc((size_t)m->hp.n_embd * 4);
+    static float *xhs[GPU_MAX_SLOTS];
+    static _Thread_local int pos_src;
+    static _Thread_local int no_graph = -1;
+    int hsl = gpu_slot_current();
+    if (hsl < 0 || hsl >= GPU_MAX_SLOTS) hsl = 0;
+    if (!xhs[hsl]) xhs[hsl] = malloc((size_t)m->hp.n_embd * 4);
+    float *xh = xhs[hsl];
+    if (!xh) return -1;
     if (no_graph < 0) {
         no_graph = getenv("KLLM_NOGRAPH") != NULL;
         const char *pv = getenv("KLLM_PROF");
@@ -135,7 +149,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
                 // Capture needs its own stream; the per-shape tuner may have
                 // made that impossible in this context. Fall back to eager
                 // launches (a few % slower) instead of dying.
-                static int warned;
+                static _Thread_local int warned;
                 if (!warned) { warned = 1; fprintf(stderr, "graphs unavailable; running eagerly\n"); }
                 no_graph = 1;
                 gpu_emit_token(m, G, S, with_head);
@@ -144,7 +158,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
                 // free (a 21/24-layer split on a 2 GB card is one example).
                 // Capture records work without executing it, so the state is
                 // unchanged; rerun this step eagerly instead of dying.
-                static int warned;
+                static _Thread_local int warned;
                 if (!warned) {
                     warned = 1;
                     fprintf(stderr, "capture: %s; running eagerly\n", gpu_last_error());

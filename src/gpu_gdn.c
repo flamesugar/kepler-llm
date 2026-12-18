@@ -81,7 +81,7 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb) {
     PMARK(P_GOPS);
     gpu_prefill_gemv(&GL->w_ssm_out, B->out, B->attn, nb);
     PMARK(P_GGEMV);
-    if (gdn_p && (il == h->n_layer - 1 || !m->layers[il + 1].is_recr)) {
+    if (gdn_p && (il == G->il1 - 1 || !m->layers[il + 1].is_recr)) {
         fprintf(stderr, "[gdn] conv=%.1f prep=%.1f l2a=%.1f l2b=%.1f scan=%.1f gated=%.1f\n",
                 gdn_t[0], gdn_t[1], gdn_t[2], gdn_t[3], gdn_t[4], gdn_t[5]);
         for (int i = 0; i < 6; i++) gdn_t[i] = 0;

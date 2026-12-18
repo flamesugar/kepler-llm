@@ -89,7 +89,8 @@ static void install_launch_plan(void) {
 
 QwGpu *qw_gpu_new(QwModel *m, int max_t) { return qw_gpu_new_layers(m, max_t, 0); }
 
-static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
+static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int il1,
+                              int dev_slot, int has_head, int core_mode,
                               const unsigned char *ffn_gpu, int stream_from);
 
 // ---- exact VRAM accounting ------------------------------------------------
@@ -254,23 +255,58 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
     return b;
 }
 
+int qw_gpu_select(const QwGpu *g) {
+    if (!g) return -1;
+    return gpu_slot_select(g->dev_slot);
+}
+
+size_t qw_gpu_stage_shared_bytes(const QwModel *m, int max_t, int has_head) {
+    size_t b = qw_gpu_shared_bytes(m, max_t);
+    if (!m || has_head) return b;
+    const int E = m->hp.n_embd;
+    size_t head;
+    if (m->has_output) head = qt_gpu_bytes(&m->output);
+    else {
+        const char *hq4 = getenv("KLLM_HEAD_Q4");
+        head = (hq4 && atoi(hq4)) ? qt_q4_bytes(&m->tok_embd)
+                                  : qt_gpu_bytes(&m->tok_embd);
+    }
+    head += (size_t)E * 4;   // output_norm
+    return b > head ? b - head : 0;
+}
+
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
-    return qw_gpu_new_impl(m, max_t, il0, 0, NULL, m ? m->hp.n_layer : 0);
+    int n = m ? m->hp.n_layer : 0;
+    return qw_gpu_new_impl(m, max_t, il0, n, 0, 1, 0, NULL, n);
 }
 
 QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu) {
-    return qw_gpu_new_impl(m, max_t, 0, 1, ffn_gpu, m ? m->hp.n_layer : 0);
+    int n = m ? m->hp.n_layer : 0;
+    return qw_gpu_new_impl(m, max_t, 0, n, 0, 1, 1, ffn_gpu, n);
 }
 
 QwGpu *qw_gpu_new_stream(QwModel *m, int max_t, int resident_layers) {
     if (!m) return NULL;
     if (resident_layers < 0) resident_layers = 0;
     if (resident_layers > m->hp.n_layer) resident_layers = m->hp.n_layer;
-    return qw_gpu_new_impl(m, max_t, 0, 0, NULL, resident_layers);
+    return qw_gpu_new_impl(m, max_t, 0, m->hp.n_layer, 0, 1, 0, NULL,
+                           resident_layers);
 }
 
-static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
+QwGpu *qw_gpu_new_range(QwModel *m, int max_t, int il0, int il1,
+                        int dev_slot, int has_head) {
+    if (!m) return NULL;
+    if (il1 <= 0 || il1 > m->hp.n_layer) il1 = m->hp.n_layer;
+    return qw_gpu_new_impl(m, max_t, il0, il1, dev_slot, has_head, 0, NULL, il1);
+}
+
+static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int il1,
+                              int dev_slot, int has_head, int core_mode,
                               const unsigned char *ffn_gpu, int stream_from) {
+    if (dev_slot < 0 || dev_slot >= GPU_MAX_SLOTS) return NULL;
+    if (dev_slot == 0) { if (gpu_init()) return NULL; }
+    else if (gpu_slot_select(dev_slot)) return NULL;
+    if (gpu_slot_select(dev_slot)) return NULL;
     QwGpu *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     // qw_gpu_free() releases the partially uploaded weights on every failure
@@ -282,11 +318,27 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     g->n_layer = h->n_layer;
     if (il0 < 0) il0 = 0;
     if (il0 > h->n_layer) il0 = h->n_layer;
+    if (il1 < il0) il1 = il0;
+    if (il1 > h->n_layer) il1 = h->n_layer;
     g->il0 = il0;
-    if (stream_from < 0) stream_from = 0;
-    if (stream_from > h->n_layer) stream_from = h->n_layer;
+    g->il1 = il1;
+    g->dev_slot = dev_slot;
+    g->has_head = has_head ? 1 : 0;
+    if (stream_from < il0) stream_from = il0;
+    if (stream_from > il1) stream_from = il1;
     g->stream_from = stream_from;
-    g->streamed = stream_from < h->n_layer;
+    g->streamed = stream_from < il1;
+    // Decide once from the source formats (host tensors are dropped later).
+    {
+        int cnt = 0, q8 = 0;
+        for (int il = il0; il < il1; il++) {
+            const QTensor *t = &m->layers[il].w_ffn_gate;
+            if (t->M <= 0) continue;
+            cnt++;
+            if (t->fmt == QF_Q8) q8++;
+        }
+        g->ffn_batch_ok = !(cnt && q8 * 2 >= cnt);
+    }
     g->stream_prefetch_il = -1;
     g->stream_prefetch_slot = -1;
     g->core_mode = core_mode;
@@ -315,7 +367,7 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     // An untied model uses output.weight as the head and still reads embedding
     // rows from the host, so its token_embd is never uploaded at all.
     const char *hq4 = getenv("KLLM_HEAD_Q4");
-    if (!m->has_output) {
+    if (g->has_head && !m->has_output) {
         if (hq4 && atoi(hq4)) {
             QTensor q4;
             if (qf_requant_q4(&q4, &m->tok_embd)) {
@@ -335,13 +387,14 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
             fprintf(stderr, "[mem] after tok_embd: free %llu MB\n", fr >> 20);
         }
     }
-    if (m->has_output) {
+    if (g->has_head && m->has_output) {
         if (up(&g->out_head, &m->output, "output")) goto fail;
         g->has_output = 1;
         if (g->out_head.Mlog > g->max_m) g->max_m = g->out_head.Mlog;
         if (g->out_head.K > g->max_k) g->max_k = g->out_head.K;
     }
-    if (upf(&g->d_output_norm, m->output_norm, E, "output_norm")) goto fail;
+    if (g->has_head &&
+        upf(&g->d_output_norm, m->output_norm, E, "output_norm")) goto fail;
 
     // RoPE cos/sin table, one row per position
     {
@@ -359,7 +412,7 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         free(tab);
         if (bad) { fprintf(stderr, "rope table: %s\n", gpu_last_error()); goto fail; }
     }
-    for (int il = core_mode ? 0 : il0; il < h->n_layer; il++) {
+    for (int il = core_mode ? 0 : il0; il < il1; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *G = &g->layers[il];
         int streamed = il >= g->stream_from;
@@ -439,7 +492,7 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     // the copies for debugging tests that compare a GPU run with a CPU
     // reference on the same model handle.
     if (!core_mode && !getenv("KLLM_KEEP_HOST")) {
-        for (int il = g->il0; il < g->n_layer; il++) qw_layer_drop_host(m, il);
+        for (int il = g->il0; il < g->il1; il++) qw_layer_drop_host(m, il);
     }
     return g;
 fail:
@@ -545,8 +598,11 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
     return 0;
 }
 
-size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
+size_t qw_gpu_state_range_bytes(const QwModel *m, int il0, int il1, int max_t) {
     if (!m || max_t <= 0) return 0;
+    if (il0 < 0) il0 = 0;
+    if (il1 > m->hp.n_layer) il1 = m->hp.n_layer;
+    if (il1 < il0) il1 = il0;
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
@@ -568,7 +624,7 @@ size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
     const size_t mbytes = (size_t)kv_nchunk * h->n_head * 2 * 4;
 
     size_t total = 0;
-    for (int il = 0; il < h->n_layer; il++) {
+    for (int il = il0; il < il1; il++) {
         if (m->layers[il].is_recr) {
             total += sbytes + cbytes;
         } else {
@@ -584,6 +640,10 @@ size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
                       h->n_ff + h->n_ff + VH + VH + h->n_vocab) * 4;
     total += 4 + 4;  // argmax value/index
     return total;
+}
+
+size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
+    return qw_gpu_state_range_bytes(m, 0, m ? m->hp.n_layer : 0, max_t);
 }
 
 static void free_state(QwGpuState *s) {
@@ -627,9 +687,11 @@ static void free_weights(QwGpu *g) {
 
 QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t) {
     if (!m || !w) return NULL;
+    if (qw_gpu_select(w)) return NULL;
     QwGpuState *s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->n_layer = w->n_layer;
+    s->dev_slot = w->dev_slot;
     if (max_t <= 0 || max_t > w->max_t) max_t = w->max_t;
     // The score scratch and split-K plan are sized from the context, not the
     // weights, so a shorter session recomputes them before allocating.
@@ -645,8 +707,10 @@ QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t) {
 
 void qw_gpu_state_free(QwGpuState *s) {
     if (!s) return;
-    gpu_graph_free(&s->graphs);
-    free_state(s);
+    if (gpu_slot_select(s->dev_slot) == 0) {
+        gpu_graph_free(&s->graphs);
+        free_state(s);
+    }
     free(s);
 }
 
@@ -655,6 +719,7 @@ void qw_gpu_state_free(QwGpuState *s) {
 // positions below the current one.
 void qw_gpu_state_reset(QwGpuState *s, const QwModel *m) {
     if (!s || !m) return;
+    if (gpu_slot_select(s->dev_slot)) return;
     const QwHparams *h = &m->hp;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
@@ -675,8 +740,8 @@ void qw_gpu_state_reset(QwGpuState *s, const QwModel *m) {
 
 void qw_gpu_free(QwGpu *g) {
     if (!g) return;
-    qw_gpu_stream_free(g);
-    free_weights(g);
+    if (qw_gpu_select(g) == 0) qw_gpu_stream_free(g);
+    if (qw_gpu_select(g) == 0) free_weights(g);
     free(g);
 }
 

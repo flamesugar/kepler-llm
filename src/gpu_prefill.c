@@ -11,11 +11,50 @@
 // 63-register Kepler cap is 7. The chunking loop below keeps both correct: it
 // just slices at BB_CAP.
 #define BB_CAP 64
-BatchBuf gpu_bb;
+// One scratch set per device slot: two slots may run stages in different
+// host threads (pipelined split), and each needs its own batch buffers.
+static BatchBuf gpu_bb_slots[GPU_MAX_SLOTS];
+BatchBuf *gpu_bb_slot(void) {
+    int sl = gpu_slot_current();
+    if (sl < 0 || sl >= GPU_MAX_SLOTS) sl = 0;
+    return &gpu_bb_slots[sl];
+}
+
+// Per-slot host staging buffers: prefill can run on pipeline worker threads,
+// so these live by device slot rather than as thread-local heap allocations.
+static float *host_x_slots[GPU_MAX_SLOTS];
+static int host_x_cap[GPU_MAX_SLOTS];
+static float *host_vocab_slots[GPU_MAX_SLOTS];
+static int host_vocab_cap[GPU_MAX_SLOTS];
+
+static int slot_now(void) {
+    int sl = gpu_slot_current();
+    return (sl >= 0 && sl < GPU_MAX_SLOTS) ? sl : 0;
+}
+
+static float *host_x_row(int E) {
+    int sl = slot_now();
+    if (host_x_cap[sl] < E) {
+        free(host_x_slots[sl]);
+        host_x_slots[sl] = malloc((size_t)E * 4);
+        host_x_cap[sl] = host_x_slots[sl] ? E : 0;
+    }
+    return host_x_slots[sl];
+}
+
+static float *host_vocab_row(int V) {
+    int sl = slot_now();
+    if (host_vocab_cap[sl] < V) {
+        free(host_vocab_slots[sl]);
+        host_vocab_slots[sl] = malloc((size_t)V * 4);
+        host_vocab_cap[sl] = host_vocab_slots[sl] ? V : 0;
+    }
+    return host_vocab_slots[sl];
+}
 
 // Runtime batch width for A/B measurements; defaults to the compiled cap.
 static int bb_cap(void) {
-    static int c = -1;
+    static _Thread_local int c = -1;
     if (c < 0) {
         const char *v = getenv("KLLM_GBATCH_B");
         int n = v ? atoi(v) : 0;
@@ -122,7 +161,7 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
     BatchBuf *B = &gpu_bb;
 
     qw_gpu_stream_pass_begin(G);
-    for (int il = il_start; il < h->n_layer; il++) {
+    for (int il = il_start; il < G->il1; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
         qw_gpu_stream_layer_begin(G, il);
@@ -182,34 +221,29 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
 
 // Q8's single-row kernel already uses R=8; a second row folds the accumulator
 // plan (B*R=16) and measured slower on v64, while Q4/Q5/Q6 (R=4) gain from
-// sharing one weight pass. Decide from the dominant FFN format.
-static int gpu_batch_profitable(const QwModel *m) {
+// sharing one weight pass. The answer is fixed at upload time from the source
+// formats (host tensors may already have been dropped).
+static int gpu_batch_profitable(const QwGpu *G) {
     const char *e = getenv("KLLM_GBATCH");
     if (e) return atoi(e) != 0;
-    int n = 0, q8 = 0;
-    for (int il = 0; il < m->hp.n_layer; il++) {
-        const QTensor *t = &m->layers[il].w_ffn_gate;
-        if (t->M <= 0) continue;
-        n++;
-        if (t->fmt == QF_Q8) q8++;
-    }
-    return !(n && q8 * 2 >= n);
+    return G ? G->ffn_batch_ok : 1;
 }
 
 void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G, QwGpuState *S,
                                   const int *tokens, int n, int pos0) {
+    if (G && S && qw_gpu_select(G)) return;
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     if (n <= 0) return;
-    if (getenv("KLLM_PREFILL_NOBATCH") || !gpu_batch_profitable(m) ||
+    if (getenv("KLLM_PREFILL_NOBATCH") || !gpu_batch_profitable(G) ||
         (G && S && !G->ffn_all)) {      // A/B and last-resort fallback
         for (int i = 0; i < n; i++) qw_forward_gpu_prefill(m, st, G, S, tokens[i], pos0 + i);
         return;
     }
     if (!G || !S || !G->full_ready) {
-        static float *tmp; static int cap;
         if (!st) return;
-        if (cap < h->n_vocab) { free(tmp); tmp = malloc((size_t)h->n_vocab * 4); cap = h->n_vocab; }
+        float *tmp = host_vocab_row(h->n_vocab);
+        if (!tmp) return;
         for (int i = 0; i < n; i++) qw_forward(m, st, tokens[i], pos0 + i, tmp);
         return;
     }
@@ -218,8 +252,8 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G, QwGpuState 
         return;
     }
 
-    static float *xh; static int xcap;
-    if (xcap < E) { free(xh); xh = malloc((size_t)E * 4); xcap = E; }
+    float *xh = host_x_row(E);
+    if (!xh) return;
     { const char *pv = getenv("KLLM_PROF");
       if (pv && atoi(pv) >= 2) { prof_on = 1; gpu_stream_sync(); _pt = kllm_now_ms(); } }
 
@@ -244,6 +278,7 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G, QwGpuState 
 // the same arithmetic as the per-token suffix path, only one weight pass per B.
 void qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *G, QwGpuState *S,
                                          const float *hx, int pos0, int n) {
+    if (G && S && qw_gpu_select(G)) return;
     const int E = m->hp.n_embd;
     if (!G || !S || !G->full_ready || n <= 0) return;
     if (getenv("KLLM_PREFILL_NOBATCH") || !G->ffn_all || bb_ensure(&m->hp)) {
@@ -278,8 +313,8 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, QwGpuState *S, int il_start,
         if (nb == 3) nb = 2;
         for (int j = 0; j < nb; j++) {
             if (tokens) {
-                static float *xh; static int xcap;
-                if (xcap < E) { free(xh); xh = malloc((size_t)E * 4); xcap = E; }
+                float *xh = host_x_row(E);
+                if (!xh) return;
                 qw_embed_row(m, tokens[done + j], xh);
                 gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4, xh, (size_t)E * 4);
             } else {
@@ -297,6 +332,7 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, QwGpuState *S, int il_start,
 int qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *G, QwGpuState *S,
                                 const int *tokens, int n, int pos0, float *hout) {
     if (!G || !S || !G->full_ready || n <= 0) return -1;
+    if (qw_gpu_select(G)) return -1;
     if (!G->ffn_all) {
         const int E = m->hp.n_embd;
         for (int i = 0; i < n; i++) {
@@ -313,6 +349,7 @@ int qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *G, QwGpuState *S,
 int qw_forward_gpu_suffix_hidden_batch(QwModel *m, QwGpu *G, QwGpuState *S,
                                        const float *hx, int pos0, int n, float *hout) {
     if (!G || !S || !G->full_ready || n <= 0) return -1;
+    if (qw_gpu_select(G)) return -1;
     if (!G->ffn_all) {
         const int E = m->hp.n_embd;
         for (int i = 0; i < n; i++) {

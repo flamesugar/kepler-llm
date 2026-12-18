@@ -19,17 +19,19 @@ static int run_step(QwModel *m, QwGpu *G, QwGpuState *S, int token, int pos,
 
 void qw_forward_gpu_suffix(QwModel *m, QwGpu *g, QwGpuState *s, const float *x,
                            int pos, float *logits) {
-    if (g && s && g->full_ready) gpu_run_step_x(m, g, s, 0, x, pos, logits, NULL, 1);
+    if (g && s && g->full_ready && qw_gpu_select(g) == 0)
+        gpu_run_step_x(m, g, s, 0, x, pos, logits, NULL, 1);
 }
 
 void qw_forward_gpu_suffix_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
                                    const float *x, int pos) {
-    if (g && s && g->full_ready) gpu_run_step_x(m, g, s, 0, x, pos, NULL, NULL, 0);
+    if (g && s && g->full_ready && qw_gpu_select(g) == 0)
+        gpu_run_step_x(m, g, s, 0, x, pos, NULL, NULL, 0);
 }
 
 int qw_forward_gpu_suffix_greedy(QwModel *m, QwGpu *g, QwGpuState *s,
                                  const float *x, int pos) {
-    if (!g || !s || !g->full_ready) return -1;
+    if (!g || !s || !g->full_ready || qw_gpu_select(g)) return -1;
     int tok = -1;
     gpu_run_step_x(m, g, s, 0, x, pos, NULL, &tok, 1);
     return tok;
@@ -39,11 +41,16 @@ int qw_forward_gpu_suffix_greedy(QwModel *m, QwGpu *g, QwGpuState *s,
 // for the last prompt token). Saves the whole n_vocab GEMV per token.
 void qw_forward_gpu_prefill(QwModel *m, QwState *st, QwGpu *G, QwGpuState *S,
                             int token, int pos) {
-    if (!G || !S || !G->full_ready) {
-        static float *tmp; static int cap;
+    if (!G || !S || !G->full_ready || qw_gpu_select(G)) {
+        static float *tmps[GPU_MAX_SLOTS]; static int caps[GPU_MAX_SLOTS];
         if (!st) return;
-        if (cap < m->hp.n_vocab) { free(tmp); tmp = malloc((size_t)m->hp.n_vocab * 4); cap = m->hp.n_vocab; }
-        if (tmp) qw_forward(m, st, token, pos, tmp);
+        int sl = gpu_slot_current();
+        if (sl < 0 || sl >= GPU_MAX_SLOTS) sl = 0;
+        if (caps[sl] < m->hp.n_vocab) {
+            free(tmps[sl]); tmps[sl] = malloc((size_t)m->hp.n_vocab * 4);
+            caps[sl] = tmps[sl] ? m->hp.n_vocab : 0;
+        }
+        if (tmps[sl]) qw_forward(m, st, token, pos, tmps[sl]);
         return;
     }
     run_step(m, G, S, token, pos, NULL, NULL, 0);
@@ -51,13 +58,16 @@ void qw_forward_gpu_prefill(QwModel *m, QwState *st, QwGpu *G, QwGpuState *S,
 
 void qw_forward_gpu(QwModel *m, QwState *st, QwGpu *G, QwGpuState *S,
                     int token, int pos, float *logits) {
-    if (!G || !S || !G->full_ready) { if (st) qw_forward(m, st, token, pos, logits); return; }
+    if (!G || !S || !G->full_ready || qw_gpu_select(G)) {
+        if (st) qw_forward(m, st, token, pos, logits);
+        return;
+    }
     run_step(m, G, S, token, pos, logits, NULL, 1);
 }
 
 int qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *G, QwGpuState *S,
                           int token, int pos) {
-    if (!G || !S || !G->full_ready) {
+    if (!G || !S || !G->full_ready || qw_gpu_select(G)) {
         if (!st) return -1;
         float *l = malloc((size_t)m->hp.n_vocab * 4);
         qw_forward(m, st, token, pos, l);

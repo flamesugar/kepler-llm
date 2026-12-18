@@ -52,6 +52,7 @@ tests/test_jsongram
 tests/test_gemv_b
 tests/test_snapshot
 tests/test_stream
+tests/test_split
 tests/test_sessions
 tests/test_prefill_b
 tests/test_prefill_hyb
