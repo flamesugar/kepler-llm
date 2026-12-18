@@ -14,26 +14,55 @@ double _pt;
 
 static int run_step(QwModel *m, QwGpu *G, QwGpuState *S, int token, int pos,
                     float *logits, int *tok_out, int with_head) {
-    return gpu_run_step_x(m, G, S, token, NULL, pos, logits, tok_out, with_head);
+    return gpu_run_step_x(m, G, S, token, NULL, pos, NULL, logits, tok_out, with_head);
+}
+
+// Supplied embedding row with explicit mrope positions: the vision path's
+// way into the GPU text stack. Layers [G->il0, G->il1) run, so this also
+// serves a hybrid GPU suffix.
+void qw_forward_gpu_embd(QwModel *m, QwGpu *g, QwGpuState *s, const float *embd,
+                         int pos, const int mpos[3], float *logits) {
+    if (g && s && g->full_ready && qw_gpu_select(g) == 0 && embd)
+        gpu_run_step_x(m, g, s, 0, embd, pos, mpos, logits, NULL, 1);
+}
+
+void qw_forward_gpu_embd_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
+                                 const float *embd, int pos, const int mpos[3]) {
+    if (g && s && g->full_ready && qw_gpu_select(g) == 0 && embd)
+        gpu_run_step_x(m, g, s, 0, embd, pos, mpos, NULL, NULL, 0);
 }
 
 void qw_forward_gpu_suffix(QwModel *m, QwGpu *g, QwGpuState *s, const float *x,
                            int pos, float *logits) {
     if (g && s && g->full_ready && qw_gpu_select(g) == 0)
-        gpu_run_step_x(m, g, s, 0, x, pos, logits, NULL, 1);
+        gpu_run_step_x(m, g, s, 0, x, pos, NULL, logits, NULL, 1);
 }
 
 void qw_forward_gpu_suffix_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
                                    const float *x, int pos) {
     if (g && s && g->full_ready && qw_gpu_select(g) == 0)
-        gpu_run_step_x(m, g, s, 0, x, pos, NULL, NULL, 0);
+        gpu_run_step_x(m, g, s, 0, x, pos, NULL, NULL, NULL, 0);
+}
+
+void qw_forward_gpu_suffix_mrope(QwModel *m, QwGpu *g, QwGpuState *s,
+                                 const float *x, int pos, const int mpos[3],
+                                 float *logits) {
+    if (g && s && g->full_ready && qw_gpu_select(g) == 0)
+        gpu_run_step_x(m, g, s, 0, x, pos, mpos, logits, NULL, 1);
+}
+
+void qw_forward_gpu_suffix_mrope_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
+                                         const float *x, int pos,
+                                         const int mpos[3]) {
+    if (g && s && g->full_ready && qw_gpu_select(g) == 0)
+        gpu_run_step_x(m, g, s, 0, x, pos, mpos, NULL, NULL, 0);
 }
 
 int qw_forward_gpu_suffix_greedy(QwModel *m, QwGpu *g, QwGpuState *s,
                                  const float *x, int pos) {
     if (!g || !s || !g->full_ready || qw_gpu_select(g)) return -1;
     int tok = -1;
-    gpu_run_step_x(m, g, s, 0, x, pos, NULL, &tok, 1);
+    gpu_run_step_x(m, g, s, 0, x, pos, NULL, NULL, &tok, 1);
     return tok;
 }
 

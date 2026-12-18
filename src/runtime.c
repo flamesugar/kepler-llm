@@ -1910,9 +1910,14 @@ static void gpu_prefill(Runtime *rt, const int *ids, int n) {
 
 static int gpu_feed_embd(Runtime *rt, int token, const float *embd,
                          const int mpos[3], int with_head) {
-    (void)rt; (void)token; (void)embd; (void)mpos; (void)with_head;
-    rt_set_error("image input needs the CPU backend (set KLLM_CPU=1)");
-    return -1;
+    (void)token;
+    if (with_head)
+        qw_forward_gpu_embd(&rt->mdl->m, rt->mdl->g, rt->gs, embd, rt->pos, mpos,
+                            rt->logits);
+    else
+        qw_forward_gpu_embd_prefill(&rt->mdl->m, rt->mdl->g, rt->gs, embd,
+                                    rt->pos, mpos);
+    return 0;
 }
 
 static void hybrid_feed(Runtime *rt, int token, int with_head) {
@@ -1946,8 +1951,22 @@ static const KlBackend g_be_cpu = {
 static const KlBackend g_be_cuda = {
     "cuda", gpu_feed, gpu_prefill, gpu_feed_embd
 };
+static int hybrid_feed_embd(Runtime *rt, int token, const float *embd,
+                            const int mpos[3], int with_head) {
+    (void)token;
+    qw_forward_cpu_part_embd(&rt->mdl->m, rt->st, embd, mpos, rt->pos,
+                             rt->hx, rt->il0);
+    if (with_head)
+        qw_forward_gpu_suffix_mrope(&rt->mdl->m, rt->mdl->g, rt->gs, rt->hx,
+                                    rt->pos, mpos, rt->logits);
+    else
+        qw_forward_gpu_suffix_mrope_prefill(&rt->mdl->m, rt->mdl->g, rt->gs,
+                                            rt->hx, rt->pos, mpos);
+    return 0;
+}
+
 static const KlBackend g_be_hybrid = {
-    "hybrid", hybrid_feed, hybrid_prefill, gpu_feed_embd
+    "hybrid", hybrid_feed, hybrid_prefill, hybrid_feed_embd
 };
 
 static void split_feed(Runtime *rt, int token, int with_head) {
@@ -1962,9 +1981,12 @@ static void split_prefill(Runtime *rt, const int *ids, int n) {
 
 static int split_feed_embd(Runtime *rt, int token, const float *embd,
                            const int mpos[3], int with_head) {
-    (void)rt; (void)token; (void)embd; (void)mpos; (void)with_head;
-    rt_set_error("image input needs the CPU backend (set KLLM_CPU=1)");
-    return -1;
+    (void)token;
+    if (gpu_split_step_embd(rt->split, embd, rt->pos, mpos, rt->logits, with_head)) {
+        rt_set_error("layer-split embedding forward failed");
+        return -1;
+    }
+    return 0;
 }
 
 static const KlBackend g_be_split = {
@@ -1986,7 +2008,8 @@ const char *rt_backend_name(const Runtime *rt) {
 
 // Feed one image embedding at `pos`: same graph as rt_feed, but the token row
 // is supplied and the rope positions are (t, h, w) instead of the text index.
-// Vision runs on the CPU path only, so this refuses a GPU session.
+// Every Qwen backend (CPU, GPU, hybrid, split) routes this through the
+// session's feed_embd hook; Gemma 4 embeddings remain CPU-only.
 static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
                              const int mpos[3], int with_head) {
     if (!rt || !embd) return -1;
@@ -2151,10 +2174,6 @@ static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
 
 int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
     if (!rt || !vis || !text) return -1;
-    if (rt->gs) {
-        rt_set_error("image input needs the CPU path (set KLLM_CPU=1)");
-        return -1;
-    }
     const int g4 = rt_is_g4(rt);
     if (g4 != (vision_arch(vis) == VISION_ARCH_GEMMA4V)) {
         rt_set_error(g4 ? "Gemma 4 model needs a gemma4v vision projector"

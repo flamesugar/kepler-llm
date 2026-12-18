@@ -336,7 +336,7 @@ int qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *G, QwGpuState *S,
     if (!G->ffn_all) {
         const int E = m->hp.n_embd;
         for (int i = 0; i < n; i++) {
-            gpu_run_step_x(m, G, S, tokens[i], NULL, pos0 + i, NULL, NULL, 0);
+            gpu_run_step_x(m, G, S, tokens[i], NULL, pos0 + i, NULL, NULL, NULL, 0);
             if (gpu_mem_d2h(hout + (size_t)i * E, S->d_x, (size_t)E * 4)) return -1;
         }
         return 0;
@@ -353,7 +353,7 @@ int qw_forward_gpu_suffix_hidden_batch(QwModel *m, QwGpu *G, QwGpuState *S,
     if (!G->ffn_all) {
         const int E = m->hp.n_embd;
         for (int i = 0; i < n; i++) {
-            gpu_run_step_x(m, G, S, 0, hx + (size_t)i * E, pos0 + i, NULL, NULL, 0);
+            gpu_run_step_x(m, G, S, 0, hx + (size_t)i * E, pos0 + i, NULL, NULL, NULL, 0);
             if (gpu_mem_d2h(hout + (size_t)i * E, S->d_x, (size_t)E * 4)) return -1;
         }
         return 0;

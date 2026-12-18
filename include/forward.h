@@ -29,6 +29,14 @@ void     qw_forward_gpu_suffix(QwModel *m, QwGpu *g, QwGpuState *s,
                                const float *x, int pos, float *logits);
 void     qw_forward_gpu_suffix_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
                                        const float *x, int pos);
+// Same suffix handoff for an image-pad row: layers with imrope read the
+// explicit (t,h,w) positions instead of the scalar text position.
+void     qw_forward_gpu_suffix_mrope(QwModel *m, QwGpu *g, QwGpuState *s,
+                                     const float *x, int pos, const int mpos[3],
+                                     float *logits);
+void     qw_forward_gpu_suffix_mrope_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
+                                             const float *x, int pos,
+                                             const int mpos[3]);
 // Batched hybrid prefill: `n` CPU-prefix hidden states (row-major, n_embd each)
 // are uploaded together and the resident GPU suffix runs them B at a time.
 void     qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *g, QwGpuState *s,
@@ -52,6 +60,9 @@ void     qw_state_copy_in(QwState *st, const QwModel *m, int il, int n,
                           const unsigned char *rec, const unsigned char *kv);
 void     qw_forward_cpu_part(QwModel *m, QwState *st, int token, int pos,
                              float *out_x, int il_end);
+// Same CPU prefix for a supplied embedding row (hybrid vision input).
+void     qw_forward_cpu_part_embd(QwModel *m, QwState *st, const float *embd,
+                                  const int *mpos, int pos, float *out_x, int il_end);
 // Batched prefix for hybrid prefill: B tokens at pos0..pos0+B-1, hidden states
 // written to out_x (B rows). Projections share one weight pass.
 void     qw_forward_cpu_part_batch(QwModel *m, QwState *st, const int *tokens,
@@ -73,6 +84,13 @@ void     qw_forward_cpu_part_batch2(QwModel *m, QwState *st, const int *tokens,
 // the vision path: image tokens carry patch positions.
 void     qw_forward_embd(QwModel *m, QwState *st, const float *embd, int pos,
                          const int *mpos, float *logits);
+// Device counterpart: feed one supplied embedding row at (t,h,w) mrope
+// positions through the layers of `g` ([il0, il1), or the suffix of a hybrid
+// model). `prefill` skips the LM head.
+void     qw_forward_gpu_embd(QwModel *m, QwGpu *g, QwGpuState *s, const float *embd,
+                             int pos, const int mpos[3], float *logits);
+void     qw_forward_gpu_embd_prefill(QwModel *m, QwGpu *g, QwGpuState *s,
+                                     const float *embd, int pos, const int mpos[3]);
 // Clear the recurrent state (conv ring + delta-net state) for a fresh sequence.
 void     qw_state_reset(QwState *s, const QwModel *m);
 

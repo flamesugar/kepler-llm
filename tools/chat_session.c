@@ -7,6 +7,7 @@
 #include "clocksub.h"
 #include "runtime.h"
 #include "vision_find.h"
+#include "vision.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -942,9 +943,10 @@ static int engine_path_remote(const char *m) {
                  !strncmp(m, "https://", 8));
 }
 
-// Re-resolve the vision projector and the KLLM_CPU pin for a model. The pin
-// is only undone when chat itself added it for the previous model; an
-// explicit KLLM_CPU / backend=cpu from the user stays in force.
+// Re-resolve the vision projector for a model. Qwen3.5-VL image pads carry
+// their per-patch mrope positions on both CPU and GPU paths, so no pin is
+// needed; a Gemma 4 projector still needs the CPU text path for embeddings
+// and only chat's own pin is undone when switching models.
 static void model_vision_env(Chat *c, const char *model) {
     if (c->cpu_auto_vision) {
         unsetenv("KLLM_CPU");
@@ -961,7 +963,10 @@ static void model_vision_env(Chat *c, const char *model) {
         c->mmproj[0] = 0;
     const char *vo = getenv("KLLM_VISION");
     int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
-    if (c->mmproj[0] && vision_on) {
+    int va = -1;
+    if (c->mmproj[0] && vision_on &&
+        vision_peek_arch(c->mmproj, &va, NULL, 0) == 0 &&
+        va == VISION_ARCH_GEMMA4V) {
         if (!getenv("KLLM_CPU")) c->cpu_auto_vision = 1;
         setenv("KLLM_CPU", "1", 1);
     }

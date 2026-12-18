@@ -87,6 +87,36 @@ int gpu_split_step(GpuSplit *sp, int token, int pos, float *logits, int with_hea
     return 0;
 }
 
+int gpu_split_step_embd(GpuSplit *sp, const float *embd, int pos,
+                        const int mpos[3], float *logits, int with_head) {
+    if (!sp || sp->n_stages < 2 || !embd) return -1;
+    const int E = sp->n_embd;
+    float *cur = sp->hbuf[0], *nxt = sp->hbuf[1];
+
+    if (qw_gpu_select(sp->g[0])) return -1;
+    qw_forward_gpu_embd_prefill((QwModel *)sp->m, sp->g[0], sp->s[0],
+                                embd, pos, mpos);
+    if (copy_hidden(sp->g[0], sp->s[0], cur, 1, E)) return -1;
+
+    for (int i = 1; i < sp->n_stages; i++) {
+        int last = i == sp->n_stages - 1;
+        if (last) {
+            if (with_head)
+                qw_forward_gpu_suffix_mrope((QwModel *)sp->m, sp->g[i], sp->s[i],
+                                            cur, pos, mpos, logits);
+            else
+                qw_forward_gpu_suffix_mrope_prefill((QwModel *)sp->m, sp->g[i],
+                                                    sp->s[i], cur, pos, mpos);
+        } else {
+            qw_forward_gpu_suffix_mrope_prefill((QwModel *)sp->m, sp->g[i],
+                                                sp->s[i], cur, pos, mpos);
+            if (copy_hidden(sp->g[i], sp->s[i], nxt, 1, E)) return -1;
+            float *t = cur; cur = nxt; nxt = t;
+        }
+    }
+    return 0;
+}
+
 // ---- pipelined prefill ----------------------------------------------------
 // Adapted from flamesugar's dual-GPU layer-split prefill (PR #7): stage 0
 // produces hidden-state chunks while the remaining stages consume them in

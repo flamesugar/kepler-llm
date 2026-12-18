@@ -1270,6 +1270,14 @@ void qw_forward_cpu_part(QwModel *m, QwState *st, int token, int pos,
     forward_impl(m, st, NULL, token, NULL, NULL, pos, NULL, il_end, out_x, NULL);
 }
 
+void qw_forward_cpu_part_embd(QwModel *m, QwState *st, const float *embd,
+                              const int *mpos, int pos, float *out_x, int il_end) {
+    if (!m || !st || !out_x || !embd) return;
+    if (il_end < 0) il_end = 0;
+    if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
+    forward_impl(m, st, NULL, 0, embd, mpos, pos, NULL, il_end, out_x, NULL);
+}
+
 void qw_forward_cpu_part2(QwModel *m, QwState *st, int token, int pos,
                           float *out_x, int il_end, QwPart2Out *o2) {
     if (!m || !st || !out_x) return;

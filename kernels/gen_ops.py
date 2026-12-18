@@ -63,6 +63,52 @@ def bfly_ord(fval, fidx, fout, reg_r, reg_t):
         e(f"    shfl.sync.idx.b32 %r{reg_r}, %r{reg_r}, %r{reg_t}, 0x1f, 0xffffffff;")
         e(f"    mov.b32 %f{fout}, %r{reg_r};")
 
+def mrope_sel(tag):
+    """Emit the interleaved-mrope position pick for pair index %r21.
+
+    The scalar position stays the default; with a non-null mpos_ptr the
+    effective row follows forward_cpu.c rope_imrope(): s = i % sect over the
+    rope_sections sum (s3 is zero for imrope models), sectors cycle t/h/w
+    while s stays within the section budgets, and the tail uses position 0.
+    The Qwen3.5-VL projector uses this for image pads; plain decode passes a
+    matching (pos,pos,pos) triple.
+    """
+    e("    mov.u32 %mx4, %r4;")
+    e("    ld.param.u64 %mxd0, [mpos_ptr];")
+    e("    setp.eq.u64 %mxp0, %mxd0, 0;")
+    e(f"    @%mxp0 bra {tag}_MPDONE;")
+    e("    ld.param.u32 %mx1, [s0];")
+    e("    ld.param.u32 %mx2, [s1];")
+    e("    add.u32 %mx3, %mx1, %mx2;")
+    e("    ld.param.u32 %mx5, [s2];")
+    e("    add.u32 %mx3, %mx3, %mx5;")          # mx3 = section sum
+    e("    mov.u32 %mx0, 0;")
+    e("    setp.eq.u32 %mxp1, %mx3, 0;")
+    e(f"    @%mxp1 bra {tag}_MPMOD;")
+    e("    rem.u32 %mx0, %r21, %mx3;")          # mx0 = s
+    e(f"{tag}_MPMOD:")
+    e("    rem.u32 %mx6, %mx0, 3;")             # sector = s % 3
+    e("    setp.eq.u32 %mxp2, %mx6, 0;")
+    e("    setp.eq.u32 %mxp3, %mx6, 1;")
+    e("    setp.eq.u32 %mxp4, %mx6, 2;")
+    e("    mul.lo.u32 %mx5, %mx1, 3;")
+    e("    setp.lt.u32 %mxp5, %mx0, %mx5;")
+    e("    and.pred %mxp2, %mxp2, %mxp5;")      # t sector and in budget
+    e("    ld.param.u32 %mx2, [s1];")
+    e("    mul.lo.u32 %mx5, %mx2, 3;")
+    e("    setp.lt.u32 %mxp5, %mx0, %mx5;")
+    e("    and.pred %mxp3, %mxp3, %mxp5;")      # h sector and in budget
+    e("    ld.param.u32 %mx6, [s2];")
+    e("    mul.lo.u32 %mx5, %mx6, 3;")
+    e("    setp.lt.u32 %mxp5, %mx0, %mx5;")
+    e("    and.pred %mxp4, %mxp4, %mxp5;")      # w sector and in budget
+    e("    mov.u32 %mx4, 0;")
+    e("    @%mxp2 ld.global.u32 %mx4, [%mxd0];")
+    e("    @%mxp3 ld.global.u32 %mx4, [%mxd0+4];")
+    e("    @%mxp4 ld.global.u32 %mx4, [%mxd0+8];")
+    e(f"{tag}_MPDONE:")
+
+
 # ---------------------------------------------------------------- gdn --------
 e(".visible .entry gdn(")
 e("    .param .u64 s_ptr,")
@@ -670,6 +716,10 @@ e("    .param .u64 qwn_ptr,")
 e("    .param .u64 kwn_ptr,")
 e("    .param .u64 rope_ptr,")
 e("    .param .u64 pos_ptr,")
+e("    .param .u64 mpos_ptr,")
+e("    .param .u32 s0,")
+e("    .param .u32 s1,")
+e("    .param .u32 s2,")
 e("    .param .u32 hd,")
 e("    .param .u32 nrot,")
 e("    .param .u32 nhead,")
@@ -684,6 +734,9 @@ e("    .reg .u64 %rd<48>;")
 e("    .reg .f32 %f<32>;")
 e("    .reg .b16 %rs<4>;")
 e("    .reg .pred %p<16>;")
+e("    .reg .u32 %mx<8>;")
+e("    .reg .u64 %mxd<2>;")
+e("    .reg .pred %mxp<8>;")
 e("    ld.param.u32 %r0, [hd];")
 e("    ld.param.u32 %r1, [nrot];")
 e("    ld.param.u32 %r2, [nhead];")
@@ -789,7 +842,8 @@ e("    add.u32 %r24, %r21, %r20;")
 e("    mad.lo.u32 %r25, %r24, 4, %r22;")
 e("    ld.shared.f32 %f11, [%r25];")
 e("    ld.param.u64 %rd14, [rope_ptr];")
-e("    mul.lo.u32 %r26, %r4, %r1;")
+mrope_sel("AP")
+e("    mul.lo.u32 %r26, %mx4, %r1;")
 e("    add.u32 %r26, %r26, %r21;")
 e("    mul.wide.u32 %rd15, %r26, 4;")
 e("    add.s64 %rd16, %rd14, %rd15;")
@@ -1258,6 +1312,10 @@ _Q8_SRC = r"""
     .param .u64 kwn_ptr,
     .param .u64 rope_ptr,
     .param .u64 pos_ptr,
+    .param .u64 mpos_ptr,
+    .param .u32 s0,
+    .param .u32 s1,
+    .param .u32 s2,
     .param .u32 hd,
     .param .u32 nrot,
     .param .u32 nhead,
@@ -1274,6 +1332,9 @@ _Q8_SRC = r"""
     .reg .f32 %f<48>;
     .reg .s32 %s<8>;
     .reg .pred %p<24>;
+    .reg .u32 %mx<8>;
+    .reg .u64 %mxd<2>;
+    .reg .pred %mxp<8>;
 
     ld.param.u32 %r0, [hd];
     ld.param.u32 %r1, [nrot];
@@ -1404,7 +1465,41 @@ PQ8_R:
     mad.lo.u32 %r25, %r24, 4, %r22;
     ld.shared.f32 %f11, [%r25];
     ld.param.u64 %rd14, [rope_ptr];
-    mul.lo.u32 %r26, %r4, %r1;
+    mov.u32 %mx4, %r4;
+    ld.param.u64 %mxd0, [mpos_ptr];
+    setp.eq.u64 %mxp0, %mxd0, 0;
+    @%mxp0 bra PQ8R_MPDONE;
+    ld.param.u32 %mx1, [s0];
+    ld.param.u32 %mx2, [s1];
+    add.u32 %mx3, %mx1, %mx2;
+    ld.param.u32 %mx5, [s2];
+    add.u32 %mx3, %mx3, %mx5;
+    mov.u32 %mx0, 0;
+    setp.eq.u32 %mxp1, %mx3, 0;
+    @%mxp1 bra PQ8R_MPMOD;
+    rem.u32 %mx0, %r21, %mx3;
+PQ8R_MPMOD:
+    rem.u32 %mx6, %mx0, 3;
+    setp.eq.u32 %mxp2, %mx6, 0;
+    setp.eq.u32 %mxp3, %mx6, 1;
+    setp.eq.u32 %mxp4, %mx6, 2;
+    mul.lo.u32 %mx5, %mx1, 3;
+    setp.lt.u32 %mxp5, %mx0, %mx5;
+    and.pred %mxp2, %mxp2, %mxp5;
+    ld.param.u32 %mx2, [s1];
+    mul.lo.u32 %mx5, %mx2, 3;
+    setp.lt.u32 %mxp5, %mx0, %mx5;
+    and.pred %mxp3, %mxp3, %mxp5;
+    ld.param.u32 %mx6, [s2];
+    mul.lo.u32 %mx5, %mx6, 3;
+    setp.lt.u32 %mxp5, %mx0, %mx5;
+    and.pred %mxp4, %mxp4, %mxp5;
+    mov.u32 %mx4, 0;
+    @%mxp2 ld.global.u32 %mx4, [%mxd0];
+    @%mxp3 ld.global.u32 %mx4, [%mxd0+4];
+    @%mxp4 ld.global.u32 %mx4, [%mxd0+8];
+PQ8R_MPDONE:
+    mul.lo.u32 %r26, %mx4, %r1;
     add.u32 %r26, %r26, %r21;
     mul.wide.u32 %rd15, %r26, 4;
     add.s64 %rd16, %rd14, %rd15;

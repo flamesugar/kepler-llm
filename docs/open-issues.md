@@ -28,7 +28,9 @@ add/matmul), `gemm_f32`, `OnnxPipeline`, общий `model_dir` и реестр�
   GDN 48/16 (`tests/test_gdn`) и `output_gate_type: swish` (`tests/test_untied`,
   `tests/test_attn`, `tests/test_attn_q8`); остаётся проверка на настоящей
   27B (нужен хост с большей VRAM) и остальные пункты P1 ниже. Interleaved
-  mrope для текстового пути отложен; vision-башня уже использует свою 2D RoPE.
+  mrope текстового пути поддержан на CPU и GPU (`tests/test_attn`,
+  `tests/test_attn_q8`, `tests/test_split`); vision-башня использует свою
+  2D RoPE.
 - **Производительность:** новых значимых гипотез по decode/prefill не
   осталось; AVX2-путь входит в сборку, но на GT 740M (Ivy Bridge, AVX1 без
   FMA) не исполняется — проверять на AVX2-хосте. Мерять только на реальном
@@ -115,11 +117,13 @@ tiled prefill. Для старых моделей без ключа поведе
 decode/split/tile, swish). Сверка с llama.cpp на настоящей 27B остаётся
 вместе с общей проверкой 27B выше.
 
-### 3. mrope (interleaved)
+### 3. mrope (interleaved) — сделано
 
-Сейчас 1D RoPE (`rope_sections` парсится, но используется только первый
-участок). Для текста 3.5/3.8 этого достаточно; для vision-башни нужен
-interleaved mrope. Не блокирует текстовый инференс — отложено.
+`rope_sections` и тройка `(t,h,w)` поддержаны в CPU-эталоне
+(`rope_imrope`) и GPU RoPE (`attn_prep`/`attn_prep_q8`), включая
+embedding-входы и layer-split стадии; тесты и живой Qwen3.5-0.8B + mmproj
+на GPU проходят. Остаётся только сверка на модели побольше с настоящим
+`rope_sections`, отличным от разбиения 11/11/10.
 
 ### 4. Ограничение `QW_MAX_LAYER`
 

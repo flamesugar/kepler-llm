@@ -179,6 +179,88 @@ static void run_len(int T, unsigned long long d_rope, int smax,
     free(kc_ref); free(vc_ref); free(q_last); free(kc_got); free(vc_got); free(ogot);
 }
 
+static void imrope_ref(float *x, const int *p3, const int *sec) {
+    int half = NROT / 2;
+    int sect = sec[0] + sec[1] + sec[2] + sec[3];
+    for (int i = 0; i < half; i++) {
+        int s = sect > 0 ? i % sect : 0, dim;
+        if (s % 3 == 1 && s < 3 * sec[1]) dim = 1;
+        else if (s % 3 == 2 && s < 3 * sec[2]) dim = 2;
+        else if (s % 3 == 0 && s < 3 * sec[0]) dim = 0;
+        else dim = 3;
+        float pos = dim < 3 ? (float)p3[dim] : 0.0f;
+        float th = powf(BASE, -2.0f * i / NROT);
+        float a = x[i], b = x[i + half];
+        float c = cosf(pos * th), sn = sinf(pos * th);
+        x[i] = a * c - b * sn;
+        x[i + half] = a * sn + b * c;
+    }
+}
+
+// Triple-position rope through attn_prep_mrope must select the t/h/w table
+// row per pair exactly like forward_cpu's rope_imrope. A plain scalar call
+// (null mpos) is the same kernel path used by non-mrope models.
+static void run_mrope(unsigned long long d_rope) {
+    const int sec[4] = { 11, 11, 10, 0 };
+    const int p3[3] = { 5, 7, 13 };
+    unsigned long long dq = alloc_dev((size_t)H * HD * 2, NULL);
+    unsigned long long dk = alloc_dev((size_t)KVH * HD, NULL);
+    unsigned long long dv = alloc_dev((size_t)KVH * HD, NULL);
+    unsigned long long dkc = alloc_f16((size_t)4 * KVH * HD);
+    unsigned long long dvc = alloc_f16((size_t)4 * KVH * HD);
+    unsigned long long dqw = alloc_dev(HD, NULL), dkw = alloc_dev(HD, NULL);
+    unsigned long long dpos = alloc_dev(1, NULL), dmpos = alloc_dev(3, NULL);
+    float *q = malloc((size_t)H * HD * 2 * 4);
+    float *k = malloc((size_t)KVH * HD * 4), *v = malloc((size_t)KVH * HD * 4);
+    float *qw = malloc(HD * 4), *kw = malloc(HD * 4);
+    for (int i = 0; i < HD; i++) { qw[i] = frand() * 0.1f; kw[i] = frand() * 0.1f; }
+    for (int i = 0; i < H * HD * 2; i++) q[i] = frand();
+    for (int i = 0; i < KVH * HD; i++) { k[i] = frand(); v[i] = frand(); }
+    put(dq, q, (size_t)H * HD * 2); put(dk, k, KVH * HD); put(dv, v, KVH * HD);
+    put(dqw, qw, HD); put(dkw, kw, HD);
+    int slot = 3;
+    put(dpos, (float *)&slot, 1);
+    gpu_mem_h2d(dmpos, p3, 12);
+    if (gpu_ops_attn_prep_mrope(dq, dk, dv, dkc, dvc, dqw, dkw, d_rope,
+                                dpos, dmpos, sec[0], sec[1], sec[2],
+                                HD, NROT, H, KVH, EPS)) {
+        printf("mrope prep launch: %s\n", gpu_last_error()); fails++; return;
+    }
+    gpu_stream_sync();
+    float *qgot = malloc((size_t)H * HD * 2 * 4);
+    get(dq, qgot, (size_t)H * HD * 2);
+    float *kcgot = malloc((size_t)KVH * HD * 4);
+    uint16_t *kh = malloc((size_t)KVH * HD * 2);
+    gpu_mem_d2h(kh, dkc + (size_t)slot * KVH * HD * 2, (size_t)KVH * HD * 2);
+    for (int i = 0; i < KVH * HD; i++) kcgot[i] = h2f(kh[i]);
+    double eq = 0, ek = 0;
+    for (int hh = 0; hh < H; hh++) {
+        float ref[HD];
+        rmsnorm_ref(q + (size_t)hh * HD * 2, qw, HD, ref);
+        imrope_ref(ref, p3, sec);
+        double e = maxdiff(ref, qgot + (size_t)hh * HD * 2, HD);
+        if (e > eq) eq = e;
+        if (maxdiff(q + (size_t)hh * HD * 2 + HD,
+                    qgot + (size_t)hh * HD * 2 + HD, HD) > 1e-6) {
+            printf("mrope modified gate half!\n"); fails++;
+        }
+    }
+    for (int hh = 0; hh < KVH; hh++) {
+        float ref[HD];
+        rmsnorm_ref(k + (size_t)hh * HD, kw, HD, ref);
+        imrope_ref(ref, p3, sec);
+        double e = maxdiff(ref, kcgot + (size_t)hh * HD, HD);
+        if (e > ek) ek = e;
+    }
+    int ok = eq < 2e-4 && ek < 3e-3;
+    printf("mrope f16 q=%.2e k=%.2e  %s\n", eq, ek, ok ? "OK" : "FAIL");
+    if (!ok) fails++;
+    free(q); free(k); free(v); free(qw); free(kw); free(qgot); free(kcgot); free(kh);
+    gpu_ops_free(dq); gpu_ops_free(dk); gpu_ops_free(dv); gpu_ops_free(dkc);
+    gpu_ops_free(dvc); gpu_ops_free(dqw); gpu_ops_free(dkw);
+    gpu_ops_free(dpos); gpu_ops_free(dmpos);
+}
+
 int main(void) {
     if (gpu_init()) { fprintf(stderr, "gpu_init: %s\n", gpu_last_error()); return 1; }
     if (gpu_ops_init()) { fprintf(stderr, "gpu_ops_init: %s\n", gpu_last_error()); return 1; }
@@ -210,6 +292,8 @@ int main(void) {
         run_len(lens[i], d_rope, smax, dq, dk, dv, dkc, dvc, dqw, dkw, d_out, d_sc, d_pos,
                 QW_GATE_SWISH);
     }
+
+    run_mrope(d_rope);
 
     printf("%s\n", fails ? "FAILURES" : "attention OK");
     return fails ? 1 : 0;

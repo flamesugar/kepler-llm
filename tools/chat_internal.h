@@ -83,7 +83,7 @@ typedef struct {
     VisionEngine *vis;
     char mmproj[PATH_MAX];
     char mmproj_arg[PATH_MAX];   // explicit --mmproj path, re-resolved on reload
-    int cpu_auto_vision;         // chat set KLLM_CPU=1 for the old model's mmproj
+    int cpu_auto_vision;         // chat set KLLM_CPU=1 for a Gemma 4 mmproj
     char last_err[512];      // actual reason when the last generate failed
 
     UpdateCheck upd;             // background GitHub release check

@@ -78,6 +78,26 @@ int main(int argc, char **argv) {
     float *ref_h = malloc((size_t)m.hp.n_embd * n * 4);
     if (!ref_h) return 1;
     qw_forward_gpu_hidden_batch(&m, g, s, toks, n, 0, ref_h);
+    // Reference for the embedding/mrope path: a few supplied rows with
+    // non-sequential (t,h,w) rope positions. Split stages must match it
+    // exactly, which also proves every stage receives the same triple.
+    const int ne = 4, E = m.hp.n_embd;
+    float *emb = malloc((size_t)ne * E * 4);
+    float *ref_e[4];
+    if (!emb) return 1;
+    for (int i = 0; i < ne; i++) {
+        qw_embed_row(&m, 100 + i * 37, emb + (size_t)i * E);
+        for (int j = 0; j < E; j++)
+            emb[(size_t)i * E + j] = emb[(size_t)i * E + j] * 0.7f +
+                0.01f * (float)((j * 13 + i) % 29 - 14);
+        ref_e[i] = malloc((size_t)V * 4);
+        if (!ref_e[i]) return 1;
+    }
+    qw_gpu_state_reset(s, &m);
+    for (int i = 0; i < ne; i++) {
+        int mp[3] = { i, i / 3 + 5, i % 3 + 11 };
+        qw_forward_gpu_embd(&m, g, s, emb + (size_t)i * E, i, mp, ref_e[i]);
+    }
     qw_state_free(st, &m);
     qw_gpu_state_free(s);
     qw_gpu_free(g);
@@ -137,6 +157,21 @@ int main(int argc, char **argv) {
                 printf("     3-way embed maxdiff=%.3g\n", hd);
                 free(hx);
             }
+            // Embedding/mrope step through the stages must equal the resident
+            // embedding sequence bit for bit.
+            for (int i = 0; i < 3; i++) qw_gpu_state_reset(ss[i], &m);
+            float *el = malloc((size_t)V * 4);
+            int eok = el != NULL;
+            double ew = 0;
+            for (int i = 0; i < ne && eok; i++) {
+                int mp[3] = { i, i / 3 + 5, i % 3 + 11 };
+                if (gpu_split_step_embd(sp, emb + (size_t)i * E, i, mp, el, 1) ||
+                    maxdiff(el, ref_e[i], V) != 0.0) eok = 0;
+                if (el) { double d = maxdiff(el, ref_e[i], V); if (d > ew) ew = d; }
+            }
+            free(el);
+            check(eok, "split embedding/mrope logits are bit-identical to resident");
+            printf("     3-way embedding mrope maxdiff=%.3g\n", ew);
             gpu_split_free(sp);
         }
     }
@@ -146,6 +181,8 @@ int main(int argc, char **argv) {
     }
     free(ref_h);
     for (int i = 0; i < tail; i++) free(ref[i]);
+    free(emb);
+    for (int i = 0; i < ne; i++) free(ref_e[i]);
     qw_free(&m);
     unsetenv("KLLM_KEEP_HOST");
 

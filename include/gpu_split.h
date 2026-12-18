@@ -22,6 +22,10 @@ void gpu_split_free(GpuSplit *s);
 // One token through all stages. With `with_head` the last stage also runs the
 // LM head and fills `logits`; without it only the session state advances.
 int gpu_split_step(GpuSplit *s, int token, int pos, float *logits, int with_head);
+// Same handoff with a supplied embedding row and explicit (t,h,w) mrope
+// positions at the first stage (vision pads).
+int gpu_split_step_embd(GpuSplit *s, const float *embd, int pos,
+                        const int mpos[3], float *logits, int with_head);
 
 // Prompt prefill without the LM head: tokens [0, n) at positions pos0.. .
 int gpu_split_prefill(GpuSplit *s, const int *tokens, int n, int pos0);

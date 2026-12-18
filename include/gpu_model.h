@@ -96,6 +96,7 @@ typedef struct {
     unsigned long long d_aml[QW_MAX_LAYER];      // split-K partial (m, l)
     unsigned long long d_scores;                // batched decode score stage (attn_ng*n_head*max_t)
     unsigned long long d_pos;                   // current position (device scalar)
+    unsigned long long d_mpos;                  // (t, h, w) mrope positions on device
     int max_t;
     int attn_ng;                                 // query rows the score scratch can hold
     int kv_chunk;                                // keys per split-K block

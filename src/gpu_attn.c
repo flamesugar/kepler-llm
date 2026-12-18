@@ -17,14 +17,18 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
     unsigned long long dvv = S->d_v;
 
     if (G->kv_ktype == 0) {
-        gpu_ops_attn_prep(dqg, dkk, dvv, S->d_kcache[il], S->d_vcache[il],
-                          GL->d_q_norm, GL->d_k_norm, G->d_rope,
-                          S->d_pos, D, h->n_rot, H, KVH, h->eps);
+        gpu_ops_attn_prep_mrope(dqg, dkk, dvv, S->d_kcache[il], S->d_vcache[il],
+                                GL->d_q_norm, GL->d_k_norm, G->d_rope,
+                                S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
+                                h->rope_sections[1], h->rope_sections[2],
+                                D, h->n_rot, H, KVH, h->eps);
     } else {
-        gpu_ops_attn_prep_q8(dqg, dkk, dvv, S->d_kcache[il], S->d_kscale[il],
-                             S->d_vcache[il], S->d_vscale[il],
-                             GL->d_q_norm, GL->d_k_norm, G->d_rope,
-                             S->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
+        gpu_ops_attn_prep_q8_mrope(dqg, dkk, dvv, S->d_kcache[il], S->d_kscale[il],
+                                   S->d_vcache[il], S->d_vscale[il],
+                                   GL->d_q_norm, GL->d_k_norm, G->d_rope,
+                                   S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
+                                   h->rope_sections[1], h->rope_sections[2],
+                                   D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
     }
     PMARK(P_GGEMV);
 
@@ -65,22 +69,32 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, 
     const int gt = h->output_gate_type;
     static _Thread_local int skipd = -1;
     if (skipd < 0) skipd = getenv("KLLM_SKIP_ATTN_DEC") != NULL;
-
+    // Asynchronous uploads keep reading these host rows until the stream
+    // reaches the kernels, so every token gets its own storage instead of a
+    // reused loop local.
+    int pos_h[nb], mpos_h[nb][3];
     for (int j = 0; j < nb; j++) {
         int p = pos0 + j;
-        gpu_mem_h2d_async(S->d_pos, &p, 4);
+        pos_h[j] = p;
+        mpos_h[j][0] = mpos_h[j][1] = mpos_h[j][2] = p;
+        gpu_mem_h2d_async(S->d_pos, &pos_h[j], 4);
+        gpu_mem_h2d_async(S->d_mpos, mpos_h[j], 12);
         unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
         unsigned long long kj = gpu_bb.k + (size_t)j * gpu_bb.dkk * 4;
         unsigned long long vj = gpu_bb.v + (size_t)j * gpu_bb.dvv * 4;
         if (G->kv_ktype == 0) {
-            gpu_ops_attn_prep(qj, kj, vj, S->d_kcache[il], S->d_vcache[il],
-                              GL->d_q_norm, GL->d_k_norm, G->d_rope,
-                              S->d_pos, D, h->n_rot, H, KVH, h->eps);
+            gpu_ops_attn_prep_mrope(qj, kj, vj, S->d_kcache[il], S->d_vcache[il],
+                                    GL->d_q_norm, GL->d_k_norm, G->d_rope,
+                                    S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
+                                    h->rope_sections[1], h->rope_sections[2],
+                                    D, h->n_rot, H, KVH, h->eps);
         } else {
-            gpu_ops_attn_prep_q8(qj, kj, vj, S->d_kcache[il], S->d_kscale[il],
-                                 S->d_vcache[il], S->d_vscale[il],
-                                 GL->d_q_norm, GL->d_k_norm, G->d_rope,
-                                 S->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
+            gpu_ops_attn_prep_q8_mrope(qj, kj, vj, S->d_kcache[il], S->d_kscale[il],
+                                       S->d_vcache[il], S->d_vscale[il],
+                                       GL->d_q_norm, GL->d_k_norm, G->d_rope,
+                                       S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
+                                       h->rope_sections[1], h->rope_sections[2],
+                                       D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
         }
     }
 
@@ -88,6 +102,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, 
 
     if (G->kv_ktype == 0) {
         for (int j = 0; j < nb; j++) {
+            gpu_mem_h2d_async(S->d_pos, &pos_h[j], 4);
             unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
             unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
             gpu_ops_attn_decode(qj, S->d_kcache[il], S->d_vcache[il], oj,
@@ -102,8 +117,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, 
         // prefill chunk through the per-token split path once the cache was
         // large enough. 16 is the chunk count where the batch wins.
         for (int j = 0; j < nb; j++) {
-            int p = pos0 + j;
-            gpu_mem_h2d_async(S->d_pos, &p, 4);
+            gpu_mem_h2d_async(S->d_pos, &pos_h[j], 4);
             unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
             unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
             gpu_ops_attn_decode_split_q8(qj, S->d_kcache[il], S->d_kscale[il],

@@ -213,9 +213,28 @@ tanh-GEGLU и post-RMSNorm с residual. Внимание отдаёт `mm_f32_nt
 свёрнутый с `sqrt(C)`), `g4_softmax`. Сверка CPU↔GPU на Gemma 4 mmproj:
 `rel L2 ≈ 2.7e-6` (192×192 -> 288×432, 81 токен), укладывается в допуск
 1e-3; `tests/test_vision` проверяет 48×48 и 96×96 при наличии карты.
-Текстовая модель Gemma 4 при этом остаётся CPU-only
+Текстовая модель Gemma 4 при этом остаётся CPU-only для картинок
 (`rt_feed_embd_impl` требует CPU-бэкенд), так что GPU-башня работает под
-`vision_encode`/`vision_probe`/`chat --image` с `KLLM_CPU=1`.
+`vision_encode`/`vision_probe`/`chat --image` с `KLLM_CPU=1`; `chat`/`serve`
+выставляют этот пин только для Gemma 4 mmproj.
+
+## MRoPE на текстовом пути
+
+Модели с `rope_sections` (Qwen3.5/3.8) считают interleaved mrope по тройке
+позиций `(t,h,w)` на токен: обычный текст получает `(pos,pos,pos)`, а
+эмбеддинги патчей изображения — `(p0, p0 + j/gw, p0 + j%gw)`. CPU-эталон —
+`rope_imrope()` в `src/forward_cpu.c` (выбор оси по `s = i % sect` и
+`s % 3` с бюджетом `3*sec[axis]`, вне бюджета позиция 0). GPU повторяет ту
+же семантику в `attn_prep` (f16) и `attn_prep_q8` (raw q8 rope): параметры
+`mpos_ptr,s0,s1,s2` передаются в PTX, тройка позиций лежит в `d_mpos`
+(12 байт в состоянии сессии), для не-mrope моделей `mpos_ptr=0` и остаётся
+скалярный RoPE. Тройка доходит и через все стадии layer-split:
+`qw_forward_gpu_embd`/`qw_forward_gpu_embd_prefill`, суффиксные варианты
+`*_suffix_mrope`, `gpu_split_step_embd`. Проверки: `tests/test_attn` и
+`tests/test_attn_q8` сверяют rope с CPU-эталоном на `(5,7,13)`, а
+`tests/test_split` — бит-в-бит совпадение logits embedding+mrope на 3
+стадиях; живой one-shot Qwen3.5-0.8B + mmproj на GPU даёт верный ответ
+(круг/квадрат, «KEPLER 42») и освобождает VRAM энкодера.
 
 ## Общие операции
 

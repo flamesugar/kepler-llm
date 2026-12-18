@@ -106,8 +106,8 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
 // Shared step: run/capture the token graph, then copy out exactly what the
 // caller asked for. Greedy decoding transfers 4 bytes instead of n_vocab*4.
 int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
-                   const float *xsrc, int pos, float *logits, int *tok_out,
-                   int with_head) {
+                   const float *xsrc, int pos, const int *mpos, float *logits,
+                   int *tok_out, int with_head) {
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     double _t0 = kllm_now_ms();
@@ -138,7 +138,10 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
         gpu_mem_h2d_async(S->d_x, xh, (size_t)E * 4);
     }
     pos_src = pos;
+    int mp[3] = { pos, pos, pos };
+    if (mpos) { mp[0] = mpos[0]; mp[1] = mpos[1]; mp[2] = mpos[2]; }
     gpu_mem_h2d_async(S->d_pos, &pos_src, 4);
+    gpu_mem_h2d_async(S->d_mpos, mp, 12);
 
     int slot = with_head ? 0 : 1;
     if (no_graph) {

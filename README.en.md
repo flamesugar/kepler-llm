@@ -488,10 +488,12 @@ same machine).
   and suggests a matching model on a mismatch. The Qwen3.5-VL encoder
   chooses CPU or GPU from the patch grid (the card from 96 patch tokens;
   `KEPLER_VISION_GPU=1/0` forces the choice); patch embeddings replace
-  `<|image_pad|>` with mrope row/column positions. The Gemma 4 encoder can
-  use the GPU too (auto from 256 patch tokens, same `KEPLER_VISION_GPU`),
-  while its text model still runs on the CPU path for images
-  (`KLLM_CPU=1`); its embeddings sit between `<|image>` and `<image|>`
+  `<|image_pad|>` with mrope row/column positions, and interleaved mrope
+  (`rope_sections`) runs on both CPU and GPU, so a Qwen3.5 text model with
+  images uses the selected backend. The Gemma 4 encoder can use the GPU too
+  (auto from 256 patch tokens, same `KEPLER_VISION_GPU`), while its text
+  model still runs on the CPU path for images (`KLLM_CPU=1` is set only for
+  a Gemma 4 mmproj); its embeddings sit between `<|image>` and `<image|>`
   without a pad token.
   In `agent` mode `view_image` and `screenshot` tools are available.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

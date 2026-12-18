@@ -30,8 +30,8 @@ extern double _pt;
 
 // One-token decode (gpu_decode.c). No host reads, safe to capture in a graph.
 int  gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
-                    const float *xsrc, int pos, float *logits, int *tok_out,
-                    int with_head);
+                    const float *xsrc, int pos, const int *mpos,
+                    float *logits, int *tok_out, int with_head);
 void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head);
 
 // Batched prefill scratch (gpu_prefill.c). Stage helpers in gpu_gdn.c and

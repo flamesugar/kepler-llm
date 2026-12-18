@@ -143,14 +143,25 @@ int gpu_ops_argmax(unsigned long long x, unsigned long long val_out,
     return gpu_kernel_launch(OS->fn_argmax, 1, 1, 1, 32, 1, 1, 0, args);
 }
 
+int gpu_ops_attn_prep_mrope(unsigned long long q, unsigned long long k, unsigned long long v,
+                            unsigned long long kc, unsigned long long vc,
+                            unsigned long long qw, unsigned long long kw,
+                            unsigned long long rope, unsigned long long pos_ptr,
+                            unsigned long long mpos_ptr, int s0, int s1, int s2,
+                            int hd, int nrot, int nhead, int nkv, float eps) {
+    void *args[] = { &q, &k, &v, &kc, &vc, &qw, &kw, &rope,
+                     &pos_ptr, &mpos_ptr, &s0, &s1, &s2,
+                     &hd, &nrot, &nhead, &nkv, &eps };
+    return gpu_kernel_launch(OS->fn_aprep, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
+}
+
 int gpu_ops_attn_prep(unsigned long long q, unsigned long long k, unsigned long long v,
                       unsigned long long kc, unsigned long long vc,
                       unsigned long long qw, unsigned long long kw,
                       unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
                       int nhead, int nkv, float eps) {
-    void *args[] = { &q, &k, &v, &kc, &vc, &qw, &kw, &rope,
-                     &pos_ptr, &hd, &nrot, &nhead, &nkv, &eps };
-    return gpu_kernel_launch(OS->fn_aprep, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
+    return gpu_ops_attn_prep_mrope(q, k, v, kc, vc, qw, kw, rope, pos_ptr, 0,
+                                   0, 0, 0, hd, nrot, nhead, nkv, eps);
 }
 
 int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned long long vc,
@@ -163,15 +174,28 @@ int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned lo
     return gpu_kernel_launch(OS->fn_adec, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
+int gpu_ops_attn_prep_q8_mrope(unsigned long long q, unsigned long long k, unsigned long long v,
+                               unsigned long long kc, unsigned long long ks,
+                               unsigned long long vc, unsigned long long vs,
+                               unsigned long long qw, unsigned long long kw,
+                               unsigned long long rope, unsigned long long pos_ptr,
+                               unsigned long long mpos_ptr, int s0, int s1, int s2,
+                               int hd, int nrot, int nhead, int nkv, int vtype,
+                               int ktype, float eps) {
+    void *args[] = { &q, &k, &v, &kc, &ks, &vc, &vs, &qw, &kw, &rope,
+                     &pos_ptr, &mpos_ptr, &s0, &s1, &s2,
+                     &hd, &nrot, &nhead, &nkv, &vtype, &ktype, &eps };
+    return gpu_kernel_launch(OS->fn_aprep8, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
+}
+
 int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned long long v,
                          unsigned long long kc, unsigned long long ks,
                          unsigned long long vc, unsigned long long vs,
                          unsigned long long qw, unsigned long long kw,
                          unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
                          int nhead, int nkv, int vtype, int ktype, float eps) {
-    void *args[] = { &q, &k, &v, &kc, &ks, &vc, &vs, &qw, &kw, &rope,
-                     &pos_ptr, &hd, &nrot, &nhead, &nkv, &vtype, &ktype, &eps };
-    return gpu_kernel_launch(OS->fn_aprep8, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
+    return gpu_ops_attn_prep_q8_mrope(q, k, v, kc, ks, vc, vs, qw, kw, rope, pos_ptr, 0,
+                                      0, 0, 0, hd, nrot, nhead, nkv, vtype, ktype, eps);
 }
 
 int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,

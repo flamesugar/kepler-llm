@@ -244,7 +244,7 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
                                  : qt_gpu_bytes(&m->tok_embd);
     b += (size_t)E * 4;                        // output_norm
     b += (size_t)max_t * h->n_rot * 4;         // rope
-    b += 4;                                    // pos
+    b += 16;                                   // pos + mpos triple
     b += (size_t)attn_ng(h->n_head, max_t) * h->n_head * max_t * 4; // scores
     b += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC + F + F + VH + VH +
                   2 * h->n_head_kv * h->head_dim + h->n_vocab) * 4; // per-token scratch
@@ -516,6 +516,7 @@ static void clear_state(QwGpuState *s) {
         s->d_apart[il] = s->d_aml[il] = 0;
     }
     s->d_scores = s->d_pos = 0;
+    s->d_mpos = 0;
     s->d_x = s->d_xn = s->d_attn = 0;
     s->d_qkv_raw = s->d_qkv = s->d_z = s->d_out = 0;
     s->d_k = s->d_v = 0;
@@ -570,7 +571,8 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
 
     if (gpu_ops_alloc((size_t)s->attn_ng * (size_t)h->n_head * (size_t)max_t * 4,
                       &s->d_scores) ||
-        gpu_ops_alloc(4, &s->d_pos)) {
+        gpu_ops_alloc(4, &s->d_pos) ||
+        gpu_ops_alloc(12, &s->d_mpos)) {
         fprintf(stderr, "score/pos scratch: %s\n", gpu_last_error());
         return 1;
     }
@@ -634,7 +636,7 @@ size_t qw_gpu_state_range_bytes(const QwModel *m, int il0, int il1, int max_t) {
         }
     }
     total += (size_t)attn_ng(h->n_head, max_t) * (size_t)h->n_head * (size_t)max_t * 4;
-    total += 4;  // d_pos
+    total += 4 + 12;  // d_pos + d_mpos
     total += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC +
                       h->n_head_kv * h->head_dim + h->n_head_kv * h->head_dim +
                       h->n_ff + h->n_ff + VH + VH + h->n_vocab) * 4;
@@ -654,7 +656,7 @@ static void free_state(QwGpuState *s) {
         gpu_ops_free(s->d_conv_state[il]);
         gpu_ops_state_free(s->gdn_state[il]);
     }
-    gpu_ops_free(s->d_scores); gpu_ops_free(s->d_pos);
+    gpu_ops_free(s->d_scores); gpu_ops_free(s->d_pos); gpu_ops_free(s->d_mpos);
     gpu_ops_free(s->d_k); gpu_ops_free(s->d_v);
     gpu_ops_free(s->d_x); gpu_ops_free(s->d_xn); gpu_ops_free(s->d_attn);
     gpu_ops_free(s->d_qkv_raw); gpu_ops_free(s->d_qkv); gpu_ops_free(s->d_z);

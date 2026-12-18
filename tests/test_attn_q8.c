@@ -193,6 +193,93 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
     if (dvs) gpu_ops_free(dvs);
 }
 
+static void imrope_ref(float *x, const int *p3, const int *sec) {
+    int half = NROT / 2;
+    int sect = sec[0] + sec[1] + sec[2] + sec[3];
+    for (int i = 0; i < half; i++) {
+        int s = sect > 0 ? i % sect : 0, dim;
+        if (s % 3 == 1 && s < 3 * sec[1]) dim = 1;
+        else if (s % 3 == 2 && s < 3 * sec[2]) dim = 2;
+        else if (s % 3 == 0 && s < 3 * sec[0]) dim = 0;
+        else dim = 3;
+        float pos = dim < 3 ? (float)p3[dim] : 0.0f;
+        float th = powf(BASE, -2.0f * i / NROT);
+        float a = x[i], b = x[i + half];
+        float c = cosf(pos * th), sn = sinf(pos * th);
+        x[i] = a * c - b * sn;
+        x[i + half] = a * sn + b * c;
+    }
+}
+
+// q8 K + q8 V prep with triple positions: the raw q8 kernel carries its own
+// rope block, so check it independently of the f16 attn_prep mrope test.
+static int run_mrope_q8(const Bufs *b) {
+    const int sec[4] = { 11, 11, 10, 0 };
+    const int p3[3] = { 5, 7, 13 };
+    const int slot = 3;
+    unsigned long long dkc = 0, dks = 0, dvc = 0, dvs = 0, dmpos = 0;
+    if (gpu_ops_alloc((size_t)4 * KVH * HD, &dkc) ||
+        gpu_ops_alloc((size_t)4 * KVH * 4, &dks) ||
+        gpu_ops_alloc((size_t)4 * KVH * HD, &dvc) ||
+        gpu_ops_alloc((size_t)4 * KVH * 4, &dvs) ||
+        gpu_ops_alloc(12, &dmpos)) {
+        alloc_note("mrope alloc");
+        return 1;
+    }
+    float *q = malloc((size_t)H * HD * 2 * 4);
+    float *k = malloc((size_t)KVH * HD * 4), *v = malloc((size_t)KVH * HD * 4);
+    float *qw = malloc(HD * 4), *kw = malloc(HD * 4);
+    for (int i = 0; i < HD; i++) { qw[i] = frand() * 0.1f; kw[i] = frand() * 0.1f; }
+    for (int i = 0; i < H * HD * 2; i++) q[i] = frand();
+    for (int i = 0; i < KVH * HD; i++) { k[i] = frand(); v[i] = frand(); }
+    putf(b->dq, q, (size_t)H * HD * 2);
+    putf(b->dk, k, KVH * HD); putf(b->dv, v, KVH * HD);
+    putf(b->dqw, qw, HD); putf(b->dkw, kw, HD);
+    putf(b->dpos, (float *)&slot, 1);
+    putf(dmpos, (float *)p3, 3);
+    int rc = gpu_ops_attn_prep_q8_mrope(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
+                                        b->dqw, b->dkw, b->d_rope, b->dpos,
+                                        dmpos, sec[0], sec[1], sec[2],
+                                        HD, NROT, H, KVH, 1, 1, EPS);
+    if (rc) { printf("mrope q8 prep: %s\n", gpu_last_error()); return 1; }
+    gpu_stream_sync();
+    float *qgot = malloc((size_t)H * HD * 2 * 4);
+    getf(b->dq, qgot, (size_t)H * HD * 2);
+    signed char *kb = malloc((size_t)KVH * HD);
+    float *ks = malloc((size_t)KVH * 4);
+    gpu_mem_d2h(kb, dkc + (size_t)slot * KVH * HD, (size_t)KVH * HD);
+    gpu_mem_d2h(ks, dks + (size_t)slot * KVH * 4, (size_t)KVH * 4);
+    double eq = 0, ek = 0;
+    for (int hh = 0; hh < H; hh++) {
+        float ref[HD];
+        rms(q + (size_t)hh * HD * 2, qw, HD, ref);
+        imrope_ref(ref, p3, sec);
+        double e = 0;
+        for (int i = 0; i < HD; i++) {
+            double d = fabs((double)ref[i] - qgot[(size_t)hh * HD * 2 + i]);
+            if (d > e) e = d;
+        }
+        if (e > eq) eq = e;
+    }
+    for (int hh = 0; hh < KVH; hh++) {
+        float ref[HD];
+        rms(k + (size_t)hh * HD, kw, HD, ref);
+        imrope_ref(ref, p3, sec);
+        for (int i = 0; i < HD; i++) {
+            float got = (float)kb[hh * HD + i] * ks[hh];
+            double d = fabs((double)ref[i] - got);
+            if (d > ek) ek = d;
+        }
+    }
+    int ok = eq < 2e-4 && ek < 0.05;
+    printf("mrope q8 q=%.2e k=%.2e  %s\n", eq, ek, ok ? "OK" : "FAIL");
+    free(q); free(k); free(v); free(qw); free(kw);
+    free(qgot); free(kb); free(ks);
+    gpu_ops_free(dkc); gpu_ops_free(dks); gpu_ops_free(dvc);
+    gpu_ops_free(dvs); gpu_ops_free(dmpos);
+    return !ok;
+}
+
 int main(int argc, char **argv) {
     if (gpu_init() || gpu_ops_init()) { printf("init: %s\n", gpu_last_error()); return 1; }
     Bufs b = {0};
@@ -221,6 +308,13 @@ int main(int argc, char **argv) {
     for (int i = 0; i < H * HD * 2; i++) qlast[i] = frand();
 
     int fails = 0;
+    // Keep the main pipeline's pseudo-random stream unchanged by this check.
+    uint64_t rng_save = rng_state;
+    fails += run_mrope_q8(&b);
+    rng_state = rng_save;
+    // run_mrope_q8 reuses the shared projection buffers; restore the weights
+    // the T loops' CPU reference was built from.
+    putf(b.dqw, qw, HD); putf(b.dkw, kw, HD);
     // 511/3001: lengths that are not multiples of 4 and end mid-chunk, to prove
     // the unrolled K/V loops fall back cleanly instead of reading past pos.
     int sizes[8] = {511, 1013, 2048};

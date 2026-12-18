@@ -354,10 +354,9 @@ int main(int argc, char **argv) {
     if (!is_engine) {
         // Resolve a compatible vision projector once: explicit --mmproj or
         // KEPLER_VISION_MMPROJ, else search the model directory, its
-        // subdirectories and the installed vision pipeline. Image pads use
-        // per-patch mrope positions, which the GPU rope kernels do not
-        // implement yet, so a vision-capable model keeps the session on the
-        // CPU path. KLLM_VISION=0 opts out.
+        // subdirectories and the installed vision pipeline. Image pads feed
+        // per-patch mrope positions straight into the selected backend.
+        // KLLM_VISION=0 opts out.
         const char *menv = getenv("KEPLER_VISION_MMPROJ");
         const char *menv2 = mmproj_path ? mmproj_path : (menv && *menv ? menv : NULL);
         int mdim = vision_peek_model_dim(model);
@@ -367,9 +366,16 @@ int main(int argc, char **argv) {
             c.mmproj[0] = 0;
         const char *vo = getenv("KLLM_VISION");
         int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
+        // Gemma 4 image embeddings are still fed by the CPU text path, so
+        // only a Gemma 4 projector pins the session to the CPU backend.
+        // Qwen3.5-VL runs its mrope image pads on the selected backend.
         if (c.mmproj[0] && vision_on) {
-            if (!getenv("KLLM_CPU")) c.cpu_auto_vision = 1;
-            setenv("KLLM_CPU", "1", 1);
+            int va = -1;
+            if (vision_peek_arch(c.mmproj, &va, NULL, 0) == 0 &&
+                va == VISION_ARCH_GEMMA4V) {
+                if (!getenv("KLLM_CPU")) c.cpu_auto_vision = 1;
+                setenv("KLLM_CPU", "1", 1);
+            }
         }
     }
     if (image_path) {

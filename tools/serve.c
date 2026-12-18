@@ -17,6 +17,7 @@
 #include "slots.h"
 #include "gpu.h"
 #include "vision_find.h"
+#include "vision.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2866,17 +2867,21 @@ int main(int argc, char **argv) {
         kc_ctx_auto(model, &kc);
         ctx = kc.ctx;
     }
-    // Vision: resolve the projector before the model loads. Image pads use
-    // per-patch mrope positions that the GPU rope kernels do not implement yet,
-    // so a vision-capable server runs on the CPU path. The engine itself loads
-    // on the first image request.
+    // Vision: resolve the projector before the model loads. Qwen3.5-VL
+    // image pads carry per-patch mrope positions on the CPU and GPU text
+    // paths, so that server keeps the normal accelerator backend. Gemma 4
+    // image embeddings still require the CPU text path. The projector itself
+    // is loaded on the first image request.
     if (model) {
         const char *vo = getenv("KLLM_VISION");
         int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
         if (mmproj) snprintf(g_mmproj, sizeof g_mmproj, "%s", mmproj);
         else if (vision_on) find_mmproj(model, g_mmproj, sizeof g_mmproj);
         if (!vision_on) g_mmproj[0] = 0;
-        if (g_mmproj[0]) setenv("KLLM_CPU", "1", 1);
+        int va = -1;
+        if (g_mmproj[0] && vision_peek_arch(g_mmproj, &va, NULL, 0) == 0 &&
+            va == VISION_ARCH_GEMMA4V)
+            setenv("KLLM_CPU", "1", 1);
     }
     pool_init();
     g_rt = rt_new(model, ctx);
