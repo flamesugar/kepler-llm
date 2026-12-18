@@ -41,6 +41,14 @@ EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,
 EngineProc *engine_proc_spawn_dev(const char *worker_exe, int device,
                                   int ready_timeout_ms,
                                   char *err, size_t errcap) {
+    return engine_proc_spawn_cfg(worker_exe, device, NULL, NULL,
+                                 ready_timeout_ms, err, errcap);
+}
+
+EngineProc *engine_proc_spawn_cfg(const char *worker_exe, int device,
+                                  const char *devices, const char *split,
+                                  int ready_timeout_ms,
+                                  char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
     if (!worker_exe || !*worker_exe) {
         set_err(err, errcap, "engine_proc: worker path is empty");
@@ -69,7 +77,16 @@ EngineProc *engine_proc_spawn_dev(const char *worker_exe, int device,
             close(sv[1]);
         }
         signal(SIGPIPE, SIG_IGN);
-        if (device >= 0) {
+        // Placement is owned by the supervisor: never let a stray parent
+        // KLLM_DEVICES/KLLM_SPLIT leak into a plain replica, and never let a
+        // parent KLLM_DEVICE pin a layer-split group to one card.
+        unsetenv("KLLM_DEVICES");
+        unsetenv("KLLM_SPLIT");
+        if (devices && *devices) {
+            unsetenv("KLLM_DEVICE");
+            setenv("KLLM_DEVICES", devices, 1);
+            if (split && *split) setenv("KLLM_SPLIT", split, 1);
+        } else if (device >= 0) {
             char devarg[16];
             snprintf(devarg, sizeof devarg, "%d", device);
             setenv("KLLM_DEVICE", devarg, 1);

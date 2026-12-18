@@ -23,8 +23,17 @@ typedef struct {
 EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,
                               char *err, size_t errcap);
 // Same, but the worker is pinned to CUDA device `device` (KLLM_DEVICE in the
-// child). `device < 0` inherits the parent environment.
+// child). `device < 0` inherits the parent environment except the placement
+// variables owned by the supervisor (KLLM_DEVICES/KLLM_SPLIT).
 EngineProc *engine_proc_spawn_dev(const char *worker_exe, int device,
+                                  int ready_timeout_ms,
+                                  char *err, size_t errcap);
+// Full placement control for a layer-split worker group. When `devices` is
+// non-NULL the child gets KLLM_DEVICES (and KLLM_SPLIT if `split` is set)
+// instead of KLLM_DEVICE, so one worker can span several GPUs. Passing NULL
+// for both keeps the single-device behaviour of engine_proc_spawn_dev().
+EngineProc *engine_proc_spawn_cfg(const char *worker_exe, int device,
+                                  const char *devices, const char *split,
                                   int ready_timeout_ms,
                                   char *err, size_t errcap);
 

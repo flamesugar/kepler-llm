@@ -4,6 +4,7 @@
 #include "engine_proc.h"
 #include "engine_rpc.h"
 #include "gpu.h"
+#include "gpu_pool.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -22,7 +23,19 @@ typedef struct {
     EngineProc     *proc;
     int             n_sessions;
     uint32_t        next_wid;  // request id on the worker connection
+    // Placement booked in the server's GpuPool (see place_worker).
+    int             n_devices;
+    int             devices[GPU_MAX_SLOTS];
+    long long       device_mb[GPU_MAX_SLOTS];
+    int             leased;
+    char            owner[64];
 } WSlot;
+
+// Parsed layer-split group from EngineServerConfig.group_devices.
+typedef struct {
+    int n_ranks;
+    int rank_dev[GPU_MAX_SLOTS];
+} GpuGroup;
 
 typedef struct ClientCtx {
     EngineServer *srv;
@@ -33,6 +46,7 @@ struct EngineServer {
     EngineServerConfig cfg;
     char  *sock_copy;
     WSlot *slots;
+    GpuPool *pool;           // per-card lease ledger (NULL on CPU-only hosts)
 
     pthread_mutex_t mu;      // pool counters, client fd list, stopping
     pthread_cond_t  cv;
@@ -346,6 +360,117 @@ static void *accept_thread(void *arg) {
     return NULL;
 }
 
+// Parse "0,1,..." into a layer-split group. Repeated indices are allowed
+// (virtual slots on one card), matching KLLM_DEVICES; at least two slots are
+// required because a split needs two stages.
+static int parse_group_devices(const char *text, GpuGroup *g,
+                               char *err, size_t cap) {
+    memset(g, 0, sizeof *g);
+    if (!text || !*text) return 0;
+    const char *p = text;
+    for (;;) {
+        if (*p < '0' || *p > '9') {
+            if (err && cap)
+                snprintf(err, cap, "group_devices must be a comma-separated list of device indices");
+            return -1;
+        }
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p || v < 0 || v > 1000) {
+            if (err && cap) snprintf(err, cap, "group_devices has an invalid device index");
+            return -1;
+        }
+        if (g->n_ranks >= GPU_MAX_SLOTS) {
+            if (err && cap)
+                snprintf(err, cap, "group_devices has more than %d ranks", GPU_MAX_SLOTS);
+            return -1;
+        }
+        g->rank_dev[g->n_ranks++] = (int)v;
+        if (*end == ',') { p = end + 1; continue; }
+        if (*end == 0) break;
+        if (err && cap) snprintf(err, cap, "group_devices has an invalid separator");
+        return -1;
+    }
+    if (g->n_ranks < 2) {
+        if (err && cap)
+            snprintf(err, cap, "group_devices needs at least two device slots");
+        return -1;
+    }
+    return 0;
+}
+
+static void format_group_devices(const GpuGroup *g, char *out, size_t cap) {
+    size_t off = 0;
+    if (cap) out[0] = 0;
+    for (int i = 0; i < g->n_ranks && off < cap; i++) {
+        int n = snprintf(out + off, cap - off, "%s%d", i ? "," : "", g->rank_dev[i]);
+        if (n < 0) break;
+        off += (size_t)n;
+        if (off >= cap) break;
+    }
+}
+
+// Reserve placement for worker `i` from the server's pool. A group worker
+// leases its whole device list atomically (gang placement): repeated indices
+// are virtual slots on one card, so their requirements are booked together
+// there. A plain replica leases one device best-fit and may share a card with
+// another replica while the per-card budget allows it. With no booking
+// requested (worker_vram_mb == 0) plain replicas keep the legacy round-robin
+// pinning and are still recorded for diagnostics.
+static int place_worker(EngineServer *s, int i, const GpuGroup *grp,
+                        char *err, size_t cap) {
+    WSlot *slot = &s->slots[i];
+    if (!s->pool || gpu_pool_count(s->pool) <= 0) return 0;
+    snprintf(slot->owner, sizeof slot->owner, "engine:%ld:w%d", (long)getpid(), i);
+    if (grp && grp->n_ranks > 0) {
+        int uniq[GPU_MAX_SLOTS], mult[GPU_MAX_SLOTS], nu = 0;
+        for (int r = 0; r < grp->n_ranks; r++) {
+            int d = grp->rank_dev[r], k = -1;
+            for (int j = 0; j < nu; j++)
+                if (uniq[j] == d) { k = j; break; }
+            if (k < 0) { uniq[nu] = d; mult[nu] = 1; nu++; }
+            else mult[k]++;
+        }
+        long long need[GPU_MAX_SLOTS];
+        for (int j = 0; j < nu; j++) need[j] = s->cfg.worker_vram_mb * mult[j];
+        if (gpu_pool_lease_on(s->pool, slot->owner, uniq, need, nu, NULL,
+                              err, cap))
+            return -1;
+        slot->leased = 1;
+        slot->n_devices = grp->n_ranks;
+        for (int r = 0; r < grp->n_ranks; r++) {
+            slot->devices[r] = grp->rank_dev[r];
+            slot->device_mb[r] = s->cfg.worker_vram_mb;
+        }
+        return 0;
+    }
+    if (s->cfg.worker_vram_mb > 0) {
+        long long need[1] = { s->cfg.worker_vram_mb };
+        GpuPoolRank rank;
+        if (gpu_pool_lease(s->pool, slot->owner, need, 1, &rank, err, cap))
+            return -1;
+        slot->leased = 1;
+        slot->n_devices = 1;
+        slot->devices[0] = rank.index;
+        slot->device_mb[0] = rank.mb;
+        return 0;
+    }
+    slot->n_devices = 1;
+    slot->devices[0] = i % gpu_pool_count(s->pool);
+    slot->device_mb[0] = 0;
+    return 0;
+}
+
+static void server_drop_gpu(EngineServer *s) {
+    if (s->pool) {
+        for (int i = 0; i < s->cfg.n_workers; i++)
+            if (s->slots[i].leased)
+                gpu_pool_release(s->pool, s->slots[i].owner);
+        gpu_pool_destroy(s->pool);
+        s->pool = NULL;
+    }
+}
+
 EngineServer *engine_server_start(const EngineServerConfig *cfg,
                                   char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
@@ -355,6 +480,18 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
         set_err(err, errcap, "engine_server: config needs socket, model and worker");
         return NULL;
     }
+    if (cfg->worker_vram_mb < 0) {
+        set_err(err, errcap, "engine_server: worker_vram_mb must not be negative");
+        return NULL;
+    }
+    GpuGroup grp;
+    char gerr[160];
+    if (parse_group_devices(cfg->group_devices, &grp, gerr, sizeof gerr)) {
+        if (err && errcap) snprintf(err, errcap, "engine_server: %s", gerr);
+        return NULL;
+    }
+    char group_arg[64];
+    format_group_devices(&grp, group_arg, sizeof group_arg);
     signal(SIGPIPE, SIG_IGN);
 
     EngineServer *s = calloc(1, sizeof *s);
@@ -399,11 +536,53 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
     }
     chmod(cfg->socket_path, 0600);
 
-    int ndev = s->cfg.spread_devices ? gpu_device_count() : 0;
+    // GPU placement goes through the per-card lease ledger. The ledger lives
+    // in this supervisor process; each worker still validates real free VRAM
+    // on load and fails cleanly if the ledger and the driver disagree.
+    if (s->cfg.spread_devices || grp.n_ranks > 0) {
+        s->pool = gpu_pool_new();
+        if (!s->pool) {
+            set_err(err, errcap, "engine_server: out of memory");
+            goto fail;
+        }
+        long long headroom = s->cfg.gpu_headroom_mb > 0
+                           ? s->cfg.gpu_headroom_mb : 512;
+        char serr[256];
+        serr[0] = 0;
+        if (gpu_pool_scan(s->pool, headroom, serr, sizeof serr) < 0) {
+            if (grp.n_ranks > 0) {
+                if (err && errcap)
+                    snprintf(err, errcap,
+                             "engine_server: group_devices require CUDA devices: %s",
+                             serr);
+                goto fail;
+            }
+            // Plain replicas keep the historical CPU fallback when no card is
+            // usable (CI runners, CPU-only hosts).
+            gpu_pool_destroy(s->pool);
+            s->pool = NULL;
+        }
+    }
+
     for (int i = 0; i < s->cfg.n_workers; i++) {
         char werr[512];
-        int device = ndev > 0 ? i % ndev : -1;
-        EngineProc *p = engine_proc_spawn_dev(cfg->worker_exe, device,
+        werr[0] = 0;
+        WSlot *slot = &s->slots[i];
+        if (place_worker(s, i, grp.n_ranks > 0 ? &grp : NULL, werr, sizeof werr)) {
+            if (err && errcap)
+                snprintf(err, errcap, "engine_server: worker %d lease: %s", i, werr);
+            goto fail;
+        }
+        int device = -1;
+        const char *devices_arg = NULL, *split_arg = NULL;
+        if (grp.n_ranks > 0) {
+            devices_arg = group_arg;
+            split_arg = cfg->group_split;
+        } else if (slot->n_devices > 0) {
+            device = slot->devices[0];
+        }
+        EngineProc *p = engine_proc_spawn_cfg(cfg->worker_exe, device,
+                                              devices_arg, split_arg,
                                               s->cfg.ready_timeout_ms,
                                               werr, sizeof werr);
         if (!p) {
@@ -411,7 +590,7 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
                 snprintf(err, errcap, "engine_server: worker %d: %s", i, werr);
             goto fail;
         }
-        s->slots[i].proc = p;
+        slot->proc = p;
         EcLoaded info;
         if (engine_client_load(p->client, cfg->model_path, s->cfg.n_ctx,
                                s->cfg.seed, &info, werr, sizeof werr)) {
@@ -436,6 +615,7 @@ fail:
             engine_proc_free(s->slots[i].proc);
         }
     }
+    server_drop_gpu(s);
     free(s->client_fds);
     free(s->slots);
     free(s->sock_copy);
@@ -468,6 +648,7 @@ int engine_server_stop(EngineServer *s) {
         }
         pthread_mutex_destroy(&s->slots[i].mu);
     }
+    server_drop_gpu(s);
     if (s->listen_fd >= 0) close(s->listen_fd);
     unlink(s->sock_copy);
     pthread_cond_destroy(&s->cv);
@@ -502,4 +683,24 @@ unsigned engine_server_workers_used(const EngineServer *s) {
 
 unsigned long engine_server_requests(const EngineServer *s) {
     return s ? s->requests : 0ul;
+}
+
+int engine_server_worker_devices(const EngineServer *s, int worker,
+                                 int *out_devices, long long *out_mb, int max) {
+    if (!s || worker < 0 || worker >= s->cfg.n_workers) return -1;
+    if (max < 0) max = 0;
+    const WSlot *slot = &s->slots[worker];
+    for (int i = 0; i < slot->n_devices && i < max; i++) {
+        if (out_devices) out_devices[i] = slot->devices[i];
+        if (out_mb) out_mb[i] = slot->device_mb[i];
+    }
+    return slot->n_devices;
+}
+
+int engine_server_gpu_count(const EngineServer *s) {
+    return s && s->pool ? gpu_pool_count(s->pool) : 0;
+}
+
+long long engine_server_leased_mb(const EngineServer *s) {
+    return s && s->pool ? gpu_pool_total_used_mb(s->pool) : 0;
 }
