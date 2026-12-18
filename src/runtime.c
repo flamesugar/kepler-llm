@@ -13,6 +13,7 @@
 #include "qfmt.h"
 #include "tokenizer.h"
 #include "config.h"
+#include "host_budget.h"
 #include "clocksub.h"
 #include "slots.h"
 #include "ngram.h"
@@ -398,6 +399,100 @@ static QwGpu *rt_gpu_new_stream(QwModel *m, int max_t, int resident_layers) {
     return g;
 }
 
+// Automatic host-RAM streaming: full residency did not fit, but the host may
+// have room to pin the non-resident layers. Pick the largest resident prefix
+// that fits both the device and the host budget, then let the caller fall back
+// to a CPU/GPU split if the allocation still fails. Explicit KLLM_STREAM wins
+// over this path and KLLM_NO_STREAM=1 disables it.
+static QwGpu *rt_try_auto_stream(RtModel *r, const char *path,
+                                 unsigned long long dev_free,
+                                 unsigned long long dev_total,
+                                 int *resident_out,
+                                 unsigned long long *host_out) {
+    if (!r || !resident_out) return NULL;
+    const char *ns = getenv("KLLM_NO_STREAM");
+    if (ns && *ns && *ns != '0') return NULL;
+    const char *es = getenv("KLLM_STREAM");
+    if (es && *es) return NULL;             // explicit override wins
+    const int n = r->m.hp.n_layer;
+    if (n <= 0 || !dev_free) return NULL;
+
+    KeplerConfig kc;
+    kc_defaults(&kc);
+    kc.ctx = r->n_ctx;
+    plan_cfg_kv(&kc);
+    KcPlan pl;
+    if (kc_plan_budget(path, &kc, &pl, dev_free, dev_total) || !pl.budget_bytes)
+        return NULL;
+    unsigned long long cap = pl.free_bytes ? pl.free_bytes : pl.budget_bytes;
+    unsigned long long reserve = pl.reserve_bytes;
+    // The per-layer numbers below already include KV/state and scratch; keep
+    // only a driver-sized margin so one big FFN does not cost a whole layer.
+    if (reserve > (24ULL << 20)) reserve = 24ULL << 20;
+
+    unsigned long long *vram = malloc((size_t)n * sizeof *vram);
+    unsigned long long *host = malloc((size_t)n * sizeof *host);
+    unsigned long long *host_suffix = calloc((size_t)n + 1, sizeof *host_suffix);
+    if (!vram || !host || !host_suffix) {
+        free(vram); free(host); free(host_suffix);
+        return NULL;
+    }
+    int streamable = 1;
+    for (int il = 0; il < n; il++) {
+        vram[il] = qw_gpu_layer_bytes(&r->m, il, r->n_ctx);
+        host[il] = qw_gpu_stream_layer_bytes(&r->m, il);
+        if (!host[il]) streamable = 0;
+    }
+    if (streamable)
+        for (int il = n - 1; il >= 0; il--)
+            host_suffix[il] = host_suffix[il + 1] + host[il];
+
+    HostBudget hb;
+    if (host_budget_from_system(&hb)) host_budget_init(&hb, 0, -1, 0);
+    unsigned long long host_b = 0, vram_b = 0;
+    int k = streamable
+        ? host_budget_stream_plan(&hb, vram, host, n,
+                                  qw_gpu_shared_bytes(&r->m, r->n_ctx),
+                                  cap, reserve, QW_STREAM_SLOTS,
+                                  &host_b, &vram_b)
+        : -1;
+    if (getenv("KLLM_DBG_PLAN")) {
+        unsigned long long sum_v = 0, sum_h = 0, max_h = 0;
+        for (int il = 0; il < n; il++) {
+            sum_v += vram[il]; sum_h += host[il];
+            if (host[il] > max_h) max_h = host[il];
+        }
+        fprintf(stderr, "[plan] stream: streamable=%d resident=%d host=%llu MB "
+                        "vram=%llu MB cap=%llu MB host_free=%lld MB sums: vram=%llu "
+                        "host=%llu slot=%llu shared=%llu\n",
+                streamable, k, host_b >> 20, vram_b >> 20, cap >> 20,
+                host_budget_free_mb(&hb), sum_v >> 20, sum_h >> 20, max_h >> 20,
+                (unsigned long long)qw_gpu_shared_bytes(&r->m, r->n_ctx) >> 20);
+    }
+    // k == n would mean the resident plan fits; the caller already tried it.
+    if (k < 0 || k >= n) { free(vram); free(host); free(host_suffix); return NULL; }
+
+    QwGpu *g = NULL;
+    int resident = k;
+    // A failed allocation is usually fragmentation at the margin. Move one
+    // layer from the resident prefix into the streamed set while the bigger
+    // pinned total still fits the host budget, but do not thrash forever.
+    for (int attempt = 0; attempt < 4 && resident >= 0; attempt++) {
+        unsigned long long need = host_suffix[resident];
+        long long need_mb = (long long)((need + ((1ULL << 20) - 1)) >> 20);
+        if (!host_budget_can_pin(&hb, need_mb)) break;
+        g = rt_gpu_new_stream(&r->m, r->n_ctx, resident);
+        if (g) {
+            *resident_out = resident;
+            if (host_out) *host_out = need;
+            break;
+        }
+        if (resident == 0) break;
+        resident--;
+    }
+    free(vram); free(host); free(host_suffix);
+    return g;
+}
 
 // ---- layer split across device slots (KLLM_DEVICES) ------------------------
 // Internal experiment switch: KLLM_DEVICES="0,1" assigns contiguous layer
@@ -697,6 +792,29 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                 il0 = n_layer - gl;
                 r->g = rt_gpu_new_layers(&r->m, r->n_ctx, il0);
                 if (!r->g) il0 = 0;
+            }
+            if (gin && !r->g && want < 0) {
+                // The model does not fit fully. Before dropping layers to the
+                // CPU, try keeping every layer on the GPU with the overflow in
+                // pinned host RAM: streaming was measured slightly faster than
+                // a CPU FFN split on the 4B model and keeps the same tokens.
+                int resident = 0;
+                unsigned long long host_need = 0;
+                r->g = rt_try_auto_stream(r, path, dev_free, dev_total,
+                                          &resident, &host_need);
+                if (r->g) {
+                    il0 = 0;
+                    r->streamed = 1;
+                    r->stream_from = resident;
+                    fprintf(stderr, "runtime: auto host-RAM streaming: %d layers resident "
+                                    "on GPU, %d streamed from host RAM (slot %.1f MB, "
+                                    "%.1f GB pinned; KLLM_NO_STREAM=1 disables)\n",
+                            resident, n_layer - resident,
+                            r->g->stream_slot_bytes / 1048576.0,
+                            host_need / 1073741824.0);
+                } else if (getenv("KLLM_DBG_PLAN")) {
+                    fprintf(stderr, "[plan] auto streaming not used\n");
+                }
             }
         }
         if (gin && !r->g && want < 0 && !getenv("KLLM_GPU_CORE_OFF")) {

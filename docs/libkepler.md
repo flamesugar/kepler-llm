@@ -595,7 +595,21 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   `qw_gpu_stream_pass_begin/layer_begin/layer_end` стоят в decode и
   prefill-циклах, при сбое prefetch есть синхронный fallback на compute-стриме.
   В рантайме включается `KLLM_STREAM=<resident layers>` (все слои считает
-  GPU; отчёт `rt_gpu_weight_bytes` учитывает resident-слои + 2 слота).
+  GPU; отчёт `rt_gpu_weight_bytes` учитывает resident-слои + 2 слота) или
+  выбирается автоматически, когда полный набор слоёв не влезает в VRAM:
+  `src/host_budget.c` читает `MemAvailable`, вычитает запас
+  (`KLLM_HOST_RESERVE_MB`, по умолчанию 128 МБ) и уже закреплённое, а
+  `qw_gpu_stream_layer_bytes()` даёт точный размер pinned-slab каждого слоя
+  (совпадает с `qw_gpu_stream_pack_layer()`, проверяется
+  `tests/test_stream`). Планировщик берёт максимальный resident-префикс,
+  который влезает и в VRAM (`qw_gpu_layer_bytes` + `qw_gpu_shared_bytes` +
+  2 слота), и в host-бюджет (`host_budget_stream_plan` в
+  `tests/test_host_budget`); при нехватке RAM/VRAM остаётся обычный
+  CPU/GPU-сплит. Явный `KLLM_STREAM=N` всегда важнее авто-выбора,
+  `KLLM_NO_STREAM=1` его отключает, `KLLM_HOST_BUDGET_MB` подменяет
+  чтение `MemAvailable` (для тестов/ручной настройки). На Qwen3.5-4B
+  ctx 512 авто-план выбрал 12 резидентных слоёв и 20 streamed (1.6 ГБ
+  pinned), токены совпали с явным `KLLM_STREAM=12` бит-в-бит.
   `tests/test_stream` (в `make test`) сравнивает streamed-хендл с полностью
   резидентным: логиты после батчевого prefill и декода бит-в-бит совпадают
   (maxdiff 0) для half-resident и all-streamed режимов, проверяет реальные

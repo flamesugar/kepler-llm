@@ -186,6 +186,43 @@ size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t) {
     return qw_gpu_layer_bytes(m, il, max_t) - qw_gpu_layer_ffn_bytes(m, il, max_t);
 }
 
+static size_t stream_up256(size_t v) { return (v + 255u) & ~(size_t)255u; }
+
+size_t qw_gpu_stream_layer_bytes(const QwModel *m, int il) {
+    if (!m || il < 0 || il >= m->hp.n_layer) return 0;
+    const QwLayer *L = &m->layers[il];
+    const QTensor *srcs[QW_STREAM_MAX_ITEMS];
+    int nm = 0;
+    srcs[nm++] = &L->w_ffn_gate;
+    srcs[nm++] = &L->w_ffn_up;
+    srcs[nm++] = &L->w_ffn_down;
+    if (L->is_recr) {
+        srcs[nm++] = &L->wqkv;
+        srcs[nm++] = &L->wgate;
+        srcs[nm++] = &L->w_ssm_out;
+    } else {
+        srcs[nm++] = &L->wq;
+        srcs[nm++] = &L->wk;
+        srcs[nm++] = &L->wv;
+        srcs[nm++] = &L->wo;
+    }
+    // Same alignment and packing order as qw_gpu_stream_pack_layer(): a
+    // streamed slab is one contiguous pinned buffer read by the kernels.
+    size_t off = 0;
+    for (int i = 0; i < nm; i++) {
+        size_t sb = gpu_tensor_sbytes(srcs[i]);
+        size_t qb = gpu_tensor_qbytes(srcs[i]);
+        if (!qb) return 0;
+        if (sb) {
+            off = stream_up256(off);
+            off += stream_up256(sb);
+        }
+        off = stream_up256(off);
+        off += qb;
+    }
+    return off;
+}
+
 size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t) {
     if (!m || il < 0 || il >= m->hp.n_layer) return 0;
     const QwHparams *h = &m->hp;

@@ -619,6 +619,9 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KLLM_KERNELS=DIR` | явный каталог ядер (отключает выбор SM-пакета) |
 | `KLLM_GPU_LAYERS=N` | сколько слоёв держать на GPU (`0` = только CPU) |
 | `KLLM_STREAM=N` | host-RAM streaming: N слоёв резидентно в VRAM, остальные грузятся по слою из pinned RAM в два VRAM-слота (все слои считает GPU) |
+| `KLLM_NO_STREAM=1` | выключить авто-выбор streaming, когда модель не влезает в VRAM (остаётся CPU/GPU-сплит) |
+| `KLLM_HOST_RESERVE_MB=N` | сколько RAM оставлять системе в планировщике streaming (по умолчанию 128) |
+| `KLLM_HOST_BUDGET_MB=N` | подменить чтение `MemAvailable` для планировщика streaming |
 | `KLLM_PREFILL_B=N` | размер CPU-чанка prefill (1..16) |
 | `KLLM_GBATCH_B=N` | ширина GPU-батча prefill, по умолчанию 64 (1..64) |
 | `KLLM_GBATCH=1/0` | форс GPU-батча prefill |

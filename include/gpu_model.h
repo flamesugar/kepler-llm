@@ -146,6 +146,10 @@ void   qw_gpu_stream_layer_begin(QwGpu *g, int il);
 void   qw_gpu_stream_layer_end(QwGpu *g, int il);
 int    qw_gpu_stream_pack_layer(QwGpu *g, int il, GpuTensor **mats,
                                 QTensor **srcs, const char **names, int n);
+// Exact pinned host bytes a streamed layer needs (the packed big matrices,
+// without KV/state/norms). Mirrors qw_gpu_stream_pack_layer() and lets the
+// loader plan host RAM before any slab is allocated.
+size_t qw_gpu_stream_layer_bytes(const QwModel *m, int il);
 int    qw_gpu_stream_init(QwGpu *g);
 void   qw_gpu_stream_free(QwGpu *g);
 // Exact device bytes for the resident shared buffers and for one layer, using

@@ -117,6 +117,23 @@ int main(int argc, char **argv) {
                    label, g->stream_from, g->stream_slot_bytes / 1048576.0,
                    slab_mb,
                    g->stream_copies, g->stream_bytes_moved / 1048576.0, worst);
+            // The planner's per-layer slab estimate must mirror the packer
+            // exactly; a loader decides host RAM from it before allocating.
+            {
+                size_t planned = 0, actual = 0;
+                int plan_ok = 1;
+                for (int il = 0; il < nl; il++) {
+                    size_t p = qw_gpu_stream_layer_bytes(&m, il);
+                    if (!p) plan_ok = 0;
+                    if (il >= resident) {
+                        planned += p;
+                        actual += g->stream_host_bytes[il];
+                    }
+                }
+                check(plan_ok, "every layer reports a streamable host slab size");
+                check(planned == actual,
+                      "planned host slab bytes match the packed slabs");
+            }
             check(g->streamed && g->stream_from == resident, "handle is in streaming mode");
             check(g->max_k >= (m.hp.n_ff > m.hp.n_embd ? m.hp.n_ff : m.hp.n_embd) &&
                   g->max_m >= m.hp.n_vocab,
