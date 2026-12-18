@@ -16,7 +16,7 @@
 typedef struct {
     void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
     void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
-    void *fn_atile, *fn_apaged;
+    void *fn_atile, *fn_apaged, *fn_apaged8;
     int inited;
     unsigned long long d_qkv, d_out, d_decay, d_beta;
     size_t cap_qkv, cap_out, cap_heads;
@@ -32,12 +32,12 @@ int gpu_ops_init(void) {
         "gated_rmsnorm", "silu_mul", "vadd", "attn_prep", "attn_decode",
         "attn_prep_q8", "attn_decode_q8", "argmax_f32",
         "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
-        "attn_paged_f32",
+        "attn_paged_f32", "attn_paged_q8",
     };
     void *fns[] = {
         &OS->fn_gdn, &OS->fn_l2, &OS->fn_rms, &OS->fn_conv, &OS->fn_prep, &OS->fn_grms, &OS->fn_smul,
         &OS->fn_add, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
-        &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged,
+        &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged, &OS->fn_apaged8,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
@@ -332,4 +332,26 @@ int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
                      &B, &max_blocks, &max_t, &hd, &nkv, &rep, &nhead, &bpb,
                      &gate_type, &scale };
     return gpu_kernel_launch(OS->fn_apaged, grid, 1, 1, 32, 1, 1, 0, args);
+}
+
+int gpu_ops_attn_paged_q8(unsigned long long q, unsigned long long kblocks,
+                          unsigned long long vblocks, unsigned long long ktable,
+                          unsigned long long vtable, unsigned long long out,
+                          unsigned long long scores, unsigned long long qpos,
+                          int B, int max_blocks, int max_t, int hd, int nkv,
+                          int rep, int nhead, int bpb,
+                          unsigned long long kpage_stride,
+                          unsigned long long vpage_stride,
+                          unsigned long long row_stride, float scale,
+                          int gate_type) {
+    if (!OS->fn_apaged8 || B <= 0 || nhead <= 0 || hd <= 0 || rep <= 0 ||
+        nkv <= 0 || nhead != nkv * rep || bpb <= 0 || max_blocks <= 0 ||
+        hd > 256 || (size_t)nkv * (4 + (size_t)hd) > row_stride)
+        return -1;
+    unsigned grid = (unsigned)(B * nhead);
+    void *args[] = { &q, &kblocks, &vblocks, &ktable, &vtable, &out, &scores,
+                     &qpos, &kpage_stride, &vpage_stride, &row_stride,
+                     &B, &max_blocks, &max_t, &hd, &nkv, &rep, &nhead, &bpb,
+                     &gate_type, &scale };
+    return gpu_kernel_launch(OS->fn_apaged8, grid, 1, 1, 32, 1, 1, 0, args);
 }

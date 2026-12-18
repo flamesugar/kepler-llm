@@ -516,7 +516,9 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   каждая читает K/V своей последовательности через таблицу страниц `KvSeq`
   (диапазон `0..qpos[b]`), поддержаны GQA (`n_head % n_kv_head == 0`).
   `tests/test_paged_attn` сверяет три последовательности (включая форк с
-  общей страницей и усечением) с плотной эталонной реализацией.
+  общей страницей и усечением) с плотной эталонной реализацией; для q8
+  страницы упакованы как `n_kv_head` f32-масштабов + `n_kv_head*head_dim`
+  int8 (`paged_q8_row_bytes`/`paged_q8_pack_row`, `paged_attention_q8_cpu`).
 - `kernels/attn_paged.py` (генерируется в `ops.ptx`, обёртка
   `gpu_ops_attn_paged_f32`) — paged-attention CUDA/PTX-ядро для f32 K/V:
   один warp на (последовательность, голова), выборка K/V по таблицам страниц
@@ -525,6 +527,9 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   `[B][nhead][max_t]`, до 256 измерений головы. `tests/test_paged_attn_gpu`
   запускает три последовательности (одна — форк с общей страницей) одним
   запуском и сверяет с `paged_attention_cpu` (maxdiff ~2e-7) и swish-гейт.
+  `attn_paged_q8` (обёртка `gpu_ops_attn_paged_q8`) — то же ядро для
+  упакованных q8-страниц (масштабы на голову + int8), сверяется с
+  `paged_attention_q8_cpu` (maxdiff ~2e-7) и swish-гейт.
 - `rt_verify_draft()` в `src/runtime.c` — жадная проверка спекулятивного
   черновика: на батчевом GPU-пути `qw_forward_gpu_hidden_batch` прогоняет k
   токенов за один батч, считает финальную норму и прогоняет LM-head блоками

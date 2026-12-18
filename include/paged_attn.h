@@ -36,6 +36,25 @@ int paged_attention_cpu(const PagedAttnSpec *spec, int B,
                         const KvSeq *const *kseq, const KvSeq *const *vseq,
                         const int *qpos, float *out);
 
+// Paged q8 KV pages: one token row is `n_kv_head` f32 scales (one per KV
+// head) followed by `n_kv_head * head_dim` signed int8 values, padded to a
+// 4-byte row size. A value is dequantized as int8 * scale; this matches the
+// q8 KV cache format of the model (one scale per token and KV head).
+size_t paged_q8_row_bytes(const PagedAttnSpec *spec);
+// Quantize one token row `src` ([n_kv_head][head_dim] floats) into the packed
+// q8 layout above. Scale = absmax/127 (1 when the row is zero).
+void paged_q8_pack_row(const PagedAttnSpec *spec, unsigned char *dst,
+                       const float *src);
+
+// Same as paged_attention_cpu(), but K/V pools use the packed q8 row layout
+// (paged_q8_row_bytes). Returns 0 on success, -1 on invalid geometry, a short
+// page table or a row size mismatch.
+int paged_attention_q8_cpu(const PagedAttnSpec *spec, int B,
+                           const float *q,
+                           const KvPool *kpool, const KvPool *vpool,
+                           const KvSeq *const *kseq, const KvSeq *const *vseq,
+                           const int *qpos, float *out);
+
 #ifdef __cplusplus
 }
 #endif

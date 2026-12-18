@@ -139,6 +139,20 @@ int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
                            unsigned long long row_stride, float scale,
                            int gate_type);
 
+// Paged q8 attention: same arguments as paged_f32, but every token row in a
+// page is packed q8: nkv f32 scales followed by nkv*hd signed int8 values
+// (row_stride >= nkv*(4+hd); see paged_q8_row_bytes in paged_attn.h).
+int gpu_ops_attn_paged_q8(unsigned long long q, unsigned long long kblocks,
+                          unsigned long long vblocks, unsigned long long ktable,
+                          unsigned long long vtable, unsigned long long out,
+                          unsigned long long scores, unsigned long long qpos,
+                          int B, int max_blocks, int max_t, int hd, int nkv,
+                          int rep, int nhead, int bpb,
+                          unsigned long long kpage_stride,
+                          unsigned long long vpage_stride,
+                          unsigned long long row_stride, float scale,
+                          int gate_type);
+
 // legacy host-facing GDN (used by the CPU-validation path)
 int  gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,
                       const float *beta, int kdim, int nheads, int nkgroup, float *out);
