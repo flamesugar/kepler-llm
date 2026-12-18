@@ -321,7 +321,12 @@ system note plus the current tool schemas.
 With no model argument and no configured default, `kepler chat` opens the
 model picker right away; the chosen model is saved to
 `~/.config/kepler/chat.conf`. Switch models inside the chat with `/model`
-(no argument opens the picker) or `/model path/to/model.gguf`. The engine is
+(no argument opens the picker) or `/model path/to/model.gguf`. The
+`/models` command prints the same list without opening the picker: local
+GGUF files, `cloud://` OFM models and `llama://` engines are grouped, the
+current model is marked `*`, and cloud rows show their context
+(`OFM · ctx N`). Without a TTY, `/model` with no argument prints that list
+too. The engine is
 swapped inside the running chat: the interface, journal and history stay
 (history is re-prefilled into the new context when it fits). `/ctx` reloads
 the engine with the new context size the same way; an unchanged path or size

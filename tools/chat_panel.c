@@ -255,6 +255,7 @@ typedef struct {
 
 static PickModel g_pick[MAX_PICK_MODELS];
 static CuiCmd g_pick_cmd[MAX_PICK_MODELS];
+static char g_pick_desc[MAX_PICK_MODELS][160];
 static char g_pick_detail[MAX_PICK_MODELS][640];
 static int g_pick_n;
 
@@ -294,6 +295,10 @@ static int pick_scan(const char *dir, const char *current) {
         RemoteInfo ri[64];
         int nr = remote_scan(ri, 64);
         for (int i = 0; i < nr && g_pick_n < MAX_PICK_MODELS; i++) {
+            // combo:* is a routing recipe, not a model; keep the list focused
+            // on actual handles that can be passed to /model.
+            if (!strncmp(ri[i].url, "cloud://", 8) &&
+                !strncmp(ri[i].model, "combo:", 6)) continue;
             PickModel *m = &g_pick[g_pick_n++];
             memset(m, 0, sizeof *m);
             const char *b = strrchr(ri[i].model, '/');
@@ -306,9 +311,11 @@ static int pick_scan(const char *dir, const char *current) {
             // Drop the scheme so the note names the endpoint, not the URL form.
             const char *hostport = strstr(ri[i].url, "://");
             hostport = hostport ? hostport + 3 : ri[i].url;
-            if (!strncmp(ri[i].url, "cloud://", 8)) hostport = "cloud";
-            snprintf(m->note, sizeof m->note, "%s \xc2\xb7 ctx %d",
-                     hostport, ri[i].ctx);
+            if (!strncmp(ri[i].url, "cloud://", 8))
+                snprintf(m->note, sizeof m->note, "OFM \xc2\xb7 ctx %d", ri[i].ctx);
+            else
+                snprintf(m->note, sizeof m->note, "%s \xc2\xb7 ctx %d",
+                         hostport, ri[i].ctx);
         }
     }
     if (current && *current) {
@@ -339,16 +346,55 @@ static int pick_scan(const char *dir, const char *current) {
     for (int i = 0; i < g_pick_n; i++) {
         const PickModel *m = &g_pick[i];
         g_pick_cmd[i].name = m->name;
-        g_pick_cmd[i].desc = NULL;
-        if (m->note[0])
-            snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s \xc2\xb7 %s",
-                     m->path, m->note);
-        else
-            snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s \xc2\xb7 %.1f GB",
-                     m->path, m->size / 1000000000.0);
+        if (m->note[0]) {
+            snprintf(g_pick_desc[i], sizeof g_pick_desc[i], "%s", m->note);
+            snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s", m->path);
+        } else {
+            snprintf(g_pick_desc[i], sizeof g_pick_desc[i], "local \xc2\xb7 %.1f GB",
+                     m->size / 1000000000.0);
+            snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s", m->path);
+        }
+        g_pick_cmd[i].desc = g_pick_desc[i];
         g_pick_cmd[i].detail = g_pick_detail[i];
     }
     return g_pick_n;
+}
+
+static int pick_kind(const PickModel *m) {
+    if (!strncmp(m->path, "cloud://", 8)) return 1;   // cloud / OFM
+    if (strstr(m->path, "://")) return 2;             // llama.cpp engine
+    return 0;                                         // local *.gguf
+}
+
+// Print the complete model list without opening the full-screen picker.
+// Cloud models come from the OFM gateway's /v1/models, local files from
+// model_dir, and llama.cpp engines from the usual ports.
+void models_command(Chat *c) {
+    int n = pick_scan(c ? c->model_dir : NULL, c ? c->model : NULL);
+    const char *cur = c && c->model ? c->model : "";
+    int count[3] = {0, 0, 0};
+    for (int i = 0; i < n; i++) count[pick_kind(&g_pick[i])]++;
+    chat_log("[models]");
+    if (*cur) chat_log(" current: %s", cur);
+    chat_log("\n");
+    static const char *const titles[3] = {
+        "local", "cloud / OFM", "engines"
+    };
+    for (int k = 0; k < 3; k++) {
+        if (!count[k]) continue;
+        chat_log("  %s (%d):\n", titles[k], count[k]);
+        for (int i = 0; i < n; i++) {
+            const PickModel *m = &g_pick[i];
+            if (pick_kind(m) != k) continue;
+            int here = *cur && same_model(m->path, cur);
+            if (k == 0)
+                chat_log("  %c %s  (%s)\n", here ? '*' : ' ', m->name, m->note[0] ? m->note : g_pick_desc[i]);
+            else
+                chat_log("  %c %s  (%s)\n", here ? '*' : ' ', m->path, m->note[0] ? m->note : g_pick_desc[i]);
+        }
+    }
+    if (!n) chat_log("  (none found)\n");
+    chat_log("[use /model to pick, or /model PATH to load]\n");
 }
 
 // 1 = chose a model, 0 = cancelled. Assumes raw mode is on.
@@ -422,14 +468,7 @@ int model_picker(Chat *c, char *out, size_t cap) {
         return 0;
     }
     if (!ui_on() || !g_raw_on) {
-        chat_log("[models in %s]\n", c->model_dir[0] ? c->model_dir : "~/models");
-        for (int i = 0; i < n; i++) {
-            if (g_pick[i].note[0])
-                chat_log("  %2d) %s  (%s)\n", i + 1, g_pick[i].name, g_pick[i].note);
-            else
-                chat_log("  %2d) %s\n", i + 1, g_pick[i].name);
-        }
-        chat_log("[use /model PATH to choose one]\n");
+        models_command(c);
         return 0;
     }
     int ok = pick_menu(c->cfg.mouse, out, cap);

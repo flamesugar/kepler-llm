@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <limits.h>
 
@@ -72,6 +73,91 @@ int main(void) {
     ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
        strstr(out, "\"error\":"), "a model-load failure is reported inside the JSON document");
     free(out);
+
+    // `/models` and the non-TTY `/model` list do not need a real model: a tiny
+    // fake gateway supplies /v1/models, and the REPL only prints the list.
+    {
+        char dir[] = "/tmp/kllm-models-XXXXXX";
+        if (mkdtemp(dir)) {
+            char script[512], portfile[512], pidfile[512], conf[512], ofmdir[512], pycmd[4096];
+            snprintf(script, sizeof script, "%s/gw.py", dir);
+            snprintf(portfile, sizeof portfile, "%s/port", dir);
+            snprintf(pidfile, sizeof pidfile, "%s/pid", dir);
+            snprintf(conf, sizeof conf, "%s/chat.conf", dir);
+            snprintf(ofmdir, sizeof ofmdir, "%s/ofm", dir);
+            mkdir(ofmdir, 0700);
+            FILE *sf = fopen(script, "w");
+            if (sf) {
+                fputs("import http.server,json,sys\n"
+                      "p=sys.argv[1]\n"
+                      "class H(http.server.BaseHTTPRequestHandler):\n"
+                      " def do_GET(self):\n"
+                      "  if self.path.endswith('/models'):\n"
+                      "   b=json.dumps({'data':[{'id':'test-a'},{'id':'test-b'},{'id':'combo:test'}]}).encode()\n"
+                      "   self.send_response(200);self.send_header('Content-Type','application/json')\n"
+                      "   self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)\n"
+                      "  else:\n"
+                      "   self.send_response(404);self.end_headers()\n"
+                      " def log_message(self,*a): pass\n"
+                      "s=http.server.HTTPServer(('127.0.0.1',0),H)\n"
+                      "open(p,'w').write(str(s.server_address[1]))\n"
+                      "s.serve_forever()\n", sf);
+                fclose(sf);
+                snprintf(pycmd, sizeof pycmd, "python3 %s %s >/dev/null 2>&1 & echo $! > %s",
+                         script, portfile, pidfile);
+                system(pycmd);
+                int port = 0;
+                for (int i = 0; i < 100 && !port; i++) {
+                    FILE *pf = fopen(portfile, "r");
+                    if (pf) {
+                        if (fscanf(pf, "%d", &port) != 1) port = 0;
+                        fclose(pf);
+                    }
+                    if (!port) {
+                        struct timespec ts = { 0, 50000000L };
+                        nanosleep(&ts, NULL);
+                    }
+                }
+                if (port > 0) {
+                    snprintf(cmd, sizeof cmd,
+                             "printf '/help\\n/models\\n/model\\n/exit\\n' | "
+                             "HOME=%s XDG_CONFIG_HOME=%s/cfg XDG_DATA_HOME=%s/data "
+                             "OFM_DATA=%s KLLM_CHAT_CONFIG=%s "
+                             "KEPLER_CLOUD_URL=http://127.0.0.1:%d/v1 KEPLER_CLOUD_KEY=test "
+                             "%s -m cloud://test-a --repl --no-stats 2>/dev/null",
+                             dir, dir, dir, ofmdir, conf, port, chat);
+                    out = run(cmd, &rc);
+                    ok(rc == 0 && out &&
+                       strstr(out, "list local, cloud and engine models") &&
+                       strstr(out, "[models] current: cloud://test-a") &&
+                       strstr(out, "cloud://test-b") &&
+                       strstr(out, "OFM") &&
+                       !strstr(out, "combo:test"),
+                       "/models lists OFM models and hides combo recipes");
+                    const char *first = out ? strstr(out, "[models] current: cloud://test-a") : NULL;
+                    const char *second = first ? strstr(first + 1, "[models] current: cloud://test-a") : NULL;
+                    ok(second != NULL, "/model without a TTY prints the same grouped list");
+                    free(out);
+                } else {
+                    ok(0, "/models fake gateway started");
+                }
+                FILE *pf = fopen(pidfile, "r");
+                int pid = 0;
+                if (pf) { if (fscanf(pf, "%d", &pid) != 1) pid = 0; fclose(pf); }
+                if (pid > 0) {
+                    char kc[64];
+                    snprintf(kc, sizeof kc, "kill %d 2>/dev/null", pid);
+                    system(kc);
+                }
+            } else {
+                ok(0, "/models fake gateway script written");
+            }
+            unlink(script); unlink(portfile); unlink(pidfile); unlink(conf);
+            char rb[600];
+            snprintf(rb, sizeof rb, "rm -rf %s", dir);
+            system(rb);
+        }
+    }
 
     if (!model || !*model) {
         printf("test_chat_oneshot: no KLLM_TEST_MODEL, skipped model checks (%d failures)\n", fails);

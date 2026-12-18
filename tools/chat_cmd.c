@@ -245,6 +245,7 @@ void help(void) {
           "  /raw on|off      строка без chat-шаблона\n"
           "  /sys <text>      системный промпт (сбрасывает контекст)\n"
           "  /model [path]    выбрать модель или перезагрузить путь\n"
+          "  /models          список локальных, облачных и сетевых моделей\n"
           "  /ctx <int>       перезапуск с другим размером контекста\n"
           "  /lang en|ru      язык интерфейса\n"
           "  /save [path]     сохранить диалог в JSON\n"
@@ -287,6 +288,7 @@ void help(void) {
       "  /raw on|off      send the line without the chat template\n"
       "  /sys <text>      set system prompt (resets context)\n"
       "  /model [path]    pick a model, or reload this path\n"
+      "  /models          list local, cloud and engine models\n"
       "  /ctx <int>       reload with a different context size\n"
       "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
@@ -530,6 +532,8 @@ int handle_cmd(Chat *c, char *line) {
         free(c->sys); c->sys = *arg ? strdup(arg) : NULL;
         ctx_clear(c);
         chat_log("[system %s; context reset]\n", c->sys ? "set" : "cleared");
+    } else if (!strcmp(cmd, "models")) {
+        models_command(c);
     } else if (!strcmp(cmd, "model")) {
         if (!*arg) {
             char chosen[1024];

@@ -434,6 +434,7 @@ static const CuiCmd g_cmds[] = {
     { "/sessions", "list saved sessions", NULL, "список сохранённых сессий" },
     { "/resume",   "continue a saved session", NULL, "продолжить сохранённую сессию" },
     { "/model",    "pick a model or reload a path", NULL, "выбрать модель или путь" },
+    { "/models",   "list local, cloud and engine models", NULL, "список всех моделей" },
     { "/ctx",      "reload with a different context size", NULL, "другой размер контекста" },
     { "/set",      "change one setting and save it", NULL, "изменить и сохранить настройку" },
     { "/policy",   "show or add tool permission rules", NULL, "правила доступа к инструментам" },

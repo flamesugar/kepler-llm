@@ -218,6 +218,7 @@ int  same_model(const char *a, const char *b);
 int  model_picker(Chat *c, char *out, size_t cap);
 int  model_picker_startup(const char *dir, const char *current,
                           char *out, size_t cap);
+void models_command(Chat *c);
 int  settings_panel(ChatConfig *c, Chat *chat, int *saved);
 
 // Dialog turn, generation loop and REPL (tools/chat_turn.c).
