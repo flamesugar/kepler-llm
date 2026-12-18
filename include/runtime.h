@@ -101,6 +101,19 @@ int      rt_prefill(Runtime *rt, const int *ids, int n);
 // Works on the batched GPU prefill path and falls back to per-token feeding
 // elsewhere. The runtime must have a non-empty history and room for k tokens.
 int      rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus);
+// Greedy speculative decoding with n-gram drafts (internal env switch
+// KLLM_SPEC=ngram or 1; context KLLM_SPEC_CTX 2..8, default 4; draft length
+// KLLM_SPEC_K 1..32, default 8). When active,
+// rt_greedy()/rt_feed() transparently batch accepted draft tokens through
+// rt_verify_draft(); emitted tokens, positions, history and snapshots are
+// identical to the non-speculative run (unconfirmed batches roll back lazily
+// when a caller stops early or feeds a different token). rt_spec_active()
+// reports whether the session has an index, and rt_spec_stats() returns the
+// verification counters: batches verified, draft tokens tried and accepted.
+int      rt_spec_active(const Runtime *rt);
+void     rt_spec_stats(const Runtime *rt, unsigned long long *steps,
+                       unsigned long long *drafted,
+                       unsigned long long *accepted);
 // Length of `ids` already reflected in the live state, or 0 when the cache
 // cannot be reused (diverging or shorter prompt needs a full reset).
 int      rt_reusable_prefix(Runtime *rt, const int *ids, int n);

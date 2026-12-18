@@ -590,6 +590,7 @@ its own port and model.
 | `KLLM_PROF=1` / `2` | token time / per-stage profile |
 | `KLLM_SM=30` | override the probed PTX target (`35`/`50`/`52`/`61`/`75`/`86`) |
 | `KLLM_DEVICE=N` | CUDA device index to use (default 0) |
+| `KLLM_SPEC=ngram` | greedy speculative decoding with n-gram drafts (`1` is an alias): `rt_greedy`/`rt_feed` verify a draft in one batch (optional `KLLM_SPEC_CTX=N`, default 4; `KLLM_SPEC_K=N`, default 8; tokens are bit-identical to non-speculative decoding) |
 | `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
 | `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |

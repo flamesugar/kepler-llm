@@ -14,6 +14,7 @@
 #include "config.h"
 #include "clocksub.h"
 #include "slots.h"
+#include "ngram.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +74,100 @@ struct Runtime {
     float      *hx;       // CPU->GPU hidden-state handoff for partial offload
     int         owns_model;
     const KlBackend *be;  // selected once: cpu / cuda / hybrid
+
+    // ---- greedy speculative decoding with n-gram drafts (KLLM_SPEC) -------
+    // The n-gram index proposes up to spec_k continuations of the history
+    // suffix; rt_verify_draft() checks them in one batched forward and commits
+    // the accepted prefix to the state/history. rt_greedy() returns those
+    // committed tokens one at a time and the matching rt_feed() calls become
+    // no-ops. The pre-verification snapshot stays alive while the batch is not
+    // fully confirmed: if the caller stops early (EOS, stop string, length,
+    // cancel, or feeds a different token) the unconfirmed suffix is rolled
+    // back lazily, so state/pos/history match the non-speculative run exactly.
+    NgramIndex *spec_ix;       // NULL when off
+    int         spec_ctx;      // n-gram context length
+    int         spec_k;        // draft length per verification
+    int         spec_ready;    // logits are valid for a fresh greedy step
+    int         spec_learned;  // history prefix already added to spec_ix
+    int         spec_pending[64];
+    int         spec_n_pending;
+    int         spec_confirmed;   // pending tokens whose rt_feed() ran
+    RtSnap     *spec_snap;     // state before the pending batch
+    unsigned long long spec_steps, spec_drafted, spec_accepted, spec_disabled;
 };
+
+// Position that excludes unconfirmed speculative tokens (what rt_pos and the
+// public history view report while a draft batch is being consumed).
+static int rt_eff_pos(const Runtime *rt) {
+    int pos = rt ? rt->pos : 0;
+    if (rt && rt->spec_n_pending > rt->spec_confirmed)
+        pos -= rt->spec_n_pending - rt->spec_confirmed;
+    return pos;
+}
+
+static void spec_pending_discard(Runtime *rt) {
+    if (!rt) return;
+    if (rt->spec_snap) { rt_snapshot_free(rt->spec_snap); rt->spec_snap = NULL; }
+    rt->spec_n_pending = rt->spec_confirmed = 0;
+}
+
+static void spec_discard(Runtime *rt) {
+    if (!rt) return;
+    spec_pending_discard(rt);
+}
+
+static void spec_disable(Runtime *rt) {
+    if (!rt) return;
+    spec_pending_discard(rt);
+    if (rt->spec_ix) { ngram_free(rt->spec_ix); rt->spec_ix = NULL; }
+    rt->spec_ready = 0;
+}
+
+// Add transitions for history tokens not learned yet. The index is only a
+// draft heuristic: stale entries affect hit rate, never correctness.
+static void spec_learn(Runtime *rt) {
+    if (!rt || !rt->spec_ix) return;
+    if (rt->spec_learned > rt->n_hist) rt->spec_learned = rt->n_hist;
+    if (rt->n_hist <= rt->spec_ctx) return;
+    if (rt->spec_learned < rt->spec_ctx) rt->spec_learned = rt->spec_ctx;
+    for (int i = rt->spec_learned; i < rt->n_hist; i++)
+        ngram_add(rt->spec_ix, rt->hist + i - rt->spec_ctx, rt->hist[i]);
+    rt->spec_learned = rt->n_hist;
+}
+
+static int spec_argmax(const float *v, int n);
+static int rt_verify_draft_snap(Runtime *rt, const int *draft, int k,
+                                int *bonus, RtSnap *snap);
+
+// Roll back unconfirmed accepted draft tokens, keeping the ones whose
+// rt_feed() was called. No-op when nothing is pending/unconfirmed.
+static int spec_settle(Runtime *rt) {
+    if (!rt || rt->spec_n_pending <= rt->spec_confirmed) {
+        if (rt && rt->spec_n_pending) spec_pending_discard(rt);
+        return 0;
+    }
+    int keep = rt->spec_confirmed;
+    int keep_tok[64];
+    if (keep > 0) memcpy(keep_tok, rt->spec_pending, (size_t)keep * sizeof(int));
+    RtSnap *snap = rt->spec_snap;
+    rt->spec_snap = NULL;
+    rt->spec_n_pending = rt->spec_confirmed = 0;
+    if (!snap) {
+        rt_set_error("speculative state has no rollback snapshot");
+        return -1;
+    }
+    if (rt_restore(rt, snap)) {
+        rt_snapshot_free(snap);
+        rt_set_error("cannot roll back unconfirmed draft tokens");
+        return -1;
+    }
+    rt_snapshot_free(snap);
+    if (keep > 0 && rt_prefill(rt, keep_tok, keep)) {
+        rt_set_error("cannot replay confirmed draft tokens");
+        return -1;
+    }
+    return 0;
+}
 
 // Architecture-neutral accessors. Gemma 4 keeps its hparams in Gm4Model and
 // has no GPU path yet; the Qwen3.5 fields stay untouched.
@@ -532,6 +626,24 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
     }
 
     rt->be = kl_backend_for(rt->gs != NULL, rt->il0);
+    // Optional greedy speculative decoding with n-gram drafts. Drafts only
+    // change the verification schedule, never the emitted tokens, so it is
+    // safe to enable behind an internal env switch (KLLM_SPEC=ngram / 1).
+    {
+        const char *sp = getenv("KLLM_SPEC");
+        if (sp && *sp && strcmp(sp, "0") && strcmp(sp, "off")) {
+            int ctx = 4, k = 8;
+            const char *sc = getenv("KLLM_SPEC_CTX");
+            const char *sk = getenv("KLLM_SPEC_K");
+            if (sc) { int v = atoi(sc); if (v >= 2 && v <= NGRAM_MAX_CTX) ctx = v; }
+            if (sk) { int v = atoi(sk); if (v >= 1 && v <= 32) k = v; }
+            rt->spec_ix = ngram_new(ctx, (size_t)1 << 15);
+            if (rt->spec_ix) {
+                rt->spec_ctx = ctx;
+                rt->spec_k = k;
+            }
+        }
+    }
     // Each session owns its graph set (QwGpuState.graphs), so several sessions
     // keep the captured decode path instead of falling back to eager launches.
     r->n_sessions++;
@@ -578,6 +690,7 @@ Runtime *rt_new(const char *path, int n_ctx) {
 void rt_session_free(Runtime *rt) {
     if (!rt) return;
     RtModel *r = rt->mdl;
+    spec_disable(rt);
     qw_gpu_state_free(rt->gs);
     if (rt->st) qw_state_free(rt->st, &r->m);
     gemma4_state_free(rt->st4);
@@ -611,10 +724,10 @@ size_t rt_model_state_bytes(RtModel *m, int n_ctx) {
     if (n_ctx <= 0 || n_ctx > m->n_ctx) n_ctx = m->n_ctx;
     return qw_gpu_state_bytes(&m->m, n_ctx);
 }
-int rt_pos(Runtime *rt)       { return rt ? rt->pos : 0; }
+int rt_pos(Runtime *rt)       { return rt_eff_pos(rt); }
 
 const int *rt_hist(const Runtime *rt, int *n) {
-    if (n) *n = rt ? rt->n_hist : 0;
+    if (n) *n = rt_eff_pos(rt);
     return rt ? rt->hist : NULL;
 }
 
@@ -660,6 +773,7 @@ int rt_piece(Runtime *rt, int id, char *buf, int cap) {
 
 void rt_reset(Runtime *rt) {
     if (!rt) return;
+    spec_discard(rt);
     if (rt->mdl->arch == RT_ARCH_GEMMA4) {
         gemma4_state_reset(rt->st4);
     } else {
@@ -667,6 +781,9 @@ void rt_reset(Runtime *rt) {
         qw_gpu_state_reset(rt->gs, &rt->mdl->m);
     }
     rt->pos = rt->n_hist = 0;
+    rt->spec_learned = 0;
+    rt->spec_ready = 0;
+    if (rt->spec_ix) ngram_clear(rt->spec_ix);
 }
 
 void rt_seed(Runtime *rt, uint64_t seed) {
@@ -675,14 +792,16 @@ void rt_seed(Runtime *rt, uint64_t seed) {
 
 int rt_reusable_prefix(Runtime *rt, const int *ids, int n) {
     if (!rt || !ids || n <= 0) return 0;
-    if (rt->pos <= 0 || rt->pos > n) return 0;
-    if (memcmp(rt->hist, ids, (size_t)rt->pos * sizeof(int))) return 0;
-    return rt->pos;
+    int pos = rt_eff_pos(rt);
+    if (pos <= 0 || pos > n) return 0;
+    if (memcmp(rt->hist, ids, (size_t)pos * sizeof(int))) return 0;
+    return pos;
 }
 
 int rt_lcp(Runtime *rt, const int *ids, int n) {
     if (!rt || !ids || n <= 0) return 0;
-    int lim = rt->pos < n ? rt->pos : n;
+    int pos = rt_eff_pos(rt);
+    int lim = pos < n ? pos : n;
     int i = 0;
     while (i < lim && rt->hist[i] == ids[i]) i++;
     return i;
@@ -991,6 +1110,8 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
 
 RtSnap *rt_snapshot(Runtime *rt) {
     if (!rt || rt->pos <= 0) return NULL;
+    if (spec_settle(rt)) return NULL;
+    if (rt->pos <= 0) return NULL;
     if (rt->gs && !rt->mdl->g->full_ready) return NULL;
     if (!rt->gs && !rt->st) return NULL;
     QwModel *m = &rt->mdl->m;
@@ -1089,6 +1210,7 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
         s->kv_vtype != (w ? w->kv_vtype : 0)) return -1;
     if (s->fp != snap_fingerprint(rt)) return -1;
     if (!s->logits || s->logits_bytes != (size_t)m->hp.n_vocab * 4) return -1;
+    spec_discard(rt);
     if (!gs) {
         memcpy(rt->logits, s->logits, s->logits_bytes);
         const unsigned char *p = s->crec;
@@ -1101,6 +1223,8 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
         }
         rt->pos = rt->n_hist = s->n;
         memcpy(rt->hist, s->hist, (size_t)s->n * sizeof(int));
+        if (rt->spec_learned > rt->n_hist) rt->spec_learned = rt->n_hist;
+        rt->spec_ready = 1;
         return 0;
     }
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
@@ -1143,6 +1267,8 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     if (bad) return -1;
     rt->pos = rt->n_hist = s->n;
     memcpy(rt->hist, s->hist, (size_t)s->n * sizeof(int));
+    if (rt->spec_learned > rt->n_hist) rt->spec_learned = rt->n_hist;
+    rt->spec_ready = 1;
     return 0;
 }
 
@@ -1264,6 +1390,7 @@ const char *rt_backend_name(const Runtime *rt) {
 static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
                              const int mpos[3], int with_head) {
     if (!rt || !embd) return -1;
+    if (spec_settle(rt)) return -1;
     if (token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
@@ -1281,6 +1408,7 @@ static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
     }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
+    rt->spec_ready = with_head ? 1 : 0;
     return 0;
 }
 
@@ -1294,6 +1422,22 @@ int rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mp
 
 int rt_feed(Runtime *rt, int token) {
     if (!rt || token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
+    if (rt->spec_n_pending > rt->spec_confirmed) {
+        if (token == rt->spec_pending[rt->spec_confirmed]) {
+            rt->spec_confirmed++;
+            if (rt->spec_confirmed >= rt->spec_n_pending) {
+                // Every accepted draft token is confirmed: the state/history
+                // already ends after them and the logits hold the next step.
+                spec_pending_discard(rt);
+                rt->spec_ready = 1;
+            }
+            return 0;
+        }
+        // A token other than the committed draft continuation: roll the
+        // unconfirmed suffix back so the caller's token applies to the right
+        // position.
+        if (spec_settle(rt)) return -1;
+    }
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
         if (gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, rt->logits)) {
@@ -1305,11 +1449,13 @@ int rt_feed(Runtime *rt, int token) {
     }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
+    rt->spec_ready = 1;
     return 0;
 }
 
 int rt_feed_prefill(Runtime *rt, int token) {
     if (!rt || token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
+    if (spec_settle(rt)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
         if (gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, NULL)) {
@@ -1321,11 +1467,13 @@ int rt_feed_prefill(Runtime *rt, int token) {
     }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
+    rt->spec_ready = 0;   // no LM-head logits for this token
     return 0;
 }
 
 int rt_prefill(Runtime *rt, const int *ids, int n) {
     if (!rt || !ids || n <= 0) return -1;
+    if (spec_settle(rt)) return -1;
     const int vocab = rt_m_vocab(rt->mdl);
     for (int i = 0; i < n; i++)
         if (ids[i] < 0 || ids[i] >= vocab) return -1;
@@ -1337,6 +1485,7 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
     }
     int m = n - 1;
     if (m > 0) {
+        rt->spec_ready = 0;
         rt->be->prefill(rt, ids, m);
         for (int i = 0; i < m; i++) rt->hist[rt->n_hist++] = ids[i];
         rt->pos += m;
@@ -1563,15 +1712,31 @@ int rt_feed_audio(Runtime *rt, const AudioEngine *aud, const char *text) {
     return rc;
 }
 
-const float *rt_logits(Runtime *rt) { return rt ? rt->logits : NULL; }
+const float *rt_logits(Runtime *rt) {
+    if (!rt) return NULL;
+    if (spec_settle(rt)) return NULL;
+    return rt->logits;
+}
+
+// True when sp_sample() would be an exact plain argmax (no temperature, no
+// penalties or biasing), i.e. the case rt_greedy()/speculation implements.
+static int sample_is_greedy(const SampleParams *p) {
+    if (!p || p->temp > 0.0f) return 0;
+    if (p->n_bias > 0) return 0;
+    if (p->repeat_penalty > 1.0f && p->repeat_last > 0) return 0;
+    return 1;
+}
 
 int rt_sample(Runtime *rt, const SampleParams *p) {
     if (!rt || !p) return -1;
+    if (sample_is_greedy(p)) return rt_greedy(rt);
+    if (spec_settle(rt)) return -1;
     return sp_sample(rt->logits, rt_m_vocab(rt->mdl), rt->hist, rt->n_hist, p, &rt->rng);
 }
 
 int rt_sample_allow(Runtime *rt, const SampleParams *p, const unsigned char *allow) {
     if (!rt || !p) return -1;
+    if (spec_settle(rt)) return -1;
     return sp_sample_allow(rt->logits, rt_m_vocab(rt->mdl), rt->hist, rt->n_hist,
                            p, &rt->rng, allow);
 }
@@ -1581,12 +1746,67 @@ int rt_token_bytes(Runtime *rt, int id, const unsigned char **out) {
     return tok_token_bytes(rt->mdl->tok, id, out);
 }
 
+// Propose an n-gram draft after the current history and verify it in one
+// batched forward. On acceptance the state/history are committed past the
+// accepted draft prefix, the pre-verification snapshot is kept for a possible
+// early stop, and the first draft token is returned (the rest wait in the
+// pending queue). Returns -1 when speculation is off, has no proposal, the
+// first proposed token is not the model's greedy choice, or verification
+// failed (the caller then takes the ordinary argmax path).
+static int spec_try(Runtime *rt) {
+    if (!rt || !rt->spec_ix || !rt->spec_ready) return -1;
+    if (rt->pos <= 0 || rt->pos + 1 >= rt->n_ctx ||
+        rt->n_hist < rt->spec_ctx) return -1;
+    spec_learn(rt);
+    int maxk = rt->n_ctx - rt->pos - 1;   // leave room for the bonus token
+    int k = rt->spec_k < maxk ? rt->spec_k : maxk;
+    if (k > 64) k = 64;
+    if (k < 1) return -1;
+    int draft[64];
+    int got = ngram_propose(rt->spec_ix, rt->hist + rt->n_hist - rt->spec_ctx,
+                            k, draft);
+    for (int i = 0; i < got; i++) {
+        if (rt_is_eog(rt, draft[i])) { got = i; break; }
+    }
+    if (got <= 0) return -1;
+    // Cheap pre-check: if the draft does not even start with the model's
+    // current argmax, verification would accept nothing and needs no
+    // snapshot or batched forward.
+    int first = spec_argmax(rt->logits, rt_m_vocab(rt->mdl));
+    if (draft[0] != first) return -1;
+    RtSnap *snap = rt_snapshot(rt);
+    if (!snap) return -1;
+    int bonus = -1;
+    int acc = rt_verify_draft_snap(rt, draft, got, &bonus, snap);
+    rt->spec_steps++;
+    rt->spec_drafted += (unsigned long long)got;
+    if (acc < 0) {
+        rt_snapshot_free(snap);
+        rt->spec_disabled++;
+        spec_disable(rt);
+        return -1;
+    }
+    if (acc <= 0) { rt_snapshot_free(snap); return -1; }
+    rt->spec_accepted += (unsigned long long)acc;
+    rt->spec_snap = snap;
+    memcpy(rt->spec_pending, draft, (size_t)acc * sizeof(int));
+    rt->spec_n_pending = acc;
+    rt->spec_confirmed = 0;
+    return rt->spec_pending[0];
+}
+
 int rt_greedy(Runtime *rt) {
     if (!rt) return -1;
-    int bi = 0;
-    for (int i = 1; i < rt_m_vocab(rt->mdl); i++)
-        if (rt->logits[i] > rt->logits[bi]) bi = i;
-    return bi;
+    if (rt->spec_n_pending > rt->spec_confirmed)
+        return rt->spec_pending[rt->spec_confirmed];
+    if (rt->spec_n_pending) spec_pending_discard(rt);
+    if (rt->spec_ix && rt->spec_ready) {
+        int tok = spec_try(rt);
+        rt->spec_ready = 0;
+        if (tok >= 0) return tok;
+    }
+    rt->spec_ready = 0;
+    return spec_argmax(rt->logits, rt_m_vocab(rt->mdl));
 }
 
 // ---- speculative draft verification -------------------------------------
@@ -1648,7 +1868,8 @@ static int spec_logits_rows(Runtime *rt, const float *hx, int k, float *xn,
     return 0;
 }
 
-int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
+static int rt_verify_draft_snap(Runtime *rt, const int *draft, int k,
+                                int *bonus, RtSnap *snap) {
     if (!rt || !draft || k <= 0 || k > 64 || !bonus) return -1;
     const int V = rt_m_vocab(rt->mdl);
     for (int i = 0; i < k; i++)
@@ -1670,10 +1891,14 @@ int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
         *bonus = first;
         return 0;
     }
-    RtSnap *snap = rt_snapshot(rt);
+    int own_snap = 0;
     if (!snap) {
-        rt_set_error("cannot snapshot state for draft verification");
-        return -1;
+        snap = rt_snapshot(rt);
+        if (!snap) {
+            rt_set_error("cannot snapshot state for draft verification");
+            return -1;
+        }
+        own_snap = 1;
     }
 
     int accepted = 1, mismatch = 0, bonus_full = -1, rc = -1;
@@ -1770,9 +1995,27 @@ int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
     rc = accepted;
 
 done:
-    rt_snapshot_free(snap);
+    if (own_snap) rt_snapshot_free(snap);
     return rc;
 }
+
+int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
+    if (!rt) return -1;
+    if (spec_settle(rt)) return -1;
+    int rc = rt_verify_draft_snap(rt, draft, k, bonus, NULL);
+    if (rc >= 0) rt->spec_ready = 0;  // bonus still has to be emitted and fed
+    return rc;
+}
+
+void rt_spec_stats(const Runtime *rt, unsigned long long *steps,
+                   unsigned long long *drafted,
+                   unsigned long long *accepted) {
+    if (steps) *steps = rt ? rt->spec_steps : 0;
+    if (drafted) *drafted = rt ? rt->spec_drafted : 0;
+    if (accepted) *accepted = rt ? rt->spec_accepted : 0;
+}
+
+int rt_spec_active(const Runtime *rt) { return rt && rt->spec_ix != NULL; }
 
 int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     if (!rt || !ids || n <= 0 || !out) return -1;

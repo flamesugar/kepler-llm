@@ -2,10 +2,11 @@
 //
 // This is the drafting half of n-gram speculative decoding: it remembers
 // which token followed a short context and proposes the most frequent
-// continuation, then chains proposals to build a longer draft. Verification
-// (one batched forward that accepts or rejects the draft) lives in the
-// runtime and is not wired up yet; tools/chat uses this index only to report
-// how often the model actually picked the proposed token.
+// continuation, then chains proposals to build a longer draft. The runtime
+// (src/runtime.c, KLLM_SPEC=ngram) verifies those drafts in one batched
+// forward through rt_verify_draft() and exposes the accepted tokens through
+// rt_greedy()/rt_feed() with lazy rollback on early stops. tools/chat still
+// uses the index to report how often the model picked the proposed token.
 //
 // The index is deliberately small and self-contained: a fixed-capacity,
 // open-addressed table, no allocations during lookup, no model knowledge.
