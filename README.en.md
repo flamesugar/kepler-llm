@@ -334,8 +334,12 @@ Conversations are journaled on disk: `/sessions` lists saved sessions and
 re-prefill; `KLLM_CHAT_SNAP=0` disables snapshots, `/sessions clean` removes
 old ones). Instead of a local GGUF you can connect a running llama.cpp server
 with `/model llama://127.0.0.1:8080` (engines on common ports are discovered
-automatically). The remote mode has no KV snapshots, so `/resume` is
-unavailable.
+automatically). You can also use a free cloud model through the local
+Our Free Model (OFM) gateway: `/model cloud://deepseek-v4.1-flash-free`
+(or pick it in the model picker; default gateway `http://127.0.0.1:18900/v1`,
+key read from `~/.local/share/ofm/settings.json`, override with
+`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`). Remote/cloud mode has no KV snapshots,
+so `/resume` is unavailable.
 
 Voice: `Ctrl+G` in interactive chat is push-to-talk with live transcription
 in the input line (hold while speaking, release to stop); `--mic` and
@@ -631,6 +635,8 @@ the split path.
 | `KEPLER_UPDATE_URL=URL` | alternate release feed URL for the update check |
 | `KLLM_MCP_CONFIG=FILE` | `mcp.conf` path |
 | `KLLM_ENGINE_PORTS=8080,18081` | ports scanned for remote llama.cpp engines |
+| `KEPLER_CLOUD_URL=URL` | base URL of an OpenAI-compatible cloud gateway (default OFM `http://127.0.0.1:18900/v1`) |
+| `KEPLER_CLOUD_KEY=KEY` | cloud gateway key (defaults to OFM `forwardKey`) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | ASR and vision backend (CPU/GPU) |

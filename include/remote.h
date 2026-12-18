@@ -1,4 +1,4 @@
-// remote.h — talk to a llama.cpp server as an alternative inference engine.
+// remote.h — talk to a llama.cpp server or an OpenAI-compatible cloud gateway.
 //
 // The chat frontend still owns the prompt, the agent loop, tools and the
 // terminal UI. A remote engine only supplies tokens: /props for the context
@@ -25,10 +25,10 @@ typedef struct {
 // Streaming callback: return nonzero to abort generation.
 typedef int (*RemoteSink)(void *ud, const char *piece, size_t n);
 
-// Probe one base URL (llama://host:port or http://host:port).
+// Probe one engine URL (llama://host:port) or cloud://MODEL handle.
 int remote_probe(const char *url, RemoteInfo *out, char *err, size_t errcap);
 
-// Probe localhost ports from KLLM_ENGINE_PORTS (default 8080-8085,18080).
+// Probe localhost llama.cpp ports plus models from the OFM gateway.
 int remote_scan(RemoteInfo *out, int max);
 
 Remote *remote_open(const char *url, char *err, size_t errcap);

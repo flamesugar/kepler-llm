@@ -248,6 +248,20 @@ int         kl_session_pos(const kl_session *s);
 const char *kl_session_backend(const kl_session *s);
 ```
 
+### Удалённые модели в `tools/chat` (не часть `kl_*`)
+
+Библиотечный API выше остаётся локальным: `kl_model` / `kl_session` грузят
+GGUF и считают токены сами. Уровень чата дополнительно умеет удалённые
+бэкенды через `include/remote.h` / `src/remote.c`: `llama://host:port` говорит
+с llama.cpp по `/props`, `/tokenize`, `/completion`, а `cloud://MODEL` — с
+OpenAI-совместимым шлюзом OFM по `/v1/models` и `/v1/chat/completions` (SSE).
+В обоих случаях чат оставляет себе промпт, историю, инструменты и UI, а
+движок только выдаёт токены; `remote_set_history()` заменяет переотправляемый
+транскрипт, `remote_token_count()` считает его, `remote_generate()` потоково
+возвращает текст. Для `cloud://` адрес и ключ берутся из
+`KEPLER_CLOUD_URL` / `KEPLER_CLOUD_KEY` или из `forwardKey` OFM, контекст — из
+каталога OFM. KV-снимки и `/resume` для удалённых моделей недоступны.
+
 Правила:
 
 - ошибка — код + `kl_error { int code; char msg[256]; }`, без глобального

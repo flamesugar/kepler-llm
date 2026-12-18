@@ -687,6 +687,7 @@ static int tok_one(Runtime *rt, const char *s) {
 // serves --image, view_image and screenshot.
 static int is_engine_path(const char *model) {
     return model && (!strncmp(model, "llama://", 8) ||
+                     !strncmp(model, "cloud://", 8) ||
                      !strncmp(model, "http://", 7) ||
                      !strncmp(model, "https://", 8));
 }

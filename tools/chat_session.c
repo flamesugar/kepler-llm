@@ -939,8 +939,8 @@ void ctx_clear(Chat *c) {
 }
 
 static int engine_path_remote(const char *m) {
-    return m && (!strncmp(m, "llama://", 8) || !strncmp(m, "http://", 7) ||
-                 !strncmp(m, "https://", 8));
+    return m && (!strncmp(m, "llama://", 8) || !strncmp(m, "cloud://", 8) ||
+                 !strncmp(m, "http://", 7) || !strncmp(m, "https://", 8));
 }
 
 // Re-resolve the vision projector for a model. Qwen3.5-VL image pads carry

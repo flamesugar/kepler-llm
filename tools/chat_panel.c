@@ -291,8 +291,8 @@ static int pick_scan(const char *dir, const char *current) {
     // usable without a flag; the list is capped and unreachable ports cost
     // only a failed connect.
     {
-        RemoteInfo ri[16];
-        int nr = remote_scan(ri, 16);
+        RemoteInfo ri[64];
+        int nr = remote_scan(ri, 64);
         for (int i = 0; i < nr && g_pick_n < MAX_PICK_MODELS; i++) {
             PickModel *m = &g_pick[g_pick_n++];
             memset(m, 0, sizeof *m);
@@ -306,6 +306,7 @@ static int pick_scan(const char *dir, const char *current) {
             // Drop the scheme so the note names the endpoint, not the URL form.
             const char *hostport = strstr(ri[i].url, "://");
             hostport = hostport ? hostport + 3 : ri[i].url;
+            if (!strncmp(ri[i].url, "cloud://", 8)) hostport = "cloud";
             snprintf(m->note, sizeof m->note, "%s \xc2\xb7 ctx %d",
                      hostport, ri[i].ctx);
         }
@@ -319,6 +320,7 @@ static int pick_scan(const char *dir, const char *current) {
             memset(&g_pick[0], 0, sizeof g_pick[0]);
             snprintf(g_pick[0].path, sizeof g_pick[0].path, "%s", current);
             int cur_engine = !strncmp(current, "llama://", 8) ||
+                             !strncmp(current, "cloud://", 8) ||
                              !strncmp(current, "http://", 7) ||
                              !strncmp(current, "https://", 8);
             if (cur_engine) {

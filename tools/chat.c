@@ -339,6 +339,7 @@ int main(int argc, char **argv) {
         }
     }
     int is_engine = !strncmp(model, "llama://", 8) ||
+                    !strncmp(model, "cloud://", 8) ||
                     !strncmp(model, "http://", 7) ||
                     !strncmp(model, "https://", 8);
     if (!is_engine && ctx <= 0) {

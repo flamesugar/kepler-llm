@@ -326,7 +326,12 @@ KV-кэш остаются, а на следующем ходе модель п�
 повторного prefill; `KLLM_CHAT_SNAP=0` отключает снимки, `/sessions clean`
 чистит старые). Вместо локального GGUF можно подключить запущенный сервер
 llama.cpp: `/model llama://127.0.0.1:8080` (движки на типовых портах
-находятся автоматически). В удалённом режиме KV-снимков и `/resume` нет.
+находятся автоматически). Можно подключить и бесплатную облачную модель через
+локальный шлюз Our Free Model (OFM): `/model cloud://deepseek-v4.1-flash-free`
+(или выбрать её в пикере моделей; шлюз по умолчанию `http://127.0.0.1:18900/v1`,
+ключ берётся из `~/.local/share/ofm/settings.json`, можно задать
+`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`). В удалённом/облачном режиме KV-снимков
+и `/resume` нет.
 
 Голос: `Ctrl+G` в интерактивном чате — push-to-talk с потоковой
 расшифровкой прямо в строке ввода (удерживайте клавишу, пока говорите,
@@ -634,6 +639,8 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_UPDATE_URL=URL` | альтернативный адрес ленты релизов для проверки обновлений |
 | `KLLM_MCP_CONFIG=FILE` | путь к `mcp.conf` |
 | `KLLM_ENGINE_PORTS=8080,18081` | порты поиска удалённых серверов llama.cpp |
+| `KEPLER_CLOUD_URL=URL` | базовый URL OpenAI-совместимого облачного шлюза (по умолчанию OFM `http://127.0.0.1:18900/v1`) |
+| `KEPLER_CLOUD_KEY=KEY` | ключ облачного шлюза (по умолчанию `forwardKey` из OFM) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | бэкенд ASR и vision (CPU/GPU) |

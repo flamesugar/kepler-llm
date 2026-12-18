@@ -440,8 +440,8 @@ void run_turn(Chat *c, const char *line) {
 void model_short_name(const char *path, char *out, size_t cap) {
     // An engine handle has no filename worth showing: keep host:port whole,
     // otherwise the URL's "//" and the port's dots mangle it into "127.0.0".
-    if (path && (!strncmp(path, "llama://", 8) || !strncmp(path, "http://", 7) ||
-                 !strncmp(path, "https://", 8))) {
+    if (path && (!strncmp(path, "llama://", 8) || !strncmp(path, "cloud://", 8) ||
+                 !strncmp(path, "http://", 7) || !strncmp(path, "https://", 8))) {
         const char *hp = strstr(path, "://");
         snprintf(out, cap, "%s", hp ? hp + 3 : path);
         return;
