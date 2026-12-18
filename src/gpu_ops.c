@@ -13,7 +13,7 @@
 
 static void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
 static void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
-static void *fn_atile;
+static void *fn_atile, *fn_apaged;
 static int inited;
 
 int gpu_ops_init(void) {
@@ -23,11 +23,12 @@ int gpu_ops_init(void) {
         "gated_rmsnorm", "silu_mul", "vadd", "attn_prep", "attn_decode",
         "attn_prep_q8", "attn_decode_q8", "argmax_f32",
         "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
+        "attn_paged_f32",
     };
     static void *fns[] = {
         &fn_gdn, &fn_l2, &fn_rms, &fn_conv, &fn_prep, &fn_grms, &fn_smul,
         &fn_add, &fn_aprep, &fn_adec, &fn_aprep8, &fn_adec8, &fn_argmax,
-        &fn_apart8, &fn_amerge8, &fn_atile,
+        &fn_apart8, &fn_amerge8, &fn_atile, &fn_apaged,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
@@ -278,4 +279,26 @@ int gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,
                         d_qkv + 2 * nq * 4, d_decay, d_beta, kdim, nheads, nkgroup, d_out)) return -1;
     if (gpu_mem_d2h(out, d_out, nv * 4)) return -1;
     return 0;
+}
+
+int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
+                           unsigned long long vblocks, unsigned long long ktable,
+                           unsigned long long vtable, unsigned long long out,
+                           unsigned long long scores, unsigned long long qpos,
+                           int B, int max_blocks, int max_t, int hd, int nkv,
+                           int rep, int nhead, int bpb,
+                           unsigned long long kpage_stride,
+                           unsigned long long vpage_stride,
+                           unsigned long long row_stride, float scale,
+                           int gate_type) {
+    if (!fn_apaged || B <= 0 || nhead <= 0 || hd <= 0 || rep <= 0 ||
+        nkv <= 0 || nhead != nkv * rep || bpb <= 0 || max_blocks <= 0 ||
+        hd > 256)
+        return -1;
+    unsigned grid = (unsigned)(B * nhead);
+    void *args[] = { &q, &kblocks, &vblocks, &ktable, &vtable, &out, &scores,
+                     &qpos, &kpage_stride, &vpage_stride, &row_stride,
+                     &B, &max_blocks, &max_t, &hd, &nkv, &rep, &nhead, &bpb,
+                     &gate_type, &scale };
+    return gpu_kernel_launch(fn_apaged, grid, 1, 1, 32, 1, 1, 0, args);
 }

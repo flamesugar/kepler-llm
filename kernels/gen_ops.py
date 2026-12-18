@@ -2818,8 +2818,10 @@ e("")
 # shared and keeps the softmax running in registers.  Specialised for the q8
 # cache this model uses; the row kernel stays the general fallback.
 from attn_tile import emit as _emit_attn_tile
+from attn_paged import emit as _emit_attn_paged
 
 L.extend(_emit_attn_tile())
+L.extend(_emit_attn_paged())
 
 with open(OUT, "w") as f:
     f.write("\n".join(L) + "\n")
