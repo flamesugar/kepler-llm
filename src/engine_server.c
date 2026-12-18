@@ -3,6 +3,7 @@
 #include "engine_client.h"
 #include "engine_proc.h"
 #include "engine_rpc.h"
+#include "gpu.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -398,11 +399,13 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
     }
     chmod(cfg->socket_path, 0600);
 
+    int ndev = s->cfg.spread_devices ? gpu_device_count() : 0;
     for (int i = 0; i < s->cfg.n_workers; i++) {
         char werr[512];
-        EngineProc *p = engine_proc_spawn(cfg->worker_exe,
-                                          s->cfg.ready_timeout_ms,
-                                          werr, sizeof werr);
+        int device = ndev > 0 ? i % ndev : -1;
+        EngineProc *p = engine_proc_spawn_dev(cfg->worker_exe, device,
+                                              s->cfg.ready_timeout_ms,
+                                              werr, sizeof werr);
         if (!p) {
             if (err && errcap)
                 snprintf(err, errcap, "engine_server: worker %d: %s", i, werr);

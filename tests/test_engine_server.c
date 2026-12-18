@@ -96,6 +96,7 @@ int main(int argc, char **argv) {
     cfg.n_ctx = 256;
     cfg.seed = 123;
     cfg.ready_timeout_ms = 20000;
+    cfg.spread_devices = 1;
 
     char err[512];
     err[0] = 0;

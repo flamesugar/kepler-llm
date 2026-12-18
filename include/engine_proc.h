@@ -22,6 +22,11 @@ typedef struct {
 // child is reaped in that case.
 EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,
                               char *err, size_t errcap);
+// Same, but the worker is pinned to CUDA device `device` (KLLM_DEVICE in the
+// child). `device < 0` inherits the parent environment.
+EngineProc *engine_proc_spawn_dev(const char *worker_exe, int device,
+                                  int ready_timeout_ms,
+                                  char *err, size_t errcap);
 
 // Close the client and wait for the worker to exit, escalating to SIGTERM and
 // SIGKILL after the grace periods. Returns 0 when the child exited (any code),

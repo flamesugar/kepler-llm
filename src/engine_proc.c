@@ -35,6 +35,12 @@ static int ping_once(EngineClient *c, int timeout_ms, char *err, size_t errcap) 
 
 EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,
                               char *err, size_t errcap) {
+    return engine_proc_spawn_dev(worker_exe, -1, ready_timeout_ms, err, errcap);
+}
+
+EngineProc *engine_proc_spawn_dev(const char *worker_exe, int device,
+                                  int ready_timeout_ms,
+                                  char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
     if (!worker_exe || !*worker_exe) {
         set_err(err, errcap, "engine_proc: worker path is empty");
@@ -63,6 +69,11 @@ EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,
             close(sv[1]);
         }
         signal(SIGPIPE, SIG_IGN);
+        if (device >= 0) {
+            char devarg[16];
+            snprintf(devarg, sizeof devarg, "%d", device);
+            setenv("KLLM_DEVICE", devarg, 1);
+        }
         char fdarg[16];
         snprintf(fdarg, sizeof fdarg, "%d", 3);
         char *const argv[] = { (char *)worker_exe, (char *)"--fd", fdarg, NULL };

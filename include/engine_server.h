@@ -32,6 +32,7 @@ typedef struct {
     int n_ctx;                // <= 0 => model default
     uint64_t seed;
     int ready_timeout_ms;     // <= 0 => 20000
+    int spread_devices;       // 1: pin worker i to CUDA device i % device_count
 } EngineServerConfig;
 
 typedef struct EngineServer EngineServer;
