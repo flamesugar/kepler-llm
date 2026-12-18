@@ -84,6 +84,18 @@ static int one_phase(const char *label, const char *path, const char *prompt,
     check(rt_pos(rt) == base_pos + 4 && rt_greedy(rt) == ref[4],
           "state after full acceptance predicts the reference bonus token");
 
+    // 2b) Long draft crossing the 8-row batched LM-head chunk (GPU path).
+    //     Current state predicts ref[4]; a 17-token draft keeps matching.
+    if (rt_model_gpu_active(m)) {
+        int d17[17];
+        for (int i = 0; i < 17; i++) d17[i] = ref[4 + i];
+        bonus = -1;
+        acc = rt_verify_draft(rt, d17, 17, &bonus);
+        check(acc == 17 && bonus == ref[21] &&
+              rt_pos(rt) == base_pos + 21 && rt_greedy(rt) == ref[21],
+              "17-token draft crosses the batched head chunk");
+    }
+
     // 3) Partial acceptance on a fresh session: two correct, then wrong.
     Runtime *rt2 = rt_session_new(m);
     int *p2 = NULL, np2 = 0;
@@ -135,8 +147,8 @@ int main(int argc, char **argv) {
     const char *model = argc > 1 ? argv[1] : getenv("KLLM_TEST_MODEL");
     if (!model || !*model) return 2;
     const char *prompt = "The capital of France is";
-    int ref[12];
-    if (ref_tokens(model, prompt, 12, ref)) {
+    int ref[22];
+    if (ref_tokens(model, prompt, 22, ref)) {
         printf("FAIL reference generation\n");
         return 1;
     }

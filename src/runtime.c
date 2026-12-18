@@ -1554,23 +1554,55 @@ static int spec_argmax(const float *v, int n) {
     return b;
 }
 
-// Final norm + LM head for one hidden row. The row came from the hidden-state
-// batch output; the head GEMV runs on the device one row at a time (a batched
-// multi-row head GEMV is the next step for throughput).
-static int spec_logits_row(Runtime *rt, const float *x, float *xn,
-                           unsigned long long d_xn, float *logits) {
+// Final norm + LM head for `k` hidden rows. Norms are computed on the host,
+// rows go through batched head GEMV in blocks of up to 8 (the largest batch
+// the shipped q4k/q5k/q6k SMEM kernels cover) so one weight pass over the
+// vocabulary serves a block instead of one row at a time; logits are packed on
+// the host as [k][V]. Device rows of the
+// head are strided by padded K/M, so each row is placed/copied at its stride.
+static int spec_logits_rows(Runtime *rt, const float *hx, int k, float *xn,
+                            unsigned long long d_xn, unsigned long long d_lg,
+                            float *logits) {
     const QwModel *m = &rt->mdl->m;
     const int E = m->hp.n_embd, V = m->hp.n_vocab;
-    double ss = 0;
-    for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
-    float inv = 1.0f / sqrtf((float)(ss / E) + m->hp.eps);
-    for (int i = 0; i < E; i++)
-        xn[i] = x[i] * inv * (m->output_norm ? m->output_norm[i] : 1.0f);
-    if (gpu_mem_h2d(d_xn, xn, (size_t)E * 4)) return -1;
+    for (int r = 0; r < k; r++) {
+        const float *x = hx + (size_t)r * E;
+        float *o = xn + (size_t)r * E;
+        double ss = 0;
+        for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
+        float inv = 1.0f / sqrtf((float)(ss / E) + m->hp.eps);
+        for (int i = 0; i < E; i++)
+            o[i] = x[i] * inv * (m->output_norm ? m->output_norm[i] : 1.0f);
+    }
     QwGpu *G = rt->mdl->g;
     GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
-    if (gpu_gemv_dev(head, d_xn, rt->gs->d_logits)) return -1;
-    if (gpu_mem_d2h(logits, rt->gs->d_logits, (size_t)V * 4)) return -1;
+    const int HK = head->K, HM = head->M;
+    for (int done = 0; done < k; ) {
+        int B = k - done;
+        if (B > 8) B = 8;
+        for (int b = 0; b < B; b++) {
+            unsigned long long sp = d_xn + (unsigned long long)b * HK * 4;
+            if (gpu_mem_h2d(sp, xn + (size_t)(done + b) * E, (size_t)E * 4))
+                return -1;
+            if (HK > E) {   // padded columns of the quantized matrix are zero
+                static const float zero[512];
+                for (int off = E; off < HK; off += 512) {
+                    int n = HK - off < 512 ? HK - off : 512;
+                    if (gpu_mem_h2d(sp + (unsigned long long)off * 4, zero,
+                                    (size_t)n * 4)) return -1;
+                }
+            }
+        }
+        int rc = B == 1 ? gpu_gemv_dev(head, d_xn, d_lg)
+                        : gpu_gemv_b_dev(head, d_xn, d_lg, B);
+        if (rc) return -1;
+        for (int b = 0; b < B; b++) {
+            unsigned long long sp = d_lg + (unsigned long long)b * HM * 4;
+            if (gpu_mem_d2h(logits + (size_t)(done + b) * V, sp,
+                            (size_t)V * 4)) return -1;
+        }
+        done += B;
+    }
     return 0;
 }
 
@@ -1608,37 +1640,43 @@ int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
     if (use_batch) {
         const QwModel *m = &rt->mdl->m;
         const int E = m->hp.n_embd;
+        QwGpu *G = rt->mdl->g;
+        GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
+        const int blk = k < 8 ? k : 8;
         float *hx = malloc((size_t)k * E * 4);
-        float *xn = malloc((size_t)E * 4);
-        float *lg = malloc((size_t)V * 4);
-        unsigned long long d_xn = 0;
+        float *xn = malloc((size_t)k * E * 4);
+        float *lg = malloc((size_t)k * V * 4);
+        unsigned long long d_xn = 0, d_lg = 0;
         if (!hx || !xn || !lg ||
-            gpu_mem_alloc((size_t)E * 4, &d_xn)) {
+            gpu_mem_alloc((size_t)blk * head->K * 4, &d_xn) ||
+            gpu_mem_alloc((size_t)blk * head->M * 4, &d_lg)) {
+            if (d_xn) gpu_mem_free(d_xn);
             free(hx); free(xn); free(lg);
             rt_set_error("out of memory for draft verification");
             goto done;
         }
         if (qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->mdl->g, rt->gs,
                                         draft, k, rt->pos, hx)) {
-            gpu_mem_free(d_xn);
+            gpu_mem_free(d_xn); gpu_mem_free(d_lg);
             free(hx); free(xn); free(lg);
             rt_set_error("batched draft forward failed");
             rt_restore(rt, snap);
             goto done;
         }
+        if (spec_logits_rows(rt, hx, k, xn, d_xn, d_lg, lg)) {
+            gpu_mem_free(d_xn); gpu_mem_free(d_lg);
+            free(hx); free(xn); free(lg);
+            rt_set_error("draft logits failed");
+            rt_restore(rt, snap);
+            goto done;
+        }
         for (int i = 0; i < k; i++) {
-            if (spec_logits_row(rt, hx + (size_t)i * E, xn, d_xn, lg)) {
-                gpu_mem_free(d_xn);
-                free(hx); free(xn); free(lg);
-                rt_set_error("draft logits failed");
-                rt_restore(rt, snap);
-                goto done;
-            }
-            int pred = spec_argmax(lg, V);
+            const float *row = lg + (size_t)i * V;
+            int pred = spec_argmax(row, V);
             if (i == k - 1) {
                 bonus_full = pred;
                 if (accepted == k)
-                    memcpy(rt->logits, lg, (size_t)V * 4);
+                    memcpy(rt->logits, row, (size_t)V * 4);
             } else if (accepted == i + 1 && pred == draft[i + 1]) {
                 accepted++;
             } else if (accepted == i + 1) {
@@ -1646,7 +1684,7 @@ int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
                 break;
             }
         }
-        gpu_mem_free(d_xn);
+        gpu_mem_free(d_xn); gpu_mem_free(d_lg);
         free(hx); free(xn); free(lg);
         if (accepted == k) {
             for (int i = 0; i < k; i++) rt->hist[rt->n_hist++] = draft[i];
