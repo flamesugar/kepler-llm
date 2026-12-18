@@ -8,6 +8,7 @@
 //   test_snapshot [model.gguf] [H ...]
 #include "runtime.h"
 #include "chat.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,16 @@ static int kv_bits(void) {
     int kk = k ? atoi(k) : 1, vv = v ? atoi(v) : 1;  // gpu_model defaults
     if (kk == 0) vv = 0; else if (vv == 0) vv = 1;
     return (kk > 1 || vv > 1) ? 2 : (kk || vv) ? 1 : 0;
+}
+
+// rt_restore may be the first GPU call on a serving worker thread after a
+// restart; it must bind the device itself instead of relying on a previous
+// forward in this thread.
+typedef struct { Runtime *rt; const RtSnap *snap; int rc; } FreshRestore;
+static void *restore_fresh_thread(void *arg) {
+    FreshRestore *a = arg;
+    a->rc = rt_restore(a->rt, a->snap);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -198,6 +209,23 @@ int main(int argc, char **argv) {
             printf("  disk H=%-4d save=%.1f ms load=%.1f ms (%.2f MB) cos=%.8f\n",
                    h, save_ms, load_ms,
                    (double)rt_snapshot_bytes(snap) / (1024.0 * 1024.0), disk_cos);
+        }
+
+        // Restore on a thread that has not issued any forward yet (the
+        // server's worker thread after a restart, snapshot loaded from disk).
+        if (disk_ok) {
+            FreshRestore fa = { rt, snap, -1 };
+            pthread_t fth;
+            if (pthread_create(&fth, NULL, restore_fresh_thread, &fa) != 0) {
+                disk_ok = 0;
+            } else {
+                pthread_join(fth, NULL);
+                if (fa.rc != 0 || rt_pos(rt) != h) disk_ok = 0;
+            }
+            rt_reset(rt);
+            if (disk_ok && (rt_restore(rt, snap) || rt_prefill(rt, ids + h, T)))
+                disk_ok = 0;
+            if (!disk_ok) { printf("  FAIL H=%d restore on fresh thread\n", h); fails++; }
         }
 
         double c1, c2, c3;

@@ -1802,6 +1802,7 @@ RtSnap *rt_snapshot(Runtime *rt) {
         return s;
     }
 
+    if (gpu_slot_select(gs->dev_slot)) { rt_snapshot_free(s); return NULL; }
     int bad = 0;
     bad |= gpu_mem_d2h(s->logits, gs->d_logits, s->logits_bytes);
     unsigned char *p = s->rec;
@@ -1931,6 +1932,9 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
         rt->spec_ready = 1;
         return 0;
     }
+    // The restore can run before any forward on this thread (first request
+    // after a restart, snapshot loaded from disk), so bind the device here.
+    if (gpu_slot_select(gs->dev_slot)) return -1;
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
     int bad = 0;
     bad |= gpu_mem_h2d(gs->d_logits, s->logits, s->logits_bytes);

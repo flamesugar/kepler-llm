@@ -628,6 +628,8 @@ the split path.
 | `KLLM_BODY_TIMEOUT=N` | total seconds allowed to read an HTTP body (default 120) |
 | `KLLM_QUEUE_MAX=N` | `serve` request queue size (8, max 32; excess requests get 503 immediately) |
 | `KLLM_QUEUE_TIMEOUT=N` | seconds a `serve` request may wait in the queue (60; 0 disables the timeout) |
+| `KLLM_PREWARM=asr,tts,vision` | `serve` preloads the listed optional engines after being idle (off by default; `all` selects all three) |
+| `KLLM_PREWARM_IDLE_MS=N` | milliseconds of quiet before idle prewarm starts (default 5000) |
 | `KLLM_HEAD_Q4=1` | Q4_0 copy of the tied LM head (opt-in, −137 MB VRAM) |
 | `KLLM_DIET_Q4=ffn_down,...` | Q4_0 for the listed tensors on the GPU only (off by default) |
 | `KLLM_CHAT_PREFIX=0` | disable the shared system+tools cache between chat sessions |

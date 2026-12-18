@@ -68,6 +68,7 @@ tests/test_speak
 tests/test_slots
 tests/test_slot_pool
 tests/test_host_budget
+tests/test_idle_gate
 tests/test_gpu_pool
 tests/test_gpu_inventory
 tests/test_engine_rpc

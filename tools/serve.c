@@ -14,6 +14,7 @@
 #include "asr.h"
 #include "tts.h"
 #include "slot_pool.h"
+#include "idle_gate.h"
 #include "slots.h"
 #include "gpu.h"
 #include "vision_find.h"
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -2749,21 +2751,142 @@ static void queue_reject_flush(void) {
     g_nrej = 0;
 }
 
+// ---- idle prewarm ---------------------------------------------------------
+// Optional residents (voice engines, vision projector) still load lazily on
+// the first request that needs them, but KLLM_PREWARM=asr,tts,vision (or
+// `all`) lets the single worker load them after the server has been idle for
+// KLLM_PREWARM_IDLE_MS (default 5000 ms). Any queued request wakes the worker
+// immediately; the gate closes for the whole request, so prewarm never races
+// the foreground path or holds the device while a request is being served.
+#define PREWARM_ASR    1u
+#define PREWARM_TTS    2u
+#define PREWARM_VISION 4u
+static unsigned g_prewarm_mask;
+static unsigned g_prewarm_tried;
+static long long g_prewarm_idle_ms = 5000;
+static IdlePrewarmGate *g_prewarm_gate;
+
+static void prewarm_configure(void) {
+    const char *v = getenv("KLLM_PREWARM");
+    if (v && *v && strcmp(v, "0") && strcasecmp(v, "off") && strcasecmp(v, "none")) {
+        if (!strcmp(v, "1") || !strcasecmp(v, "on") || !strcasecmp(v, "all"))
+            g_prewarm_mask = PREWARM_ASR | PREWARM_TTS | PREWARM_VISION;
+        else {
+            char buf[128];
+            snprintf(buf, sizeof buf, "%s", v);
+            for (char *p = buf; p && *p; ) {
+                char *end = strchr(p, ',');
+                if (end) *end = 0;
+                while (*p == ' ' || *p == '\t') p++;
+                char *e = p + strlen(p);
+                while (e > p && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+                if (!strcasecmp(p, "asr") || !strcasecmp(p, "voice"))
+                    g_prewarm_mask |= PREWARM_ASR;
+                else if (!strcasecmp(p, "tts") || !strcasecmp(p, "speech"))
+                    g_prewarm_mask |= PREWARM_TTS;
+                else if (!strcasecmp(p, "vision") || !strcasecmp(p, "vl"))
+                    g_prewarm_mask |= PREWARM_VISION;
+                else if (*p)
+                    fprintf(stderr, "serve: prewarm: unknown engine '%s' "
+                                    "(want asr, tts, vision or all)\n", p);
+                if (!end) break;
+                p = end + 1;
+            }
+        }
+    }
+    const char *q = getenv("KLLM_PREWARM_IDLE_MS");
+    if (q && *q) {
+        char *end = NULL;
+        long long ms = strtoll(q, &end, 10);
+        if (end != q && ms >= 0) g_prewarm_idle_ms = ms;
+        else fprintf(stderr, "serve: prewarm: invalid KLLM_PREWARM_IDLE_MS='%s'\n", q);
+    }
+    if (!g_prewarm_mask) return;
+    g_prewarm_gate = idle_gate_new(g_prewarm_idle_ms);
+    if (!g_prewarm_gate) {
+        fprintf(stderr, "serve: prewarm disabled: out of memory\n");
+        g_prewarm_mask = 0;
+        return;
+    }
+    fprintf(stderr, "serve: prewarm %s%s%s after %lld ms idle\n",
+            g_prewarm_mask & PREWARM_ASR ? "asr " : "",
+            g_prewarm_mask & PREWARM_TTS ? "tts " : "",
+            g_prewarm_mask & PREWARM_VISION ? "vision" : "",
+            g_prewarm_idle_ms);
+}
+
+static unsigned prewarm_next(void) {
+    if (!g_prewarm_gate || !g_prewarm_mask) return 0;
+    unsigned todo = g_prewarm_mask & ~g_prewarm_tried;
+    if ((todo & PREWARM_ASR) && !g_asr && !g_asr_tried) return PREWARM_ASR;
+    if ((todo & PREWARM_TTS) && !g_tts && !g_tts_tried) return PREWARM_TTS;
+    if ((todo & PREWARM_VISION) && g_mmproj[0] && !g_vis) return PREWARM_VISION;
+    g_prewarm_tried |= todo;      // already resident or not available
+    return 0;
+}
+
+static void prewarm_run(unsigned bit) {
+    g_prewarm_tried |= bit;
+    if (bit == PREWARM_ASR) {
+        fprintf(stderr, "serve: prewarm asr (idle)\n");
+        (void)serve_asr();
+    } else if (bit == PREWARM_TTS) {
+        fprintf(stderr, "serve: prewarm tts (idle)\n");
+        (void)serve_tts();
+    } else if (bit == PREWARM_VISION) {
+        fprintf(stderr, "serve: prewarm vision (idle)\n");
+        (void)vision_ensure();
+    }
+}
+
+static void queue_wait_ms(long long ms) {
+    if (ms < 0) ms = 0;
+    if (ms > 3600000) ms = 3600000;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000);
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&g_q_cv, &g_q_mtx, &ts);
+}
+
 static void *queue_worker(void *arg) {
     (void)arg;
     for (;;) {
         pthread_mutex_lock(&g_q_mtx);
-        while (g_q_count == 0 && !g_q_stop)
-            pthread_cond_wait(&g_q_cv, &g_q_mtx);
         if (g_q_stop) {
             pthread_mutex_unlock(&g_q_mtx);
             break;                 // main drains queued fds on shutdown
+        }
+        if (g_q_count == 0) {
+            unsigned bit = prewarm_next();
+            if (bit) {
+                long long rem = idle_gate_remaining_ms(g_prewarm_gate);
+                if (rem == 0) {
+                    pthread_mutex_unlock(&g_q_mtx);
+                    prewarm_run(bit);
+                } else if (rem > 0) {
+                    queue_wait_ms(rem);
+                    pthread_mutex_unlock(&g_q_mtx);
+                } else {
+                    // Foreground is active on this gate (not expected for the
+                    // single worker): park until it ends instead of prewarming.
+                    pthread_cond_wait(&g_q_cv, &g_q_mtx);
+                    pthread_mutex_unlock(&g_q_mtx);
+                }
+                continue;
+            }
+            pthread_cond_wait(&g_q_cv, &g_q_mtx);
+            pthread_mutex_unlock(&g_q_mtx);
+            continue;
         }
         QueuedReq q = g_q[g_q_head];
         g_q_head = (g_q_head + 1) % SRV_QMAX;
         g_q_count--;
         pthread_mutex_unlock(&g_q_mtx);
+        if (g_prewarm_gate) idle_gate_foreground_begin(g_prewarm_gate);
         serve_connection(q.fd);
+        if (g_prewarm_gate) idle_gate_foreground_end(g_prewarm_gate);
     }
     return NULL;
 }
@@ -2923,9 +3046,11 @@ int main(int argc, char **argv) {
         g_q_timeout = atof(qt);
         if (g_q_timeout < 0) g_q_timeout = 0;
     }
+    prewarm_configure();
     if (pthread_create(&g_q_thread, NULL, queue_worker, NULL)) {
         fprintf(stderr, "serve: cannot start worker: %s\n", strerror(errno));
         close(srv);
+        if (g_prewarm_gate) { idle_gate_free(g_prewarm_gate); g_prewarm_gate = NULL; }
         rt_snapshot_free(g_snap);
         if (g_asr) asr_close(g_asr);
         if (g_tts) tts_close(g_tts);
@@ -2958,6 +3083,11 @@ int main(int argc, char **argv) {
     pthread_cond_broadcast(&g_q_cv);
     pthread_mutex_unlock(&g_q_mtx);
     if (g_q_started) pthread_join(g_q_thread, NULL);
+    if (g_prewarm_gate) {
+        idle_gate_stop(g_prewarm_gate);
+        idle_gate_free(g_prewarm_gate);
+        g_prewarm_gate = NULL;
+    }
     int pending[SRV_QMAX], npending = 0;
     pthread_mutex_lock(&g_q_mtx);
     while (g_q_count > 0) {
