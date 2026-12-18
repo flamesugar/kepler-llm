@@ -79,6 +79,7 @@ tests/test_engine_server
 tests/test_specdecode
 tests/test_specloop
 tests/test_kv_pool
+tests/test_gpu_kv_pool
 tests/test_paged_attn
 tests/test_paged_attn_gpu
 tests/test_manifest

@@ -1,5 +1,6 @@
 // kv_pool.c — reference-counted pages and sequence page tables.
 #include "kv_pool.h"
+#include "gpu.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +11,9 @@ struct KvPool {
     int      free_blocks;
     size_t   row_bytes, block_bytes;
     int     *refs;          // 0 = free
-    unsigned char *data;    // n_blocks * block_bytes
+    unsigned char *data;    // CPU arena: n_blocks * block_bytes
+    unsigned long long dev_base; // GPU arena: one contiguous device range
+    int      gpu;
     // Next-fit cursor keeps allocations O(1) amortized after frees.
     int      cursor;
 };
@@ -19,7 +22,8 @@ static int valid_id(const KvPool *p, int id) {
     return p && id >= 0 && id < p->n_blocks && p->refs[id] > 0;
 }
 
-KvPool *kv_pool_new(int tokens_per_block, int n_blocks, size_t row_bytes) {
+static KvPool *pool_alloc(int tokens_per_block, int n_blocks, size_t row_bytes,
+                          int gpu) {
     if (tokens_per_block <= 0 || n_blocks <= 0 || row_bytes == 0) return NULL;
     if ((size_t)tokens_per_block > (size_t)-1 / row_bytes) return NULL;
     size_t block_bytes = (size_t)tokens_per_block * row_bytes;
@@ -31,21 +35,39 @@ KvPool *kv_pool_new(int tokens_per_block, int n_blocks, size_t row_bytes) {
     p->row_bytes = row_bytes;
     p->block_bytes = block_bytes;
     p->free_blocks = n_blocks;
+    p->gpu = gpu;
     p->refs = calloc((size_t)n_blocks, sizeof *p->refs);
-    p->data = calloc((size_t)n_blocks, block_bytes);
-    if (!p->refs || !p->data) {
-        free(p->refs);
-        free(p->data);
-        free(p);
-        return NULL;
+    if (!p->refs) { free(p); return NULL; }
+    if (gpu) {
+        if (gpu_mem_alloc((size_t)n_blocks * block_bytes, &p->dev_base)) {
+            free(p->refs);
+            free(p);
+            return NULL;
+        }
+    } else {
+        p->data = calloc((size_t)n_blocks, block_bytes);
+        if (!p->data) {
+            free(p->refs);
+            free(p);
+            return NULL;
+        }
     }
     return p;
+}
+
+KvPool *kv_pool_new(int tokens_per_block, int n_blocks, size_t row_bytes) {
+    return pool_alloc(tokens_per_block, n_blocks, row_bytes, 0);
+}
+
+KvPool *kv_pool_new_gpu(int tokens_per_block, int n_blocks, size_t row_bytes) {
+    return pool_alloc(tokens_per_block, n_blocks, row_bytes, 1);
 }
 
 void kv_pool_free(KvPool *p) {
     if (!p) return;
     free(p->refs);
-    free(p->data);
+    if (p->gpu) gpu_mem_free(p->dev_base);
+    else free(p->data);
     free(p);
 }
 
@@ -58,6 +80,32 @@ long long kv_pool_total_bytes(const KvPool *p) {
     return p ? (long long)p->block_bytes * p->n_blocks : 0;
 }
 
+int kv_pool_is_gpu(const KvPool *p) { return p ? p->gpu : 0; }
+unsigned long long kv_pool_device_base(const KvPool *p) {
+    return p && p->gpu ? p->dev_base : 0;
+}
+unsigned long long kv_pool_block_device(const KvPool *p, int id) {
+    if (!valid_id(p, id) || !p->gpu) return 0;
+    return p->dev_base + (unsigned long long)id * p->block_bytes;
+}
+
+int kv_pool_upload_block(KvPool *p, int id, const void *src) {
+    if (!valid_id(p, id) || !p->gpu || !src) return -1;
+    return gpu_mem_h2d(kv_pool_block_device(p, id), src, p->block_bytes);
+}
+
+// Copy a page inside its pool: host memcpy for CPU pools, device-to-device
+// copy for GPU pools. Used by fork and copy-on-write truncation.
+static int block_copy(KvPool *p, int dst, int src) {
+    if (!p || !valid_id(p, dst) || !valid_id(p, src)) return -1;
+    if (p->gpu)
+        return gpu_mem_copy(kv_pool_block_device(p, dst),
+                            kv_pool_block_device(p, src), p->block_bytes);
+    memcpy(p->data + (size_t)dst * p->block_bytes,
+           p->data + (size_t)src * p->block_bytes, p->block_bytes);
+    return 0;
+}
+
 int kv_pool_alloc(KvPool *p) {
     if (!p || p->free_blocks == 0) return -1;
     for (int i = 0; i < p->n_blocks; i++) {
@@ -66,7 +114,8 @@ int kv_pool_alloc(KvPool *p) {
             p->refs[id] = 1;
             p->free_blocks--;
             p->cursor = (id + 1) % p->n_blocks;
-            memset(p->data + (size_t)id * p->block_bytes, 0, p->block_bytes);
+            if (!p->gpu)
+                memset(p->data + (size_t)id * p->block_bytes, 0, p->block_bytes);
             return id;
         }
     }
@@ -91,7 +140,7 @@ int kv_pool_refs(const KvPool *p, int id) {
 }
 
 void *kv_pool_block_data(KvPool *p, int id) {
-    if (!valid_id(p, id)) return NULL;
+    if (!valid_id(p, id) || p->gpu) return NULL;
     return p->data + (size_t)id * p->block_bytes;
 }
 
@@ -204,6 +253,10 @@ int kv_seq_truncate(KvSeq *s, int n_tokens) {
             if (kv_pool_free_blocks(s->pool) > 0)
                 cow_id = kv_pool_alloc(s->pool);
         }
+        if (cow_id >= 0 && block_copy(s->pool, cow_id, s->blocks[cow_idx])) {
+            kv_pool_unref(s->pool, cow_id);
+            cow_id = -1;
+        }
         if (cow_id < 0) {
             // Restore the shared pages popped above; they kept a reference
             // from their other owner, so ref + push re-creates the entries.
@@ -218,9 +271,6 @@ int kv_seq_truncate(KvSeq *s, int n_tokens) {
             }
             return -1;
         }
-        memcpy(kv_pool_block_data(s->pool, cow_id),
-               kv_pool_block_data(s->pool, s->blocks[cow_idx]),
-               kv_pool_block_bytes(s->pool));
     }
     while (s->n_blocks > need)
         if (table_pop(s)) return -1;
@@ -258,12 +308,17 @@ KvSeq *kv_seq_fork(const KvSeq *src) {
             kv_pool_unref(p, id);
             goto fail;
         }
-        memcpy(kv_pool_block_data(p, id),
-               kv_pool_block_data(p, src->blocks[full]),
-               kv_pool_block_bytes(p));
+        if (block_copy(p, id, src->blocks[full])) goto fail;
     }
     return dst;
 fail:
     kv_seq_free(dst);
     return NULL;
+}
+
+int kv_seq_upload_table(const KvSeq *s, unsigned long long dev_dst, int max_blocks) {
+    if (!s || !dev_dst || max_blocks <= 0 || s->n_blocks > max_blocks) return -1;
+    if (s->n_blocks == 0) return 0;
+    return gpu_mem_h2d(dev_dst, s->blocks,
+                       (size_t)s->n_blocks * sizeof *s->blocks);
 }

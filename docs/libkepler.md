@@ -535,14 +535,21 @@ C++ `Session::backend()`. `tests/test_backend` проверяет выбор б�
   поднял все три, а запрос во время окна тишины отложил прогрев до
   окончания запроса + `quiet_ms`. `tests/test_idle_gate` в `make test-fast`
   проверяет тишину, вложенный foreground, таймауты и `stop`.
-- `include/kv_pool.h` и `src/kv_pool.c` — заготовка под paged KV для
-  continuous batching: пул страниц фиксированного размера (`tokens_per_block ×
+- `include/kv_pool.h` и `src/kv_pool.c` — пул страниц paged KV для
+  continuous batching: страницы фиксированного размера (`tokens_per_block ×
   row_bytes`), refcount-страницы, таблицы последовательностей (`kv_seq_*`):
   резерв/рост/усечение, `kv_seq_fork` с общими полными страницами и
-  copy-on-write хвоста при усечении в общую страницу. Бэкенд-независимая
-  книга (CPU-память для тестов); GPU-версия отдаст device-страницы с тем же
-  интерфейсом. `tests/test_kv_pool` проверяет refcount, исчерпание пула,
-  fork/truncate и COW.
+  copy-on-write хвоста при усечении в общую страницу. `kv_pool_new()` держит
+  CPU-арену, `kv_pool_new_gpu()` — одну device-арену (`gpu_mem_alloc`):
+  fork/truncate делают device-to-device копии для CoW, `kv_pool_device_base`/
+  `kv_pool_block_device` отдают адреса страниц для `attn_paged_*`, а
+  `kv_pool_upload_block`/`kv_seq_upload_table` пишут страницу и строку
+  таблицы страниц (u32) прямо в device-память. `tests/test_kv_pool` проверяет
+  CPU-семантику (refcount, исчерпание пула, fork/truncate/COW);
+  `tests/test_gpu_kv_pool` — device-семантику (CoW через D2D, изоляция
+  страниц, таблицы) и сверяет f32/q8 paged attention, читающий K/V прямо из
+  device-страниц без перезагрузки на каждый вызов, с CPU-эталоном
+  (maxdiff ~2e-7, включая swish-гейт).
 - `include/paged_attn.h` и `src/paged_attn.c` — точный CPU-эталон paged
   attention для батчевого декода: B запросов (по строке на последовательность),
   каждая читает K/V своей последовательности через таблицу страниц `KvSeq`
