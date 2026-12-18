@@ -92,6 +92,15 @@ int      rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const i
 // Feed a prompt chunk; the last token goes through the LM head, the rest use
 // the batched prefill path.
 int      rt_prefill(Runtime *rt, const int *ids, int n);
+// Greedy speculative verification of `k` draft tokens after the current
+// history. Feeds the draft through one batched forward, accepts the longest
+// leading run that matches the model's own greedy choices and rolls the state
+// and history back to exactly after the accepted tokens. Returns the accepted
+// count (0..k) and stores the model's next greedy token in *bonus; feeding
+// that bonus then continues deterministically from the accepted prefix.
+// Works on the batched GPU prefill path and falls back to per-token feeding
+// elsewhere. The runtime must have a non-empty history and room for k tokens.
+int      rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus);
 // Length of `ids` already reflected in the live state, or 0 when the cache
 // cannot be reused (diverging or shorter prompt needs a full reset).
 int      rt_reusable_prefix(Runtime *rt, const int *ids, int n);

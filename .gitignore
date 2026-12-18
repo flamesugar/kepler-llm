@@ -72,6 +72,7 @@ tests/test_engine_worker
 tests/test_engine_client
 tests/test_engine_proc
 tests/test_engine_server
+tests/test_specdecode
 tests/test_kv_pool
 tests/test_paged_attn
 tests/test_paged_attn_gpu

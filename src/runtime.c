@@ -1547,6 +1547,153 @@ int rt_greedy(Runtime *rt) {
     return bi;
 }
 
+// ---- speculative draft verification -------------------------------------
+static int spec_argmax(const float *v, int n) {
+    int b = 0;
+    for (int i = 1; i < n; i++) if (v[i] > v[b]) b = i;
+    return b;
+}
+
+// Final norm + LM head for one hidden row. The row came from the hidden-state
+// batch output; the head GEMV runs on the device one row at a time (a batched
+// multi-row head GEMV is the next step for throughput).
+static int spec_logits_row(Runtime *rt, const float *x, float *xn,
+                           unsigned long long d_xn, float *logits) {
+    const QwModel *m = &rt->mdl->m;
+    const int E = m->hp.n_embd, V = m->hp.n_vocab;
+    double ss = 0;
+    for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)(ss / E) + m->hp.eps);
+    for (int i = 0; i < E; i++)
+        xn[i] = x[i] * inv * (m->output_norm ? m->output_norm[i] : 1.0f);
+    if (gpu_mem_h2d(d_xn, xn, (size_t)E * 4)) return -1;
+    QwGpu *G = rt->mdl->g;
+    GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
+    if (gpu_gemv_dev(head, d_xn, rt->gs->d_logits)) return -1;
+    if (gpu_mem_d2h(logits, rt->gs->d_logits, (size_t)V * 4)) return -1;
+    return 0;
+}
+
+int rt_verify_draft(Runtime *rt, const int *draft, int k, int *bonus) {
+    if (!rt || !draft || k <= 0 || k > 64 || !bonus) return -1;
+    const int V = rt_m_vocab(rt->mdl);
+    for (int i = 0; i < k; i++)
+        if (draft[i] < 0 || draft[i] >= V) {
+            rt_set_error("draft token out of range");
+            return -1;
+        }
+    if (rt->n_hist <= 0 || rt->pos <= 0 || !rt->logits) {
+        rt_set_error("draft verification needs a non-empty history");
+        return -1;
+    }
+    if (rt->pos + k > rt->n_ctx) {
+        rt_set_error("draft does not fit in the context window");
+        return -1;
+    }
+    int first = spec_argmax(rt->logits, V);
+    if (draft[0] != first) {
+        // Nothing was fed; the state is already at the right position.
+        *bonus = first;
+        return 0;
+    }
+    RtSnap *snap = rt_snapshot(rt);
+    if (!snap) {
+        rt_set_error("cannot snapshot state for draft verification");
+        return -1;
+    }
+
+    int accepted = 1, mismatch = 0, bonus_full = -1, rc = -1;
+    int use_batch = !rt_is_g4(rt) && rt->gs && rt->mdl->g &&
+                    rt->mdl->g->full_ready && rt->il0 == 0;
+    if (use_batch) {
+        const QwModel *m = &rt->mdl->m;
+        const int E = m->hp.n_embd;
+        float *hx = malloc((size_t)k * E * 4);
+        float *xn = malloc((size_t)E * 4);
+        float *lg = malloc((size_t)V * 4);
+        unsigned long long d_xn = 0;
+        if (!hx || !xn || !lg ||
+            gpu_mem_alloc((size_t)E * 4, &d_xn)) {
+            free(hx); free(xn); free(lg);
+            rt_set_error("out of memory for draft verification");
+            goto done;
+        }
+        if (qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->mdl->g, rt->gs,
+                                        draft, k, rt->pos, hx)) {
+            gpu_mem_free(d_xn);
+            free(hx); free(xn); free(lg);
+            rt_set_error("batched draft forward failed");
+            rt_restore(rt, snap);
+            goto done;
+        }
+        for (int i = 0; i < k; i++) {
+            if (spec_logits_row(rt, hx + (size_t)i * E, xn, d_xn, lg)) {
+                gpu_mem_free(d_xn);
+                free(hx); free(xn); free(lg);
+                rt_set_error("draft logits failed");
+                rt_restore(rt, snap);
+                goto done;
+            }
+            int pred = spec_argmax(lg, V);
+            if (i == k - 1) {
+                bonus_full = pred;
+                if (accepted == k)
+                    memcpy(rt->logits, lg, (size_t)V * 4);
+            } else if (accepted == i + 1 && pred == draft[i + 1]) {
+                accepted++;
+            } else if (accepted == i + 1) {
+                mismatch = 1;
+                break;
+            }
+        }
+        gpu_mem_free(d_xn);
+        free(hx); free(xn); free(lg);
+        if (accepted == k) {
+            for (int i = 0; i < k; i++) rt->hist[rt->n_hist++] = draft[i];
+            rt->pos += k;
+            *bonus = bonus_full;
+            rc = k;
+            goto done;
+        }
+    } else {
+        for (int i = 0; i < k; i++) {
+            if (rt_feed(rt, draft[i])) {
+                rt_set_error("draft feed failed");
+                rt_restore(rt, snap);
+                goto done;
+            }
+            int pred = spec_argmax(rt->logits, V);
+            if (i == k - 1) bonus_full = pred;
+            else if (pred == draft[i + 1]) accepted++;
+            else { mismatch = 1; break; }
+        }
+        if (accepted == k) {
+            *bonus = bonus_full;
+            rc = k;
+            goto done;
+        }
+        (void)mismatch;
+    }
+
+    // Partial acceptance: roll back the speculative tail and replay only the
+    // accepted prefix (batched, head on the last token). This is exact even
+    // for hybrid/recurrent state where the KV cache alone is not enough.
+    if (rt_restore(rt, snap)) {
+        rt_set_error("cannot restore state after draft mismatch");
+        goto done;
+    }
+    if (rt_prefill(rt, draft, accepted)) {
+        rt_set_error("cannot replay the accepted draft prefix");
+        goto done;
+    }
+    *bonus = spec_argmax(rt->logits, V);
+    rc = accepted;
+
+done:
+    rt_snapshot_free(snap);
+    return rc;
+}
+
 int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     if (!rt || !ids || n <= 0 || !out) return -1;
     if (rt_is_g4(rt)) {
