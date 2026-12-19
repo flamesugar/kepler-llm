@@ -175,6 +175,12 @@ static const ChatTool g_agent[] = {
       "\"path\":{\"type\":\"string\",\"description\":\"Optional output PNG path.\"},"
       "\"target\":{\"type\":\"string\",\"description\":\"active for the focused window, desktop for the whole screen (default).\"}},"
       "\"required\":[]}" },
+    { "open",
+      "Open a URL, file or directory in the desktop's default application "
+      "(browser, editor, file manager). Paths may start with ~ or Desktop/.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"target\":{\"type\":\"string\",\"description\":\"URL or file/directory path to open.\"}},"
+      "\"required\":[\"target\"]}" },
     { "active_window",
       "Describe the currently focused window: title, application, id, source and geometry.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -216,7 +222,7 @@ int agent_tool_needs_approval(const char *name) {
     return name && (!strcmp(name, "write_file") || !strcmp(name, "run_command") ||
                     !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
-                    !strcmp(name, "mouse"));
+                    !strcmp(name, "mouse") || !strcmp(name, "open"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -362,6 +368,12 @@ char *agent_tool_summary(const char *name, const char *args) {
         size_t n = text ? strlen(text) : 0;
         free(text);
         return kl_asprintf("type_text(%zu chars)", n);
+    } else if (!strcmp(name, "open")) {
+        char target[160];
+        if (agent_arg_str(args, "target", target, sizeof target) == 0) {
+            for (char *p = target; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+            return kl_asprintf("open(%s)", target);
+        }
     } else if (!strcmp(name, "press_key")) {
         char key[96];
         if (agent_arg_str(args, "key", key, sizeof key) == 0)
@@ -424,6 +436,17 @@ char *agent_tool_resource(const char *name, const char *args) {
             return strdup(raw);
         }
         return strdup(active ? "active" : "desktop");
+    }
+    if (!strcmp(name, "open")) {
+        char *target = agent_arg_dup(args, "target");
+        if (!target || !*target) { free(target); return strdup(""); }
+        if (strstr(target, "://") || !strncmp(target, "mailto:", 7)) return target;
+        char path[PATH_MAX];
+        if (agent_tool_expand_path(target, path, sizeof path) == 0) {
+            free(target);
+            return strdup(path);
+        }
+        return target;
     }
     if (!strcmp(name, "active_window")) return strdup("active_window");
     if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
@@ -961,6 +984,32 @@ static int tool_press_key(const char *args, char **out) {
     return 0;
 }
 
+static int tool_open(const char *args, char **out) {
+    char raw[PATH_MAX], target[PATH_MAX];
+    if (agent_arg_str(args, "target", raw, sizeof raw) || !raw[0]) {
+        *out = strdup("ERROR: open needs a non-empty \"target\" string.");
+        return -1;
+    }
+    if (strstr(raw, "://") || !strncmp(raw, "mailto:", 7)) {
+        if (snprintf(target, sizeof target, "%s", raw) >= (int)sizeof target) {
+            *out = strdup("ERROR: open target is too long.");
+            return -1;
+        }
+    } else if (agent_tool_expand_path(raw, target, sizeof target) != 0) {
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_desktop_open(target, &err);
+    if (rc) {
+        *out = err ? err : strdup("ERROR: could not open the target.");
+        return -1;
+    }
+    free(err);
+    *out = kl_asprintf("Opened %s.", target);
+    return 0;
+}
+
 static int tool_mouse(const char *args, char **out) {
     char action[32] = "click", button[32] = "left";
     agent_arg_str(args, "action", action, sizeof action);
@@ -994,6 +1043,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
+    if (!strcmp(name, "open")) return tool_open(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
     if (!strcmp(name, "clipboard_read")) return tool_clipboard_read(out);
     if (!strcmp(name, "clipboard_write")) return tool_clipboard_write(args, out);
@@ -1001,7 +1051,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, write_file, run_command, screenshot, active_window, "
-                       "clipboard_read, clipboard_write, type_text, press_key, mouse.", name);
+                       "view_image, write_file, run_command, screenshot, open, "
+                       "active_window, clipboard_read, clipboard_write, type_text, "
+                       "press_key, mouse.", name);
     return -1;
 }

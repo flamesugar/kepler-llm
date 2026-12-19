@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 12 && plan.n == 3, "tools: agent has 12, plan has 3");
+    check(all.n == 13 && plan.n == 3, "tools: agent has 13, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -59,6 +59,7 @@ int main(void) {
           agent_tool_needs_approval("type_text") &&
           agent_tool_needs_approval("press_key") &&
           agent_tool_needs_approval("mouse") &&
+          agent_tool_needs_approval("open") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("active_window") &&
@@ -238,6 +239,10 @@ int main(void) {
               has(res, "no clipboard reader"),
               "desktop: clipboard_read reports missing backend");
         free(res); res = NULL;
+        check(agent_tool_run("open", "{\"target\":\"https://example.com\"}", &res) == -1 &&
+              has(res, "no desktop opener"),
+              "desktop: open reports missing opener");
+        free(res); res = NULL;
 
         const char *xdo =
             "#!/bin/sh\n"
@@ -276,6 +281,15 @@ int main(void) {
         f = fopen(pth, "w");
         if (f) { fputs(imp, f); fclose(f); chmod(pth, 0755); }
 
+        const char *xopen =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "exit 0\n";
+        snprintf(pth, sizeof pth, "%s/xdg-open", db);
+        f = fopen(pth, "w");
+        if (f) { fputs(xopen, f); fclose(f); chmod(pth, 0755); }
+        snprintf(pth, sizeof pth, "%s/import", db);   // keep for later unlink
+
         setenv("KEPLER_DESK_LOG", logf, 1);
         char clipf[512];
         snprintf(clipf, sizeof clipf, "%s/clip", dtmp);
@@ -310,6 +324,14 @@ int main(void) {
         check(agent_tool_run("mouse", "{\"action\":\"scroll\",\"amount\":-2}", &res) == 0,
               "desktop: mouse scroll succeeds");
         free(res); res = NULL;
+        check(agent_tool_run("open", "{\"target\":\"https://example.com/a b\"}", &res) == 0 &&
+              has(res, "Opened https://example.com/a b"),
+              "desktop: open launches a URL");
+        free(res); res = NULL;
+        check(agent_tool_run("open", "{\"target\":\"Desktop/note.txt\"}", &res) == 0 &&
+              has(res, "Opened ") && has(res, "note.txt"),
+              "desktop: open expands Desktop paths");
+        free(res); res = NULL;
 
         f = fopen(logf, "rb");
         char lg[4096] = "";
@@ -318,9 +340,17 @@ int main(void) {
               has(lg, "key ctrl+l") &&
               has(lg, "mousemove 15 25") &&
               has(lg, "click --repeat 1 1") &&
-              has(lg, "click --repeat 2 5"),
+              has(lg, "click --repeat 2 5") &&
+              has(lg, "https://example.com/a b") &&
+              has(lg, "note.txt"),
               "desktop: input helpers pass expected arguments");
 
+        check(agent_tool_run("open", "{}", &res) == -1 &&
+              has(res, "needs a non-empty"), "desktop: open validates target");
+        free(res); res = NULL;
+        check(agent_tool_run("open", "{\"target\":\"--bogus\"}", &res) == -1 &&
+              has(res, "must not start with"), "desktop: open rejects options");
+        free(res); res = NULL;
         check(agent_tool_run("clipboard_write", "{}", &res) == -1 &&
               has(res, "needs a \"text\""), "desktop: clipboard_write validates text");
         free(res); res = NULL;
@@ -377,6 +407,7 @@ int main(void) {
         snprintf(pth, sizeof pth, "%s/xclip", db); unlink(pth);
         snprintf(pth, sizeof pth, "%s/import", db); unlink(pth);
         snprintf(pth, sizeof pth, "%s/ffmpeg", db); unlink(pth);
+        snprintf(pth, sizeof pth, "%s/xdg-open", db); unlink(pth);
         rmdir(db); rmdir(dtmp);
     }
 

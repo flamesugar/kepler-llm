@@ -681,6 +681,43 @@ int agent_desktop_press_key(const char *combo, char **err) {
     return -1;
 }
 
+// ---- open ------------------------------------------------------------------
+
+// Open a URL, file or directory in the desktop's default application. No
+// shell is involved; the target is passed as a single argv entry.
+int agent_desktop_open(const char *target, char **err) {
+    if (err) *err = NULL;
+    if (!target || !*target) {
+        if (err) *err = strdup("open needs a non-empty target");
+        return -1;
+    }
+    if (target[0] == '-') {
+        if (err) *err = strdup("open target must not start with '-'");
+        return -1;
+    }
+    char *av[4];
+    int n = 0;
+    if (have_exe("xdg-open")) {
+        av[n++] = "xdg-open";
+        av[n++] = (char *)target;
+    } else if (have_exe("gio")) {
+        av[n++] = "gio";
+        av[n++] = "open";
+        av[n++] = (char *)target;
+    } else {
+        if (err) *err = strdup("no desktop opener available "
+                               "(install xdg-utils for xdg-open or gio)");
+        return -1;
+    }
+    av[n] = NULL;
+    if (run_simple(av, 8000) != 0) {
+        if (err) *err = kl_asprintf("could not open %s (is a graphical session running?)",
+                                    target);
+        return -1;
+    }
+    return 0;
+}
+
 // ---- mouse -----------------------------------------------------------------
 
 int agent_desktop_mouse(const char *action, int x, int y, const char *button,

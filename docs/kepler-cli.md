@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -244,18 +244,21 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
-- `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена
-  (`clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
-  спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
+- `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска
+  (`open`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`,
+  `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `active_window` и `screenshot`
   только читают и разрешены без вопроса.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
-  (headless-браузер). Рабочий стол обслуживают внешние консольные
-  помощники (`hyprctl`, `xdotool`, `grim`/`gnome-screenshot`/`spectacle`/
-  `scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`,
-  `ydotool`); если нужного нет, инструмент возвращает конкретную ошибку.
+  (headless-браузер). `open` открывает URL/файл/каталог приложением по
+  умолчанию без shell (`xdg-open`, иначе `gio open`; пути `~`/`Desktop/`
+  раскрываются, цель с `-` отвергается). Рабочий стол обслуживают внешние
+  консольные помощники (`xdg-open`/`gio`, `hyprctl`, `xdotool`,
+  `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
+  `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`); если нужного
+  нет, инструмент возвращает конкретную ошибку.
 - Политики: `policy <инструмент> <шаблон> <allow|ask|deny>` в `chat.conf`,
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; побеждает последнее правило.
