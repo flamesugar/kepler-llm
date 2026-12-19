@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """perf_audio.py — measure and gate the native TTS/ASR speed.
 
-Speed is part of the model contract (AGENT 3.7): a change that keeps the
-transcript right but doubles the synthesis time is a regression. This tool
+Speed is part of the model contract: a change that keeps the transcript
+right but doubles the synthesis time is a regression. This tool
 synthesises a fixed phrase, transcribes it back, and compares both timings
 with a saved baseline. It is deliberately separate from the LLM gate because
 the metrics are RTF/seconds, not tokens/s.

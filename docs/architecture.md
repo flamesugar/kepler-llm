@@ -277,25 +277,29 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/forward_gpu_internal.h` | общий профиль и интерфейс стадий |
 | `src/onnx.c` | парсер ONNX |
 | `src/onnx_exec.c` | backend-neutral исполнитель графа и диспетчер операторов |
-| `src/onnx_exec_cpu.c` | CPU-операторы ONNX и параллельные воркеры |
+| `src/onnx_exec_cpu.c` | CPU-математические/параллельные операторы ONNX и воркеры |
+| `src/onnx_exec_cpu_shape.c` | CPU-операторы формы и перемещения данных (shape, gather/slice/concat, pad, scatter и т. п.) |
 | `src/onnx_exec_gpu.c` | диспетчеризация операторов ONNX на устройство |
 | `src/onnx_exec_internal.h` | приватные структуры/хелперы ONNX-исполнителя |
 | `src/onnx_gpu.c` | CUDA-ядра операторов ONNX |
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
 | `src/backend_ops.c` | реестр именованных f32-операций: CPU-эталоны и CUDA-запускалки общих ядер (`layer_norm`, `gelu`, `softmax`, `add`, `matmul`) |
+| `src/vision.c`, `src/vision_image.c` | башня CLIP: препроцессинг изображения и сам проход |
 | `src/vision_gpu.c` | башня CLIP и проектор на карте (авто с 96 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
 | `src/vision_gemma4.c` | Gemma 4 vision (CPU-эталон): patch-embedding 48×48, 2D RoPE, 3×3 average pool, проектор с GELU |
 | `src/vision_gemma4_gpu.c` | башня и проектор Gemma 4 на карте (авто с 256 патч-токенов; `KEPLER_VISION_GPU=1/0` форсирует) |
-| `src/audio.c`, `src/audio_gemma4.c` | Gemma 4 audio (`gemma4a`, CPU): манифест/загрузка, 128-bin log-mel, Conformer и проектор; `rt_feed_audio` в `src/runtime.c` |
-| `src/asr.c`, `src/tts.c` | пайплайны GigaAM CTC и VITS на этом исполнителе |
+| `src/audio.c`, `src/audio_gemma4.c`, `src/audio_gemma4_mel.c` | Gemma 4 audio (`gemma4a`, CPU): манифест/загрузка, log-mel frontend, Conformer и проектор; `rt_feed_audio` в `src/runtime_media.c` |
+| `src/asr.c`, `src/tts.c`, `src/tts_text.c` | пайплайны GigaAM CTC и VITS на этом исполнителе; словарь и токенизатор TTS |
 | `src/pipeline.c` | общая обёртка ONNX-пайплайна: `kepler.json`, граф, исполнитель, выбор бэкенда |
 | `src/pipelines.c` | реестр видов пайплайнов: env-переменные, имена файлов, исторические каталоги, автопоиск |
 | `src/manifest.c` | чтение `kepler.json`: рёбра графа и параметры пайплайна |
 | `src/model_dir.c` | общие правила: каталог/файл, путь манифеста, side-файлы, `kind` |
 | `src/families.c` | явный список семейств и их статусов (`supported`/`experimental`) |
-| `src/runtime.c`, `src/runtime_snap.c` | загрузка модели/сессий, forward-диспетчер; снапшоты префикса и restore |
+| `src/runtime.c`, `src/runtime_gpu.c` | загрузка модели/сессий, forward-диспетчер; планирование VRAM и загрузка весов на GPU |
+| `src/runtime_snap.c`, `src/runtime_spec.c`, `src/runtime_media.c` | снапшоты префикса и restore; спекулятивный decode; медиа-входы |
 | `src/runtime_internal.h` | приватное состояние `Runtime`/`RtModel`/`RtSnap` |
+| `src/chat.c`, `src/chat_render.c` | разбор tool-call и диалекты; рендер промптов (ChatML, generic, JSON, Gemma 4 DSL) |
 | `src/chat_ui.c`, `src/chat_ui_render.c` | состояние чата; раскладка и отрисовка кадра |
-| `tools/serve.c`, `tools/serve_http.c` | HTTP-сервер, endpoints и общий HTTP-слой |
+| `tools/serve.c`, `tools/serve_chat.c`, `tools/serve_http.c` | HTTP-сервер, генерация/чат и общий HTTP-слой |
 | `tools/serve_audio.c`, `tools/serve_image.c`, `tools/serve_queue.c` | аудио-входы/выход, изображения и vision, очередь и idle-prewarm |
-| `tools/kepler.c`, `tools/kepler_pull.c` | CLI и команда `kepler pull` |
+| `tools/kepler.c`, `tools/kepler_runs.c`, `tools/kepler_pull.c` | CLI, запуск/демон моделей и `kepler pull` |
