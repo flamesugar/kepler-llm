@@ -67,7 +67,7 @@ CHATCFG_OBJ := src/chat_config.o
 # Full-screen chat UI (transcript, palette, mouse); frontend-only.
 CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o
 # MCP stdio client for agent mode; frontend-only.
-MCP_OBJ := src/mcp.o
+MCP_OBJ := src/mcp.o src/mcp_http.o
 # Append-only journal of a chat session; frontend-only.
 SESSIONLOG_OBJ := src/session_log.o
 # `kepler sessions` frontend over the journal; frontend-only.
@@ -653,6 +653,6 @@ clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
 	rm -rf build/tests
 	rm -f src/kepler.o src/tool_guard.o src/remote.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o
-	rm -f $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
+	rm -f $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib
