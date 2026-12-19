@@ -249,7 +249,7 @@ tools/serve: tools/serve.c tools/serve_audio.c tools/serve_image.c tools/serve_q
 tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c $(OBJ_CORE)
