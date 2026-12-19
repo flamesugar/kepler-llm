@@ -33,6 +33,8 @@
 #define SCHED_MAX_TITLE      AGENT_SCHEDULE_MAX_TITLE
 #define SCHED_MAX_MESSAGE    AGENT_SCHEDULE_MAX_MESSAGE
 #define SCHED_MAX_EVERY      AGENT_SCHEDULE_MAX_EVERY
+#define SCHED_MAX_CRON       AGENT_SCHEDULE_MAX_CRON
+#define SCHED_MAX_CRON_MISSED 10000LL
 #define SCHED_MAX_STORE      (4u * 1024u * 1024u)
 #define SCHED_MAX_HISTORY    500
 #define SCHED_MAX_HIST_FILE  (2u * 1024u * 1024u)
@@ -45,6 +47,7 @@ typedef struct {
     char *message;
     long long due;
     long long every;
+    char *cron;         // optional 5-field cron expression (local time)
     long long created;
     long long updated;
     long long last_fired;
@@ -113,6 +116,302 @@ static int has_bad_control_ws(const char *s) {
 static int has_nonspace(const char *s) {
     for (; *s; s++)
         if (!isspace((unsigned char)*s)) return 1;
+    return 0;
+}
+
+// ---- cron expressions ------------------------------------------------------
+// Standard 5-field expressions (minute hour day-of-month month weekday) and
+// @hourly/@daily/@weekly/@monthly/@yearly macros evaluated in local time.
+
+typedef struct {
+    unsigned long long minute; // bits 0..59
+    unsigned long long hour;   // bits 0..23
+    unsigned long long dom;    // bits 1..31 (0 unused)
+    unsigned long long mon;    // bits 1..12
+    unsigned long long dow;    // bits 0..6 (Sun=0)
+    int dom_any, dow_any;
+} CronSpec;
+
+static int cron_ci_equal(const char *a, const char *lower) {
+    for (int i = 0; i < 3; i++) {
+        if (!a[i]) return 0;
+        if (tolower((unsigned char)a[i]) != lower[i]) return 0;
+    }
+    return a[3] == 0;
+}
+
+static int cron_name_value(const char *s, int is_dow) {
+    static const char *const dows[] = {
+        "sun", "mon", "tue", "wed", "thu", "fri", "sat"
+    };
+    static const char *const mons[] = {
+        "jan", "feb", "mar", "apr", "may", "jun",
+        "jul", "aug", "sep", "oct", "nov", "dec"
+    };
+    if (strlen(s) != 3) return -1;
+    if (is_dow) {
+        for (int i = 0; i < 7; i++)
+            if (cron_ci_equal(s, dows[i])) return i;
+        return -1;
+    }
+    for (int i = 0; i < 12; i++)
+        if (cron_ci_equal(s, mons[i])) return i + 1;
+    return -1;
+}
+
+static int cron_parse_val(const char *s, int is_dow, int is_mon, int *out) {
+    if (!s || !*s) return -1;
+    int all_digits = 1;
+    for (const char *p = s; *p; p++)
+        if (!isdigit((unsigned char)*p)) { all_digits = 0; break; }
+    if (all_digits) {
+        int v = 0;
+        for (const char *p = s; *p; p++) {
+            if (v > 100000) return -1;
+            v = v * 10 + (*p - '0');
+        }
+        *out = v;
+        return 0;
+    }
+    if (is_dow || is_mon) {
+        int v = cron_name_value(s, is_dow);
+        if (v >= 0) { *out = v; return 0; }
+    }
+    return -1;
+}
+
+static int cron_parse_field(const char *field, int min, int max,
+                            int is_dow, int is_mon,
+                            unsigned long long *mask_out, int *any_out) {
+    *mask_out = 0;
+    *any_out = 0;
+    if (!field || !*field || strlen(field) >= 64) return -1;
+    if (!strcmp(field, "*")) *any_out = 1;
+    const char *p = field;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == 0 || len >= 64) return -1;
+        char tok[64];
+        memcpy(tok, p, len);
+        tok[len] = 0;
+        int step = 1;
+        char *slash = strchr(tok, '/');
+        if (slash) {
+            if (strchr(slash + 1, '/')) return -1;
+            *slash = 0;
+            const char *ss = slash + 1;
+            if (!*ss) return -1;
+            int st = 0;
+            for (const char *q = ss; *q; q++) {
+                if (!isdigit((unsigned char)*q)) return -1;
+                if (st > 1000) return -1;
+                st = st * 10 + (*q - '0');
+            }
+            if (st <= 0 || st > max - min + 1) return -1;
+            step = st;
+        }
+        int lo, hi;
+        if (!strcmp(tok, "*")) {
+            lo = min;
+            hi = (is_dow && max == 7) ? 6 : max;
+        } else {
+            char *dash = strchr(tok, '-');
+            if (dash) {
+                if (strchr(dash + 1, '-')) return -1;
+                *dash = 0;
+                if (cron_parse_val(tok, is_dow, is_mon, &lo) != 0 ||
+                    cron_parse_val(dash + 1, is_dow, is_mon, &hi) != 0)
+                    return -1;
+                if (lo < min || hi > max || lo > hi) return -1;
+            } else {
+                if (cron_parse_val(tok, is_dow, is_mon, &lo) != 0 ||
+                    lo < min || lo > max) return -1;
+                if (slash)
+                    hi = (is_dow && max == 7 && lo <= 6) ? 6 : max;
+                else
+                    hi = lo;
+            }
+        }
+        for (int v = lo; v <= hi; v += step) {
+            int bit = (is_dow && v == 7) ? 0 : v;
+            if (bit < 0 || bit > 63) return -1;
+            *mask_out |= 1ULL << bit;
+        }
+        if (!comma) break;
+        p = comma + 1;
+        if (!*p) return -1;
+    }
+    return *mask_out ? 0 : -1;
+}
+
+static int cron_normalize(const char *in, char *out, size_t cap) {
+    if (!in || !out || cap < 2) return -1;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = 0;
+    int pending = 0;
+    for (; *p; p++) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t') { pending = 1; continue; }
+        if (c < 0x20 || c == 0x7f) return -1;
+        if (pending && n > 0) {
+            if (n + 1 >= cap) return -1;
+            out[n++] = ' ';
+        }
+        pending = 0;
+        if (n + 1 >= cap) return -1;
+        out[n++] = (char)c;
+    }
+    if (n == 0) return -1;
+    out[n] = 0;
+    return 0;
+}
+
+static int cron_parse_norm(const char *norm, CronSpec *sp) {
+    const char *src = norm;
+    if (norm[0] == '@') {
+        if (!strcmp(norm, "@hourly")) src = "0 * * * *";
+        else if (!strcmp(norm, "@daily") || !strcmp(norm, "@midnight"))
+            src = "0 0 * * *";
+        else if (!strcmp(norm, "@weekly")) src = "0 0 * * 0";
+        else if (!strcmp(norm, "@monthly")) src = "0 0 1 * *";
+        else if (!strcmp(norm, "@yearly") || !strcmp(norm, "@annually"))
+            src = "0 0 1 1 *";
+        else
+            return -1;
+    }
+    char copy[SCHED_MAX_CRON + 1];
+    size_t len = strlen(src);
+    if (len >= sizeof copy) return -1;
+    memcpy(copy, src, len + 1);
+    char *tok[5];
+    int nt = 0;
+    char *p = copy;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (nt >= 5) return -1;
+        tok[nt++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) *p++ = 0;
+    }
+    if (nt != 5) return -1;
+    memset(sp, 0, sizeof *sp);
+    int any = 0;
+    if (cron_parse_field(tok[0], 0, 59, 0, 0, &sp->minute, &any) != 0 ||
+        cron_parse_field(tok[1], 0, 23, 0, 0, &sp->hour, &any) != 0 ||
+        cron_parse_field(tok[2], 1, 31, 0, 0, &sp->dom, &sp->dom_any) != 0 ||
+        cron_parse_field(tok[3], 1, 12, 0, 1, &sp->mon, &any) != 0 ||
+        cron_parse_field(tok[4], 0, 7, 1, 0, &sp->dow, &sp->dow_any) != 0)
+        return -1;
+    return 0;
+}
+
+static int cron_prepare(const char *in, char *norm, size_t cap, CronSpec *sp) {
+    if (cron_normalize(in, norm, cap) != 0) return -1;
+    return cron_parse_norm(norm, sp);
+}
+
+static int cron_day_ok(const CronSpec *sp, const struct tm *tm) {
+    int dm = (int)((sp->dom >> tm->tm_mday) & 1ULL);
+    int wm = (int)((sp->dow >> tm->tm_wday) & 1ULL);
+    if (sp->dom_any) return sp->dow_any ? 1 : wm;
+    if (sp->dow_any) return dm;
+    return dm || wm;
+}
+
+static int cron_tm_ok(const CronSpec *sp, const struct tm *tm) {
+    return ((sp->mon >> (tm->tm_mon + 1)) & 1ULL) &&
+           cron_day_ok(sp, tm) &&
+           ((sp->hour >> tm->tm_hour) & 1ULL) &&
+           ((sp->minute >> tm->tm_min) & 1ULL);
+}
+
+static int cron_recalc(struct tm *tm, time_t *out) {
+    tm->tm_isdst = -1;
+    time_t t = mktime(tm);
+    if (t == (time_t)-1) return -1;
+    struct tm c;
+    if (!localtime_r(&t, &c)) return -1;
+    *tm = c;
+    if (out) *out = t;
+    return 0;
+}
+
+static int cron_next_bit(unsigned long long mask, int from, int max) {
+    for (int v = from; v <= max; v++)
+        if ((mask >> v) & 1ULL) return v;
+    return -1;
+}
+
+// First matching minute strictly after `after` in local time, or 0 when no
+// match exists within ~10 years / time_t range.
+static long long cron_next_after(const char *expr, long long after) {
+    if (after < 0 || after > LLONG_MAX - 12LL * 366 * 86400) return 0;
+    CronSpec sp;
+    char norm[SCHED_MAX_CRON + 1];
+    if (cron_prepare(expr, norm, sizeof norm, &sp) != 0) return 0;
+    long long next_min = (after / 60 + 1) * 60;
+    time_t base = (time_t)next_min;
+    struct tm tm;
+    if (!localtime_r(&base, &tm)) return 0;
+    tm.tm_sec = 0;
+    if (cron_recalc(&tm, NULL) != 0) return 0;
+    int start_year = tm.tm_year;
+    for (int iter = 0; iter < 200000; iter++) {
+        if (tm.tm_year < start_year || tm.tm_year - start_year > 10)
+            return 0;
+        if (!((sp.mon >> (tm.tm_mon + 1)) & 1ULL)) {
+            tm.tm_mon++;
+            tm.tm_mday = 1;
+            tm.tm_hour = 0;
+            tm.tm_min = 0;
+            tm.tm_sec = 0;
+            if (cron_recalc(&tm, NULL) != 0) return 0;
+            continue;
+        }
+        if (!cron_day_ok(&sp, &tm)) {
+            tm.tm_mday++;
+            tm.tm_hour = 0;
+            tm.tm_min = 0;
+            tm.tm_sec = 0;
+            if (cron_recalc(&tm, NULL) != 0) return 0;
+            continue;
+        }
+        if (!((sp.hour >> tm.tm_hour) & 1ULL)) {
+            int nh = cron_next_bit(sp.hour, tm.tm_hour + 1, 23);
+            if (nh < 0) {
+                tm.tm_mday++;
+                tm.tm_hour = 0;
+            } else {
+                tm.tm_hour = nh;
+            }
+            tm.tm_min = 0;
+            tm.tm_sec = 0;
+            if (cron_recalc(&tm, NULL) != 0) return 0;
+            continue;
+        }
+        if (!((sp.minute >> tm.tm_min) & 1ULL)) {
+            int nm = cron_next_bit(sp.minute, tm.tm_min + 1, 59);
+            if (nm < 0) {
+                tm.tm_hour++;
+                tm.tm_min = 0;
+            } else {
+                tm.tm_min = nm;
+            }
+            tm.tm_sec = 0;
+            if (cron_recalc(&tm, NULL) != 0) return 0;
+            continue;
+        }
+        time_t cand = 0;
+        if (cron_recalc(&tm, &cand) != 0) return 0;
+        if (cron_tm_ok(&sp, &tm) && (long long)cand > after)
+            return (long long)cand;
+        tm.tm_min++;
+        tm.tm_sec = 0;
+        if (cron_recalc(&tm, NULL) != 0) return 0;
+    }
     return 0;
 }
 
@@ -436,11 +735,12 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
     memset(j, 0, sizeof *j);
     if (!line_is_object(p, len)) return -1;
     KlJsonCur obj = { p, p + len };
-    char *title = NULL, *message = NULL;
+    char *title = NULL, *message = NULL, *cron = NULL;
     long long id = 0, due = 0, every = 0, created = 0, updated = 0,
               last_fired = 0, fired = 0;
     int bad = get_string(obj, "title", 1, &title) != 0 ||
               get_string(obj, "message", 1, &message) != 0 ||
+              get_string(obj, "cron", 0, &cron) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
               get_ll(obj, "due", 0, &due) != 0 ||
               get_ll(obj, "every", 0, &every) != 0 ||
@@ -448,11 +748,24 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
               get_ll(obj, "updated", 0, &updated) != 0 ||
               get_ll(obj, "last_fired", 0, &last_fired) != 0 ||
               get_ll(obj, "fired", 0, &fired) != 0;
+    if (!bad && cron) {
+        char cnorm[SCHED_MAX_CRON + 1];
+        CronSpec cs;
+        if (!*cron || every != 0 ||
+            cron_prepare(cron, cnorm, sizeof cnorm, &cs) != 0) {
+            bad = 1;
+        } else {
+            free(cron);
+            cron = strdup(cnorm);
+            if (!cron) bad = 1;
+        }
+    }
     if (bad || id < 1 || id > SCHED_MAX_ID || due < 1 ||
         every > SCHED_MAX_EVERY || fired > SCHED_MAX_ID ||
         !valid_title(title) || !valid_message(message)) {
         free(title);
         free(message);
+        free(cron);
         return -1;
     }
     j->id = id;
@@ -460,6 +773,7 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
     j->message = message;
     j->due = due;
     j->every = every;
+    j->cron = cron;
     j->created = created;
     j->updated = updated;
     j->last_fired = last_fired;
@@ -511,6 +825,7 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
 static void job_free(SchedJob *j) {
     free(j->title);
     free(j->message);
+    free(j->cron);
     memset(j, 0, sizeof *j);
 }
 
@@ -672,10 +987,14 @@ static int job_json(KlBuf *b, const SchedJob *j) {
     if (kl_buf_s(b, "{\"id\":") || kl_buf_addf(b, "%lld", j->id) ||
         kl_buf_s(b, ",\"title\":") || kl_json_quote(b, j->title) ||
         kl_buf_s(b, ",\"message\":") || kl_json_quote(b, j->message) ||
-        kl_buf_addf(b, ",\"due\":%lld,\"every\":%lld,\"created\":%lld,"
-                       "\"updated\":%lld,\"last_fired\":%lld,\"fired\":%lld}",
-                    j->due, j->every, j->created, j->updated,
-                    j->last_fired, j->fired))
+        kl_buf_addf(b, ",\"due\":%lld,\"every\":%lld", j->due, j->every))
+        return -1;
+    if (j->cron && *j->cron &&
+        (kl_buf_s(b, ",\"cron\":") || kl_json_quote(b, j->cron)))
+        return -1;
+    if (kl_buf_addf(b, ",\"created\":%lld,\"updated\":%lld,"
+                       "\"last_fired\":%lld,\"fired\":%lld}",
+                    j->created, j->updated, j->last_fired, j->fired))
         return -1;
     return 0;
 }
@@ -894,14 +1213,10 @@ static long long jobs_next_due(const JobList *l) {
 
 // ---- public operations ------------------------------------------------------
 
-int agent_schedule_add(const char *title_in, const char *message_in,
-                       long long due, long long every, long long now,
-                       long long *id_out, int json, char **out, char **err) {
-    if (id_out) *id_out = 0;
-    if (out) *out = NULL;
-    if (err) *err = NULL;
-    if (now <= 0)
-        return sched_err(err, "ERROR: invalid current time.");
+static int prep_job_text(const char *title_in, const char *message_in,
+                         char **title_out, char **message_out, char **err) {
+    *title_out = NULL;
+    *message_out = NULL;
     char *title = sched_trimmed_dup(title_in ? title_in : "");
     if (!title) return sched_err(err, "ERROR: out of memory.");
     if (!*title) {
@@ -921,40 +1236,37 @@ int agent_schedule_add(const char *title_in, const char *message_in,
         return sched_err(err, "ERROR: out of memory.");
     }
     if (!*message || !has_nonspace(message)) {
-        free(title); free(message);
+        free(title);
+        free(message);
         return sched_err(err, "ERROR: schedule_add needs a non-empty "
                              "\"message\".");
     }
     if (!valid_message(message)) {
-        free(title); free(message);
+        free(title);
+        free(message);
         return sched_err(err, "ERROR: reminder message is too long "
                              "(limit %d bytes) or contains unsupported "
                              "control characters.", SCHED_MAX_MESSAGE);
     }
-    if (every < 0 || every > SCHED_MAX_EVERY) {
-        free(title); free(message);
-        return sched_err(err, "ERROR: reminder repeat interval is out of "
-                             "range (0..%lld seconds).", SCHED_MAX_EVERY);
-    }
-    if (due <= 0) {
-        free(title); free(message);
-        return sched_err(err, "ERROR: reminder time must be a positive "
-                             "Unix timestamp.");
-    }
-    if (due > now && due - now > SCHED_MAX_EVERY) {
-        free(title); free(message);
-        return sched_err(err, "ERROR: reminder time is too far in the future "
-                             "(limit 10 years).");
-    }
+    *title_out = title;
+    *message_out = message;
+    return 0;
+}
+
+// Insert a validated job. Takes ownership of title/message/cron.
+static int store_new_job(char *title, char *message, char *cron,
+                         long long due, long long every, long long now,
+                         long long *id_out, int json, char **out,
+                         char **err) {
     char *dir = sched_dir();
     if (!dir) {
-        free(title); free(message);
+        free(title); free(message); free(cron);
         return sched_err(err, "ERROR: cannot locate schedule directory "
                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
     }
     int lock = sched_lock_store(dir, err);
     if (lock < 0) {
-        free(dir); free(title); free(message);
+        free(dir); free(title); free(message); free(cron);
         return -1;
     }
     JobList list;
@@ -982,6 +1294,7 @@ int agent_schedule_add(const char *title_in, const char *message_in,
     j.message = message;
     j.due = due;
     j.every = every;
+    j.cron = cron;
     j.created = now;
     j.updated = now;
     if (jobs_push(&list, &j) != 0) {
@@ -991,6 +1304,7 @@ int agent_schedule_add(const char *title_in, const char *message_in,
     }
     title = NULL;
     message = NULL;
+    cron = NULL;
     if (write_jobs(&list, dir, err) != 0) {
         jobs_free(&list);
         goto done;
@@ -1013,13 +1327,19 @@ int agent_schedule_add(const char *title_in, const char *message_in,
             fmt_time(due, tb, sizeof tb);
             if (due > now) fmt_delta(due - now, db, sizeof db);
             else snprintf(db, sizeof db, "due now");
-            if (every > 0) fmt_delta(every, eb, sizeof eb);
-            *out = every > 0
-                ? kl_asprintf("scheduled reminder #%lld \"%s\" for %s "
-                              "(%s; repeats every %s)\n",
-                              id, nj->title, tb, db, eb)
-                : kl_asprintf("scheduled reminder #%lld \"%s\" for %s (%s)\n",
-                              id, nj->title, tb, db);
+            if (nj->cron && *nj->cron)
+                *out = kl_asprintf("scheduled reminder #%lld \"%s\" for %s "
+                                   "(%s; cron \"%s\")\n",
+                                   id, nj->title, tb, db, nj->cron);
+            else if (every > 0) {
+                fmt_delta(every, eb, sizeof eb);
+                *out = kl_asprintf("scheduled reminder #%lld \"%s\" for %s "
+                                   "(%s; repeats every %s)\n",
+                                   id, nj->title, tb, db, eb);
+            } else {
+                *out = kl_asprintf("scheduled reminder #%lld \"%s\" for %s "
+                                   "(%s)\n", id, nj->title, tb, db);
+            }
             if (!*out) {
                 jobs_free(&list);
                 sched_err(err, "ERROR: out of memory.");
@@ -1035,7 +1355,80 @@ done:
     free(dir);
     free(title);
     free(message);
+    free(cron);
     return rc;
+}
+
+int agent_schedule_add(const char *title_in, const char *message_in,
+                       long long due, long long every, long long now,
+                       long long *id_out, int json, char **out, char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return sched_err(err, "ERROR: invalid current time.");
+    char *title = NULL, *message = NULL;
+    if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
+        return -1;
+    if (every < 0 || every > SCHED_MAX_EVERY) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: reminder repeat interval is out of "
+                             "range (0..%lld seconds).", SCHED_MAX_EVERY);
+    }
+    if (due <= 0) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: reminder time must be a positive "
+                             "Unix timestamp.");
+    }
+    if (due > now && due - now > SCHED_MAX_EVERY) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: reminder time is too far in the future "
+                             "(limit 10 years).");
+    }
+    return store_new_job(title, message, NULL, due, every, now, id_out,
+                         json, out, err);
+}
+
+int agent_schedule_add_cron(const char *title_in, const char *message_in,
+                            const char *cron_in, long long now,
+                            long long *id_out, int json, char **out,
+                            char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return sched_err(err, "ERROR: invalid current time.");
+    char *title = NULL, *message = NULL;
+    if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
+        return -1;
+    char norm[SCHED_MAX_CRON + 1];
+    CronSpec cs;
+    if (!cron_in || cron_normalize(cron_in, norm, sizeof norm) != 0) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: cron expression is empty, too long "
+                             "(limit %d bytes) or contains control characters.",
+                         SCHED_MAX_CRON);
+    }
+    if (cron_parse_norm(norm, &cs) != 0) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: invalid cron expression: %s "
+                             "(expected 5 fields: minute hour day-of-month "
+                             "month day-of-week, or @hourly/@daily/@weekly/"
+                             "@monthly/@yearly)", norm);
+    }
+    long long due = cron_next_after(norm, now);
+    if (due <= now || due - now > SCHED_MAX_EVERY) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: cron expression has no upcoming run "
+                             "within 10 years: %s", norm);
+    }
+    char *cron = strdup(norm);
+    if (!cron) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: out of memory.");
+    }
+    return store_new_job(title, message, cron, due, 0, now, id_out, json,
+                         out, err);
 }
 
 int agent_schedule_cancel(long long id, int json, char **out, char **err) {
@@ -1169,11 +1562,17 @@ int agent_schedule_list(long long now, int limit, int history, int json,
             fmt_time(j->due, tb, sizeof tb);
             if (j->due > now) fmt_delta(j->due - now, db, sizeof db);
             else snprintf(db, sizeof db, "due now");
-            if (j->every > 0) fmt_delta(j->every, eb, sizeof eb);
-            if (kl_buf_addf(&b, "#%lld %s (%s%s%s) [%s]\n", j->id, tb, db,
-                            j->every > 0 ? ", every " : "",
-                            j->every > 0 ? eb : "", j->title) != 0 ||
-                buf_indented(&b, j->message, "  ") != 0)
+            int bad;
+            if (j->cron && *j->cron) {
+                bad = kl_buf_addf(&b, "#%lld %s (%s, cron \"%s\") [%s]\n",
+                                  j->id, tb, db, j->cron, j->title) != 0;
+            } else {
+                if (j->every > 0) fmt_delta(j->every, eb, sizeof eb);
+                bad = kl_buf_addf(&b, "#%lld %s (%s%s%s) [%s]\n", j->id, tb,
+                                  db, j->every > 0 ? ", every " : "",
+                                  j->every > 0 ? eb : "", j->title) != 0;
+            }
+            if (bad || buf_indented(&b, j->message, "  ") != 0)
                 goto oom;
         }
         if (limit > 0 && total > shown) {
@@ -1296,8 +1695,30 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
         qsort(due, (size_t)ndue, sizeof *due, job_cmp);
         for (int k = 0; k < ndue; k++) {
             SchedJob *j = due[k];
+            int is_cron = j->cron && *j->cron;
             long long missed = 0, next = 0;
-            if (j->every > 0) {
+            if (is_cron) {
+                long long cur = j->due;
+                for (;;) {
+                    long long nx = cron_next_after(j->cron, cur);
+                    if (nx <= 0) {
+                        next = 0;
+                        break;
+                    }
+                    if (nx <= now && missed < SCHED_MAX_CRON_MISSED) {
+                        missed++;
+                        cur = nx;
+                        continue;
+                    }
+                    if (nx <= now) {
+                        next = cron_next_after(j->cron, now);
+                        break;
+                    }
+                    next = nx;
+                    break;
+                }
+                if (next <= now) next = cron_next_after(j->cron, now);
+            } else if (j->every > 0) {
                 long long elapsed = now - j->due;
                 if (elapsed < 0) elapsed = 0;
                 long long occ = elapsed / j->every + 1;
@@ -1375,7 +1796,16 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             st.missed += missed;
             if (nr == 0) st.notified++;
             else st.notify_failed++;
-            if (j->every > 0) {
+            if (is_cron) {
+                if (next <= 0) {
+                    j->drop = 1;
+                } else {
+                    j->due = next;
+                    j->last_fired = now;
+                    if (j->fired < SCHED_MAX_ID) j->fired++;
+                    j->updated = now;
+                }
+            } else if (j->every > 0) {
                 j->due = next;
                 j->last_fired = now;
                 if (j->fired < SCHED_MAX_ID) j->fired++;

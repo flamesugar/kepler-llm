@@ -171,6 +171,37 @@ static int make_script(const char *path, const char *body) {
     return chmod(path, 0755);
 }
 
+static int add_cron_fails(const char *expr, const char *needle, long long now) {
+    char *out = NULL, *err = NULL;
+    long long id = 0;
+    int rc = agent_schedule_add_cron("T", "m", expr, now, &id, 0, &out, &err);
+    int okk = rc == -1 && err && strstr(err, needle) != NULL;
+    free(out);
+    free(err);
+    return okk;
+}
+
+static int cron_due_only(const char *expr, long long now, long long *due_out) {
+    char *out = NULL, *err = NULL;
+    long long id = 0;
+    int rc = agent_schedule_add_cron("C", "m", expr, now, &id, 1, &out, &err);
+    int okk = 0;
+    if (rc == 0 && out && id > 0) {
+        const char *p = strstr(out, "\"due\":");
+        if (p) {
+            *due_out = strtoll(p + 6, NULL, 10);
+            okk = 1;
+        }
+    }
+    char *co = NULL, *ce = NULL;
+    if (id > 0) agent_schedule_cancel(id, 0, &co, &ce);
+    free(co);
+    free(ce);
+    free(out);
+    free(err);
+    return okk;
+}
+
 #define RUN(args, json, rc, out, err) \
     run_cmd((int)(sizeof(args) / sizeof((args)[0])), (args), (json), \
             &(out), &(err), &(rc))
@@ -498,6 +529,236 @@ int main(void) {
            "core: malformed history is reported on list --history");
         free(out); free(err); out = err = NULL;
         unlink(histpath);
+    }
+
+    {   // cron expressions: parsing, next-run math, list/run JSON, CLI
+        char crondir[PATH_MAX], cronrundir[PATH_MAX], cronbaddir[PATH_MAX],
+             cronclidir[PATH_MAX];
+        char cronfile[PATH_MAX];
+        snprintf(crondir, sizeof crondir, "%s/cron", dir);
+        snprintf(cronrundir, sizeof cronrundir, "%s/cronrun", dir);
+        snprintf(cronbaddir, sizeof cronbaddir, "%s/cronbad", dir);
+        snprintf(cronclidir, sizeof cronclidir, "%s/croncli", dir);
+        snprintf(cronfile, sizeof cronfile, "%s/schedule.jsonl", crondir);
+        char *saved_tz = getenv("TZ") ? strdup(getenv("TZ")) : NULL;
+        setenv("TZ", "UTC", 1);
+        tzset();
+        setenv("KEPLER_SCHEDULE_DIR", crondir, 1);
+
+        ok(add_cron_fails("", "cron expression is empty", now) &&
+           add_cron_fails("   ", "cron expression is empty", now),
+           "cron: add rejects an empty expression");
+        ok(add_cron_fails("* * * *", "invalid cron expression", now) &&
+           add_cron_fails("* * * * * *", "invalid cron expression", now) &&
+           add_cron_fails("x * * * *", "invalid cron expression", now),
+           "cron: add rejects wrong field counts and garbage");
+        ok(add_cron_fails("60 * * * *", "invalid cron expression", now) &&
+           add_cron_fails("* 24 * * *", "invalid cron expression", now) &&
+           add_cron_fails("* * 0 * *", "invalid cron expression", now) &&
+           add_cron_fails("* * * 13 *", "invalid cron expression", now) &&
+           add_cron_fails("* * * * 8", "invalid cron expression", now),
+           "cron: add rejects out-of-range fields");
+        ok(add_cron_fails("*/0 * * * *", "invalid cron expression", now) &&
+           add_cron_fails("5-2 * * * *", "invalid cron expression", now) &&
+           add_cron_fails("1,,2 * * * *", "invalid cron expression", now) &&
+           add_cron_fails("@reboot", "invalid cron expression", now),
+           "cron: add rejects bad steps, ranges, lists and macros");
+        ok(add_cron_fails("0 0 31 2 *", "no upcoming run within 10 years",
+                          now),
+           "cron: impossible dates are rejected as having no next run");
+
+        char *cout = NULL, *cerr = NULL;
+        long long cid = 0;
+        ok(agent_schedule_add_cron("Daily", "drink", "@daily", now, &cid, 0,
+                                   &cout, &cerr) == 0 && cid == 1 && cout &&
+           has(cout, "scheduled reminder #1 \"Daily\"") &&
+           has(cout, "cron \"@daily\""),
+           "cron: add prints the cron expression in human output");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_list(now, 0, 0, 0, &cout, &cerr) == 0 && cout &&
+           has(cout, "(16h, cron \"@daily\") [Daily]") &&
+           has(cout, "  drink\n"),
+           "cron: list shows next run and the cron expression");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_list(now, 0, 0, 1, &cout, &cerr) == 0 && cout &&
+           has(cout, "\"due\":1800057600,\"every\":0,\"cron\":\"@daily\"") &&
+           has(cout, "\"created\":1800000000"),
+           "cron: JSON list includes the cron field and next due");
+        free(cout); free(cerr); cout = cerr = NULL;
+        long long nxt = 0;
+        ok(agent_schedule_next(&nxt, &cerr) == 0 && nxt == 1800057600,
+           "cron: next reports the computed cron due time");
+        free(cerr); cerr = NULL;
+        ok(agent_schedule_cancel(1, 0, &cout, &cerr) == 0,
+           "cron: cancel removes a cron reminder");
+        free(cout); free(cerr); cout = cerr = NULL;
+
+        long long cd = 0;
+        ok(cron_due_only("*/15 * * * *", now, &cd) && cd == now + 900,
+           "cron: */15 computes the next quarter hour");
+        ok(cron_due_only("59 * * * *", now, &cd) && cd == now + 3540,
+           "cron: a lone minute in every hour is found promptly");
+        ok(cron_due_only("59 23 * * *", now, &cd) && cd == now + 57540,
+           "cron: a late daily minute is found within the same day");
+        ok(cron_due_only("0 9 * * 1-5", now, &cd) && cd == 1800003600,
+           "cron: weekday range matches Friday 09:00");
+        ok(cron_due_only("0 0 1 * 0", now, &cd) && cd == 1800144000,
+           "cron: restricted day-of-month and weekday use OR semantics");
+        ok(cron_due_only("0 0 1 * *", now, &cd) && cd == 1801440000,
+           "cron: first of the month advances to February");
+        ok(cron_due_only("0 0 29 2 *", now, &cd) && cd == 1835395200,
+           "cron: leap-day expression finds 2028-02-29");
+        ok(cron_due_only("0 9 * jan,mar mon-fri", now, &cd) &&
+           cd == 1800003600,
+           "cron: month and weekday names are accepted");
+        ok(cron_due_only("0 0 * * 7", now, &cd) && cd == 1800144000,
+           "cron: weekday 7 means Sunday");
+        ok(cron_due_only("10-20/5 * * * *", now, &cd) && cd == now + 600,
+           "cron: numeric range with a step is accepted");
+        ok(cron_due_only("@hourly", now, &cd) && cd == now + 3600 &&
+           cron_due_only("@weekly", now, &cd) && cd == 1800144000 &&
+           cron_due_only("@monthly", now, &cd) && cd == 1801440000,
+           "cron: macros expand to hourly, weekly and monthly schedules");
+        ok(cron_due_only("0 0 * * *", now, &cd) && cd == 1800057600,
+           "cron: midnight evaluates in the UTC test timezone");
+
+        setenv("TZ", "UTC-3", 1);
+        tzset();
+        ok(cron_due_only("0 9 * * *", now, &cd) && cd == 1800079200,
+           "cron: expressions are evaluated in the local timezone");
+        setenv("TZ", "UTC", 1);
+        tzset();
+
+        // malformed stored cron fixtures
+        ok(mkdir(cronbaddir, 0700) == 0, "cron: fixture directory created");
+        char cronbadfile[PATH_MAX];
+        snprintf(cronbadfile, sizeof cronbadfile, "%s/schedule.jsonl",
+                 cronbaddir);
+        setenv("KEPLER_SCHEDULE_DIR", cronbaddir, 1);
+        ok(put_text(cronbadfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\","
+            "\"due\":1800000000,\"every\":0,\"cron\":\"bad\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "cron: fixture with a malformed cron expression");
+        ok(agent_schedule_list(now, 0, 0, 0, &cout, &cerr) == -1 && cerr &&
+           has(cerr, "schedule store is malformed on line 1"),
+           "cron: malformed stored cron is rejected");
+        free(cerr); cerr = NULL;
+        ok(put_text(cronbadfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\","
+            "\"due\":1800000000,\"every\":60,\"cron\":\"@daily\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "cron: fixture with both every and cron");
+        ok(agent_schedule_list(now, 0, 0, 0, &cout, &cerr) == -1 && cerr &&
+           has(cerr, "schedule store is malformed on line 1"),
+           "cron: stored reminder with every and cron is rejected");
+        free(cerr); cerr = NULL;
+
+        // firing cron reminders and collapsing missed occurrences
+        setenv("KEPLER_SCHEDULE_DIR", cronrundir, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+        if (logfile[0]) unlink(logfile);
+        AgentScheduleRunStats cst;
+        ok(agent_schedule_add_cron("Ping", "stand up", "*/15 * * * *", now,
+                                   &cid, 0, &cout, &cerr) == 0 && cid == 1,
+           "cron: schedule an every-15-minutes reminder");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_run(now + 900, &cst, 0, &cout, &cerr) == 0 &&
+           cst.fired == 1 && cst.notified == 1 && cst.missed == 0 &&
+           cst.next_due == now + 1800 && cout &&
+           has(cout, "reminder #1 \"Ping\"") && has(cout, "; next "),
+           "cron: firing advances to the next cron occurrence");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_run(now + 4500, &cst, 1, &cout, &cerr) == 0 &&
+           cst.fired == 1 && cst.missed == 3 && cst.next_due == now + 5400 &&
+           cout && has(cout, "\"missed\":3,\"next_due\":1800005400"),
+           "cron: missed occurrences collapse into one firing");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_list(now + 4500, 0, 0, 1, &cout, &cerr) == 0 &&
+           cout && has(cout, "\"due\":1800005400") &&
+           has(cout, "\"cron\":\"*/15 * * * *\"") &&
+           has(cout, "\"last_fired\":1800004500"),
+           "cron: list after firing shows the advanced due and cron");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_log(0, 0, &cout, &cerr) == 0 && cout &&
+           has(cout, "#1 Ping (notified; 3 missed collapsed; next "),
+           "cron: history records collapsed cron occurrences");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_cancel(1, 0, &cout, &cerr) == 0,
+           "cron: cancel after firing");
+        free(cout); free(cerr); cout = cerr = NULL;
+
+        ok(agent_schedule_add_cron("Weekday", "morning", "0 9 * * 1-5",
+                                   now, &cid, 0, &cout, &cerr) == 0,
+           "cron: schedule a weekday reminder");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_run(now + 3600, &cst, 0, &cout, &cerr) == 0 &&
+           cst.fired == 1 && cst.missed == 0 &&
+           cst.next_due == 1800262800,
+           "cron: weekday firing skips the weekend to Monday 09:00");
+        free(cout); free(cerr); cout = cerr = NULL;
+        ok(agent_schedule_cancel(1, 0, &cout, &cerr) == 0,
+           "cron: cancel the weekday reminder");
+        free(cout); free(cerr); cout = cerr = NULL;
+
+        // cron through the CLI
+        setenv("KEPLER_SCHEDULE_DIR", cronclidir, 1);
+        char *h[] = { "help" };
+        ok(RUN(h, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "--cron EXPR") && has(out, "5-field expression"),
+           "cli: help documents --cron expressions");
+        free(out); free(err); out = err = NULL;
+        char *ca[] = { "add", "Check in", "--cron", "*/15 * * * *",
+                       "--title", "Cron", "--json" };
+        ok(RUN(ca, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"action\":\"add\"") &&
+           has(out, "\"cron\":\"*/15 * * * *\""),
+           "cli: add --cron stores a cron reminder in JSON");
+        free(out); free(err); out = err = NULL;
+        char *ca2[] = { "add", "--message", "Daily note", "--cron", "@daily",
+                        "--title", "Daily" };
+        ok(RUN(ca2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "scheduled reminder #2 \"Daily\"") &&
+           has(out, "cron \"@daily\""),
+           "cli: add --cron prints a human confirmation");
+        free(out); free(err); out = err = NULL;
+        char *cb1[] = { "add", "x", "--cron", "* * * * *", "--in", "1m" };
+        ok(RUN(cb1, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --cron or --in/--at, not both"),
+           "cli: add rejects --cron with --in/--at");
+        free(out); free(err); out = err = NULL;
+        char *cb2[] = { "add", "x", "--cron", "* * * * *", "--every", "1h" };
+        ok(RUN(cb2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --cron or --every, not both"),
+           "cli: add rejects --cron with --every");
+        free(out); free(err); out = err = NULL;
+        char *cb3[] = { "add", "x", "--cron", "bad" };
+        ok(RUN(cb3, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "invalid cron expression"),
+           "cli: add rejects an invalid cron expression");
+        free(out); free(err); out = err = NULL;
+        char *cb4[] = { "add", "x", "--cron" };
+        ok(RUN(cb4, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --cron needs a value"),
+           "cli: add rejects a missing --cron value");
+        free(out); free(err); out = err = NULL;
+        char *cb5[] = { "add", "x", "--cron", "* * * * *",
+                        "--cron", "@daily" };
+        ok(RUN(cb5, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --cron given twice"),
+           "cli: add rejects a repeated --cron");
+        free(out); free(err); out = err = NULL;
+        char *cl[] = { "list" };
+        ok(RUN(cl, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "cron \"*/15 * * * *\"") &&
+           has(out, "cron \"@daily\""),
+           "cli: list shows cron expressions");
+        free(out); free(err); out = err = NULL;
+
+        if (saved_tz) { setenv("TZ", saved_tz, 1); free(saved_tz); }
+        else unsetenv("TZ");
+        tzset();
     }
 
     {   // run: notify, repeat catch-up collapsing and history log

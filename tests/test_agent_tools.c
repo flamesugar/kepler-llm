@@ -3602,6 +3602,43 @@ int main(void) {
               "schedule: empty list after cancelling all");
         free(sres); sres = NULL;
 
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"cron\":\"* * * * *\",\"in\":5}", &sres) == -1 &&
+              has(sres, "cannot be combined with \"in\", \"at\" or \"every\""),
+              "schedule: add rejects cron combined with in");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"cron\":\"@daily\",\"every\":60}", &sres) == -1 &&
+              has(sres, "cannot be combined"),
+              "schedule: add rejects cron combined with every");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"cron\":\"\"}", &sres) == -1 &&
+              has(sres, "must be a non-empty cron expression"),
+              "schedule: add rejects an empty cron expression");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"cron\":\"61 * * * *\"}", &sres) == -1 &&
+              has(sres, "invalid cron expression"),
+              "schedule: add rejects an invalid cron expression");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"stand up\",\"title\":\"Ping\","
+              "\"cron\":\"*/15 * * * *\"}", &sres) == 0 &&
+              has(sres, "scheduled reminder #1 \"Ping\"") &&
+              has(sres, "cron \"*/15 * * * *\""),
+              "schedule: add stores a cron reminder");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+              has(sres, "cron \"*/15 * * * *\"") && has(sres, "[Ping]") &&
+              has(sres, "stand up"),
+              "schedule: list shows the stored cron expression");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_cancel", "{\"id\":1}", &sres) == 0 &&
+              has(sres, "cancelled reminder #1 \"Ping\""),
+              "schedule: cancel removes the cron reminder");
+        free(sres); sres = NULL;
+
         {
             FILE *sf = fopen(schedfile, "wb");
             check(sf != NULL, "schedule: open store for malformed fixture");
@@ -3635,6 +3672,17 @@ int main(void) {
             "{\"message\":\"x\",\"at\":1800000000}");
         check(ssum && !strcmp(ssum, "schedule_add(Reminder, at 1800000000)"),
               "schedule: add summary defaults the title");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"title\":\"Daily\",\"message\":\"x\","
+            "\"cron\":\"*/15 * * * *\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Daily, cron */15 * * * *)"),
+              "schedule: add summary names the cron expression");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"message\":\"x\",\"cron\":\"@daily\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Reminder, cron @daily)"),
+              "schedule: cron summary defaults the title");
         free(ssum);
         ssum = agent_tool_summary("schedule_list",
             "{\"limit\":5,\"history\":true}");

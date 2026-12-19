@@ -450,15 +450,21 @@ JSONL-хранилище `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (по умолч�
 журнал срабатываний `history.jsonl`. Напоминание хранит id, заголовок (до
 128 байт, по умолчанию `Reminder`), сообщение (до 4096 байт, переводы строк
 и табуляция разрешены), время `due`, необязательный интервал повтора
-`every` (до 10 лет) и счётчики; `schedule_add` принимает `message`,
-`title` и ровно одно из `in` (секунды от текущего момента) или `at` (Unix
-timestamp), `schedule_list` только читает (`limit` до 100,
+`every` (до 10 лет), необязательное cron-расписание `cron` (5 полей
+`min hour day-of-month month day-of-week` в локальном времени: `*`,
+списки, диапазоны, шаги `/n`, имена месяцев/дней; макросы `@hourly`,
+`@daily`/`@midnight`, `@weekly`, `@monthly`, `@yearly`/`@annually`; `7` —
+воскресенье; `cron` не сочетается с `every`) и счётчики; `schedule_add`
+принимает `message`, `title` и ровно одно из `in` (секунды от текущего
+момента), `at` (Unix timestamp) или `cron` (ближайшее совпадение после
+текущего момента), `schedule_list` только читает (`limit` до 100,
 `history=true`), `schedule_cancel` отменяет по `id`. `kepler schedule run`
 или foreground-демон `kepler daemon [--interval DURATION]` доставляют
 созревшие напоминания через `notify-send` (argv после `--`, без shell;
 отсутствие или ошибка уведомителя не фатальны и попадают в историю
-статусами `unavailable`/`failed`), а пропущенные повторы сворачивают в одно
-срабатывание с подсчётом `missed` и сдвигом `due` вперёд. `schedule_add` и
+статусами `unavailable`/`failed`), а пропущенные повторы (и пропущенные
+совпадения cron) сворачивают в одно срабатывание с подсчётом `missed` и
+сдвигом `due` вперёд (у cron — к следующему совпадению после `now`). `schedule_add` и
 `schedule_cancel` требуют подтверждения (ресурс политики — заголовок и
 `id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
 `kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.

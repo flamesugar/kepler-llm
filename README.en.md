@@ -452,16 +452,22 @@ JSONL store at `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (default
 directory `0700`, files `0600`, atomic writes, up to 500 reminders) and a
 fired-event log `history.jsonl`. A reminder stores an id, title (up to 128
 bytes, default `Reminder`), message (up to 4096 bytes; newlines and tabs are
-allowed), `due` time, optional repeat interval `every` (up to 10 years) and
-counters; `schedule_add` takes `message`, `title` and exactly one of `in`
-(seconds from now) or `at` (Unix timestamp), `schedule_list` is read-only
-(`limit` up to 100, `history=true`), and `schedule_cancel` removes by `id`.
+allowed), `due` time, optional repeat interval `every` (up to 10 years),
+optional cron schedule `cron` (5 fields `min hour day-of-month month
+day-of-week` in local time: `*`, lists, ranges, `/n` steps, month/day
+names; macros `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`,
+`@yearly`/`@annually`; `7` is Sunday; `cron` cannot be combined with
+`every`) and counters; `schedule_add` takes `message`, `title` and
+exactly one of `in` (seconds from now), `at` (Unix timestamp) or `cron`
+(the next match after now), `schedule_list` is read-only (`limit` up to
+100, `history=true`), and `schedule_cancel` removes by `id`.
 `kepler schedule run` or the foreground daemon
 `kepler daemon [--interval DURATION]` delivers due reminders through
 `notify-send` (argv after `--`, no shell; a missing or failing notifier is
 not fatal and is recorded in history as `unavailable`/`failed`); missed
-repeat occurrences collapse into one firing with a `missed` count and the
-`due` time advanced beyond now. `schedule_add` and `schedule_cancel` need
+repeat occurrences (and missed cron matches) collapse into one firing with
+a `missed` count and the `due` time advanced beyond now (for cron, to the
+next match after `now`). `schedule_add` and `schedule_cancel` need
 approval (policy resources are the title and `id:<N>`), while
 `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see

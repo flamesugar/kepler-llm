@@ -99,9 +99,10 @@ static int parse_duration(const char *s, int allow_zero, long long *out) {
 }
 
 static int cmd_add(int argc, char **argv, int json) {
-    const char *title = NULL, *message = NULL;
+    const char *title = NULL, *message = NULL, *cron = NULL;
     long long in = 0, at = 0, every = 0;
-    int have_in = 0, have_at = 0, have_every = 0, endopts = 0;
+    int have_in = 0, have_at = 0, have_every = 0, have_cron = 0,
+        endopts = 0;
     KlBuf pos = {0};
     int rc = 1;
 
@@ -118,6 +119,13 @@ static int cmd_add(int argc, char **argv, int json) {
                          !strcmp(a, "--body"))) {
             if (++i >= argc) { cli_err("add: --message needs a value"); goto done; }
             message = argv[i];
+            continue;
+        }
+        if (!endopts && !strcmp(a, "--cron")) {
+            if (++i >= argc) { cli_err("add: --cron needs a value"); goto done; }
+            if (have_cron) { cli_err("add: --cron given twice"); goto done; }
+            cron = argv[i];
+            have_cron = 1;
             continue;
         }
         if (!endopts && !strcmp(a, "--in")) {
@@ -177,8 +185,16 @@ static int cmd_add(int argc, char **argv, int json) {
         cli_err("add: use either --in or --at, not both");
         goto done;
     }
-    if (!have_in && !have_at) {
-        cli_err("add needs --in SECONDS or --at TIMESTAMP");
+    if (have_cron && (have_in || have_at)) {
+        cli_err("add: use either --cron or --in/--at, not both");
+        goto done;
+    }
+    if (have_cron && have_every) {
+        cli_err("add: use either --cron or --every, not both");
+        goto done;
+    }
+    if (!have_in && !have_at && !have_cron) {
+        cli_err("add needs --in SECONDS or --at TIMESTAMP (or --cron EXPR)");
         goto done;
     }
     long long now = (long long)time(NULL);
@@ -192,8 +208,11 @@ static int cmd_add(int argc, char **argv, int json) {
     }
     char *out = NULL, *err = NULL;
     long long id = 0;
-    if (agent_schedule_add(title, msg, due, every, now, &id, json, &out,
-                           &err) != 0) {
+    int arc = have_cron
+        ? agent_schedule_add_cron(title, msg, cron, now, &id, json, &out, &err)
+        : agent_schedule_add(title, msg, due, every, now, &id, json, &out,
+                             &err);
+    if (arc != 0) {
         api_err(err);
         free(err);
         goto done;
@@ -391,7 +410,7 @@ static void usage(FILE *f) {
     fputs(
         "usage: kepler schedule <command> [options]\n"
         "  list [--limit N] [--history] [--json]\n"
-        "  add MESSAGE|--message TEXT (--in DURATION | --at UNIX_TIME)\n"
+        "  add MESSAGE|--message TEXT (--in DURATION | --at UNIX_TIME | --cron EXPR)\n"
         "      [--title TITLE] [--every DURATION] [--json]\n"
         "  cancel ID [--json]\n"
         "  run [--json]                       fire due reminders once\n"
@@ -402,8 +421,11 @@ static void usage(FILE *f) {
         "  help\n"
         "\n"
         "Durations accept seconds or s/m/h/d/w suffixes (e.g. 30m, 2h).\n"
-        "Reminders are stored in local JSONL (default\n"
-        "~/.local/share/kepler/schedule/, override KEPLER_SCHEDULE_DIR).\n"
+        "--cron takes a 5-field expression \"min hour day month weekday\" in\n"
+        "local time (or @hourly/@daily/@weekly/@monthly/@yearly) and cannot\n"
+        "be combined with --in/--at/--every. Reminders are stored in local\n"
+        "JSONL (default ~/.local/share/kepler/schedule/, override\n"
+        "KEPLER_SCHEDULE_DIR).\n"
         "`run` and `daemon` deliver due reminders with notify-send and log\n"
         "them to history; missed repeats collapse into one firing.\n",
         f);

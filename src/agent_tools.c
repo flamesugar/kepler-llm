@@ -245,15 +245,18 @@ static const ChatTool g_agent[] = {
       "Schedule a local desktop reminder for a future time, optionally "
       "repeating. The reminder is stored in the local schedule store and "
       "delivered through desktop notifications when `kepler daemon` or "
-      "`kepler schedule run` processes it. Give either in (seconds from now) "
-      "or at (Unix timestamp); every > 0 repeats the reminder and collapses "
-      "missed repetitions into one firing. Needs approval.",
+      "`kepler schedule run` processes it. Give either in (seconds from now), "
+      "at (Unix timestamp) or cron (5-field cron expression \"min hour "
+      "day-of-month month day-of-week\" in local time, or @hourly/@daily/"
+      "@weekly/@monthly/@yearly); every > 0 repeats at a fixed interval and "
+      "collapses missed repetitions into one firing. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
       "\"message\":{\"type\":\"string\",\"description\":\"Reminder text shown in the notification.\"},"
       "\"title\":{\"type\":\"string\",\"description\":\"Optional short reminder title (default Reminder).\"},"
       "\"in\":{\"type\":\"integer\",\"description\":\"Delay in seconds from now (non-negative).\"},"
       "\"at\":{\"type\":\"integer\",\"description\":\"Absolute Unix timestamp in seconds.\"},"
-      "\"every\":{\"type\":\"integer\",\"description\":\"Optional repeat interval in seconds (0 or omitted means one-shot).\"}},"
+      "\"every\":{\"type\":\"integer\",\"description\":\"Optional repeat interval in seconds (0 or omitted means one-shot).\"},"
+      "\"cron\":{\"type\":\"string\",\"description\":\"Optional cron expression (5 fields, local time) or macro @hourly/@daily/@weekly/@monthly/@yearly; cannot be combined with in, at or every.\"}},"
       "\"required\":[\"message\"]}" },
     { "schedule_list",
       "List scheduled local reminders sorted by due time with id, title "
@@ -733,6 +736,15 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (title)
             for (char *p = title; *p; p++)
                 if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        char *cron = tool_arg_trimmed_dup(args, "cron");
+        if (cron && *cron) {
+            char *r = kl_asprintf("schedule_add(%s, cron %s)",
+                                  title ? title : "", cron);
+            free(title);
+            free(cron);
+            return r;
+        }
+        free(cron);
         long long in = 0, at = 0, every = 0;
         int hin = tool_arg_ll(args, "in", &in);
         int hat = tool_arg_ll(args, "at", &at);
@@ -1638,9 +1650,11 @@ static int tool_memory_forget(const char *args, char **out) {
 static int tool_schedule_add(const char *args, char **out) {
     char *message = agent_arg_dup(args, "message");
     char *title = agent_arg_dup(args, "title");
+    char *cron = tool_arg_trimmed_dup(args, "cron");
     if (!message || !*message) {
         free(message);
         free(title);
+        free(cron);
         *out = strdup("ERROR: schedule_add needs a non-empty \"message\".");
         return -1;
     }
@@ -1651,15 +1665,49 @@ static int tool_schedule_add(const char *args, char **out) {
     if (hin < 0 || hat < 0 || hev < 0) {
         free(message);
         free(title);
-        *out = strdup("ERROR: schedule_add \"in\", \"at\" and \"every\" "
-                      "must be integers.");
+        free(cron);
+        *out = strdup("ERROR: schedule_add \"in\", \"at\", \"every\" and "
+                      "\"cron\" must be integers.");
+        return -1;
+    }
+    if (cron && *cron) {
+        if (hin == 0 || hat == 0 || hev == 0) {
+            free(message);
+            free(title);
+            free(cron);
+            *out = strdup("ERROR: schedule_add \"cron\" cannot be combined "
+                          "with \"in\", \"at\" or \"every\".");
+            return -1;
+        }
+        long long now = (long long)time(NULL);
+        char *err = NULL;
+        int rc = agent_schedule_add_cron(title, message, cron, now, NULL, 0,
+                                         out, &err);
+        free(message);
+        free(title);
+        free(cron);
+        if (rc != 0) {
+            if (err) *out = err;
+            else if (!*out) *out = strdup("ERROR: schedule_add failed.");
+            return -1;
+        }
+        free(err);
+        return 0;
+    }
+    if (cron) {
+        free(message);
+        free(title);
+        free(cron);
+        *out = strdup("ERROR: schedule_add \"cron\" must be a non-empty "
+                      "cron expression.");
         return -1;
     }
     if (hin == 1 && hat == 1) {
         free(message);
         free(title);
         *out = strdup("ERROR: schedule_add needs \"in\" (seconds from now) "
-                      "or \"at\" (Unix timestamp).");
+                      "or \"at\" (Unix timestamp), or \"cron\" (cron "
+                      "expression).");
         return -1;
     }
     if (hin == 0 && hat == 0) {

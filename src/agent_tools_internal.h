@@ -119,6 +119,7 @@ int agent_memory_import(const char *json, size_t len, int replace,
 #define AGENT_SCHEDULE_MAX_TITLE 128
 #define AGENT_SCHEDULE_MAX_MESSAGE 4096
 #define AGENT_SCHEDULE_MAX_EVERY (10LL * 365 * 24 * 3600)
+#define AGENT_SCHEDULE_MAX_CRON 128
 
 typedef struct {
     int fired;          // reminders delivered (or logged) this run
@@ -131,6 +132,10 @@ typedef struct {
 int agent_schedule_add(const char *title, const char *message, long long due,
                        long long every, long long now, long long *id_out,
                        int json, char **out, char **err);
+int agent_schedule_add_cron(const char *title, const char *message,
+                            const char *cron, long long now,
+                            long long *id_out, int json, char **out,
+                            char **err);
 int agent_schedule_list(long long now, int limit, int history, int json,
                         char **out, char **err);
 int agent_schedule_cancel(long long id, int json, char **out, char **err);

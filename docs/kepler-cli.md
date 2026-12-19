@@ -639,7 +639,8 @@ stdin), `forget` удаляет ключ, область (`--all --scope S`) и�
 
 ```sh
 kepler schedule list [--limit N] [--history] [--json]
-kepler schedule add MESSAGE|--message TEXT (--in DURATION | --at UNIX_TIME) \
+kepler schedule add MESSAGE|--message TEXT \
+    (--in DURATION | --at UNIX_TIME | --cron EXPR) \
     [--title TITLE] [--every DURATION] [--json]
 kepler schedule cancel ID [--json]
 kepler schedule run [--json]                 # разово обработать созревшие
@@ -650,13 +651,24 @@ kepler daemon [--interval DURATION] [--json] # foreground-цикл достав�
 ```
 
 `add` принимает сообщение позиционно или через `--message`, время — ровно
-одно из `--in` (задержка от текущего момента, `0` — сразу) или `--at`
-(положительный Unix timestamp). `DURATION` — секунды или число с суффиксом
-`s`/`m`/`h`/`d`/`w` (`30m`, `2h`, `1d`); `--every` задаёт повтор, `0` или
-отсутствие — одноразовое напоминание. Заголовок необязателен (по умолчанию
-`Reminder`), сообщение до 4096 байт (переводы строк и табуляция разрешены),
-заголовок до 128 байт, повтор до 10 лет, `due` не дальше 10 лет от текущего
-времени; лимит — 500 напоминаний. Хранилище:
+одно из `--in` (задержка от текущего момента, `0` — сразу), `--at`
+(положительный Unix timestamp) или `--cron` (календарное выражение).
+`DURATION` — секунды или число с суффиксом `s`/`m`/`h`/`d`/`w` (`30m`,
+`2h`, `1d`); `--every` задаёт повтор, `0` или отсутствие — одноразовое
+напоминание. Заголовок необязателен (по умолчанию `Reminder`), сообщение до
+4096 байт (переводы строк и табуляция разрешены), заголовок до 128 байт,
+повтор до 10 лет, `due` не дальше 10 лет от текущего времени; лимит — 500
+напоминаний.
+
+`--cron EXPR` задаёт расписание из 5 полей `min hour day-of-month month
+day-of-week` в локальном времени: `*`, списки через запятую, диапазоны
+`a-b`, шаги `/n` (в т.ч. `*/n`), имена месяцев `jan`..`dec` и дней
+`sun`..`sat`, `7` — воскресенье; макросы `@hourly`, `@daily`/`@midnight`,
+`@weekly`, `@monthly`, `@yearly`/`@annually`. Если заданы и день месяца, и
+день недели (не `*`), совпадение засчитывается по любому из них. `--cron`
+нельзя сочетать с `--in`, `--at` или `--every`; `due` становится
+ближайшим совпадением после текущего момента (если в пределах 10 лет
+совпадений нет, выражение отвергается). Хранилище:
 `$KEPLER_SCHEDULE_DIR/schedule.jsonl`, иначе абсолютный
 `$XDG_DATA_HOME/kepler/schedule/schedule.jsonl`, иначе
 `~/.local/share/kepler/schedule/schedule.jsonl` (каталог `0700`, файлы
@@ -671,7 +683,10 @@ kepler daemon [--interval DURATION] [--json] # foreground-цикл достав�
 историю со статусом `unavailable`/`failed` и причиной. У повторяющегося
 напоминания пропущенные за время сна/простоя срабатывания сворачиваются в
 одно: в историю попадает `missed`, а `due` сдвигается на целое число
-интервалов вперёд за `now`; одноразовое удаляется после срабатывания.
+интервалов вперёд за `now`; у cron-напоминания `due` сдвигается к
+следующему совпадению после `now` (пропущенные совпадения так же
+сворачиваются в одно с `missed`, лимит подсчёта 10000), одноразовое
+удаляется после срабатывания.
 `daemon` — foreground-цикл с интервалом 30 с по умолчанию (`--interval`
 от 1 с до 24 ч), эксклюзивный `daemon.lock` (второй экземпляр получает
 ошибку), остановка по `Ctrl-C`/`SIGTERM`. `daemon` в human-режиме печатает
@@ -681,8 +696,9 @@ kepler daemon [--interval DURATION] [--json] # foreground-цикл достав�
 
 JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;
-`cancel` — `action:"cancel"` с `id` и `title`; `list` — `jobs` (и
-`history` при `--history`); `log` — `{"format":"kepler-schedule-log",
+у cron-напоминания в `job` (в `add` и `list`) добавляется `"cron":"EXPR"`
+после `"every":0`; `cancel` — `action:"cancel"` с `id` и `title`; `list` —
+`jobs` (и `history` при `--history`); `log` — `{"format":"kepler-schedule-log",
 "version":1,"history":[...]}`; `run` — `{"format":"kepler-schedule-run",
 "version":1,"fired":N,"notified":N,"notify_failed":N,"missed":M,
 "next_due":T}`; `next` — `{"next_due":T}`; `path` — `{"path":"..."}`;
@@ -691,11 +707,13 @@ JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"ad
 затем JSON-сводки `run` при срабатываниях.
 
 Инструменты агента: `schedule_add` (требует подтверждения; `message`
-обязателен, `title`, `in` или `at`, `every`; сообщение — как в CLI),
+обязателен, `title`, ровно одно из `in`/`at`/`cron`, `every`; `cron`
+нельзя сочетать с `in`/`at`/`every`, сообщение — как в CLI),
 `schedule_list` (только чтение; `limit` 1..100, по умолчанию 20,
 `history=true` добавляет историю) и `schedule_cancel` (требует
-подтверждения; `id`). `plan` содержит весь read-only набор (включая
-`schedule_list`, но без изменения напоминаний).
+подтверждения; `id`). Сводка `schedule_add` при `cron` —
+`schedule_add(TITLE, cron EXPR)`. `plan` содержит весь read-only набор
+(включая `schedule_list`, но без изменения напоминаний).
 
 ### MCP-серверы
 
