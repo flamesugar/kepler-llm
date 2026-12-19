@@ -1,6 +1,8 @@
 // remote.c — llama.cpp server client (HTTP only, localhost in practice).
 #include "remote.h"
 #include "chat.h"
+#include "clocksub.h"
+#include "kl_util.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -21,7 +23,7 @@
 #define REMOTE_MAX_BODY (64u * 1024 * 1024)
 #endif
 
-typedef struct { char *p; size_t n, cap; } Sb;
+typedef KlBuf Sb;
 typedef struct { const char *p, *e; } Cur;
 
 struct Remote {
@@ -41,51 +43,6 @@ struct Remote {
 static volatile sig_atomic_t *g_interrupt;
 
 void remote_set_interrupt(volatile sig_atomic_t *flag) { g_interrupt = flag; }
-
-static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static int sb_reserve(Sb *b, size_t add) {
-    if (b->n + add + 1 <= b->cap) return 0;
-    size_t nc = b->cap ? b->cap : 256;
-    while (nc < b->n + add + 1) nc *= 2;
-    char *p = realloc(b->p, nc);
-    if (!p) return -1;
-    b->p = p;
-    b->cap = nc;
-    return 0;
-}
-
-static int sb_add(Sb *b, const char *s, size_t n) {
-    if (sb_reserve(b, n)) return -1;
-    if (n) memcpy(b->p + b->n, s, n);
-    b->n += n;
-    b->p[b->n] = 0;
-    return 0;
-}
-
-static int sb_addf(Sb *b, const char *fmt, ...) {
-    va_list ap, aq;
-    va_start(ap, fmt);
-    va_copy(aq, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (n < 0) { va_end(aq); return -1; }
-    if (sb_reserve(b, (size_t)n)) { va_end(aq); return -1; }
-    vsnprintf(b->p + b->n, b->cap - b->n, fmt, aq);
-    va_end(aq);
-    b->n += (size_t)n;
-    return 0;
-}
-
-static void sb_free(Sb *b) {
-    free(b->p);
-    b->p = NULL;
-    b->n = b->cap = 0;
-}
 
 // ---- tiny JSON reader -----------------------------------------------------
 
@@ -144,41 +101,6 @@ static int c_skip(const char *p, const char *e, const char **out, int depth) {
     return 0;
 }
 
-static int utf8_put(unsigned char *t, unsigned cp) {
-    if (cp < 0x80) { t[0] = (unsigned char)cp; return 1; }
-    if (cp < 0x800) {
-        t[0] = (unsigned char)(0xC0 | (cp >> 6));
-        t[1] = (unsigned char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp < 0x10000) {
-        t[0] = (unsigned char)(0xE0 | (cp >> 12));
-        t[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
-        t[2] = (unsigned char)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    t[0] = (unsigned char)(0xF0 | (cp >> 18));
-    t[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
-    t[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
-    t[3] = (unsigned char)(0x80 | (cp & 0x3F));
-    return 4;
-}
-
-static int hex4(const char *p, unsigned *out) {
-    unsigned v = 0;
-    for (int i = 0; i < 4; i++) {
-        unsigned char c = (unsigned char)p[i];
-        int d;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-        else return -1;
-        v = (v << 4) | (unsigned)d;
-    }
-    *out = v;
-    return 0;
-}
-
 static char *c_str(Cur *c) {
     c_ws(c);
     if (c->p >= c->e || *c->p != '"') return NULL;
@@ -204,18 +126,18 @@ static char *c_str(Cur *c) {
             case '/': tmp[0] = '/'; break;
             case 'u': {
                 unsigned cp = 0;
-                if (p + 4 > c->e || hex4(p, &cp)) { tmp[0] = '?'; break; }
+                if (p + 4 > c->e || kl_hex4(p, &cp)) { tmp[0] = '?'; break; }
                 p += 4;
                 if (cp >= 0xD800 && cp <= 0xDBFF &&
                     p + 6 <= c->e && p[0] == '\\' && p[1] == 'u') {
                     unsigned lo = 0;
-                    if (!hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                    if (!kl_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                         p += 6;
                     }
                 }
                 if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-                tn = (size_t)utf8_put(tmp, cp);
+                tn = kl_utf8_put((char *)tmp, cp);
                 break;
             }
             default: tmp[0] = (unsigned char)esc; break;
@@ -311,18 +233,18 @@ static int c_arr_next(Cur *arr, Cur *elem) {
 }
 
 static void sb_json_n(Sb *b, const char *s, size_t n) {
-    sb_add(b, "\"", 1);
+    kl_buf_add(b, "\"", 1);
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (c == '"') sb_add(b, "\\\"", 2);
-        else if (c == '\\') sb_add(b, "\\\\", 2);
-        else if (c == '\n') sb_add(b, "\\n", 2);
-        else if (c == '\r') sb_add(b, "\\r", 2);
-        else if (c == '\t') sb_add(b, "\\t", 2);
-        else if (c < 0x20) sb_addf(b, "\\u%04x", c);
-        else sb_add(b, (const char *)&c, 1);
+        if (c == '"') kl_buf_add(b, "\\\"", 2);
+        else if (c == '\\') kl_buf_add(b, "\\\\", 2);
+        else if (c == '\n') kl_buf_add(b, "\\n", 2);
+        else if (c == '\r') kl_buf_add(b, "\\r", 2);
+        else if (c == '\t') kl_buf_add(b, "\\t", 2);
+        else if (c < 0x20) kl_buf_addf(b, "\\u%04x", c);
+        else kl_buf_add(b, (const char *)&c, 1);
     }
-    sb_add(b, "\"", 1);
+    kl_buf_add(b, "\"", 1);
 }
 
 static void sb_json(Sb *b, const char *s) {
@@ -346,7 +268,7 @@ typedef struct {
 
 static int wait_fd(int fd, short ev, long long deadline) {
     for (;;) {
-        long long left = deadline - now_ms();
+        long long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
         struct pollfd p = { fd, ev, 0 };
         int r = poll(&p, 1, left > 1000 ? 1000 : (int)left);
@@ -382,7 +304,7 @@ static int read_line_h(Hr *h, char *buf, size_t cap) {
         if (h->pend_n == 0) {
             // Idle time is measured from this call, not from the last recv:
             // a caller may sit on already-buffered bytes for a while.
-            if (wait_fd(h->fd, POLLIN, now_ms() + h->idle_ms)) return -1;
+            if (wait_fd(h->fd, POLLIN, kllm_mono_ms() + h->idle_ms)) return -1;
             ssize_t r = recv(h->fd, h->pend, sizeof h->pend, 0);
             if (r < 0) { if (errno == EINTR) continue; return -1; }
             if (r == 0) {
@@ -393,7 +315,7 @@ static int read_line_h(Hr *h, char *buf, size_t cap) {
                 return (int)n;
             }
             h->pend_n = (size_t)r;
-            h->last_ms = now_ms();
+            h->last_ms = kllm_mono_ms();
             h->done = 0;
         }
         for (size_t i = 0; i < h->pend_n; i++) {
@@ -480,7 +402,7 @@ static int connect_fd(const char *host, const char *port, long long deadline) {
         if (fd < 0) continue;
         // A refused connect fails immediately; a filtered port must not stall
         // discovery or a start for minutes.
-        long long left = deadline - now_ms();
+        long long left = deadline - kllm_mono_ms();
         int cto = left > 0 && left < 2000 ? (int)left : 2000;
         struct timeval tv = { cto / 1000, (cto % 1000) * 1000 };
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
@@ -496,23 +418,23 @@ static int http_send(Hr *h, const char *method, const char *host, const char *po
                      const char *path, const char *headers, const char *body, size_t blen) {
     Sb req = {0};
     if (method && strcmp(method, "GET")) {
-        sb_addf(&req, "%s %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n",
+        kl_buf_addf(&req, "%s %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n",
                 method, path, host, port);
-        if (headers && *headers) sb_add(&req, headers, strlen(headers));
+        if (headers && *headers) kl_buf_add(&req, headers, strlen(headers));
         if (blen || body)
-            sb_addf(&req, "Content-Type: application/json\r\nContent-Length: %zu\r\n", blen);
-        sb_add(&req, "\r\n", 2);
-        if (blen && body) sb_add(&req, body, blen);
+            kl_buf_addf(&req, "Content-Type: application/json\r\nContent-Length: %zu\r\n", blen);
+        kl_buf_add(&req, "\r\n", 2);
+        if (blen && body) kl_buf_add(&req, body, blen);
     } else {
         // A no-arg GET: the orderly half-close guarantees the server sees the
         // request end, and read_line_h keeps any bytes that came with it.
-        sb_addf(&req, "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n"
+        kl_buf_addf(&req, "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n"
                       "Accept-Encoding: identity\r\n", path, host, port);
-        if (headers && *headers) sb_add(&req, headers, strlen(headers));
-        sb_add(&req, "\r\n", 2);
+        if (headers && *headers) kl_buf_add(&req, headers, strlen(headers));
+        kl_buf_add(&req, "\r\n", 2);
     }
     int rc = send_all_fd(h->fd, req.p, req.n, h->deadline);
-    sb_free(&req);
+    kl_buf_free(&req);
     if (rc) return -1;
     if (!strcmp(method, "GET")) shutdown(h->fd, SHUT_WR);
     return 0;
@@ -523,11 +445,11 @@ static int http_start(const char *host, const char *port, const char *method,
                       int timeout_ms, Hr *h, int *status, char *err, size_t errcap) {
     memset(h, 0, sizeof *h);
     h->fd = -1;
-    h->deadline = now_ms() + timeout_ms;
+    h->deadline = kllm_mono_ms() + timeout_ms;
     // Headers can arrive only after a long prompt evaluation, so the first
     // read gets the full timeout; the body then uses a short idle cap.
     h->idle_ms = timeout_ms;
-    h->last_ms = now_ms();
+    h->last_ms = kllm_mono_ms();
     h->fd = connect_fd(host, port, h->deadline);
     if (h->fd < 0) {
         snprintf(err, errcap, "cannot connect to %s:%s", host, port);
@@ -580,15 +502,15 @@ static int http_start(const char *host, const char *port, const char *method,
                  strstr(line, "chunked")) h->chunked = 1;
     }
     h->idle_ms = 60000;
-    h->last_ms = now_ms();
+    h->last_ms = kllm_mono_ms();
     if (st != 200) {
         Sb e = {0};
         char tmp[2048];
         int n;
         while (e.n < 2000 && (n = body_read(h, tmp, sizeof tmp)) > 0)
-            sb_add(&e, tmp, (size_t)n);
+            kl_buf_add(&e, tmp, (size_t)n);
         snprintf(err, errcap, "HTTP %d: %.300s", st, e.p ? e.p : "");
-        sb_free(&e);
+        kl_buf_free(&e);
         close(h->fd); h->fd = -1; return -1;
     }
     return 0;
@@ -612,7 +534,7 @@ static int take_bytes(Hr *h, char *out, size_t n) {
         ssize_t r = recv(h->fd, out, n, 0);
         if (r < 0) { if (errno == EINTR) continue; return -1; }
         if (r == 0) return -1;
-        h->last_ms = now_ms();
+        h->last_ms = kllm_mono_ms();
         out += r;
         n -= (size_t)r;
     }
@@ -621,7 +543,7 @@ static int take_bytes(Hr *h, char *out, size_t n) {
 
 static int body_read(Hr *h, char *buf, size_t cap) {
     if (h->done) return 0;
-    h->last_ms = now_ms();
+    h->last_ms = kllm_mono_ms();
     if (!h->chunked) {
         if (h->left == 0) { h->done = 1; return 0; }
         if (h->pend_n) {                  // header read already pulled body bytes
@@ -688,7 +610,7 @@ static int body_read(Hr *h, char *buf, size_t cap) {
                 return -1;
             }
             if (r == 0) return -1;
-            h->last_ms = now_ms();
+            h->last_ms = kllm_mono_ms();
             take = (size_t)r;
             break;
         }
@@ -706,10 +628,10 @@ static int read_body_all(Hr *h, char **out, size_t *on) {
     char tmp[8192];
     for (;;) {
         int n = body_read(h, tmp, sizeof tmp);
-        if (n < 0) { sb_free(&b); return -1; }
+        if (n < 0) { kl_buf_free(&b); return -1; }
         if (n == 0) break;
-        if (b.n + (size_t)n > REMOTE_MAX_BODY) { sb_free(&b); return -1; }
-        sb_add(&b, tmp, (size_t)n);
+        if (b.n + (size_t)n > REMOTE_MAX_BODY) { kl_buf_free(&b); return -1; }
+        kl_buf_add(&b, tmp, (size_t)n);
     }
     if (!b.p) { b.p = strdup(""); if (!b.p) return -1; }
     *out = b.p;
@@ -981,14 +903,14 @@ static int sb_getline(Sb *b, char *out, size_t cap) {
 static int remote_tokenize_raw(const char *url, const char *text, int *count,
                                char *err, size_t errcap) {
     Sb req = {0};
-    sb_add(&req, "{\"content\":", 11);
+    kl_buf_add(&req, "{\"content\":", 11);
     sb_json(&req, text);
-    sb_add(&req, "}", 1);
+    kl_buf_add(&req, "}", 1);
     char *resp = NULL;
     size_t rn = 0;
     int rc = http_json(url, "POST", "/tokenize", NULL, req.p, req.n, 15000,
                        &resp, &rn, err, errcap);
-    sb_free(&req);
+    kl_buf_free(&req);
     if (rc) return -1;
     int n = json_tokens(resp, rn);
     free(resp);
@@ -1237,7 +1159,7 @@ static char *strip_think_alloc(const char *s, size_t n) {
 }
 
 static int cloud_messages_json(Sb *out, const char *hist) {
-    sb_add(out, "[", 1);
+    kl_buf_add(out, "[", 1);
     int n = 0;
     const char *p = hist ? hist : "";
     for (;;) {
@@ -1276,12 +1198,12 @@ static int cloud_messages_json(Sb *out, const char *hist) {
             clean = strip_think_alloc(c, clen);
             if (clean) { cp = clean; cn = strlen(clean); }
         }
-        if (n++) sb_add(out, ",", 1);
-        sb_add(out, "{\"role\":", 8);
+        if (n++) kl_buf_add(out, ",", 1);
+        kl_buf_add(out, "{\"role\":", 8);
         sb_json(out, role);
-        sb_add(out, ",\"content\":", 11);
+        kl_buf_add(out, ",\"content\":", 11);
         sb_json_n(out, cp, cn);
-        sb_add(out, "}", 1);
+        kl_buf_add(out, "}", 1);
         free(clean);
         p = end ? end + 10 : ce;
         if (end) {
@@ -1289,7 +1211,7 @@ static int cloud_messages_json(Sb *out, const char *hist) {
             else if (*p == '\n') p++;
         }
     }
-    sb_add(out, "]", 1);
+    kl_buf_add(out, "]", 1);
     return n > 0 ? 0 : -1;
 }
 
@@ -1299,7 +1221,7 @@ typedef struct {
 } CloudCall;
 
 static void cloud_calls_free(CloudCall *v, int n) {
-    for (int i = 0; i < n; i++) sb_free(&v[i].args);
+    for (int i = 0; i < n; i++) kl_buf_free(&v[i].args);
 }
 
 static int cloud_sse_event(const char *js, int *final, Sb *content,
@@ -1347,9 +1269,9 @@ static int cloud_sse_event(const char *js, int *final, Sb *content,
                 if (len) {
                     if (!*first_seen && ttfb) {
                         *first_seen = 1;
-                        *ttfb = (double)(now_ms() - t0);
+                        *ttfb = (double)(kllm_mono_ms() - t0);
                     }
-                    sb_add(content, s, len);
+                    kl_buf_add(content, s, len);
                     if (sink && sink(ud, s, len)) { free(s); return 1; }
                 }
                 free(s);
@@ -1378,7 +1300,7 @@ static int cloud_sse_event(const char *js, int *final, Sb *content,
                 }
                 if (c_member(fv, "arguments", &sv)) {
                     char *part = c_str(&sv);
-                    if (part) { sb_add(&calls[idx].args, part, strlen(part)); free(part); }
+                    if (part) { kl_buf_add(&calls[idx].args, part, strlen(part)); free(part); }
                 }
             }
         }
@@ -1408,9 +1330,9 @@ static int sse_process(Remote *r, const char *line, int *final,
             if (n) {
                 if (!*first_seen) {
                     *first_seen = 1;
-                    if (ttfb) *ttfb = (double)(now_ms() - t0);
+                    if (ttfb) *ttfb = (double)(kllm_mono_ms() - t0);
                 }
-                sb_add(content, s, n);
+                kl_buf_add(content, s, n);
                 if (sink && sink(ud, s, n)) { free(s); return 1; }
             }
             free(s);
@@ -1451,12 +1373,12 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
         return -1;
     }
     Sb req = {0};
-    sb_add(&req, "{\"model\":", 9);
+    kl_buf_add(&req, "{\"model\":", 9);
     sb_json(&req, r->model);
-    sb_add(&req, ",\"messages\":", 12);
+    kl_buf_add(&req, ",\"messages\":", 12);
     if (cloud_messages_json(&req, r->hist) != 0) {
         snprintf(err, errcap, "cloud transcript is empty");
-        sb_free(&req);
+        kl_buf_free(&req);
         hist_rollback(r, old_n);
         return -1;
     }
@@ -1467,10 +1389,10 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
         const char *te = ts ? strstr(ts, "\n</tools>") : NULL;
         if (ts && te && te > ts) {
             ts += 8;
-            sb_add(&req, ",\"tool_choice\":\"auto\",\"tools\":[", 31);
-            sb_add(&req, OFM_READ_TOOL, sizeof OFM_READ_TOOL - 1);
-            sb_add(&req, ",", 1);
-            sb_add(&req, OFM_SHELL_TOOL, sizeof OFM_SHELL_TOOL - 1);
+            kl_buf_add(&req, ",\"tool_choice\":\"auto\",\"tools\":[", 31);
+            kl_buf_add(&req, OFM_READ_TOOL, sizeof OFM_READ_TOOL - 1);
+            kl_buf_add(&req, ",", 1);
+            kl_buf_add(&req, OFM_SHELL_TOOL, sizeof OFM_SHELL_TOOL - 1);
             int nt = 2;
             const char *p = ts;
             while (p < te) {
@@ -1483,35 +1405,35 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
                         nm = k + 8;
                         const char *qe = memchr(nm, '\"', (size_t)((p + ln) - nm));
                         if (qe && qe > nm) {
-                            if (nt++) sb_add(&req, ",", 1);
-                            sb_add(&req, "{\"type\":\"function\",\"function\":{\"name\":\"", 39);
-                            sb_add(&req, nm, (size_t)(qe - nm));
-                            sb_add(&req, "\"}}", 3);
+                            if (nt++) kl_buf_add(&req, ",", 1);
+                            kl_buf_add(&req, "{\"type\":\"function\",\"function\":{\"name\":\"", 39);
+                            kl_buf_add(&req, nm, (size_t)(qe - nm));
+                            kl_buf_add(&req, "\"}}", 3);
                         }
                     }
                 }
                 if (!nl) break;
                 p = nl + 1;
             }
-            sb_add(&req, "]", 1);
+            kl_buf_add(&req, "]", 1);
         }
     }
-    sb_addf(&req, ",\"stream\":true,\"temperature\":%.4f", temp);
-    if (top_p > 0.0f && top_p < 0.9999f) sb_addf(&req, ",\"top_p\":%.4f", top_p);
-    if (npred > 0) sb_addf(&req, ",\"max_tokens\":%d", npred);
-    sb_add(&req, "}", 1);
+    kl_buf_addf(&req, ",\"stream\":true,\"temperature\":%.4f", temp);
+    if (top_p > 0.0f && top_p < 0.9999f) kl_buf_addf(&req, ",\"top_p\":%.4f", top_p);
+    if (npred > 0) kl_buf_addf(&req, ",\"max_tokens\":%d", npred);
+    kl_buf_add(&req, "}", 1);
     cloud_auth_header(r->key, auth, sizeof auth);
 
     Hr h;
     int status = 0;
-    long long t0 = now_ms();
+    long long t0 = kllm_mono_ms();
     if (http_start(host, port, "POST", path, auth, req.p, req.n, 600000,
                    &h, &status, err, errcap)) {
-        sb_free(&req);
+        kl_buf_free(&req);
         hist_rollback(r, old_n);
         return -1;
     }
-    sb_free(&req);
+    kl_buf_free(&req);
 
     Sb sse = {0}, out = {0};
     char tmp[8192];
@@ -1524,7 +1446,7 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
         int n = body_read(&h, tmp, sizeof tmp);
         if (n < 0) break;
         if (n == 0) break;
-        if (sb_add(&sse, tmp, (size_t)n)) { stream_err = 1; break; }
+        if (kl_buf_add(&sse, tmp, (size_t)n)) { stream_err = 1; break; }
         for (;;) {
             char ln[65536];
             if (!sb_getline(&sse, ln, sizeof ln)) break;
@@ -1550,19 +1472,19 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
         if (g_interrupt && *g_interrupt) { aborted = 1; break; }
     }
     close(h.fd);
-    sb_free(&sse);
+    kl_buf_free(&sse);
 
     if (stream_err) {
         if (!err[0]) snprintf(err, errcap, "cloud gateway stream error");
         cloud_calls_free(calls, 16);
-        sb_free(&out);
+        kl_buf_free(&out);
         hist_rollback(r, old_n);
         return -1;
     }
     if (out.n == 0 && !final && !aborted) {
         snprintf(err, errcap, "cloud gateway closed the stream");
         cloud_calls_free(calls, 16);
-        sb_free(&out);
+        kl_buf_free(&out);
         hist_rollback(r, old_n);
         return -1;
     }
@@ -1574,11 +1496,11 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
                                   calls[i].args.p ? calls[i].args.p : "{}") != 0)
             continue;
         if (out.n && out.p[out.n - 1] != '\n') {
-            sb_add(&out, "\n", 1);
+            kl_buf_add(&out, "\n", 1);
             if (sink) sink(ud, "\n", 1);
         }
         size_t n = strlen(txt);
-        sb_add(&out, txt, n);
+        kl_buf_add(&out, txt, n);
         if (sink) sink(ud, txt, n);
         free(txt);
     }
@@ -1586,14 +1508,14 @@ static int cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
     if (hist_add(r, out.p ? out.p : "", out.n) ||
         hist_add(r, "<|im_end|>", 10)) {
         snprintf(err, errcap, "out of memory");
-        sb_free(&out);
+        kl_buf_free(&out);
         hist_rollback(r, old_n);
         return -1;
     }
     r->pos = estimate_tokens(r->hist);
-    double wall = (double)(now_ms() - t0);
+    double wall = (double)(kllm_mono_ms() - t0);
     if (content) *content = out.p ? out.p : strdup("");
-    else sb_free(&out);
+    else kl_buf_free(&out);
     if (ptok) *ptok = has_up && up > 0 ? up : full_tokens;
     if (gtok) *gtok = has_ug && ug > 0 ? ug : estimate_tokens(out.p);
     if (pms) *pms = t_first >= 0 ? t_first : wall;
@@ -1628,37 +1550,37 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
                                       pms, gms, ttfb, err, errcap);
 
     Sb req = {0};
-    sb_add(&req, "{\"prompt\":", 10);
+    kl_buf_add(&req, "{\"prompt\":", 10);
     sb_json(&req, r->hist);
-    sb_addf(&req, ",\"n_predict\":%d,\"temperature\":%.4f,\"top_k\":%d,"
+    kl_buf_addf(&req, ",\"n_predict\":%d,\"temperature\":%.4f,\"top_k\":%d,"
                   "\"top_p\":%.4f,\"min_p\":%.4f,\"repeat_penalty\":%.4f,"
                   "\"repeat_last_n\":%d,\"seed\":%llu,\"stream\":true,"
                   "\"cache_prompt\":true,\"id_slot\":0,"
                   "\"stop\":[\"<|im_end|>\",\"<|endoftext|>\"]",
             npred > 0 ? npred : -1, temp, top_k, top_p, min_p,
             repeat_penalty, repeat_last, (unsigned long long)seed);
-    sb_add(&req, "}", 1);
+    kl_buf_add(&req, "}", 1);
 
     char host[128], port[16];
     int tls = 0;
     if (parse_url(r->url, host, sizeof host, port, sizeof port, &tls) || tls) {
         if (err) snprintf(err, errcap, "bad engine URL");
-        sb_free(&req);
+        kl_buf_free(&req);
         r->hist_n = old_n;
         if (r->hist) r->hist[old_n] = 0;
         return -1;
     }
     Hr h;
     int status = 0;
-    long long t0 = now_ms();
+    long long t0 = kllm_mono_ms();
     if (http_start(host, port, "POST", "/completion", NULL, req.p, req.n, 600000,
                    &h, &status, err, errcap)) {
-        sb_free(&req);
+        kl_buf_free(&req);
         r->hist_n = old_n;
         if (r->hist) r->hist[old_n] = 0;
         return -1;
     }
-    sb_free(&req);
+    kl_buf_free(&req);
 
     Sb sse = {0}, out = {0};
     char tmp[8192];
@@ -1669,7 +1591,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
         int n = body_read(&h, tmp, sizeof tmp);
         if (n < 0) break;
         if (n == 0) break;
-        if (sb_add(&sse, tmp, (size_t)n)) break;
+        if (kl_buf_add(&sse, tmp, (size_t)n)) break;
         for (;;) {
             char ln[8192];
             if (!sb_getline(&sse, ln, sizeof ln)) break;
@@ -1685,11 +1607,11 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
         if (g_interrupt && *g_interrupt) { aborted = 1; break; }
     }
     close(h.fd);
-    sb_free(&sse);
+    kl_buf_free(&sse);
 
     if (out.n == 0 && !final && !aborted) {
         snprintf(err, errcap, "engine closed the stream");
-        sb_free(&out);
+        kl_buf_free(&out);
         r->hist_n = old_n;
         if (r->hist) r->hist[old_n] = 0;
         return -1;
@@ -1697,7 +1619,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     if (hist_add(r, out.p ? out.p : "", out.n) ||
         hist_add(r, "<|im_end|>", 10)) {
         snprintf(err, errcap, "out of memory");
-        sb_free(&out);
+        kl_buf_free(&out);
         r->hist_n = old_n;
         if (r->hist) r->hist[old_n] = 0;
         return -1;
@@ -1706,11 +1628,11 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     r->pos = after > 0 ? after : r->pos + (int)(out.n / 3);
 
     if (content) *content = out.p ? out.p : strdup("");
-    else sb_free(&out);
+    else kl_buf_free(&out);
     if (ptok) *ptok = full_tokens;
     if (gtok) *gtok = predicted > 0 ? predicted : (int)(out.n / 3);
     if (pms) *pms = prompt_ms >= 0 ? prompt_ms : (t_first >= 0 ? t_first : 0);
-    if (gms) *gms = pred_ms >= 0 ? pred_ms : (double)(now_ms() - t0) - (t_first > 0 ? t_first : 0);
+    if (gms) *gms = pred_ms >= 0 ? pred_ms : (double)(kllm_mono_ms() - t0) - (t_first > 0 ? t_first : 0);
     if (ttfb) *ttfb = t_first;
     return 0;
 }

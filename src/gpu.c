@@ -366,7 +366,6 @@ const char *kllm_kernels_dir(void) {
     return apply_sm_pack(buf);
 }
 
-static double now_ms(void) { return kllm_now_ms(); }
 
 static const char *fmt_file(qfmt_t f) {
     switch (f) {
@@ -977,7 +976,7 @@ double gpu_bench_b(GpuTensor *g, int B, int iters) {
     GD->sync(&g_drv);
     double best = 1e30;
     for (int round = 0; round < 3; round++) {
-        double t0 = now_ms();
+        double t0 = kllm_now_ms();
         for (int i = 0; i < iters; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
         GD->sync(&g_drv);
         double ms = kllm_dt_ms(t0) / iters;
@@ -1433,7 +1432,7 @@ double gpu_bench_async(GpuTensor *g, int iters) {
     GD->sync(&g_drv);
     double best = 1e30;
     for (int round = 0; round < 3; round++) {
-        double t0 = now_ms();
+        double t0 = kllm_now_ms();
         for (int i = 0; i < iters; i++) if (launch_nosync(g)) return -1;
         GD->sync(&g_drv);
         double ms = kllm_dt_ms(t0) / iters;
@@ -1450,10 +1449,10 @@ double gpu_bench(GpuTensor *g, int iters) {
     GD->sync(&g_drv);
     double best = 1e30;
     for (int round = 0; round < 3; round++) {          // clocks drift; keep the best round
-        double t0 = now_ms();
+        double t0 = kllm_now_ms();
         for (int i = 0; i < iters; i++) if (launch(g)) return -1;
         GD->sync(&g_drv);
-        double t1 = now_ms();
+        double t1 = kllm_now_ms();
         double ms = (t1 - t0) / iters;
         if (ms < best) best = ms;
     }

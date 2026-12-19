@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <time.h>
+#include "clocksub.h"
 
 struct IdlePrewarmGate {
     pthread_mutex_t mu;
@@ -13,12 +14,6 @@ struct IdlePrewarmGate {
     int       fg;              // active foreground requests
     int       stopped;
 };
-
-static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 // Absolute CLOCK_MONOTONIC wake-up stamp for the condition variable.
 static struct timespec mono_at(long long ms) {
@@ -55,7 +50,7 @@ IdlePrewarmGate *idle_gate_new(long long quiet_ms) {
     }
     pthread_condattr_destroy(&ca);
     g->quiet_ms = quiet_ms;
-    g->last_end_ms = mono_ms();
+    g->last_end_ms = kllm_mono_ms();
     return g;
 }
 
@@ -77,7 +72,7 @@ void idle_gate_foreground_begin(IdlePrewarmGate *g) {
 void idle_gate_foreground_end(IdlePrewarmGate *g) {
     if (!g) return;
     pthread_mutex_lock(&g->mu);
-    if (g->fg > 0 && --g->fg == 0) g->last_end_ms = mono_ms();
+    if (g->fg > 0 && --g->fg == 0) g->last_end_ms = kllm_mono_ms();
     pthread_cond_broadcast(&g->cv);
     pthread_mutex_unlock(&g->mu);
 }
@@ -90,7 +85,7 @@ static int open_locked(const IdlePrewarmGate *g, long long now) {
 int idle_gate_open(IdlePrewarmGate *g) {
     if (!g) return 0;
     pthread_mutex_lock(&g->mu);
-    int o = open_locked(g, mono_ms());
+    int o = open_locked(g, kllm_mono_ms());
     pthread_mutex_unlock(&g->mu);
     return o;
 }
@@ -106,7 +101,7 @@ int idle_gate_busy(IdlePrewarmGate *g) {
 long long idle_gate_remaining_ms(IdlePrewarmGate *g) {
     if (!g) return 0;
     pthread_mutex_lock(&g->mu);
-    long long now = mono_ms();
+    long long now = kllm_mono_ms();
     long long rem;
     if (g->fg > 0) rem = -1;
     else {
@@ -120,10 +115,10 @@ long long idle_gate_remaining_ms(IdlePrewarmGate *g) {
 int idle_gate_wait(IdlePrewarmGate *g, long long wait_ms) {
     if (!g) return 0;
     pthread_mutex_lock(&g->mu);
-    long long deadline = wait_ms < 0 ? -1 : add_ms(mono_ms(), wait_ms);
+    long long deadline = wait_ms < 0 ? -1 : add_ms(kllm_mono_ms(), wait_ms);
     for (;;) {
         if (g->stopped) { pthread_mutex_unlock(&g->mu); return 0; }
-        long long now = mono_ms();
+        long long now = kllm_mono_ms();
         if (open_locked(g, now)) { pthread_mutex_unlock(&g->mu); return 1; }
         if (deadline >= 0 && now >= deadline) {
             pthread_mutex_unlock(&g->mu);

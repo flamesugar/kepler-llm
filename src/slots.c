@@ -5,6 +5,7 @@
 // readable with grep. Writes go to a .tmp file and are renamed into place, so
 // a reader never sees half a descriptor.
 #include "slots.h"
+#include "kl_util.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -17,24 +18,6 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
-
-static long long real_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static void mkdir_p(const char *path) {
-    char tmp[SLOT_PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        mkdir(tmp, 0755);
-        *p = '/';
-    }
-    mkdir(tmp, 0755);
-}
 
 int slot_dir(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
@@ -159,7 +142,7 @@ int slot_register(Slot *s, char *err, size_t errcap) {
         if (err) snprintf(err, errcap, "slot: no state directory (set XDG_RUNTIME_DIR or HOME)");
         return -1;
     }
-    mkdir_p(dir);
+    kl_mkdir_p(dir);
     struct stat st;
     if (stat(dir, &st) || !S_ISDIR(st.st_mode)) {
         if (err) snprintf(err, errcap, "slot: cannot create %s", dir);
@@ -171,7 +154,7 @@ int slot_register(Slot *s, char *err, size_t errcap) {
     snprintf(s->modality, sizeof s->modality, "%s", mod);
     s->pid = (int)getpid();
     s->proc_start = proc_start_of(s->pid);
-    s->started_ms = real_ms();
+    s->started_ms = kl_real_ms();
     int n = __sync_fetch_and_add(&seq, 1);
     snprintf(s->id, sizeof s->id, "%s-%d-%d", s->modality, s->pid, n);
 

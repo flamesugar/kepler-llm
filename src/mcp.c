@@ -4,6 +4,8 @@
 // Two transports: a child process with newline-delimited JSON-RPC on its
 // stdin/stdout (stdio), and a Streamable HTTP endpoint (POST + JSON or SSE).
 #include "mcp.h"
+#include "kl_util.h"
+#include "clocksub.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -48,12 +50,6 @@ typedef struct {
 } Server;
 
 struct McpSet { Server v[MCP_MAX_SERVERS]; int n; };
-
-static long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 // Tests shorten the waits; the defaults are generous because a server may
 // start a Python interpreter before answering.
@@ -318,21 +314,8 @@ static char *json_escape(const char *s) {
 
 // ---- child process ---------------------------------------------------------
 
-static int write_all(int fd, const char *s, size_t n) {
-    while (n) {
-        ssize_t w = write(fd, s, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        s += w;
-        n -= (size_t)w;
-    }
-    return 0;
-}
-
 static int srv_read_line(Server *s, char **line, int timeout_ms) {
-    long deadline = now_ms() + timeout_ms;
+    long deadline = kllm_mono_ms() + timeout_ms;
     for (;;) {
         for (size_t i = 0; i < s->rn; i++) {
             if (s->rb[i] != '\n') continue;
@@ -348,7 +331,7 @@ static int srv_read_line(Server *s, char **line, int timeout_ms) {
             return 0;
         }
         if (s->rn > MCP_LINE_MAX) return -1;
-        long left = deadline - now_ms();
+        long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
         struct pollfd p = { s->out_fd, POLLIN, 0 };
         int pr = poll(&p, 1, left > 500 ? 500 : (int)left);
@@ -394,7 +377,7 @@ typedef struct {
 
 static int poll_until(int fd, short ev, long deadline) {
     for (;;) {
-        long left = deadline - now_ms();
+        long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
         struct pollfd p = { fd, ev, 0 };
         int pr = poll(&p, 1, left > 500 ? 500 : (int)left);
@@ -737,7 +720,7 @@ static char *http_host_header(const Server *s) {
 static int http_rpc(Server *s, const char *method, const char *params,
                     int timeout_ms, int want_reply, char **result) {
     if (result) *result = NULL;
-    long deadline = now_ms() + timeout_ms;
+    long deadline = kllm_mono_ms() + timeout_ms;
     long long id = want_reply ? ++s->next_id : 0;
     char *msg = want_reply
         ? fmt_alloc("{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}",
@@ -833,7 +816,7 @@ static int http_rpc(Server *s, const char *method, const char *params,
 // must never delay exit, so failures are ignored and the wait is short.
 static void http_delete(Server *s) {
     if (!s->http || !s->session) return;
-    long deadline = now_ms() + env_ms("KLLM_MCP_DELETE_MS", 500);
+    long deadline = kllm_mono_ms() + env_ms("KLLM_MCP_DELETE_MS", 500);
     char *ce = NULL;
     int fd = http_connect(s, deadline, &ce);
     free(ce);
@@ -996,7 +979,7 @@ static int srv_rpc(Server *s, const char *method, const char *params,
         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}\n",
         id, method, params ? params : "{}");
     if (!req) return -1;
-    int wr = write_all(s->in_fd, req, strlen(req));
+    int wr = kl_write_all(s->in_fd, req, strlen(req));
     free(req);
     if (wr) return -1;
 
@@ -1121,7 +1104,7 @@ static int srv_start(Server *s) {
     // The server is ready to hear requests only after this notification.
     static const char note[] =
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
-    if (write_all(s->in_fd, note, sizeof note - 1)) {
+    if (kl_write_all(s->in_fd, note, sizeof note - 1)) {
         s->err = strdup("server closed after initialize");
         return -1;
     }
@@ -1163,14 +1146,6 @@ int mcp_config_path(char *out, size_t cap) {
     return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
 }
 
-static char *trim(char *s) {
-    while (*s == ' ' || *s == '\t') s++;
-    size_t n = strlen(s);
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
-                 s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
-    return s;
-}
-
 McpSet *mcp_open(const char *conf_path, char **err) {
     if (err) *err = NULL;
     // A server may die between our write and its read; never let that kill
@@ -1187,14 +1162,14 @@ McpSet *mcp_open(const char *conf_path, char **err) {
 
     char line[4096];
     while (fgets(line, sizeof line, f)) {
-        char *s = trim(line);
+        char *s = kl_trim(line);
         if (!*s || *s == '#') continue;
         if (set->n >= MCP_MAX_SERVERS) break;
         char *sp = s;
         while (*sp && *sp != ' ' && *sp != '\t') sp++;
         if (!*sp) continue;
         *sp++ = 0;
-        sp = trim(sp);
+        sp = kl_trim(sp);
         if (!*sp) continue;
         Server *srv = &set->v[set->n];
         srv->name = strdup(s);
@@ -1434,7 +1409,7 @@ int mcp_conf_has(const char *conf_path, const char *name) {
     char line[4096];
     int found = 0;
     while (!found && fgets(line, sizeof line, f)) {
-        char *s = trim(line);
+        char *s = kl_trim(line);
         if (!*s || *s == '#') continue;
         char *sp = s;
         while (*sp && *sp != ' ' && *sp != '\t') sp++;

@@ -19,6 +19,7 @@
 #include "gpu.h"
 #include "vision_find.h"
 #include "vision.h"
+#include "kl_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -489,20 +490,10 @@ static long unix_now(void) { return (long)time(NULL); }
 
 #include "tools_call.c"
 
-typedef struct { char *p; size_t n, cap; } SB;
+typedef KlBuf SB;
 
 static int oai_tool_chunks(int fd, const char *model, const char *id, long created,
                            const char *call_id_prefix, const ChatToolCalls *tc);
-
-static int sb_add(SB *b, const char *s, size_t m) {
-    BUF_ENSURE(b->p, b->n + m, b->cap);
-    if (!b->p) return -1;
-    memcpy(b->p + b->n, s, m);
-    b->n += m;
-    b->p[b->n] = 0;
-    return 0;
-}
-static int sb_s(SB *b, const char *s) { return sb_add(b, s, strlen(s)); }
 
 static int oai_sse_start(int fd) {
     int rc = swrite_s(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
@@ -812,12 +803,12 @@ static void audio_part(SB *b, J *el) {
     free(data);
     if (!raw || !n) {
         free(raw);
-        sb_s(b, "[audio: could not decode]");
+        kl_buf_s(b, "[audio: could not decode]");
         return;
     }
     char *path = audio_temp(raw, n);
     free(raw);
-    if (!path) { sb_s(b, "[audio: could not store]"); return; }
+    if (!path) { kl_buf_s(b, "[audio: could not store]"); return; }
     AsrEngine *asr = serve_asr();
     char err[256] = {0};
     char *text = asr ? asr_transcribe_wav(asr, path, err, sizeof err) : NULL;
@@ -825,12 +816,12 @@ static void audio_part(SB *b, J *el) {
     unlink(path);
     free(path);
     if (text) {
-        sb_s(b, text);
+        kl_buf_s(b, text);
         free(text);
     } else {
         fprintf(stderr, "serve: input_audio: %s\n",
                 asr ? (err[0] ? err : "transcription failed") : "ASR unavailable");
-        sb_s(b, "[audio: transcription unavailable]");
+        kl_buf_s(b, "[audio: transcription unavailable]");
     }
 }
 
@@ -846,7 +837,7 @@ static char *msg_content(J *m, ImgTemps *t) {
         int pk = j_peek(&c);
         if (pk == '"') {
             char *s = j_str(&c);
-            if (s) { sb_s(&b, s); free(s); }
+            if (s) { kl_buf_s(&b, s); free(s); }
         } else if (pk == '[') {
             J el;
             while (!j_arr_next(&c, &el)) {
@@ -855,7 +846,7 @@ static char *msg_content(J *m, ImgTemps *t) {
                 if (!type || !strcmp(type, "text") || !strcmp(type, "input_text")) {
                     char *txt = NULL;
                     j_get_str(&el, "text", &txt);
-                    if (txt) { sb_s(&b, txt); free(txt); }
+                    if (txt) { kl_buf_s(&b, txt); free(txt); }
                 } else if (!strcmp(type, "input_audio") || !strcmp(type, "audio")) {
                     audio_part(&b, &el);
                 } else if (!strcmp(type, "image_url") || !strcmp(type, "input_image") ||
@@ -870,9 +861,9 @@ static char *msg_content(J *m, ImgTemps *t) {
                     if (url) {
                         char *path = img_from_url(url, t);
                         if (path) {
-                            sb_s(&b, RT_IMG_OPEN);
-                            sb_s(&b, path);
-                            sb_s(&b, RT_IMG_CLOSE);
+                            kl_buf_s(&b, RT_IMG_OPEN);
+                            kl_buf_s(&b, path);
+                            kl_buf_s(&b, RT_IMG_CLOSE);
                         }
                         free(path);
                         free(url);
@@ -893,9 +884,9 @@ static char *msg_content(J *m, ImgTemps *t) {
             if (raw && n) {
                 char *path = img_write_temp(raw, n, t);
                 if (path) {
-                    sb_s(&b, RT_IMG_OPEN);
-                    sb_s(&b, path);
-                    sb_s(&b, RT_IMG_CLOSE);
+                    kl_buf_s(&b, RT_IMG_OPEN);
+                    kl_buf_s(&b, path);
+                    kl_buf_s(&b, RT_IMG_CLOSE);
                 }
                 free(path);
             }
@@ -1286,9 +1277,9 @@ static int handle_generate(int fd, const char *body, size_t blen) {
                 if (raw && n) {
                     char *path = img_write_temp(raw, n, &temps);
                     if (path) {
-                        sb_s(&b, RT_IMG_OPEN);
-                        sb_s(&b, path);
-                        sb_s(&b, RT_IMG_CLOSE);
+                        kl_buf_s(&b, RT_IMG_OPEN);
+                        kl_buf_s(&b, path);
+                        kl_buf_s(&b, RT_IMG_CLOSE);
                         free(path);
                     }
                 }
@@ -1649,7 +1640,7 @@ static int handle_chat(int fd, const char *body, size_t blen) {
                 j_get_str(&fn, "name", &n);
                 j_get_str(&fn, "arguments", &a);
                 if (!n) { free(a); continue; }
-                if (sb_s(&cb, "<tool_call>\n<function=") || sb_s(&cb, n) || sb_s(&cb, ">\n")) { free(n); free(a); break; }
+                if (kl_buf_s(&cb, "<tool_call>\n<function=") || kl_buf_s(&cb, n) || kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
                 free(n);
                 // arguments is a JSON object string: replay it as the
                 // template's <parameter=name>value</parameter> pairs, values
@@ -1667,8 +1658,8 @@ static int handle_chat(int fd, const char *body, size_t blen) {
                         // scalars as text, objects and arrays as JSON text.
                         J vs; vs.s = val; vs.end = val + vl;
                         char *sv = j_peek(&vs) == '"' ? j_str(&vs) : j_span_dup(val, vl);
-                        int ok = sv && !sb_s(&cb, "<parameter=") && !sb_s(&cb, k) && !sb_s(&cb, ">\n") &&
-                                 !sb_s(&cb, sv) && !sb_s(&cb, "\n</parameter>\n");
+                        int ok = sv && !kl_buf_s(&cb, "<parameter=") && !kl_buf_s(&cb, k) && !kl_buf_s(&cb, ">\n") &&
+                                 !kl_buf_s(&cb, sv) && !kl_buf_s(&cb, "\n</parameter>\n");
                         free(sv);
                         free(k);
                         if (!ok) break;
@@ -1676,7 +1667,7 @@ static int handle_chat(int fd, const char *body, size_t blen) {
                     }
                 }
                 free(a);
-                if (sb_s(&cb, "</function>\n</tool_call>\n")) break;
+                if (kl_buf_s(&cb, "</function>\n</tool_call>\n")) break;
             }
             if (cb.p) {
                 size_t ln = content ? strlen(content) : 0, cn = cb.n;
@@ -1815,7 +1806,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
                 j_get_str(&fn, "name", &n);
                 j_get_str(&fn, "arguments", &a);
                 if (!n) { free(a); continue; }
-                if (sb_s(&cb, "<tool_call>\n<function=") || sb_s(&cb, n) || sb_s(&cb, ">\n")) { free(n); free(a); break; }
+                if (kl_buf_s(&cb, "<tool_call>\n<function=") || kl_buf_s(&cb, n) || kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
                 free(n);
                 // `arguments` is a JSON object string. Replay its members as the
                 // template's <parameter=name>value</parameter> pairs, values
@@ -1833,8 +1824,8 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
                         // scalars as text, objects and arrays as JSON text.
                         J vs; vs.s = val; vs.end = val + vl;
                         char *sv = j_peek(&vs) == '"' ? j_str(&vs) : j_span_dup(val, vl);
-                        int ok = sv && !sb_s(&cb, "<parameter=") && !sb_s(&cb, k) && !sb_s(&cb, ">\n") &&
-                                 !sb_s(&cb, sv) && !sb_s(&cb, "\n</parameter>\n");
+                        int ok = sv && !kl_buf_s(&cb, "<parameter=") && !kl_buf_s(&cb, k) && !kl_buf_s(&cb, ">\n") &&
+                                 !kl_buf_s(&cb, sv) && !kl_buf_s(&cb, "\n</parameter>\n");
                         free(sv);
                         free(k);
                         if (!ok) break;
@@ -1842,7 +1833,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
                     }
                 }
                 free(a);
-                if (sb_s(&cb, "</function>\n</tool_call>\n")) break;
+                if (kl_buf_s(&cb, "</function>\n</tool_call>\n")) break;
             }
             if (cb.p) {
                 size_t ln = content ? strlen(content) : 0, cn = cb.n;
@@ -1917,23 +1908,10 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
 }
 
 static void sb_printf(SB *b, const char *fmt, ...) {
-    va_list ap, ap2;
+    va_list ap;
     va_start(ap, fmt);
-    va_copy(ap2, ap);
-    int k = vsnprintf(NULL, 0, fmt, ap);
+    (void)kl_buf_vaddf(b, fmt, ap);
     va_end(ap);
-    if (k < 0) { va_end(ap2); return; }
-    size_t need = b->n + (size_t)k + 1;
-    if (need > b->cap) {
-        size_t nc = b->cap ? b->cap * 2 : 4096;
-        while (nc < need) nc *= 2;
-        char *np = realloc(b->p, nc);
-        if (!np) { va_end(ap2); return; }
-        b->p = np; b->cap = nc;
-    }
-    vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap2);
-    va_end(ap2);
-    b->n += (size_t)k;
 }
 
 // /api/embed (mode 0), OpenAI /v1/embeddings (mode 1), legacy /api/embeddings

@@ -7,6 +7,7 @@
 // typo silently falls back to the built-in names and the model "works" while
 // ignoring its own description.
 #include "manifest.h"
+#include "kl_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,34 +20,12 @@ static const char *skip_ws(const char *p, const char *end) {
     return p;
 }
 
-static int hex4(const char *p, unsigned *out) {
-    unsigned v = 0;
-    for (int i = 0; i < 4; i++) {
-        char c = p[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
-        else return -1;
-    }
-    *out = v;
-    return 0;
-}
-
 static int put_utf8(char *out, size_t cap, size_t *n, unsigned cp) {
-    if (cp < 0x80) {
-        if (*n + 1 >= cap) return -1;
-        out[(*n)++] = (char)cp;
-    } else if (cp < 0x800) {
-        if (*n + 2 >= cap) return -1;
-        out[(*n)++] = (char)(0xC0 | (cp >> 6));
-        out[(*n)++] = (char)(0x80 | (cp & 0x3F));
-    } else {
-        if (*n + 3 >= cap) return -1;
-        out[(*n)++] = (char)(0xE0 | (cp >> 12));
-        out[(*n)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[(*n)++] = (char)(0x80 | (cp & 0x3F));
-    }
+    char t[4];
+    size_t m = kl_utf8_put(t, cp);
+    if (*n + m + 1 > cap) return -1;
+    memcpy(out + *n, t, m);
+    *n += m;
     return 0;
 }
 
@@ -73,12 +52,12 @@ static const char *scan_string(const char *p, const char *end, char *out,
             case 't': ch = '\t'; break;
             case 'u': {
                 unsigned cp;
-                if (p + 4 > end || hex4(p, &cp)) return NULL;
+                if (p + 4 > end || kl_hex4(p, &cp)) return NULL;
                 p += 4;
                 if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end &&
                     p[0] == '\\' && p[1] == 'u') {
                     unsigned lo;
-                    if (!hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                    if (!kl_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                         p += 6;
                     }

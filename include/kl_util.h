@@ -1,0 +1,193 @@
+// kl_util.h — small shared helpers for the engine, tools and tests.
+//
+// Header-only and static inline on purpose: the helpers are tiny, every
+// translation unit may use them, and none of the library/tool link lines
+// need to change just to share a string buffer or a path helper.
+#ifndef KLLM_KL_UTIL_H
+#define KLLM_KL_UTIL_H
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+// Monotonic milliseconds as an integer. Do not compare two absolute samples
+// across threads (see clocksub.h); use it for deadlines and elapsed totals.
+static inline long long kl_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static inline long long kl_real_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static inline const char *kl_home(void) {
+    const char *h = getenv("HOME");
+    return h && *h ? h : "";
+}
+
+static inline void kl_expand_tilde(const char *in, char *out, size_t cap) {
+    if (in && in[0] == '~' && (in[1] == 0 || in[1] == '/'))
+        snprintf(out, cap, "%s%s", kl_home(), in + 1);
+    else
+        snprintf(out, cap, "%s", in ? in : "");
+}
+
+static inline char *kl_trim(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) *--e = 0;
+    return s;
+}
+
+static inline char *kl_strndup(const char *s, size_t n) {
+    char *r = malloc(n + 1);
+    if (!r) return NULL;
+    if (n) memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+static inline void kl_mkdir_p(const char *path) {
+    if (!path || !*path) return;
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof tmp, "%s", path);
+    if (n < 0 || (size_t)n >= sizeof tmp) return;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(tmp, 0755);
+        *p = '/';
+    }
+    mkdir(tmp, 0755);
+}
+
+// Parse exactly four hex digits; 0 on success, -1 on malformed input.
+static inline int kl_hex4(const char *p, unsigned *out) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | (unsigned)d;
+    }
+    *out = v;
+    return 0;
+}
+
+// Encode one code point as UTF-8. Surrogates become U+FFFD, matching the
+// JSON decoders' replacement policy.
+static inline size_t kl_utf8_put(char *out, unsigned cp) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+// Write the whole buffer, retrying EINTR. Returns 0 or -1.
+static inline int kl_write_all(int fd, const void *buf, size_t n) {
+    const char *p = buf;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        p += w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+// Growable NUL-terminated string buffer, shared by chat/remote/agent code.
+typedef struct {
+    char *p;
+    size_t n, cap;
+} KlBuf;
+
+static inline int kl_buf_reserve(KlBuf *b, size_t add) {
+    if (b->n + add + 1 <= b->cap) return 0;
+    size_t nc = b->cap ? b->cap : 256;
+    while (nc < b->n + add + 1) nc *= 2;
+    char *p = realloc(b->p, nc);
+    if (!p) return -1;
+    b->p = p;
+    b->cap = nc;
+    return 0;
+}
+
+static inline int kl_buf_add(KlBuf *b, const void *s, size_t n) {
+    if (kl_buf_reserve(b, n)) return -1;
+    if (n) memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+    return 0;
+}
+
+static inline int kl_buf_s(KlBuf *b, const char *s) {
+    return kl_buf_add(b, s, s ? strlen(s) : 0);
+}
+
+static inline int kl_buf_c(KlBuf *b, char c) {
+    return kl_buf_add(b, &c, 1);
+}
+
+static inline int kl_buf_vaddf(KlBuf *b, const char *fmt, va_list ap) {
+    va_list aq;
+    va_copy(aq, ap);
+    int n = vsnprintf(NULL, 0, fmt, aq);
+    va_end(aq);
+    if (n < 0) return -1;
+    if (kl_buf_reserve(b, (size_t)n)) return -1;
+    vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap);
+    b->n += (size_t)n;
+    return 0;
+}
+
+static inline int kl_buf_addf(KlBuf *b, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = kl_buf_vaddf(b, fmt, ap);
+    va_end(ap);
+    return rc;
+}
+
+static inline void kl_buf_free(KlBuf *b) {
+    free(b->p);
+    b->p = NULL;
+    b->n = b->cap = 0;
+}
+
+#endif

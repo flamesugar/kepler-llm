@@ -1,6 +1,7 @@
 // serve_http.c — sockets, HTTP parsing and the minimal JSON reader used
 // by serve.c. Split out so the endpoint logic stays readable.
 #include "serve_http.h"
+#include "kl_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,46 +136,18 @@ void j_skip(J *j) {
         j->s++; }
 }
 
-// Four hex digits -> code point. Returns -1 on a non-hex byte, so malformed
-// input becomes U+FFFD instead of silently decoding as NUL (which truncated
-// the string at the first invalid escape).
-static int hex4(const char *s, unsigned *out) {
-    unsigned v = 0;
-    for (int i = 0; i < 4; i++) {
-        unsigned char c = (unsigned char)s[i];
-        int d;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
-        else return -1;
-        v = (v << 4) | (unsigned)d;
-    }
-    *out = v;
-    return 0;
-}
-
 static int utf8_put(char **bp, size_t *np, size_t *cp_, unsigned cp) {
     char t[4];
-    int m;
-    if (cp < 0x80) { t[0] = (char)cp; m = 1; }
-    else if (cp < 0x800) {
-        t[0] = (char)(0xC0 | (cp >> 6)); t[1] = (char)(0x80 | (cp & 0x3F)); m = 2;
-    } else if (cp < 0x10000) {
-        t[0] = (char)(0xE0 | (cp >> 12)); t[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        t[2] = (char)(0x80 | (cp & 0x3F)); m = 3;
-    } else {
-        t[0] = (char)(0xF0 | (cp >> 18)); t[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        t[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); t[3] = (char)(0x80 | (cp & 0x3F)); m = 4;
-    }
-    if (*np + (size_t)m > *cp_) {
+    size_t m = kl_utf8_put(t, cp);
+    if (*np + m > *cp_) {
         size_t nc = *cp_ ? *cp_ : 64;
-        while (*np + (size_t)m > nc) nc *= 2;
+        while (*np + m > nc) nc *= 2;
         char *nb = realloc(*bp, nc);
         if (!nb) return -1;
         *bp = nb; *cp_ = nc;
     }
-    memcpy(*bp + *np, t, (size_t)m);
-    *np += (size_t)m;
+    memcpy(*bp + *np, t, m);
+    *np += m;
     return 0;
 }
 
@@ -193,14 +166,14 @@ char *j_str(J *j) {
             else if (e == 'u') {
                 unsigned cp;
                 if (j->s + 4 > j->end) { free(b); return NULL; }
-                if (hex4(j->s, &cp)) { cp = 0xFFFD; j->s += 4; }
+                if (kl_hex4(j->s, &cp)) { cp = 0xFFFD; j->s += 4; }
                 else {
                     j->s += 4;
                     if (cp >= 0xD800 && cp <= 0xDBFF) {
                         unsigned lo;
                         // A high surrogate must be followed by \uDC00..\uDFFF.
                         if (j->s + 6 <= j->end && j->s[0] == '\\' && j->s[1] == 'u' &&
-                            !hex4(j->s + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            !kl_hex4(j->s + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
                             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                             j->s += 6;
                         } else cp = 0xFFFD;

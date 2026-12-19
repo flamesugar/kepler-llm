@@ -1,6 +1,8 @@
 // chat_ui.c — see include/chat_ui.h.
 #define _DEFAULT_SOURCE
 #include "chat_ui.h"
+#include "clocksub.h"
+#include "kl_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,12 +130,6 @@ struct ChatUI {
 
 // ---- small helpers --------------------------------------------------------
 
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
-
 static void get_size(ChatUI *u) {
     struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
@@ -145,18 +141,6 @@ static void get_size(ChatUI *u) {
     }
     if (u->w < 20) u->w = 20;
     if (u->h < 8) u->h = 8;
-}
-
-static void write_all(const char *s, size_t n) {
-    while (n > 0) {
-        ssize_t w = write(STDOUT_FILENO, s, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return;
-        }
-        s += w;
-        n -= (size_t)w;
-    }
 }
 
 // UTF-8: return consumed bytes and the code point. Invalid bytes count as one
@@ -1250,7 +1234,7 @@ static void render_locked(ChatUI *u) {
                 const char *cmd = u->shell[idx].cmd ? u->shell[idx].cmd : "";
                 o_text(&o, cmd, strlen(cmd), avail);
                 char el[32];
-                double sec = (now_ms() - u->shell[idx].t0) / 1000.0;
+                double sec = (kllm_now_ms() - u->shell[idx].t0) / 1000.0;
                 snprintf(el, sizeof el, "%.1fs", sec < 0 ? 0 : sec);
                 int ec = text_cols(el, strlen(el));
                 if (w > ec + 4) {
@@ -1356,7 +1340,7 @@ static void render_locked(ChatUI *u) {
                 "\xe2\xa0\xbc", "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7",
                 "\xe2\xa0\x87", "\xe2\xa0\x8f"
             };
-            double el = (now_ms() - u->busy_t0) / 1000.0;
+            double el = (kllm_now_ms() - u->busy_t0) / 1000.0;
             const char *sp = fr[(int)(el * 12) % 10];
             if (u->gen > 0)
                 snprintf(right, sizeof right, "%s %ld tok \xc2\xb7 %.1f t/s", sp,
@@ -1501,7 +1485,7 @@ static void render_locked(ChatUI *u) {
         o_printf(&o, "\x1b[%d;%dH\x1b[?25h", u->cur_row, col);
     }
 
-    write_all(o.p ? o.p : "", o.n);
+    kl_write_all(STDOUT_FILENO, o.p ? o.p : "", o.n);
     free(o.p);
     for (int i = 0; i < vl.n; i++) free(vl.v[i].own);
     free(vl.v);
@@ -1598,7 +1582,7 @@ int cui_start(ChatUI *u, const char *version, const char *model,
 
     u->on = 1;
     static const char enter[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
-    write_all(enter, sizeof enter - 1);
+    kl_write_all(STDOUT_FILENO, enter, sizeof enter - 1);
     render(u);
     return 1;
 }
@@ -1610,7 +1594,7 @@ void cui_stop(ChatUI *u) {
     pthread_mutex_unlock(&u->mtx);
     if (u->thr_on) { pthread_join(u->thr, NULL); u->thr_on = 0; }
     static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
-    write_all(leave, sizeof leave - 1);
+    kl_write_all(STDOUT_FILENO, leave, sizeof leave - 1);
     u->on = 0;
 }
 
@@ -1677,7 +1661,7 @@ void cui_set_busy(ChatUI *u, int busy) {
     if (busy) {
         if (!u->busy) {
             u->busy = 1;
-            u->busy_t0 = now_ms();
+            u->busy_t0 = kllm_now_ms();
             u->gen = 0;
             u->tps = 0;
         }
@@ -1944,7 +1928,7 @@ int cui_shell_begin(ChatUI *u, const char *command) {
     }
     for (char *p = u->shell[i].cmd; *p; p++)
         if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
-    u->shell[i].t0 = now_ms();
+    u->shell[i].t0 = kllm_now_ms();
     u->nshell++;
     render_locked(u);
     pthread_mutex_unlock(&u->mtx);

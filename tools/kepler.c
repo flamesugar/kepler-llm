@@ -19,6 +19,7 @@
 #include "sessions_cli.h"
 #include "debug_cli.h"
 #include "vision_find.h"
+#include "kl_util.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -292,15 +293,6 @@ typedef struct {
 
 static void runs_dir(char *out, size_t cap) {
     snprintf(out, cap, "%s/.local/share/kepler/runs", home());
-}
-
-static void mkdir_p(const char *path) {
-    char tmp[1024];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    }
-    mkdir(tmp, 0755);
 }
 
 static int run_path(const char *name, char *out, size_t cap) {
@@ -741,7 +733,7 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     }
 
     runs_dir(g_dir, sizeof g_dir);
-    mkdir_p(g_dir);
+    kl_mkdir_p(g_dir);
     char name[256];
     base_name(path, name, sizeof name);
     if (!port_free(port)) {
@@ -939,7 +931,7 @@ static int cmd_start(KeplerConfig *c, int argc, char **argv) {
     snprintf(idle_s, sizeof idle_s, "%d", idle);
 
     runs_dir(g_dir, sizeof g_dir);
-    mkdir_p(g_dir);
+    kl_mkdir_p(g_dir);
     char log[700];
     snprintf(log, sizeof log, "%s/engine.log", g_dir);
 
@@ -1097,7 +1089,7 @@ static void stop_item(const StopItem *it) {
 
 static int cmd_stop(const char *name) {
     runs_dir(g_dir, sizeof g_dir);
-    mkdir_p(g_dir);
+    kl_mkdir_p(g_dir);
 
     if (name && *name) {
         if (!strcmp(name, "engine")) { engine_stop_wait(0); return 0; }
@@ -1354,7 +1346,7 @@ static int cmd_pull(const KeplerConfig *c, int argc, char **argv) {
         return 0;
     }
 
-    mkdir_p(d);
+    kl_mkdir_p(d);
     if (access(d, W_OK) != 0) {
         fprintf(stderr, "kepler: cannot write to %s: %s\n", d, strerror(errno));
         return 1;
@@ -1510,7 +1502,7 @@ int main(int argc, char **argv) {
             char dir[600];
             snprintf(dir, sizeof dir, "%s", path);
             char *slash = strrchr(dir, '/');
-            if (slash) { *slash = 0; mkdir_p(dir); }
+            if (slash) { *slash = 0; kl_mkdir_p(dir); }
             if (kc_save(&c, path)) return 1;
             printf("wrote %s\n", path);
             return 0;

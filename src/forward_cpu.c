@@ -564,7 +564,6 @@ static void gdn_head_call(float *s, const float *q, const float *k, const float 
 }
 #endif
 
-static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000.0 + ts.tv_nsec/1e6; }
 
 // GDN heads are independent: each value head owns one state matrix and reads
 // its q/k/v slice. Run them across the persistent pool. The scan inside a head
@@ -635,10 +634,10 @@ static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_norm, 
 static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total, prof_b_ffn, prof_b_norm, prof_b_conv, prof_b_ssmn;
 static long   prof_b_chunks, prof_b_tokens;
 #define PROF_B_GEMV(call) do { \
-    double _t = now_ms(); call; prof_b_gemv += now_ms() - _t; } while (0)
+    double _t = kllm_now_ms(); call; prof_b_gemv += kllm_now_ms() - _t; } while (0)
 
 #define GEMV(m, g, w, gw, x, y) do { \
-    double _t0 = now_ms(); \
+    double _t0 = kllm_now_ms(); \
     gemv((m), (g), (w), (gw), (x), (y)); \
     prof_gemv += kllm_dt_ms(_t0); \
 } while (0)
@@ -1042,7 +1041,7 @@ static void qw_attn_decode_b(QwModel *m, QwState *st, int il, int pos0, int B,
 static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
                          const float *embd, const int *mpos, int pos, float *logits,
                          int il_end, float *out_x, QwPart2Out *o2) {
-    double _t_start = now_ms();
+    double _t_start = kllm_now_ms();
     const QwHparams *h = &m->hp;
     const int E = h->n_embd, F = h->n_ff;
     const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
@@ -1074,14 +1073,14 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
         rmsnorm(x, L->attn_norm, E, h->eps, xn);
 
         if (L->is_recr) {
-            double _tg = now_ms(); double _gg = prof_gemv;
+            double _tg = kllm_now_ms(); double _gg = prof_gemv;
             float *qkv = malloc(CD * 4), *z = malloc(m->hp.ssm_d_inner * 4);
             GEMV(m, g, &L->wqkv, G ? &G->wqkv : NULL, xn, qkv);
 
             GEMV(m, g, &L->wgate, G ? &G->wgate : NULL, xn, z);
 
 
-            double _tc = now_ms();
+            double _tc = kllm_now_ms();
             // conv1d over history + current, then SiLU
             float *cs = st->conv[il];
             int hist = h->ssm_conv_kernel - 1;
@@ -1154,7 +1153,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
             free(qkv); free(z);
             prof_gdn += (kllm_dt_ms(_tg)) - (prof_gemv - _gg);
         } else {
-            double _ta = now_ms(); double _ga = prof_gemv;
+            double _ta = kllm_now_ms(); double _ga = prof_gemv;
             float *qg = malloc((size_t)H * D * 2 * 4);
             float *kk = malloc((size_t)KVH * D * 4), *vv = malloc((size_t)KVH * D * 4);
             float *out = malloc((size_t)H * D * 4);
@@ -1302,13 +1301,13 @@ static int g_prepK, g_prepB;    // activation rows prepared by gemv_prep
 // qf_gemv_cpu_b call overwrites the shared buffers, so gemv_b() drops the
 // prepared set whenever it has to take the fallback path.
 static void gemv_prep(const QTensor *w, const float *x, int B) {
-    double _t = now_ms();          // quantisation is part of projection time
+    double _t = kllm_now_ms();          // quantisation is part of projection time
     g_prepK = g_prepB = 0;
     const int k8 = w && w->ksc && (w->K % 256) == 0 &&
                    (w->fmt == QF_Q4K || w->fmt == QF_Q5K || w->fmt == QF_Q6K);
     const int ok = w && (k8 || w->fmt == QF_Q4 || w->fmt == QF_Q8);
     if (ok && qf_act_prep(x, w->K, B, k8)) { g_prepK = w->K; g_prepB = B; }
-    prof_b_gemv += now_ms() - _t;
+    prof_b_gemv += kllm_now_ms() - _t;
 }
 
 static void gemv_b(const QTensor *w, const float *x, int B, float *y) {
@@ -1336,7 +1335,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
 
     if (il_end < 0) il_end = 0;
     if (il_end > h->n_layer) il_end = h->n_layer;
-    const double _t_chunk = now_ms();
+    const double _t_chunk = kllm_now_ms();
 
     float *x    = calloc((size_t)B * E, 4);
     float *xn   = calloc((size_t)B * E, 4);
@@ -1354,10 +1353,10 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
     for (int il = 0; il < il_end; il++) {
         QwLayer *L = &m->layers[il];
         memcpy(inp, x, (size_t)B * E * 4);
-        { double _t = now_ms();
+        { double _t = kllm_now_ms();
         for (int j = 0; j < B; j++)
             rmsnorm(x + (size_t)j * E, L->attn_norm, E, h->eps, xn + (size_t)j * E);
-        prof_b_norm += now_ms() - _t; }
+        prof_b_norm += kllm_now_ms() - _t; }
 
         if (L->is_recr) {
             float *qkv = malloc((size_t)B * CD * 4);
@@ -1381,7 +1380,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             // Pass 1: per-token conv (its state is sequential), decay/beta and
             // the q/k l2 norms, all stored for the head-outer recurrence.
             for (int j = 0; j < B; j++) {
-                double _tconv = now_ms();
+                double _tconv = kllm_now_ms();
                 float *qk = qkv + (size_t)j * CD;
                 const float *baj = ba + (size_t)j * BAM;
                 float *cs = st->conv[il];
@@ -1411,19 +1410,19 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                     l2norm(q + hh * KD, KD, h->eps);
                     l2norm(k + hh * KD, KD, h->eps);
                 }
-                prof_b_conv += now_ms() - _tconv;
+                prof_b_conv += kllm_now_ms() - _tconv;
             }
             // Pass 2: head-outer recurrence over the whole chunk (each head's
             // state stays hot in L2 across the B tokens).
             {
-                const double _tgdn = now_ms();
+                const double _tgdn = kllm_now_ms();
                 gdn_heads_run_b(VH, B, qkv, CD, KEYD, decay_b, bt_b, KD,
                                 h->ssm_n_group, st->gdn[il], gout);
-                prof_b_gdn += now_ms() - _tgdn;
+                prof_b_gdn += kllm_now_ms() - _tgdn;
             }
             // Pass 3: per-token gated norm -> w_ssm_out input.
             for (int j = 0; j < B; j++) {
-                double _tsn = now_ms();
+                double _tsn = kllm_now_ms();
                 float *zj = z + (size_t)j * INN;
                 const float *gj = gout + (size_t)j * QD;
                 for (int hh = 0; hh < VH; hh++) {
@@ -1436,7 +1435,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                     for (int i = 0; i < KD; i++)
                         dst[i] = oh[i] * inv * L->ssm_norm[i] * ctmp[i];
                 }
-                prof_b_ssmn += now_ms() - _tsn;
+                prof_b_ssmn += kllm_now_ms() - _tsn;
             }
             gemv_prep(&L->w_ssm_out, qn, B);
             PROF_B_GEMV(gemv_b(&L->w_ssm_out, qn, B, attn));
@@ -1455,9 +1454,9 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             PROF_B_GEMV(gemv_b(&L->wq, xn, B, qg));
             PROF_B_GEMV(gemv_b(&L->wk, xn, B, kk));
             PROF_B_GEMV(gemv_b(&L->wv, xn, B, vv));
-            const double _tattn = now_ms();
+            const double _tattn = kllm_now_ms();
             qw_attn_decode_b(m, st, il, pos0, B, qg, kk, vv, out);
-            prof_b_attn += now_ms() - _tattn;
+            prof_b_attn += kllm_now_ms() - _tattn;
             gemv_prep(&L->wo, out, B);
             PROF_B_GEMV(gemv_b(&L->wo, out, B, attn));
             free(qg); free(kk); free(vv); free(out);
@@ -1465,27 +1464,27 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
 
         for (int i = 0; i < B * E; i++) x[i] = inp[i] + attn[i];
         memcpy(res, x, (size_t)B * E * 4);
-        { double _t = now_ms();
+        { double _t = kllm_now_ms();
         for (int j = 0; j < B; j++)
             rmsnorm(x + (size_t)j * E, L->post_attention_norm, E, h->eps,
                     xn + (size_t)j * E);
-        prof_b_norm += now_ms() - _t; }
+        prof_b_norm += kllm_now_ms() - _t; }
         float *fg = malloc((size_t)B * F * 4);
         float *fu = malloc((size_t)B * F * 4);
         if (!fg || !fu) { free(fg); free(fu); goto done; }
         gemv_prep(&L->w_ffn_gate, xn, B);
         PROF_B_GEMV(gemv_b(&L->w_ffn_gate, xn, B, fg));
         PROF_B_GEMV(gemv_b(&L->w_ffn_up, xn, B, fu));
-        { double _t = now_ms();
+        { double _t = kllm_now_ms();
         silu_mul(fg, fg, fu, B * F);
-        prof_b_ffn += now_ms() - _t; }
+        prof_b_ffn += kllm_now_ms() - _t; }
         gemv_prep(&L->w_ffn_down, fg, B);
         PROF_B_GEMV(gemv_b(&L->w_ffn_down, fg, B, attn));
         for (int i = 0; i < B * E; i++) x[i] = res[i] + attn[i];
         free(fg); free(fu);
     }
 
-    prof_b_total += now_ms() - _t_chunk;
+    prof_b_total += kllm_now_ms() - _t_chunk;
     prof_b_chunks++; prof_b_tokens += B;
     if (out_x) memcpy(out_x, x, (size_t)B * E * 4);
     if (o2) {

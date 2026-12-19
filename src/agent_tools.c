@@ -1,6 +1,8 @@
 // agent_tools.c — local tools and argument parsing for the interactive chat.
 // This is frontend code: it links into tools/chat and its test, not libkepler.
 #include "agent_tools.h"
+#include "clocksub.h"
+#include "kl_util.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -220,33 +222,6 @@ static const char *find_key(const char *json, const char *key) {
     return NULL;
 }
 
-static unsigned hex4(const char *p) {
-    unsigned v = 0;
-    for (int i = 0; i < 4; i++) {
-        char c = p[i];
-        v <<= 4;
-        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
-        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
-        else return 0xFFFD;
-    }
-    return v;
-}
-
-static size_t utf8_put(char *out, unsigned cp) {
-    if (cp <= 0x7F) { out[0] = (char)cp; return 1; }
-    if (cp <= 0x7FF) {
-        out[0] = (char)(0xC0 | (cp >> 6));
-        out[1] = (char)(0x80 | (cp & 0x3F));
-        return 2;
-    }
-    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-    out[0] = (char)(0xE0 | (cp >> 12));
-    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
-}
-
 // Decode one JSON string starting at '"'. Appends into a growing buffer.
 static char *decode_string(const char *v) {
     if (!v || *v != '"') return NULL;
@@ -273,9 +248,10 @@ static char *decode_string(const char *v) {
             case 'u':
                 if (isxdigit((unsigned char)v[0]) && isxdigit((unsigned char)v[1]) &&
                     isxdigit((unsigned char)v[2]) && isxdigit((unsigned char)v[3])) {
-                    unsigned cp = hex4(v);
+                    unsigned cp;
+                    if (kl_hex4(v, &cp)) cp = 0xFFFD;
                     v += 4;
-                    tn = utf8_put(tmp, cp);
+                    tn = kl_utf8_put(tmp, cp);
                 } else {
                     tmp[0] = '?';
                 }
@@ -406,23 +382,7 @@ char *agent_tool_resource(const char *name, const char *args) {
 
 // ---- read_file / list_dir --------------------------------------------------
 
-typedef struct { char *p; size_t n, cap; } Buf;
-
-static int buf_add(Buf *b, const char *s, size_t n) {
-    if (b->n + n + 1 > b->cap) {
-        size_t c = (b->n + n + 1) * 2;
-        char *p = realloc(b->p, c);
-        if (!p) return -1;
-        b->p = p;
-        b->cap = c;
-    }
-    memcpy(b->p + b->n, s, n);
-    b->n += n;
-    b->p[b->n] = 0;
-    return 0;
-}
-
-static int buf_s(Buf *b, const char *s) { return buf_add(b, s, strlen(s)); }
+typedef KlBuf Buf;
 
 static int tool_read_file(const char *args, char **out) {
     char path[PATH_MAX], raw[PATH_MAX];
@@ -461,10 +421,10 @@ static int tool_read_file(const char *args, char **out) {
         if (kept >= lim || b.n >= READ_MAX_BYTES) break;
         char num[32];
         int nn = snprintf(num, sizeof num, "%6d\t", lineno);
-        if (buf_add(&b, num, (size_t)nn)) { free(line); free(b.p); fclose(f); return -1; }
-        if (buf_add(&b, line, (size_t)lr)) { free(line); free(b.p); fclose(f); return -1; }
+        if (kl_buf_add(&b, num, (size_t)nn)) { free(line); free(b.p); fclose(f); return -1; }
+        if (kl_buf_add(&b, line, (size_t)lr)) { free(line); free(b.p); fclose(f); return -1; }
         if (lr == 0 || line[lr - 1] != '\n') {
-            if (buf_s(&b, "\n")) { free(line); free(b.p); fclose(f); return -1; }
+            if (kl_buf_s(&b, "\n")) { free(line); free(b.p); fclose(f); return -1; }
         }
         kept++;
     }
@@ -482,7 +442,7 @@ static int tool_read_file(const char *args, char **out) {
         return 0;
     }
     if (!hit_eof) {
-        if (buf_s(&b, "\n[truncated: use offset/limit to read further]\n")) {
+        if (kl_buf_s(&b, "\n[truncated: use offset/limit to read further]\n")) {
             free(b.p);
             return -1;
         }
@@ -534,9 +494,9 @@ static int tool_list_dir(const char *args, char **out) {
         snprintf(full, sizeof full, "%s/%s", path, names[i]);
         struct stat st;
         int isdir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
-        if (buf_s(&b, isdir ? "d " : "f ")) break;
-        if (buf_s(&b, names[i])) break;
-        if (buf_s(&b, isdir ? "/\n" : "\n")) break;
+        if (kl_buf_s(&b, isdir ? "d " : "f ")) break;
+        if (kl_buf_s(&b, names[i])) break;
+        if (kl_buf_s(&b, isdir ? "/\n" : "\n")) break;
     }
     for (int i = 0; i < n; i++) free(names[i]);
     free(names);
@@ -547,7 +507,7 @@ static int tool_list_dir(const char *args, char **out) {
         return 0;
     }
     if (more || b.n >= LIST_MAX_BYTES) {
-        if (buf_s(&b, "[truncated]\n")) { free(b.p); return -1; }
+        if (kl_buf_s(&b, "[truncated]\n")) { free(b.p); return -1; }
     }
     *out = b.p;
     return 0;
@@ -605,12 +565,6 @@ static int tool_write_file(const char *args, char **out) {
 }
 
 // ---- run_command -----------------------------------------------------------
-
-static long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 static volatile sig_atomic_t *g_intr_flag;
 
@@ -775,11 +729,11 @@ static int tool_run_command(const char *args, char **out) {
 
     Buf b = {0};
     char tmp[4096];
-    long deadline = now_ms() + RUN_TIMEOUT_MS;
+    long deadline = kllm_mono_ms() + RUN_TIMEOUT_MS;
     int timed_out = 0, interrupted = 0;
     for (;;) {
         if (g_intr_flag && *g_intr_flag) { interrupted = 1; break; }
-        long left = deadline - now_ms();
+        long left = deadline - kllm_mono_ms();
         if (left <= 0) { timed_out = 1; break; }
         struct pollfd p = { pfd[0], POLLIN, 0 };
         int pr = poll(&p, 1, left > 200 ? 200 : (int)left);
@@ -797,7 +751,7 @@ static int tool_run_command(const char *args, char **out) {
         if (b.n < RUN_MAX_BYTES) {
             size_t take = (size_t)r;
             if (take > RUN_MAX_BYTES - b.n) take = RUN_MAX_BYTES - b.n;
-            if (buf_add(&b, tmp, take)) break;
+            if (kl_buf_add(&b, tmp, take)) break;
         }
     }
     close(pfd[0]);
@@ -820,21 +774,21 @@ static int tool_run_command(const char *args, char **out) {
 
     Buf r = {0};
     if (interrupted) {
-        buf_s(&r, b.p);
-        buf_s(&r, "\n[interrupted: command killed]\n");
+        kl_buf_s(&r, b.p);
+        kl_buf_s(&r, "\n[interrupted: command killed]\n");
     } else if (timed_out) {
-        buf_s(&r, b.p);
-        buf_s(&r, "\n[timeout: command killed]\n");
+        kl_buf_s(&r, b.p);
+        kl_buf_s(&r, "\n[timeout: command killed]\n");
     } else if (WIFSIGNALED(status)) {
-        buf_s(&r, b.p);
+        kl_buf_s(&r, b.p);
         char tail[64];
         snprintf(tail, sizeof tail, "\n[exit: signal %d]\n", WTERMSIG(status));
-        buf_s(&r, tail);
+        kl_buf_s(&r, tail);
     } else {
-        buf_s(&r, b.p);
+        kl_buf_s(&r, b.p);
         char tail[64];
         snprintf(tail, sizeof tail, "\n[exit: %d]\n", WEXITSTATUS(status));
-        buf_s(&r, tail);
+        kl_buf_s(&r, tail);
     }
     free(b.p);
     if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
@@ -882,13 +836,13 @@ static int run_capture(char *const argv[]) {
         _exit(127);
     }
     setpgid(pid, pid);
-    long deadline = now_ms() + 60000;
+    long deadline = kllm_mono_ms() + 60000;
     for (;;) {
         int st;
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
         if (g_intr_flag && *g_intr_flag) { kill(-pid, SIGKILL); waitpid(pid, &st, 0); return -1; }
-        if (now_ms() > deadline) { kill(-pid, SIGKILL); waitpid(pid, &st, 0); return -1; }
+        if (kllm_mono_ms() > deadline) { kill(-pid, SIGKILL); waitpid(pid, &st, 0); return -1; }
         usleep(50 * 1000);
     }
 }
@@ -1071,7 +1025,7 @@ static int tool_screenshot(const char *args, char **out) {
     if (!path[0]) {
         const char *dir = getenv("XDG_RUNTIME_DIR");
         if (!dir || !*dir) dir = "/tmp";
-        snprintf(path, sizeof path, "%s/kepler-shot-%d-%ld.png", dir, (int)getpid(), now_ms());
+        snprintf(path, sizeof path, "%s/kepler-shot-%d-%lld.png", dir, (int)getpid(), kllm_mono_ms());
     }
     if (url[0] && strncmp(url, "http", 4)) {
         *out = fmt_alloc("ERROR: screenshot url must start with http:// or https://");

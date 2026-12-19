@@ -1,5 +1,6 @@
 // chat_config.c — layered settings for the terminal chat (frontend code).
 #include "chat_config.h"
+#include "kl_util.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -10,25 +11,13 @@
 
 #define CFG_MAX_BYTES (64 * 1024)
 
-static const char *home_dir(void) {
-    const char *h = getenv("HOME");
-    return h && *h ? h : "";
-}
-
-static void expand_tilde(const char *in, char *out, size_t cap) {
-    if (in[0] == '~' && (in[1] == 0 || in[1] == '/'))
-        snprintf(out, cap, "%s%s", home_dir(), in + 1);
-    else
-        snprintf(out, cap, "%s", in);
-}
-
 int chatc_user_path(char *out, size_t cap) {
     const char *e = getenv("KLLM_CHAT_CONFIG");
     if (e && *e) return snprintf(out, cap, "%s", e) < (int)cap - 1 ? 0 : -1;
     const char *xdg = getenv("XDG_CONFIG_HOME");
     int n;
     if (xdg && *xdg) n = snprintf(out, cap, "%s/kepler/chat.conf", xdg);
-    else n = snprintf(out, cap, "%s/.config/kepler/chat.conf", home_dir());
+    else n = snprintf(out, cap, "%s/.config/kepler/chat.conf", kl_home());
     return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
 }
 
@@ -88,14 +77,6 @@ void chatc_defaults(ChatConfig *c) {
 
 // ---- values ---------------------------------------------------------------
 
-static char *trim(char *s) {
-    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
-                     s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
-    return s;
-}
-
 static int parse_bool(const char *v, int *out) {
     if (!strcmp(v, "on") || !strcmp(v, "1") || !strcmp(v, "yes") || !strcmp(v, "true")) { *out = 1; return 0; }
     if (!strcmp(v, "off") || !strcmp(v, "0") || !strcmp(v, "no") || !strcmp(v, "false")) { *out = 0; return 0; }
@@ -105,7 +86,7 @@ static int parse_bool(const char *v, int *out) {
 static int parse_int(const char *v, int min, int *out) {
     char buf[64];
     snprintf(buf, sizeof buf, "%s", v);
-    char *s = trim(buf);
+    char *s = kl_trim(buf);
     if (!*s) return -1;
     char *end = NULL;
     errno = 0;
@@ -118,7 +99,7 @@ static int parse_int(const char *v, int min, int *out) {
 static int parse_float(const char *v, float min, float max, float *out) {
     char buf[64];
     snprintf(buf, sizeof buf, "%s", v);
-    char *s = trim(buf);
+    char *s = kl_trim(buf);
     if (!*s) return -1;
     char *end = NULL;
     errno = 0;
@@ -134,7 +115,7 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         if (strcmp(val, "chat") && strcmp(val, "agent") && strcmp(val, "plan")) return 1;
         snprintf(c->mode, sizeof c->mode, "%s", val);
     } else if (!strcmp(key, "model")) {
-        expand_tilde(val, c->model, sizeof c->model);
+        kl_expand_tilde(val, c->model, sizeof c->model);
     } else if (!strcmp(key, "ctx")) {
         return parse_int(val, 0, &c->ctx);
     } else if (!strcmp(key, "temp")) {
@@ -154,7 +135,7 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "seed")) {
         char buf[64];
         snprintf(buf, sizeof buf, "%s", val);
-        char *s = trim(buf);
+        char *s = kl_trim(buf);
         char *end = NULL;
         errno = 0;
         unsigned long long n = strtoull(s, &end, 10);
@@ -251,7 +232,7 @@ static int load_file(ChatConfig *c, const char *path) {
     while ((n = getline(&line, &cap, f)) >= 0) {
         total += n;
         if (total > CFG_MAX_BYTES) break;
-        char *s = trim(line);
+        char *s = kl_trim(line);
         if (!*s || *s == '#' || *s == ';') continue;
         char *sep = s;
         while (*sep && *sep != ' ' && *sep != '\t' && *sep != '=') sep++;
@@ -263,7 +244,7 @@ static int load_file(ChatConfig *c, const char *path) {
         char *val = sep;
         while (*val == ' ' || *val == '\t') val++;
         if (*val == '=') val++;
-        val = trim(val);
+        val = kl_trim(val);
         set_kv(c, key, val);       // unknown keys are ignored on load
     }
     free(line);

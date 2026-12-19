@@ -15,4 +15,9 @@ static inline double kllm_dt_ms(double t0) {
     double d = kllm_now_ms() - t0;
     return d > 0 ? d : 0.0;
 }
+// Integer-millisecond equivalent for deadlines and timeouts.
+static inline long long kllm_mono_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 #endif

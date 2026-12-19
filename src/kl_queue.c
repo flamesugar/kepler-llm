@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "clocksub.h"
 
 // Re-check cancellation at least this often even if nobody calls wake().
 #define QUEUE_SLICE_MS 250
@@ -16,12 +17,6 @@ struct KlQueue {
     int             active;      // slot held by someone
     int             waiters;     // linked nodes not including the holder
 };
-
-static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 // pthread_cond_timedwait() wants CLOCK_REALTIME, the API deadline is
 // CLOCK_MONOTONIC (immune to wall-clock jumps).
@@ -79,7 +74,7 @@ int kl_queue_acquire(KlQueue *q, KlQueueNode *node,
         pthread_mutex_unlock(&q->mu);
         return KLQ_CANCELED;
     }
-    if (deadline_ms && mono_ms() >= deadline_ms) {
+    if (deadline_ms && kllm_mono_ms() >= deadline_ms) {
         pthread_mutex_unlock(&q->mu);
         return KLQ_TIMEOUT;
     }
@@ -114,7 +109,7 @@ int kl_queue_acquire(KlQueue *q, KlQueueNode *node,
             pthread_mutex_unlock(&q->mu);
             return KLQ_CANCELED;
         }
-        long long now = mono_ms();
+        long long now = kllm_mono_ms();
         if (deadline_ms && now >= deadline_ms) {
             unlink_node(q, node);
             q->waiters--;

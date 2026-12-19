@@ -1,6 +1,7 @@
 // update_check.c — see include/update_check.h.
 #define _DEFAULT_SOURCE
 #include "update_check.h"
+#include "clocksub.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,12 +20,6 @@
 #define FETCH_TIMEOUT_MS  8000
 #define INSTALL_TIMEOUT_MS (5 * 60 * 1000)
 #define CAPTURE_MAX       (128 * 1024)
-
-static long long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 // ---- versions -------------------------------------------------------------
 
@@ -176,7 +171,7 @@ static int run_capture(char *const argv[], int timeout_ms,
     size_t used = 0;
     int fd = pfd[0];
     int status = 0, done = 0, timed_out = 0, io_err = 0;
-    long long deadline = now_ms() + timeout_ms;
+    long long deadline = kllm_mono_ms() + timeout_ms;
     while (!done) {
         if (!done) {
             pid_t r = waitpid(pid, &status, WNOHANG);
@@ -184,7 +179,7 @@ static int run_capture(char *const argv[], int timeout_ms,
             else if (r < 0 && errno != EINTR) { io_err = 1; break; }
         }
         if (!done) {
-            long long left = deadline - now_ms();
+            long long left = deadline - kllm_mono_ms();
             if (left <= 0) { timed_out = 1; break; }
             if (fd >= 0) {
                 struct pollfd p = { fd, POLLIN, 0 };
@@ -492,7 +487,7 @@ int update_install(const char *version, char *err, size_t errcap) {
     size_t used = 0;
     int status = 0, done = 0, timed_out = 0, io_err = 0;
     int fd = pfd[0];
-    long long deadline = now_ms() + INSTALL_TIMEOUT_MS;
+    long long deadline = kllm_mono_ms() + INSTALL_TIMEOUT_MS;
     while (!done) {
         if (!done) {
             pid_t r = waitpid(pid, &status, WNOHANG);
@@ -500,7 +495,7 @@ int update_install(const char *version, char *err, size_t errcap) {
             else if (r < 0 && errno != EINTR) { io_err = 1; break; }
         }
         if (!done) {
-            long long left = deadline - now_ms();
+            long long left = deadline - kllm_mono_ms();
             if (left <= 0) { timed_out = 1; break; }
             struct pollfd p = { fd, POLLIN, 0 };
             int pr = poll(&p, 1, (int)(left > 100 ? 100 : left));

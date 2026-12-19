@@ -8,6 +8,7 @@
 #include "runtime.h"
 #include "gpu.h"
 #include "kl_queue.h"
+#include "clocksub.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -38,12 +39,6 @@ struct kl_session {
     _Atomic int cancel;
     int timeout_ms;
 };
-
-static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 void kl_error_init(kl_error *err) {
     if (!err) return;
@@ -362,7 +357,7 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
                       const SampleParams *p, kl_token_fn fn, void *ud) {
     if (!s || !prompt || n <= 0) return KL_EINVAL;
     atomic_store(&s->cancel, 0);
-    long long deadline = s->timeout_ms > 0 ? mono_ms() + s->timeout_ms : 0;
+    long long deadline = s->timeout_ms > 0 ? kllm_mono_ms() + s->timeout_ms : 0;
 
     // One device per model, one forward pass at a time. Sessions queue in
     // arrival order; the wait honours the same cancellation flag and timeout
@@ -382,7 +377,7 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 
     for (;;) {
         if (atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
-        if (deadline && mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
+        if (deadline && kllm_mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
         int id = rt_sample(s->rt, p);
         if (id < 0) { st = KL_EIO; break; }
         const unsigned char *bytes = NULL;
@@ -399,7 +394,7 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
         free(piece);
         if (rc || stop) break;
         if (atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
-        if (deadline && mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
+        if (deadline && kllm_mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
         if (rt_feed(s->rt, id) != 0) { st = KL_ECTX; break; }
     }
 

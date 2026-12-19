@@ -2,6 +2,7 @@
 #include "config.h"
 #include "gpu.h"
 #include "kv_fmt.h"
+#include "kl_util.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -50,13 +51,6 @@ void kc_defaults(KeplerConfig *c) {
 }
 
 // ---------------------------------------------------------------- helpers
-
-static char *trim(char *s) {
-    while (*s && isspace((unsigned char)*s)) s++;
-    char *e = s + strlen(s);
-    while (e > s && isspace((unsigned char)e[-1])) *--e = 0;
-    return s;
-}
 
 static void expand_tilde(const char *in, char *out, size_t cap) {
     if (in[0] == '~' && (in[1] == '/' || in[1] == 0)) {
@@ -247,18 +241,18 @@ int kc_load(KeplerConfig *c, const char *path) {
         // strip comments (# or ; outside of a value is fine for our keys)
         char *hash = strpbrk(line, "#;");
         if (hash) *hash = 0;
-        char *s = trim(line);
+        char *s = kl_trim(line);
         if (!*s) continue;
         if (*s == '[') {
             char *end = strchr(s, ']');
             if (end) *end = 0;
-            copy_str(section, sizeof section, trim(s + 1));
+            copy_str(section, sizeof section, kl_trim(s + 1));
             continue;
         }
         char *eq = strchr(s, '=');
         if (!eq) { fprintf(stderr, "kepler config %s:%d: expected key = value\n", path, lineno); continue; }
         *eq = 0;
-        char *k = trim(s), *v = trim(eq + 1);
+        char *k = kl_trim(s), *v = kl_trim(eq + 1);
         size_t vl = strlen(v);
         if (vl >= 2 && (v[0] == '"' || v[0] == '\'') && v[vl - 1] == v[0]) { v[vl - 1] = 0; v++; }
         char full[160];

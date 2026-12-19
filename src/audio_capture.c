@@ -1,5 +1,6 @@
 // audio_capture.c — see include/audio_capture.h.
 #include "audio_capture.h"
+#include "kl_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -200,19 +201,13 @@ void audio_capture_close(AudioCapture *cap) {
     free(cap);
 }
 
-static long long cap_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 int audio_capture_read(AudioCapture *cap, short *buf, int frames, int timeout_ms) {
     if (!cap || cap->fd < 0 || frames <= 0) return -1;
     size_t want = (size_t)frames * sizeof(short);
     size_t got = 0;
-    long long deadline = cap_now_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    long long deadline = kl_mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
     while (got < want) {
-        long long left = deadline - cap_now_ms();
+        long long left = deadline - kl_mono_ms();
         if (timeout_ms > 0 && left <= 0) break;
         if (timeout_ms > 0) {
             if (left > 1000) left = 1000;

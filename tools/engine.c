@@ -11,6 +11,7 @@
 //
 // Control-plane endpoints are answered here: /api/version, /api/tags, /api/ps.
 #include "clocksub.h"
+#include "kl_util.h"
 #include "config.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -46,14 +47,6 @@ static char g_reg[600];
 static char g_runs[600];
 
 static void model_name_of(const char *path, char *out, size_t cap);
-
-static void mkdir_p(const char *path) {
-    char tmp[700];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++)
-        if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
-    mkdir(tmp, 0755);
-}
 
 static void run_file_of(const char *model_path, char *out, size_t cap) {
     char name[256];
@@ -607,7 +600,7 @@ int main(int argc, char **argv) {
     if (!home || !*home) home = ".";
     snprintf(g_reg, sizeof g_reg, "%s/.local/share/kepler/engine.json", home);
     snprintf(g_runs, sizeof g_runs, "%s/.local/share/kepler/runs", home);
-    mkdir_p(g_runs);
+    kl_mkdir_p(g_runs);
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_signal);
