@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `write_file`, `write_doc`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `write_file`, `write_doc`, `write_report`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -244,7 +244,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
-- `write_file`/`write_doc`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
+- `write_file`/`write_doc`/`write_report`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
   а также `read_page` и `memory_save`/`memory_forget` (`open`, `volume`,
   `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
@@ -382,6 +382,31 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   без `zip` и офисных пакетов; XML экранируется, кириллица UTF-8 без
   шрифтов. Лимиты: 1 МиБ входа, 16 МиБ выхода; запись атомарная (temp +
   `rename`).
+- `write_report` (с подтверждением; ресурс политики — путь) собирает
+  структурированный документ из `title` (обязательно), `subtitle`,
+  `summary`, `content`, `author`, `date`, `to`, `lang` (`ru` по умолчанию
+  или `en`) и `sources` по шаблону `template`:
+  - `report` (по умолчанию) — заголовок/метаданные, раздел `## Кратко` с
+    `summary`, тело `content` и финальный `## Источники`;
+  - `brief` — одностраничная выжимка, `summary` идёт вводным абзацем без
+    отдельного заголовка;
+  - `memo` — шапка `Кому: … · От: … · Дата: …` (`To/From/Date` для `en`)
+    плюс `summary`/`content`;
+  - `slides` — титульный слайд, слайд «Кратко», слайды из `#`/`##`-разделов
+    `content` (перед телом ставится `---`) и слайд источников.
+  `sources` — JSON-массив строк или объектов `{title,url,note}` (до 100;
+  поля сворачиваются в одну строку, части объекта соединяются через ` — `);
+  источники нумеруются `1. …` в порядке массива и выводятся финальным
+  разделом, так что ссылки `[1]` в тексте сохраняют смысл. Форматы: `txt`
+  (Markdown-блоки как читаемый текст), `md`, `html`, `docx`, `pdf`, `pptx`
+  — из расширения или `format`; таблицы/`xlsx` — через `write_doc`. Нужно
+  хотя бы одно из `content`/`summary`; неизвестный шаблон/язык/формат,
+  кривой JSON источников, пустой источник, поля длиннее 512 байт, источник
+  длиннее 2048 байт или больше 100 источников дают конкретную ошибку;
+  лимит отчёта — 1 МиБ. Рендер идёт через те же нативные писатели и
+  атомарную запись, что у `write_doc`. Сценарий: `web_search`/`fetch_url` →
+  `write_report` (выжимка/отчёт/слайды с источниками), таблица — `write_doc`
+  с `.xlsx`.
 - `memory_save`/`memory_recall`/`memory_forget` (встроенная локальная
   долговременная память фактов и предпочтений) хранят записи в JSONL
   `$KEPLER_MEMORY_DIR/memory.jsonl` (иначе
@@ -464,7 +489,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   для `read_page` — к `tab:<N>`, для `memory_save`/`memory_forget` — к
   `<scope>/<key>` (или `scope:<scope>`/`*` при `all=true`), для
   `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
-  `write_file`/`write_doc`/`read_file` — к пути,
+  `write_file`/`write_doc`/`write_report`/`read_file` — к пути,
   для `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с

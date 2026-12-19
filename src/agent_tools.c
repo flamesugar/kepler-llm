@@ -3,6 +3,7 @@
 #include "agent_tools.h"
 #include "agent_tools_internal.h"
 #include "clocksub.h"
+#include "kl_json.h"
 #include "kl_util.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -260,6 +261,30 @@ static const ChatTool g_agent[] = {
       "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, PPTX/PDF title, XLSX sheet name).\"},"
       "\"content\":{\"type\":\"string\",\"description\":\"Markdown-like body, or CSV rows for xlsx.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
+    { "write_report",
+      "Create a structured report document using a built-in template and "
+      "numbered sources. Templates: report (title, metadata, \"Summary\" "
+      "section, body, sources), brief (one-page extract with the summary as "
+      "a lead paragraph), memo (To/From/Date header plus body), slides "
+      "(title slide, Summary slide, one slide per #/## section, sources "
+      "slide). Sources are listed in order as a final section so citations "
+      "like [1] stay meaningful. Formats: html, docx, pdf, pptx, md, txt "
+      "(from the path extension or \"format\"); use write_doc for xlsx/csv "
+      "tables. Needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\",\"description\":\"Output path; the extension selects the format (html, docx, pdf, pptx, md or txt). May start with ~ or Desktop/.\"},"
+      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: html, docx, pdf, pptx, md or txt.\"},"
+      "\"template\":{\"type\":\"string\",\"description\":\"report (default), brief, memo or slides.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Report title (required).\"},"
+      "\"subtitle\":{\"type\":\"string\",\"description\":\"Optional subtitle shown under the title.\"},"
+      "\"summary\":{\"type\":\"string\",\"description\":\"Optional executive summary / lead paragraph.\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Main body as Markdown-like text (#/## headings, paragraphs, lists, ---). Required unless summary is given.\"},"
+      "\"sources\":{\"type\":\"array\",\"description\":\"Optional numbered sources: array of strings or {title,url,note} objects, rendered in order as [1], [2], ... in the final Sources section (up to 100).\"},"
+      "\"author\":{\"type\":\"string\",\"description\":\"Optional author name (From in a memo).\"},"
+      "\"date\":{\"type\":\"string\",\"description\":\"Optional date text, e.g. 2026-12-20.\"},"
+      "\"to\":{\"type\":\"string\",\"description\":\"Optional recipient for template=memo.\"},"
+      "\"lang\":{\"type\":\"string\",\"description\":\"Language of template labels: ru (default) or en.\"}},"
+      "\"required\":[\"path\",\"title\"]}" },
     { "run_command",
       "Run a shell command with /bin/sh -c and return its output and exit code. Use write_file rather than echo/cat redirection to create files.",
       "{\"type\":\"object\",\"properties\":{"
@@ -376,6 +401,7 @@ AgentToolSet agent_tools(int plan) {
 
 int agent_tool_needs_approval(const char *name) {
     return name && (!strcmp(name, "write_file") || !strcmp(name, "write_doc") ||
+                    !strcmp(name, "write_report") ||
                     !strcmp(name, "run_command") ||
                     !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
@@ -623,6 +649,12 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
             return format[0] ? kl_asprintf("write_doc(%s, %s)", path, format)
                              : kl_asprintf("write_doc(%s)", path);
+    } else if (!strcmp(name, "write_report")) {
+        char path[512], tpl[32] = "report";
+        if (agent_arg_str(args, "template", tpl, sizeof tpl) != 0 || !tpl[0])
+            snprintf(tpl, sizeof tpl, "report");
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return kl_asprintf("write_report(%s, %s)", path, tpl);
     } else if (!strcmp(name, "run_command")) {
         char cmd[160];
         if (agent_arg_str(args, "command", cmd, sizeof cmd) == 0) {
@@ -752,7 +784,8 @@ char *agent_tool_resource(const char *name, const char *args) {
     }
     char raw[1024];
     if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
-        !strcmp(name, "write_doc") || !strcmp(name, "view_image")) {
+        !strcmp(name, "write_doc") || !strcmp(name, "write_report") ||
+        !strcmp(name, "view_image")) {
         if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
             char path[PATH_MAX];
             if (agent_tool_expand_path(raw, path, sizeof path) == 0)
@@ -1298,6 +1331,78 @@ static int tool_write_doc(const char *args, char **out) {
     free(content);
     if (rc != 0) {
         *out = err ? err : strdup("ERROR: write_doc failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+// Return the raw JSON value for `key` (used to pass the `sources` array to
+// the report builder). Caller frees; NULL when missing or unparsable.
+static char *tool_arg_raw(const char *args, const char *key) {
+    const char *v = find_key(args, key);
+    if (!v) return NULL;
+    const char *end = NULL;
+    if (kl_json_skip(v, v + strlen(v), &end, 0) || end <= v) return NULL;
+    while (v < end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) v++;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' ||
+                       end[-1] == '\n' || end[-1] == '\r')) end--;
+    return strndup(v, (size_t)(end - v));
+}
+
+static int tool_write_report(const char *args, char **out) {
+    char raw[PATH_MAX], path[PATH_MAX], format[32] = "", tpl[32] = "";
+    if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
+        *out = strdup("ERROR: write_report needs a non-empty \"path\".");
+        return -1;
+    }
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
+        return -1;
+    }
+    agent_arg_str(args, "format", format, sizeof format);
+    agent_arg_str(args, "template", tpl, sizeof tpl);
+    AgentReportSpec spec = {0};
+    const char *sraw = find_key(args, "sources");
+    char *sources = sraw ? tool_arg_raw(args, "sources") : NULL;
+    if (sraw && !sources) {
+        *out = strdup("ERROR: write_report: \"sources\" is not valid JSON.");
+        return -1;
+    }
+    spec.path = path;
+    spec.format = format[0] ? format : NULL;
+    spec.template_name = tpl[0] ? tpl : NULL;
+    char *title = agent_arg_dup(args, "title");
+    char *subtitle = agent_arg_dup(args, "subtitle");
+    char *summary = agent_arg_dup(args, "summary");
+    char *content = agent_arg_dup(args, "content");
+    char *author = agent_arg_dup(args, "author");
+    char *date = agent_arg_dup(args, "date");
+    char *to = agent_arg_dup(args, "to");
+    char *lang = agent_arg_dup(args, "lang");
+    spec.title = title;
+    spec.subtitle = subtitle;
+    spec.summary = summary;
+    spec.content = content;
+    spec.author = author;
+    spec.date = date;
+    spec.to = to;
+    spec.lang = lang;
+    spec.sources_json = sources;
+    char *err = NULL;
+    int rc = agent_report_write(&spec, out, &err);
+    free(title);
+    free(subtitle);
+    free(summary);
+    free(content);
+    free(author);
+    free(date);
+    free(to);
+    free(lang);
+    free(sources);
+    if (rc != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: write_report failed.");
         return -1;
     }
     free(err);
@@ -1876,6 +1981,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
+    if (!strcmp(name, "write_report")) return tool_write_report(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
     if (!strcmp(name, "open")) return tool_open(args, out);
@@ -1897,7 +2003,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_forget, "
-                       "write_file, write_doc, run_command, screenshot, open, "
+                       "write_file, write_doc, write_report, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

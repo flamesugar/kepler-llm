@@ -59,6 +59,25 @@ int agent_browser_read_page(int tab, int max_chars, int max_links, char **out);
 int agent_doc_write(const char *path, const char *format, const char *title,
                     const char *content, char **out, char **err);
 
+// Structured report templates (agent_report.c): builds Markdown-lite from
+// report/brief/memo/slides templates plus numbered sources and delegates to
+// the native document writers above.
+typedef struct {
+    const char *path;
+    const char *format;
+    const char *template_name;
+    const char *title;
+    const char *subtitle;
+    const char *summary;
+    const char *content;
+    const char *author;
+    const char *date;
+    const char *to;
+    const char *lang;
+    const char *sources_json;   // raw JSON array value (or NULL)
+} AgentReportSpec;
+int agent_report_write(const AgentReportSpec *spec, char **out, char **err);
+
 // Native PDF text extraction (agent_pdf_read.c): returns allocated UTF-8 text
 // or a concrete error for encrypted, malformed or image-only PDFs.
 int agent_pdf_extract(const unsigned char *data, size_t n, char **out,

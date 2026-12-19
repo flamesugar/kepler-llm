@@ -818,12 +818,13 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 31 && plan.n == 3, "tools: agent has 31, plan has 3");
+    check(all.n == 32 && plan.n == 3, "tools: agent has 32, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
     check(agent_tool_needs_approval("write_file") &&
           agent_tool_needs_approval("write_doc") &&
+          agent_tool_needs_approval("write_report") &&
           agent_tool_needs_approval("run_command") &&
           agent_tool_needs_approval("clipboard_read") &&
           agent_tool_needs_approval("clipboard_write") &&
@@ -2623,6 +2624,335 @@ int main(void) {
         unlink(p_pptx); unlink(p_pptx2);
         unlink(p_win); unlink(p_cyr); unlink(p_dyn);
         unlink(p_enc); unlink(p_malf); unlink(p_scan);
+    }
+
+    // ---- write_report: report templates and numbered sources --------------
+    {
+        char p_html[512], p_docx[512], p_pptx[512], p_md[512];
+        char p_txt[512], p_memo[512], p_sum[512], p_pdf[512], p_stale[512];
+        snprintf(p_html, sizeof p_html, "%s/market.html", dir);
+        snprintf(p_docx, sizeof p_docx, "%s/market.docx", dir);
+        snprintf(p_pptx, sizeof p_pptx, "%s/climate.pptx", dir);
+        snprintf(p_md, sizeof p_md, "%s/brief.md", dir);
+        snprintf(p_txt, sizeof p_txt, "%s/market.txt", dir);
+        snprintf(p_memo, sizeof p_memo, "%s/memo.html", dir);
+        snprintf(p_sum, sizeof p_sum, "%s/only-summary.html", dir);
+        snprintf(p_pdf, sizeof p_pdf, "%s/market.pdf", dir);
+        snprintf(p_stale, sizeof p_stale, "%s/stale.html", dir);
+        char args[4096];
+        char *res = NULL;
+        size_t len = 0;
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"Отчёт о рынке\","
+            "\"subtitle\":\"Квартал\",\"summary\":\"Коротко о главном.\","
+            "\"content\":\"## Раздел\\nТекст [1].\",\"author\":\"Алиса\","
+            "\"date\":\"2026-12-20\",\"sources\":["
+            "{\"title\":\"Исследование\",\"url\":\"https://example.org/a\"},"
+            "\"https://example.org/b\"]}", p_html);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "wrote ") && has(res, "(html)"),
+              "write_report: HTML report created");
+        free(res); res = NULL;
+        char *body = read_file_all(p_html, &len);
+        check(body && has(body, "<title>Отчёт о рынке</title>") &&
+              has(body, "<h1 class=\"doc-title\">Отчёт о рынке</h1>") &&
+              has(body, "Квартал") && has(body, "Алиса · 2026-12-20") &&
+              has(body, "<h2>Кратко</h2>") && has(body, "Коротко о главном.") &&
+              has(body, "<h2>Раздел</h2>") && has(body, "Текст [1].") &&
+              has(body, "<h2>Источники</h2>") &&
+              has(body, "<li>Исследование — https://example.org/a</li>") &&
+              has(body, "<li>https://example.org/b</li>"),
+              "write_report: report template renders summary, metadata and sources");
+        free(body);
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"Отчёт о рынке\","
+            "\"summary\":\"Коротко о главном.\",\"content\":\"## Раздел\\nТекст [1].\","
+            "\"sources\":[{\"title\":\"Исследование\",\"url\":\"https://example.org/a\"},"
+            "\"https://example.org/b\"]}", p_docx);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(docx)"), "write_report: DOCX report created");
+        free(res); res = NULL;
+        size_t zlen = 0;
+        unsigned char *z = (unsigned char *)read_file_all(p_docx, &zlen);
+        check(z && zlen > 4 && z[0] == 'P' && z[1] == 'K' &&
+              zip_lookup(z, zlen, "word/document.xml", "Отчёт о рынке") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "Кратко") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "Коротко о главном.") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "Исследование — https://example.org/a") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "https://example.org/b") == 1,
+              "write_report: DOCX package keeps report body and numbered sources");
+        free(z);
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"template\":\"slides\",\"title\":\"Климат 2026\","
+            "\"subtitle\":\"Обзор\",\"author\":\"Иван\",\"date\":\"2026-12-20\","
+            "\"summary\":\"Главное.\",\"content\":\"## Выводы\\nТекст.\","
+            "\"sources\":[{\"title\":\"Отчёт МГЭИК\",\"url\":\"https://example.org/ipcc\","
+            "\"note\":\"2023\"},\"https://example.org/raw\"]}", p_pptx);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(pptx)"), "write_report: slides template creates PPTX");
+        free(res); res = NULL;
+        z = (unsigned char *)read_file_all(p_pptx, &zlen);
+        check(z && zip_lookup(z, zlen, "ppt/slides/slide1.xml", "<a:t>Климат 2026</a:t>") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide1.xml", "<a:t>Обзор</a:t>") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide1.xml", "Иван · 2026-12-20") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide2.xml", "<a:t>Кратко</a:t>") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide2.xml", "Главное.") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide3.xml", "<a:t>Выводы</a:t>") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide3.xml", "Текст.") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide4.xml", "<a:t>Источники</a:t>") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide4.xml",
+                         "Отчёт МГЭИК — https://example.org/ipcc — 2023") == 1 &&
+              zip_lookup(z, zlen, "ppt/slides/slide4.xml", "https://example.org/raw") == 1 &&
+              zip_lookup(z, zlen, "docProps/core.xml", "<dc:title>Климат 2026</dc:title>") == 1 &&
+              zip_lookup(z, zlen, "docProps/app.xml", "<Slides>4</Slides>") == 1,
+              "write_report: slides template builds title, summary, body and sources slides");
+        free(z);
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"template\":\"brief\",\"lang\":\"en\","
+            "\"title\":\"Brief\",\"summary\":\"Lead paragraph.\","
+            "\"content\":\"- point one\\n- point two\","
+            "\"sources\":[\"https://example.org/src\"]}", p_md);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(md)"), "write_report: English brief in Markdown created");
+        free(res); res = NULL;
+        body = read_file_all(p_md, &len);
+        check(body && has(body, "# Brief\n\nLead paragraph.") &&
+              has(body, "- point one") && has(body, "- point two") &&
+              !has(body, "## Summary") &&
+              has(body, "## Sources") && has(body, "1. https://example.org/src"),
+              "write_report: brief keeps summary as lead and localizes labels");
+        free(body);
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"template\":\"memo\",\"title\":\"Записка\","
+            "\"to\":\"Отделу\",\"author\":\"Иван\",\"date\":\"2026-12-20\","
+            "\"content\":\"Текст записки.\"}", p_memo);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(html)"), "write_report: memo template created");
+        free(res); res = NULL;
+        body = read_file_all(p_memo, &len);
+        check(body && has(body, "<h1 class=\"doc-title\">Записка</h1>") &&
+              has(body, "Кому: Отделу · От: Иван · Дата: 2026-12-20") &&
+              has(body, "Текст записки.") && !has(body, "Источники"),
+              "write_report: memo renders localized To/From/Date header");
+        free(body);
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"Отчёт о рынке\","
+            "\"summary\":\"Коротко о главном.\",\"content\":\"## Раздел\\nТекст [1].\","
+            "\"sources\":[{\"title\":\"Исследование\",\"url\":\"https://example.org/a\"},"
+            "\"https://example.org/b\"]}", p_txt);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(txt)"), "write_report: plain text report created");
+        free(res); res = NULL;
+        body = read_file_all(p_txt, &len);
+        check(body && !strncmp(body, "Отчёт о рынке\n\n", strlen("Отчёт о рынке\n\n")) &&
+              has(body, "Кратко") && has(body, "Коротко о главном.") &&
+              has(body, "Раздел") && has(body, "Текст [1].") &&
+              has(body, "1. Исследование — https://example.org/a") &&
+              has(body, "2. https://example.org/b") &&
+              !has(body, "## ") && !has(body, "**"),
+              "write_report: txt renders blocks as plain text without Markdown markers");
+        free(body);
+
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"template\":\"brief\",\"title\":\"Only\","
+            "\"summary\":\"Коротко.\"}", p_sum);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(html)"), "write_report: summary alone is accepted");
+        free(res); res = NULL;
+        body = read_file_all(p_sum, &len);
+        check(body && has(body, "Коротко.") && has(body, "Only"),
+              "write_report: summary-only brief has title and lead");
+        free(body);
+
+        if (pdf_font_available()) {
+            snprintf(args, sizeof args,
+                "{\"path\":\"%s\",\"title\":\"Отчёт о рынке\","
+                "\"summary\":\"Коротко о главном.\",\"content\":\"## Раздел\\nТекст [1].\","
+                "\"sources\":[\"https://example.org/a\"]}", p_pdf);
+            check(agent_tool_run("write_report", args, &res) == 0 &&
+                  has(res, "(pdf)"), "write_report: PDF report created");
+            free(res); res = NULL;
+            char rargs[600];
+            char *rr = NULL;
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_pdf);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 &&
+                  has(rr, "Отчёт о рынке") && has(rr, "Кратко") &&
+                  has(rr, "Коротко о главном.") && has(rr, "Раздел") &&
+                  has(rr, "Источники") && has(rr, "1. https://example.org/a"),
+                  "write_report: PDF round-trips title, sections and sources");
+            free(rr);
+        }
+
+        // Validation errors are concrete and do not create a document.
+        snprintf(args, sizeof args, "{\"path\":\"%s\",\"content\":\"x\"}", p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "needs a non-empty \"title\""),
+              "write_report: rejects a missing title");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\",\"title\":\"T\"}", p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "needs \"content\" or \"summary\""),
+              "write_report: rejects a report without body or summary");
+        free(res); res = NULL;
+
+        // Atomic write: a failed call leaves an existing report untouched
+        // and a successful call replaces it.
+        FILE *sf = fopen(p_stale, "wb");
+        check(sf && fputs("OLD", sf) >= 0, "write_report: stale fixture created");
+        if (sf) fclose(sf);
+        snprintf(args, sizeof args, "{\"path\":\"%s\",\"title\":\"T\"}", p_stale);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "needs \"content\" or \"summary\""),
+              "write_report: rejects a report over an existing file");
+        free(res); res = NULL;
+        body = read_file_all(p_stale, &len);
+        check(body && strcmp(body, "OLD") == 0,
+              "write_report: failed call leaves the old file untouched");
+        free(body);
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"New\",\"content\":\"x\"}", p_stale);
+        check(agent_tool_run("write_report", args, &res) == 0 &&
+              has(res, "(html)"), "write_report: replaces an existing report");
+        free(res); res = NULL;
+        body = read_file_all(p_stale, &len);
+        check(body && has(body, "New") && !has(body, "OLD"),
+              "write_report: successful write replaces the stale file");
+        free(body);
+        {
+            KlBuf bad = {0};
+            kl_buf_s(&bad, "{\"path\":\"");
+            kl_json_escape(&bad, p_html);
+            kl_buf_s(&bad, "\",\"title\":\"");
+            for (int i = 0; i < 513; i++) kl_buf_c(&bad, 'x');
+            kl_buf_s(&bad, "\",\"content\":\"x\"}");
+            check(agent_tool_run("write_report", bad.p, &res) == -1 &&
+                  has(res, "title is too long (limit 512 bytes)"),
+                  "write_report: rejects an overlong title");
+            free(res); res = NULL;
+            kl_buf_free(&bad);
+        }
+        {
+            KlBuf bad = {0};
+            kl_buf_s(&bad, "{\"path\":\"");
+            kl_json_escape(&bad, p_html);
+            kl_buf_s(&bad, "\",\"title\":\"T\",\"content\":\"x\",\"sources\":[\"");
+            for (int i = 0; i < 2049; i++) kl_buf_c(&bad, 's');
+            kl_buf_s(&bad, "\"]}");
+            check(agent_tool_run("write_report", bad.p, &res) == -1 &&
+                  has(res, "source is too long (limit 2048 bytes)"),
+                  "write_report: rejects an overlong source");
+            free(res); res = NULL;
+            kl_buf_free(&bad);
+        }
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\",\"template\":\"poster\"}",
+            p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "unknown report template \"poster\""),
+              "write_report: rejects an unknown template");
+        free(res); res = NULL;
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\",\"lang\":\"de\"}",
+            p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "unsupported lang \"de\""),
+              "write_report: rejects an unsupported language");
+        free(res); res = NULL;
+        char bad_ext[560];
+        snprintf(bad_ext, sizeof bad_ext, "%s/out.xlsx", dir);
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\"}", bad_ext);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "unsupported report format \"xlsx\"") &&
+              has(res, "use write_doc"),
+              "write_report: rejects spreadsheet formats and points to write_doc");
+        free(res); res = NULL;
+        unlink(bad_ext);
+        char noext[560];
+        snprintf(noext, sizeof noext, "%s/noext", dir);
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\"}", noext);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "cannot infer format"),
+              "write_report: rejects a path without a format");
+        free(res); res = NULL;
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\",\"sources\":42}",
+            p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "\"sources\" must be a JSON array"),
+              "write_report: rejects non-array sources");
+        free(res); res = NULL;
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\","
+            "\"sources\":[1,}", p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "\"sources\" is not valid JSON"),
+              "write_report: rejects malformed sources JSON");
+        free(res); res = NULL;
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\","
+            "\"sources\":[{\"title\":7}]}", p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "source 1 field \"title\" must be a string"),
+              "write_report: rejects non-string source fields");
+        free(res); res = NULL;
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\","
+            "\"sources\":[\"ok\",5]}", p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "source 2 must be a string or an object"),
+              "write_report: rejects invalid source elements");
+        free(res); res = NULL;
+        snprintf(args, sizeof args,
+            "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"x\","
+            "\"sources\":[\"  \"]}", p_html);
+        check(agent_tool_run("write_report", args, &res) == -1 &&
+              has(res, "source 1 is empty"),
+              "write_report: rejects an empty source");
+        free(res); res = NULL;
+        {
+            KlBuf many = {0};
+            kl_buf_s(&many, "{\"path\":\"");
+            kl_json_escape(&many, p_html);
+            kl_buf_s(&many, "\",\"title\":\"T\",\"content\":\"x\",\"sources\":[");
+            for (int i = 0; i < 101; i++) {
+                if (i) kl_buf_c(&many, ',');
+                kl_buf_s(&many, "\"s\"");
+            }
+            kl_buf_s(&many, "]}");
+            check(many.p && agent_tool_run("write_report", many.p, &res) == -1 &&
+                  has(res, "too many sources (limit 100)"),
+                  "write_report: caps the source list at 100");
+            free(res); res = NULL;
+            kl_buf_free(&many);
+        }
+
+        char *sum = agent_tool_summary("write_report",
+            "{\"path\":\"out.pdf\",\"title\":\"T\"}");
+        check(sum && !strcmp(sum, "write_report(out.pdf, report)"),
+              "write_report: summary includes the default template");
+        free(sum);
+        sum = agent_tool_summary("write_report",
+            "{\"path\":\"out.md\",\"template\":\"brief\",\"title\":\"T\"}");
+        check(sum && !strcmp(sum, "write_report(out.md, brief)"),
+              "write_report: summary includes the chosen template");
+        free(sum);
+        char *r = agent_tool_resource("write_report",
+            "{\"path\":\"out.pdf\",\"title\":\"T\"}");
+        check(r && !strcmp(r, "out.pdf"),
+              "write_report: policy resource is the path");
+        free(r);
+
+        unlink(p_html); unlink(p_docx); unlink(p_pptx); unlink(p_md);
+        unlink(p_txt); unlink(p_memo); unlink(p_sum); unlink(p_pdf);
+        unlink(p_stale); unlink(noext);
     }
 
     // ---- built-in local long-term memory ----------------------------------
