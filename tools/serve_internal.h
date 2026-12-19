@@ -5,10 +5,27 @@
 #include "slot_pool.h"
 #include "asr.h"
 #include "tts.h"
+#include "runtime.h"
+#include "vision.h"
+#include "serve_http.h"
+#include "kl_util.h"
+#include <limits.h>
 #include <stddef.h>
 
 // Admission-control pool shared by the LLM, vision, ASR and TTS residents.
 extern SlotPool *g_pool;
+
+typedef KlBuf SB;
+typedef struct { char **v; int n, cap; } ImgTemps;
+
+// Vision state owned by serve_image.c, inspected by startup/shutdown/prewarm.
+extern VisionEngine *g_vis;
+extern char g_mmproj[PATH_MAX];
+int serve_vision_ensure(Runtime *rt);
+
+void imgtemps_clear(ImgTemps *t);
+char *msg_content(J *m, ImgTemps *t);
+void append_images(J *m, ImgTemps *t, SB *b);
 
 // Lazily loaded audio residents (owned by serve_audio.c, inspected by prewarm
 // and shutdown in serve.c).
