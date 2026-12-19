@@ -792,3 +792,166 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     return 0;
 }
 
+// ---- GPU-resident prefix snapshots (D2D in VRAM) ---------------------------
+// Complementary to RtSnap above: keeps the snapshot buffers in VRAM on the
+// session's device slot so repeated-prefix restores pay device memory bandwidth
+// (cuMemcpyDtoD) instead of PCIe H2D. Limited to single-GPU full-offload
+// (il0 == 0) non-paged sessions; callers fall back to rt_snapshot() elsewhere.
+struct RtGpuSnap {
+    int n;
+    int dev_slot;
+    int kv_ktype, kv_vtype;
+    uint64_t fp;
+    int *hist;
+    float *logits;
+    size_t logits_bytes;
+    unsigned long long d_rec, d_kv, d_logits;
+    size_t rec_bytes, kv_bytes;
+};
+
+void rt_gpu_snap_free(RtGpuSnap *s) {
+    if (!s) return;
+    free(s->hist);
+    free(s->logits);
+    if (gpu_slot_select(s->dev_slot) == 0) {
+        if (s->d_rec) gpu_mem_free(s->d_rec);
+        if (s->d_kv) gpu_mem_free(s->d_kv);
+        if (s->d_logits) gpu_mem_free(s->d_logits);
+    }
+    free(s);
+}
+
+int rt_gpu_snap_len(const RtGpuSnap *s) { return s ? s->n : 0; }
+
+size_t rt_gpu_snap_bytes(const RtGpuSnap *s) {
+    if (!s) return 0;
+    return s->rec_bytes + s->kv_bytes + s->logits_bytes;
+}
+
+int rt_gpu_snap_match(const RtGpuSnap *s, const int *ids, int n) {
+    if (!s || !ids || s->n <= 0 || s->n > n) return 0;
+    return memcmp(s->hist, ids, (size_t)s->n * sizeof(int)) == 0 ? s->n : 0;
+}
+
+RtGpuSnap *rt_gpu_snap_create(Runtime *rt) {
+    if (!rt || rt->pos <= 0) return NULL;
+    if (rt_spec_settle(rt) || rt->pos <= 0) return NULL;
+    if (rt->split && rt->mdl->n_stages > 1) return NULL;
+    QwGpu *w = rt->mdl->g;
+    QwGpuState *gs = rt->gs;
+    if (!w || !gs || !w->full_ready || w->il0 != 0 || gs->paged) return NULL;
+    if (gpu_slot_select(gs->dev_slot)) return NULL;
+
+    QwModel *m = &rt->mdl->m;
+    const int n = rt->pos;
+    const int nl = m->hp.n_layer;
+    size_t sb, cb;
+    snap_layer_sizes(m, &sb, &cb);
+    size_t pp[4], rec_bytes = 0, kv_bytes = 0;
+    for (int il = 0; il < nl && il < gs->n_layer; il++) {
+        if (m->layers[il].is_recr) rec_bytes += sb + cb;
+        else kv_bytes += snap_kv_layer_bytes(m, w, n, pp);
+    }
+
+    RtGpuSnap *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->n = n;
+    s->dev_slot = gs->dev_slot;
+    s->kv_ktype = w->kv_ktype;
+    s->kv_vtype = w->kv_vtype;
+    s->fp = snap_fingerprint(rt);
+    s->logits_bytes = (size_t)m->hp.n_vocab * 4;
+    s->rec_bytes = rec_bytes;
+    s->kv_bytes = kv_bytes;
+    s->hist = malloc((size_t)n * sizeof(int));
+    s->logits = malloc(s->logits_bytes);
+    int ok = s->hist && s->logits;
+    if (ok && rec_bytes) ok = gpu_mem_alloc(rec_bytes, &s->d_rec) == 0;
+    if (ok && kv_bytes) ok = gpu_mem_alloc(kv_bytes, &s->d_kv) == 0;
+    if (ok) ok = gpu_mem_alloc(s->logits_bytes, &s->d_logits) == 0;
+    if (!ok) { rt_gpu_snap_free(s); return NULL; }
+
+    int bad = 0;
+    unsigned long long p = s->d_rec;
+    for (int il = 0; il < nl && il < gs->n_layer && !bad; il++) {
+        if (!m->layers[il].is_recr) continue;
+        bad |= gpu_mem_copy(p, (unsigned long long)(uintptr_t)gs->gdn_state[il], sb);
+        p += sb;
+        bad |= gpu_mem_copy(p, gs->d_conv_state[il], cb);
+        p += cb;
+    }
+    p = s->d_kv;
+    for (int il = 0; il < nl && il < gs->n_layer && !bad; il++) {
+        if (m->layers[il].is_recr) continue;
+        snap_kv_layer_bytes(m, w, n, pp);
+        unsigned long long src[4] = { gs->d_kcache[il], gs->d_vcache[il],
+                                      gs->d_kscale[il], gs->d_vscale[il] };
+        for (int k = 0; k < 4; k++) {
+            if (!pp[k]) continue;
+            bad |= gpu_mem_copy(p, src[k], pp[k]);
+            p += pp[k];
+        }
+    }
+    if (!bad) bad = gpu_mem_copy(s->d_logits, gs->d_logits, s->logits_bytes);
+    if (!bad) {
+        memcpy(s->hist, rt->hist, (size_t)n * sizeof(int));
+        // One D2H to cache the host logits mirror; restore copies it in RAM.
+        bad = gpu_mem_d2h(s->logits, gs->d_logits, s->logits_bytes);
+    }
+    if (bad) { rt_gpu_snap_free(s); return NULL; }
+    return s;
+}
+
+int rt_gpu_snap_restore(Runtime *rt, const RtGpuSnap *s) {
+    if (!rt || !s || s->n <= 0 || s->n > rt->n_ctx) return -1;
+    if (rt->split && rt->mdl->n_stages > 1) return -1;
+    QwGpu *w = rt->mdl->g;
+    QwGpuState *gs = rt->gs;
+    if (!w || !gs || !w->full_ready || w->il0 != 0 || gs->paged) return -1;
+    if (s->dev_slot != gs->dev_slot) return -1;
+    if (s->kv_ktype != w->kv_ktype || s->kv_vtype != w->kv_vtype) return -1;
+    if (!s->hist || !s->logits || !s->d_logits) return -1;
+    if (s->rec_bytes && !s->d_rec) return -1;
+    if (s->kv_bytes && !s->d_kv) return -1;
+    if (s->fp != snap_fingerprint(rt)) return -1;
+    QwModel *m = &rt->mdl->m;
+    if (s->logits_bytes != (size_t)m->hp.n_vocab * 4) return -1;
+    if (gpu_slot_select(gs->dev_slot)) return -1;
+
+    rt_spec_discard(rt);
+    size_t sb, cb;
+    snap_layer_sizes(m, &sb, &cb);
+    const int nl = m->hp.n_layer;
+    int bad = 0;
+    unsigned long long p = s->d_rec;
+    for (int il = 0; il < nl && il < gs->n_layer && !bad; il++) {
+        if (!m->layers[il].is_recr) continue;
+        bad |= gpu_mem_copy((unsigned long long)(uintptr_t)gs->gdn_state[il], p, sb);
+        p += sb;
+        bad |= gpu_mem_copy(gs->d_conv_state[il], p, cb);
+        p += cb;
+    }
+    p = s->d_kv;
+    size_t pp[4];
+    for (int il = 0; il < nl && il < gs->n_layer && !bad; il++) {
+        if (m->layers[il].is_recr) continue;
+        snap_kv_layer_bytes(m, w, s->n, pp);
+        unsigned long long dst[4] = { gs->d_kcache[il], gs->d_vcache[il],
+                                      gs->d_kscale[il], gs->d_vscale[il] };
+        for (int k = 0; k < 4; k++) {
+            if (!pp[k]) continue;
+            bad |= gpu_mem_copy(dst[k], p, pp[k]);
+            p += pp[k];
+        }
+    }
+    if (!bad) bad = gpu_mem_copy(gs->d_logits, s->d_logits, s->logits_bytes);
+    if (bad) return -1;
+
+    memcpy(rt->logits, s->logits, s->logits_bytes);
+    rt->pos = rt->n_hist = s->n;
+    memcpy(rt->hist, s->hist, (size_t)s->n * sizeof(int));
+    if (rt->spec_learned > rt->n_hist) rt->spec_learned = rt->n_hist;
+    rt->spec_ready = 1;
+    return 0;
+}
+

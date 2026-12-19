@@ -148,6 +148,18 @@ int      rt_snapshot_match(const RtSnap *s, const int *ids, int n);
 int      rt_snapshot_save(const RtSnap *s, const char *path);
 RtSnap  *rt_snapshot_load(const Runtime *rt, const char *path);
 int      rt_restore(Runtime *rt, const RtSnap *s);   // pos becomes len
+
+// GPU-resident prefix snapshot: same restorable state as RtSnap (GDN/conv
+// recurrent state, attention KV prefix, last-token logits, history), stored in
+// VRAM and restored via D2D copy instead of PCIe H2D. Single-GPU full-offload
+// dense KV only; split, paged, hybrid, or disk persistence use RtSnap.
+typedef struct RtGpuSnap RtGpuSnap;
+RtGpuSnap *rt_gpu_snap_create(Runtime *rt);       // capture state at current pos
+void       rt_gpu_snap_free(RtGpuSnap *s);
+int        rt_gpu_snap_restore(Runtime *rt, const RtGpuSnap *s);
+int        rt_gpu_snap_len(const RtGpuSnap *s);
+size_t     rt_gpu_snap_bytes(const RtGpuSnap *s); // device bytes held
+int        rt_gpu_snap_match(const RtGpuSnap *s, const int *ids, int n);
 const float *rt_logits(Runtime *rt);
 
 int      rt_sample(Runtime *rt, const SampleParams *p);
