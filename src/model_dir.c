@@ -9,6 +9,38 @@
 #include <string.h>
 #include <sys/stat.h>
 
+static int model_entry_cmp(const void *a, const void *b) {
+    return strcmp(((const ModelEntry *)a)->name, ((const ModelEntry *)b)->name);
+}
+
+int model_scan_dir(const char *dir, ModelEntry *out, int max) {
+    if (!dir || !*dir || !out || max <= 0) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && n < max) {
+        size_t l = strlen(e->d_name);
+        if (l < 6 || strcmp(e->d_name + l - 5, ".gguf")) continue;
+        ModelEntry *m = &out[n++];
+        snprintf(m->name, sizeof m->name, "%s", e->d_name);
+        snprintf(m->path, sizeof m->path, "%s/%s", dir, e->d_name);
+        m->name[l - 5] = 0;
+        struct stat st;
+        m->size = stat(m->path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+    }
+    closedir(d);
+    qsort(out, (size_t)n, sizeof *out, model_entry_cmp);
+    return n;
+}
+
+void model_name_of_path(const char *path, char *out, size_t cap) {
+    const char *b = strrchr(path, '/');
+    snprintf(out, cap, "%s", b ? b + 1 : path);
+    char *dot = strrchr(out, '.');
+    if (dot && !strcmp(dot, ".gguf")) *dot = 0;
+}
+
 int model_is_dir(const char *path) {
     struct stat st;
     return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);

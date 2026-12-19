@@ -52,6 +52,20 @@ static inline void kl_expand_tilde(const char *in, char *out, size_t cap) {
     kl_expand_tilde_home(in, out, cap, kl_home());
 }
 
+// Case-insensitive substring search; an empty needle always matches.
+static inline int kl_ci_contains(const char *hay, const char *needle) {
+    if (!*needle) return 1;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
 static inline char *kl_trim(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
     char *e = s + strlen(s);

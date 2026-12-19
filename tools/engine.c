@@ -14,6 +14,7 @@
 #include "kl_util.h"
 #include "net_util.h"
 #include "config.h"
+#include "model_dir.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -47,11 +48,10 @@ static char g_host[64];
 static char g_reg[600];
 static char g_runs[600];
 
-static void model_name_of(const char *path, char *out, size_t cap);
 
 static void run_file_of(const char *model_path, char *out, size_t cap) {
     char name[256];
-    model_name_of(model_path, name, sizeof name);
+    model_name_of_path(model_path, name, sizeof name);
     snprintf(out, cap, "%s/%s.json", g_runs, name);
 }
 
@@ -59,7 +59,7 @@ static void child_registry_write(void) {
     if (!g_runs[0]) return;
     char path[1200], name[256];
     run_file_of(g_child_path, path, sizeof path);
-    model_name_of(g_child_path, name, sizeof name);
+    model_name_of_path(g_child_path, name, sizeof name);
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "name=%s\nmodel=%s\nlog=%s/engine.log\npid=%d\nport=%d\nstarted=%lld\nowner=engine\n",
@@ -228,42 +228,11 @@ static int connect_local(int port) {
 
 // --------------------------------------------------------------- model dir
 
-typedef struct { char name[256]; char path[1024]; unsigned long long size; } Entry;
-static Entry g_ent[256];
+static ModelEntry g_ent[256];
 static int g_nent;
 
-static int cmp_entry(const void *a, const void *b) {
-    return strcmp(((const Entry *)a)->name, ((const Entry *)b)->name);
-}
-
 static void scan_models(void) {
-    g_nent = 0;
-    if (!g_kc.model_dir[0]) return;
-    DIR *d = opendir(g_kc.model_dir);
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) && g_nent < 256) {
-        size_t n = strlen(e->d_name);
-        if (n < 6 || strcmp(e->d_name + n - 5, ".gguf")) continue;
-        Entry *m = &g_ent[g_nent++];
-        snprintf(m->name, sizeof m->name, "%s", e->d_name);
-        m->name[n - 5] = 0;
-        snprintf(m->path, sizeof m->path, "%s/%s", g_kc.model_dir, e->d_name);
-        struct stat st;
-        m->size = stat(m->path, &st) == 0 ? (unsigned long long)st.st_size : 0;
-    }
-    closedir(d);
-    qsort(g_ent, (size_t)g_nent, sizeof(Entry), cmp_entry);
-}
-
-static int ci_find(const char *hay, const char *needle) {
-    if (!*needle) return 1;
-    for (const char *p = hay; *p; p++) {
-        const char *a = p, *b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
-        if (!*b) return 1;
-    }
-    return 0;
+    g_nent = model_scan_dir(g_kc.model_dir, g_ent, 256);
 }
 
 // A client-supplied path is only accepted if it resolves inside model_dir.
@@ -294,7 +263,7 @@ static int resolve_model(const char *want, char *out, size_t cap) {
                 return path_under_model_dir(g_ent[i].path, out, cap);
         int hits = 0, first = -1;
         for (int i = 0; i < g_nent; i++)
-            if (ci_find(g_ent[i].name, want)) { hits++; if (first < 0) first = i; }
+            if (kl_ci_contains(g_ent[i].name, want)) { hits++; if (first < 0) first = i; }
         if (hits == 1) return path_under_model_dir(g_ent[first].path, out, cap);
         return -1;
     }
@@ -304,13 +273,6 @@ static int resolve_model(const char *want, char *out, size_t cap) {
             if (!strcmp(g_ent[i].name, g_kc.model)) { snprintf(out, cap, "%s", g_ent[i].path); return 0; }
     }
     return -1;
-}
-
-static void model_name_of(const char *path, char *out, size_t cap) {
-    const char *b = strrchr(path, '/');
-    snprintf(out, cap, "%s", b ? b + 1 : path);
-    char *dot = strrchr(out, '.');
-    if (dot && !strcmp(dot, ".gguf")) *dot = 0;
 }
 
 // Extract "model": "..." from a JSON body (first occurrence).
@@ -510,7 +472,7 @@ static void tags_json(int fd) {
 
 static void ps_json(int fd) {
     char name[300] = "";
-    if (g_child > 0) model_name_of(g_child_path, name, sizeof name);
+    if (g_child > 0) model_name_of_path(g_child_path, name, sizeof name);
     char b[512];
     if (name[0])
         snprintf(b, sizeof b, "{\"models\":[{\"name\":\"%s\",\"size_vram\":0,\"expires_at\":\"never\"}]}\n", name);

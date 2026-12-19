@@ -20,6 +20,7 @@
 #include "debug_cli.h"
 #include "kepler_pull.h"
 #include "vision_find.h"
+#include "model_dir.h"
 #include "kl_util.h"
 #include "net_util.h"
 #include <arpa/inet.h>
@@ -104,42 +105,11 @@ static void usage(void) { help(stderr); }
 
 // ------------------------------------------------------------ model lookup
 
-typedef struct { char name[256]; char path[1024]; unsigned long long size; } Model;
-static Model g_models[256];
+static ModelEntry g_models[256];
 static int g_nmodels;
 
-static int cmp_model(const void *a, const void *b) {
-    return strcmp(((const Model *)a)->name, ((const Model *)b)->name);
-}
-
 static void scan_models(const KeplerConfig *c) {
-    g_nmodels = 0;
-    DIR *d = opendir(c->model_dir);
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) && g_nmodels < 256) {
-        size_t n = strlen(e->d_name);
-        if (n < 6 || strcmp(e->d_name + n - 5, ".gguf")) continue;
-        Model *m = &g_models[g_nmodels++];
-        snprintf(m->name, sizeof m->name, "%s", e->d_name);
-        snprintf(m->path, sizeof m->path, "%s/%s", c->model_dir, e->d_name);
-        m->name[n - 5] = 0;
-        struct stat st;
-        m->size = stat(m->path, &st) == 0 ? (unsigned long long)st.st_size : 0;
-    }
-    closedir(d);
-    qsort(g_models, (size_t)g_nmodels, sizeof(Model), cmp_model);
-}
-
-static int ci_contains(const char *hay, const char *needle) {
-    if (!*needle) return 1;
-    size_t nl = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
-        if (i == nl) return 1;
-    }
-    return 0;
+    g_nmodels = model_scan_dir(c->model_dir, g_models, 256);
 }
 
 static void print_models(const KeplerConfig *c) {
@@ -176,7 +146,7 @@ static int cmd_models(const KeplerConfig *c, const char *filter) {
         printf("{\"dir\":\"%s\",\"models\":[", c->model_dir);
         int first = 1;
         for (int i = 0; i < g_nmodels; i++) {
-            if (filter && *filter && !ci_contains(g_models[i].name, filter)) continue;
+            if (filter && *filter && !kl_ci_contains(g_models[i].name, filter)) continue;
             KcPlan p;
             memset(&p, 0, sizeof p);
             int ok = kc_plan_meta(g_models[i].path, c, &p) == 0;
@@ -208,7 +178,7 @@ static int cmd_models(const KeplerConfig *c, const char *filter) {
            "LAYERS", "EMBED", "VISION");
     int shown = 0;
     for (int i = 0; i < g_nmodels; i++) {
-        if (filter && *filter && !ci_contains(g_models[i].name, filter)) continue;
+        if (filter && *filter && !kl_ci_contains(g_models[i].name, filter)) continue;
         KcPlan p;
         memset(&p, 0, sizeof p);
         int ok = kc_plan_meta(g_models[i].path, c, &p) == 0;
@@ -245,13 +215,13 @@ static char *resolve_model(const KeplerConfig *c, const char *arg, int pick) {
     if (arg && *arg) {
         int hits = 0, first = -1;
         for (int i = 0; i < g_nmodels; i++) {
-            if (ci_contains(g_models[i].name, arg)) { hits++; if (first < 0) first = i; }
+            if (kl_ci_contains(g_models[i].name, arg)) { hits++; if (first < 0) first = i; }
         }
         if (hits == 1) return strdup(g_models[first].path);
         if (hits > 1) {
             printf("'%s' matches %d models:\n", arg, hits);
             for (int i = 0; i < g_nmodels; i++)
-                if (ci_contains(g_models[i].name, arg)) printf("  %s\n", g_models[i].name);
+                if (kl_ci_contains(g_models[i].name, arg)) printf("  %s\n", g_models[i].name);
             return NULL;
         }
         fprintf(stderr, "kepler: no model matches '%s' (try `kepler list`)\n", arg);
@@ -277,10 +247,7 @@ static char *resolve_model(const KeplerConfig *c, const char *arg, int pick) {
 }
 
 static void base_name(const char *path, char *out, size_t cap) {
-    const char *b = strrchr(path, '/');
-    snprintf(out, cap, "%s", b ? b + 1 : path);
-    char *dot = strrchr(out, '.');
-    if (dot && !strcmp(dot, ".gguf")) *dot = 0;
+    model_name_of_path(path, out, cap);
     for (char *p = out; *p; p++)
         if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_' && *p != '.') *p = '_';
 }

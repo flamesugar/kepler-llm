@@ -10,6 +10,20 @@
 #include <stddef.h>
 #include "manifest.h"
 
+// One GGUF file found in a model directory.
+typedef struct {
+    char name[256];              // filename without the .gguf suffix
+    char path[1024];
+    unsigned long long size;
+} ModelEntry;
+
+// Scan `dir` for *.gguf files and write up to `max` entries sorted by name.
+// Returns the number of entries written; 0 when the directory is unreadable.
+int model_scan_dir(const char *dir, ModelEntry *out, int max);
+
+// Model name for a .gguf path: the file's base name without the suffix.
+void model_name_of_path(const char *path, char *out, size_t cap);
+
 // 1 when path exists and is a directory.
 int model_is_dir(const char *path);
 
