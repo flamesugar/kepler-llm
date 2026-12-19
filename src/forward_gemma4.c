@@ -7,6 +7,7 @@
 // cache of their source layer. This path is the correctness reference; it is
 // not wired into Runtime yet (see PLAN-DRAFT §P4 / T4.3).
 #include "gemma4.h"
+#include "kl_math.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,34 +34,8 @@ struct Gm4State {
     float *logits;     // [n_vocab]
 };
 
-static void rmsnorm(const float *x, const float *w, int n, float eps, float *out) {
-    double ss = 0;
-    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
-    float inv = 1.0f / sqrtf((float)(ss / n) + eps);
-    if (w) for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
-    else   for (int i = 0; i < n; i++) out[i] = x[i] * inv;
-}
-
-static float gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
-}
-
-// NEOX RoPE. When `factors` is set (full-attention layers) it divides the
-// frequency; the GGUF clamp table has 1e30 past the rotating band, which makes
-// those pairs stand still.
-static void rope_neox(float *x, int n_dims, int pos, float freq_base, const float *factors) {
-    int half = n_dims / 2;
-    for (int i = 0; i < half; i++) {
-        float theta = powf(freq_base, -2.0f * i / n_dims);
-        if (factors) theta /= factors[i];
-        float ang = (float)pos * theta;
-        float c = cosf(ang), s = sinf(ang);
-        float a = x[i], b = x[i + half];
-        x[i]        = a * c - b * s;
-        x[i + half] = a * s + b * c;
-    }
-}
-
+// The proportional-RoPE clamp table has 1e30 past the rotating band, which
+// makes those pairs stand still.
 Gm4State *gemma4_state_new(const Gm4Model *m, int max_t) {
     if (!m || max_t < 1) return NULL;
     const Gm4Hparams *h = &m->hp;
@@ -165,7 +140,7 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
         const int nq = h->n_head, nkv = h->n_head_kv;
         const int kdim = nkv * D;
 
-        rmsnorm(s->x, L->attn_norm, h->n_embd, h->eps, s->xn);
+        kl_rmsnorm_row(s->x, L->attn_norm, h->n_embd, h->eps, s->xn);
 
         qf_gemv_cpu(&L->wq, s->xn, s->q);
         if (L->has_kv) {
@@ -175,20 +150,20 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
 
         // Per-head normalisation and RoPE for Q; same for K/V of owner layers.
         for (int hd = 0; hd < nq; hd++)
-            rmsnorm(s->q + (size_t)hd * D, L->q_norm, D, h->eps, s->q + (size_t)hd * D);
+            kl_rmsnorm_row(s->q + (size_t)hd * D, L->q_norm, D, h->eps, s->q + (size_t)hd * D);
         if (L->has_kv) {
             for (int hd = 0; hd < nkv; hd++) {
-                rmsnorm(s->k + (size_t)hd * D, L->k_norm, D, h->eps, s->k + (size_t)hd * D);
-                rmsnorm(s->v + (size_t)hd * D, NULL, D, h->eps, s->v + (size_t)hd * D);
+                kl_rmsnorm_row(s->k + (size_t)hd * D, L->k_norm, D, h->eps, s->k + (size_t)hd * D);
+                kl_rmsnorm_row(s->v + (size_t)hd * D, NULL, D, h->eps, s->v + (size_t)hd * D);
             }
         }
         const float *factors = L->is_swa ? NULL : m->rope_freqs;
         const float base = L->is_swa ? h->freq_base_swa : h->freq_base_full;
         for (int hd = 0; hd < nq; hd++)
-            rope_neox(s->q + (size_t)hd * D, L->n_rot, pos, base, factors);
+            kl_rope_neox(s->q + (size_t)hd * D, L->n_rot, pos, base, factors);
         if (L->has_kv) {
             for (int hd = 0; hd < nkv; hd++) {
-                rope_neox(s->k + (size_t)hd * D, L->n_rot, pos, base, factors);
+                kl_rope_neox(s->k + (size_t)hd * D, L->n_rot, pos, base, factors);
                 // Cache the rotated K and the normalised V at this position.
                 memcpy(s->kcache[il] + (size_t)pos * kdim + (size_t)hd * D,
                        s->k + (size_t)hd * D, (size_t)D * sizeof(float));
@@ -236,26 +211,26 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
         }
 
         qf_gemv_cpu(&L->wo, s->attn, s->ao);
-        rmsnorm(s->ao, L->attn_post_norm, h->n_embd, h->eps, s->ao);
+        kl_rmsnorm_row(s->ao, L->attn_post_norm, h->n_embd, h->eps, s->ao);
         for (int i = 0; i < h->n_embd; i++) s->x[i] += s->ao[i];
 
         // Gated GELU-tanh FFN.
-        rmsnorm(s->x, L->ffn_norm, h->n_embd, h->eps, s->xn);
+        kl_rmsnorm_row(s->x, L->ffn_norm, h->n_embd, h->eps, s->xn);
         qf_gemv_cpu(&L->ffn_gate, s->xn, s->ff);
         qf_gemv_cpu(&L->ffn_up, s->xn, s->ff2);
-        for (int i = 0; i < L->n_ff; i++) s->ff[i] = gelu_tanh(s->ff[i]) * s->ff2[i];
+        for (int i = 0; i < L->n_ff; i++) s->ff[i] = kl_gelu_tanh(s->ff[i]) * s->ff2[i];
         qf_gemv_cpu(&L->ffn_down, s->ff, s->sd);
-        rmsnorm(s->sd, L->ffn_post_norm, h->n_embd, h->eps, s->sd);
+        kl_rmsnorm_row(s->sd, L->ffn_post_norm, h->n_embd, h->eps, s->sd);
         for (int i = 0; i < h->n_embd; i++) s->x[i] += s->sd[i];
 
         if (h->n_embd_per_layer > 0) {
             const int P = h->n_embd_per_layer;
             qf_gemv_cpu(&L->ple_inp_gate, s->x, s->ff);
-            for (int i = 0; i < P; i++) s->ff[i] = gelu_tanh(s->ff[i]);
+            for (int i = 0; i < P; i++) s->ff[i] = kl_gelu_tanh(s->ff[i]);
             for (int i = 0; i < P; i++)
                 s->ff[i] *= s->ple_proj[(size_t)il * P + i];
             qf_gemv_cpu(&L->ple_proj, s->ff, s->sd);
-            rmsnorm(s->sd, L->ple_post_norm, h->n_embd, h->eps, s->sd);
+            kl_rmsnorm_row(s->sd, L->ple_post_norm, h->n_embd, h->eps, s->sd);
             for (int i = 0; i < h->n_embd; i++) s->x[i] += s->sd[i];
         }
 
@@ -264,7 +239,7 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
     }
 
     if (!logits) return 0;
-    rmsnorm(s->x, m->output_norm, h->n_embd, h->eps, s->xn);
+    kl_rmsnorm_row(s->x, m->output_norm, h->n_embd, h->eps, s->xn);
     qf_gemv_cpu(&m->tok_embd, s->xn, s->logits);
     float cap = h->final_logit_softcapping;
     if (cap > 1.0f) {

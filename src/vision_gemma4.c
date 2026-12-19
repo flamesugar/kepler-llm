@@ -10,6 +10,7 @@
 #include "backend_ops.h"
 #include "gguf.h"
 #include "qfmt.h"
+#include "kl_math.h"
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -219,26 +220,6 @@ fail:
 // ---------------------------------------------------------------------------
 // encoder
 
-static void g4_rmsnorm_rows(const float *x, const float *w, int rows, int cols,
-                            float eps, float *out) {
-    for (int r = 0; r < rows; r++) {
-        const float *xr = x + (size_t)r * (size_t)cols;
-        float *yr = out + (size_t)r * (size_t)cols;
-        double ss = 0.0;
-        for (int j = 0; j < cols; j++) ss += (double)xr[j] * (double)xr[j];
-        float inv = 1.0f / sqrtf((float)(ss / (double)cols) + eps);
-        if (w) {
-            for (int j = 0; j < cols; j++) yr[j] = xr[j] * inv * w[j];
-        } else {
-            for (int j = 0; j < cols; j++) yr[j] = xr[j] * inv;
-        }
-    }
-}
-
-static float g4_gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
-}
-
 // C[N][M] = clamp_out(clamp_in(X[N][K]) * W[M][K]^T). `scratch` must hold at
 // least N*K floats; it is only touched when the input clamp is bounded.
 static int g4_linear(const BackendOps *bo, const float *W, int M, int K,
@@ -433,16 +414,16 @@ int vision_gemma4_encode(const struct VisionEngine *v, const float *pix,
         const G4Layer *l = &g4->layers[il];
 
         // Attention branch: LN1, Q/K/V projections, per-head norms, RoPE.
-        g4_rmsnorm_rows(x, l->ln1_w, n, C, v->eps, norm);
+        kl_rmsnorm_rows(x, l->ln1_w, n, C, v->eps, norm);
         if (g4_linear(bo, l->q_w, C, C, norm, n, q, &l->q_cl, scratch) ||
             g4_linear(bo, l->k_w, C, C, norm, n, k, &l->k_cl, scratch) ||
             g4_linear(bo, l->v_w, C, C, norm, n, vb, &l->v_cl, scratch)) {
             vision_set_error("attention projection failed", NULL);
             goto cleanup;
         }
-        g4_rmsnorm_rows(q, l->q_norm, n * H, D, v->eps, q);
-        g4_rmsnorm_rows(k, l->k_norm, n * H, D, v->eps, k);
-        g4_rmsnorm_rows(vb, NULL, n * H, D, v->eps, vb);
+        kl_rmsnorm_rows(q, l->q_norm, n * H, D, v->eps, q);
+        kl_rmsnorm_rows(k, l->k_norm, n * H, D, v->eps, k);
+        kl_rmsnorm_rows(vb, NULL, n * H, D, v->eps, vb);
         for (int tok = 0; tok < n; tok++) {
             const int px = tok % Wp, py = tok / Wp;
             const float *cx = cosx + (size_t)px * (size_t)half;
@@ -496,23 +477,23 @@ int vision_gemma4_encode(const struct VisionEngine *v, const float *pix,
             vision_set_error("attention output projection failed", NULL);
             goto cleanup;
         }
-        g4_rmsnorm_rows(proj, l->attn_post_norm, n, C, v->eps, proj);
+        kl_rmsnorm_rows(proj, l->attn_post_norm, n, C, v->eps, proj);
         for (size_t i = 0; i < nc; i++) x[i] += proj[i];
 
         // GEGLU (tanh) FFN with post-norm before the residual.
-        g4_rmsnorm_rows(x, l->ln2_w, n, C, v->eps, norm);
+        kl_rmsnorm_rows(x, l->ln2_w, n, C, v->eps, norm);
         if (g4_linear(bo, l->gate_w, F, C, norm, n, ff, &l->gate_cl, scratch) ||
             g4_linear(bo, l->up_w, F, C, norm, n, up, &l->up_cl, scratch)) {
             vision_set_error("ffn projection failed", NULL);
             goto cleanup;
         }
         for (size_t i = 0; i < (size_t)n * (size_t)F; i++)
-            ff[i] = g4_gelu_tanh(ff[i]) * up[i];
+            ff[i] = kl_gelu_tanh(ff[i]) * up[i];
         if (g4_linear(bo, l->down_w, C, F, ff, n, proj, &l->down_cl, scratch)) {
             vision_set_error("ffn down projection failed", NULL);
             goto cleanup;
         }
-        g4_rmsnorm_rows(proj, l->ffn_post_norm, n, C, v->eps, proj);
+        kl_rmsnorm_rows(proj, l->ffn_post_norm, n, C, v->eps, proj);
         for (size_t i = 0; i < nc; i++) x[i] += proj[i];
     }
 
@@ -536,7 +517,7 @@ int vision_gemma4_encode(const struct VisionEngine *v, const float *pix,
             for (int c = 0; c < C; c++) dst[c] *= post_scale;
         }
     }
-    g4_rmsnorm_rows(pooled, NULL, nt, C, v->eps, pooled);
+    kl_rmsnorm_rows(pooled, NULL, nt, C, v->eps, pooled);
     if (g4_linear(bo, g4->mm_w, v->proj, C, pooled, nt, res, &g4->mm_cl,
                   scratch)) {
         vision_set_error("multimodal projection failed", NULL);

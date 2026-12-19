@@ -18,6 +18,7 @@
 #include "clocksub.h"
 #include "cpu_isa.h"
 #include "par.h"
+#include "kl_math.h"
 
 struct QwState {
     int max_t;
@@ -80,32 +81,11 @@ void qw_state_reset(QwState *s, const QwModel *m) {
     s->n_past = 0;
 }
 
-static void rmsnorm(const float *x, const float *w, int n, float eps, float *out) {
-    double ss = 0;
-    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
-    float inv = 1.0f / sqrtf((float)(ss / n) + eps);
-    for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
-}
-
 static void l2norm(float *x, int n, float eps) {
     double ss = 0;
     for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
     float inv = 1.0f / sqrtf((float)ss + eps);
     for (int i = 0; i < n; i++) x[i] *= inv;
-}
-
-static float silu_f(float x) { return x / (1.0f + expf(-x)); }
-
-static void rope_neox(float *x, int n_dims, int pos, float freq_base) {
-    int half = n_dims / 2;
-    for (int i = 0; i < half; i++) {
-        float theta = powf(freq_base, -2.0f * i / n_dims);
-        float ang = pos * theta;
-        float c = cosf(ang), s = sinf(ang);
-        float a = x[i], b = x[i + half];
-        x[i]        = a * c - b * s;
-        x[i + half] = a * s + b * c;
-    }
 }
 
 // Interleaved mrope (ggml_mrope_cache_init, GGML_ROPE_TYPE_IMROPE): each pair
@@ -134,7 +114,7 @@ static void rope_imrope(float *x, const QwHparams *h, const int *p3) {
 
 static void rope_text(float *x, const QwHparams *h, const int *p3) {
     if (h->imrope) rope_imrope(x, h, p3);
-    else rope_neox(x, h->n_rot, p3[0], h->freq_base);
+    else kl_rope_neox(x, h->n_rot, (float)p3[0], h->freq_base, NULL);
 }
 
 // ggml_gated_delta_net for one head; state s[j*S+i] = S[i][j].
@@ -460,10 +440,10 @@ static void silu_array(float *y, const float *x, int n) {
 #if QF_HAVE_AVX_FN
     if (attn_simd_get()) { avx_silu_f32(y, x, n); return; }
     if (y != x) { for (int i = 0; i < n; i++) y[i] = x[i]; }
-    for (int i = 0; i < n; i++) y[i] = silu_f(y[i]);
+    for (int i = 0; i < n; i++) y[i] = kl_silu_f(y[i]);
 #else
     if (y != x) { for (int i = 0; i < n; i++) y[i] = x[i]; }
-    for (int i = 0; i < n; i++) y[i] = silu_f(y[i]);
+    for (int i = 0; i < n; i++) y[i] = kl_silu_f(y[i]);
 #endif
 }
 
@@ -471,7 +451,7 @@ static void silu_mul(float *y, const float *x, const float *u, int n) {
 #if QF_HAVE_AVX_FN
     if (attn_simd_get()) { avx_silu_mul(y, x, u, n); return; }
 #endif
-    for (int i = 0; i < n; i++) y[i] = silu_f(x[i]) * u[i];
+    for (int i = 0; i < n; i++) y[i] = kl_silu_f(x[i]) * u[i];
 }
 
 // Short causal depthwise conv over the per-channel history, then silu. The
@@ -507,13 +487,7 @@ static void conv1d_apply(float *__restrict dst, const float *__restrict cur,
 static void gdn_head_call(float *s, const float *q, const float *k, const float *v,
                           float scale, float beta, int S, float *out, int lda) {
 #if QF_HAVE_AVX_FN
-    static int avx = -2;
-    int a = __atomic_load_n(&avx, __ATOMIC_RELAXED);
-    if (a == -2) {
-        a = qf_isa_at_least(QF_ISA_AVX) && !getenv("KLLM_CPU_NO_SIMD");
-        __atomic_store_n(&avx, a, __ATOMIC_RELAXED);
-    }
-    if (a) {
+    if (attn_simd_get()) {
         gdn_head_avx(s, q, k, v, scale, beta, S, out, lda);
         return;
     }
@@ -675,7 +649,7 @@ static void attn_head_worker(void *arg, int hh) {
     float *scores = tmp + D;
     const QwHparams *h = a->h;
     float *qrow = a->qg + (size_t)hh * D;
-    rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
+    kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
     memcpy(qrow, tmp, (size_t)D * 4);
     rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
 
@@ -775,7 +749,7 @@ static void attn_kv_worker(void *arg, int kvh) {
     float *inv = scores + (size_t)rep * n;
     for (int r = 0; r < rep; r++) {
         float *qrow = a->qg + (size_t)(q0 + r) * D;
-        rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
+        kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
         memcpy(qrow, tmp, (size_t)D * 4);
         rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
     }
@@ -831,7 +805,7 @@ void qw_attn_decode(QwModel *m, QwState *st, int il, int pos,
 
     for (int hh = 0; hh < KVH; hh++) {
         float *kh = kk + hh * D;
-        rmsnorm(kh, L->k_norm, D, h->eps, tmp);
+        kl_rmsnorm_row(kh, L->k_norm, D, h->eps, tmp);
         memcpy(kh, tmp, D * 4);
         rope_text(kh, h, st->mpos + (size_t)pos * 3);
         memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, D * 4);
@@ -914,7 +888,7 @@ static void attn_b_worker(void *arg, int task) {
         float *out = a->out + (size_t)j * H * D;
         for (int r = 0; r < rep; r++) {
             float *qrow = qg + (size_t)(q0 + r) * D;
-            rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
+            kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
             memcpy(qrow, tmp, (size_t)D * 4);
             rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
         }
@@ -979,7 +953,7 @@ static void qw_attn_decode_b(QwModel *m, QwState *st, int il, int pos0, int B,
         float *vvj = vv + (size_t)j * KVH * D;
         for (int hh = 0; hh < KVH; hh++) {
             float *kh = kkj + hh * D;
-            rmsnorm(kh, L->k_norm, D, h->eps, tmp);
+            kl_rmsnorm_row(kh, L->k_norm, D, h->eps, tmp);
             memcpy(kh, tmp, (size_t)D * 4);
             rope_text(kh, h, st->mpos + (size_t)pos * 3);
             memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, (size_t)D * 4);
@@ -1043,7 +1017,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
         float *inpSA = malloc(E * 4);
         memcpy(inpSA, x, E * 4);
 
-        rmsnorm(x, L->attn_norm, E, h->eps, xn);
+        kl_rmsnorm_row(x, L->attn_norm, E, h->eps, xn);
 
         if (L->is_recr) {
             double _tg = kllm_now_ms(); double _gg = prof_gemv;
@@ -1139,7 +1113,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
 
         float *res = malloc(E * 4);
         memcpy(res, x, E * 4);
-        rmsnorm(x, L->post_attention_norm, E, h->eps, xn);
+        kl_rmsnorm_row(x, L->post_attention_norm, E, h->eps, xn);
         float *fg = malloc(F * 4), *fu = malloc(F * 4);
         GEMV(m, g, &L->w_ffn_gate, G ? &G->w_ffn_gate : NULL, xn, fg);
         GEMV(m, g, &L->w_ffn_up, G ? &G->w_ffn_up : NULL, xn, fu);
@@ -1154,7 +1128,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
         // Partial offload: hand the hidden state to the GPU suffix as-is.
         memcpy(out_x, x, (size_t)E * 4);
     } else {
-        rmsnorm(x, m->output_norm, E, h->eps, xn);
+        kl_rmsnorm_row(x, m->output_norm, E, h->eps, xn);
         if (logits) {
             const QTensor *hm = qw_head_matrix(m);
             GpuTensor *hgm = g ? (m->has_output ? &g->out_head : &g->tok_embd) : NULL;
@@ -1182,44 +1156,48 @@ void qw_forward_embd(QwModel *m, QwState *st, const float *embd, int pos,
 
 // Snapshot helpers for the CPU prefix of a hybrid split: expose just the
 // recurrent and KV bytes of one layer without leaking QwState's layout.
-size_t qw_state_layer_bytes(const QwModel *m, int il, int n, size_t *rec, size_t *kv) {
+static void qw_state_dims(const QwModel *m, int il, int n, size_t *sb, size_t *cb,
+                          size_t *row) {
     const QwHparams *h = &m->hp;
-    size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
-    size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
-    size_t row = (size_t)n * (size_t)h->n_head_kv * (size_t)h->head_dim * 4;
-    if (m->layers[il].is_recr) { *rec = VH * KD * KD * 4 + (size_t)(h->ssm_conv_kernel - 1) * CD * 4; *kv = 0; }
-    else { *rec = 0; *kv = 2 * row; }
+    *sb = 0; *cb = 0; *row = 0;
+    if (m->layers[il].is_recr) {
+        size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
+        size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
+        *sb = VH * KD * KD * 4;
+        *cb = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+    } else {
+        *row = (size_t)n * (size_t)h->n_head_kv * (size_t)h->head_dim * 4;
+    }
+}
+
+size_t qw_state_layer_bytes(const QwModel *m, int il, int n, size_t *rec, size_t *kv) {
+    size_t sb, cb, row;
+    qw_state_dims(m, il, n, &sb, &cb, &row);
+    *rec = sb + cb;
+    *kv = 2 * row;
     return *rec + *kv;
 }
 
 void qw_state_copy_out(QwState *st, const QwModel *m, int il, int n,
                        unsigned char *rec, unsigned char *kv) {
-    size_t r, k; qw_state_layer_bytes(m, il, n, &r, &k);
-    if (r) {
-        const QwHparams *h = &m->hp;
-        size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
-        size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
-        size_t sb = VH * KD * KD * 4, cb = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+    size_t sb, cb, row;
+    qw_state_dims(m, il, n, &sb, &cb, &row);
+    if (sb + cb) {
         memcpy(rec, st->gdn[il], sb); memcpy(rec + sb, st->conv[il], cb);
     }
-    if (k) {
-        size_t row = (size_t)n * m->hp.n_head_kv * m->hp.head_dim * 4;
+    if (row) {
         memcpy(kv, st->kcache[il], row); memcpy(kv + row, st->vcache[il], row);
     }
 }
 
 void qw_state_copy_in(QwState *st, const QwModel *m, int il, int n,
                       const unsigned char *rec, const unsigned char *kv) {
-    size_t r, k; qw_state_layer_bytes(m, il, n, &r, &k);
-    if (r) {
-        const QwHparams *h = &m->hp;
-        size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
-        size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
-        size_t sb = VH * KD * KD * 4, cb = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+    size_t sb, cb, row;
+    qw_state_dims(m, il, n, &sb, &cb, &row);
+    if (sb + cb) {
         memcpy(st->gdn[il], rec, sb); memcpy(st->conv[il], rec + sb, cb);
     }
-    if (k) {
-        size_t row = (size_t)n * m->hp.n_head_kv * m->hp.head_dim * 4;
+    if (row) {
         memcpy(st->kcache[il], kv, row); memcpy(st->vcache[il], kv + row, row);
     }
 }
@@ -1322,7 +1300,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
         memcpy(inp, x, (size_t)B * E * 4);
         { double _t = kllm_now_ms();
         for (int j = 0; j < B; j++)
-            rmsnorm(x + (size_t)j * E, L->attn_norm, E, h->eps, xn + (size_t)j * E);
+            kl_rmsnorm_row(x + (size_t)j * E, L->attn_norm, E, h->eps, xn + (size_t)j * E);
         prof_b_norm += kllm_now_ms() - _t; }
 
         if (L->is_recr) {
@@ -1433,7 +1411,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
         memcpy(res, x, (size_t)B * E * 4);
         { double _t = kllm_now_ms();
         for (int j = 0; j < B; j++)
-            rmsnorm(x + (size_t)j * E, L->post_attention_norm, E, h->eps,
+            kl_rmsnorm_row(x + (size_t)j * E, L->post_attention_norm, E, h->eps,
                     xn + (size_t)j * E);
         prof_b_norm += kllm_now_ms() - _t; }
         float *fg = malloc((size_t)B * F * 4);

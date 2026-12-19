@@ -10,6 +10,7 @@
 #include "backend_ops.h"
 #include "gguf.h"
 #include "qfmt.h"
+#include "kl_math.h"
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -363,39 +364,6 @@ fail:
 
 // ---- math helpers ------------------------------------------------------------
 
-static void rmsnorm_rows(const float *x, const float *w, int rows, int cols,
-                         float eps, float *out) {
-    for (int r = 0; r < rows; r++) {
-        const float *xr = x + (size_t)r * (size_t)cols;
-        float *yr = out + (size_t)r * (size_t)cols;
-        double ss = 0.0;
-        for (int j = 0; j < cols; j++) ss += (double)xr[j] * (double)xr[j];
-        float inv = 1.0f / sqrtf((float)(ss / (double)cols) + eps);
-        if (w) {
-            for (int j = 0; j < cols; j++) yr[j] = xr[j] * inv * w[j];
-        } else {
-            for (int j = 0; j < cols; j++) yr[j] = xr[j] * inv;
-        }
-    }
-}
-
-static void rmsnorm_rows_inplace(float *x, const float *w, int rows, int cols,
-                                 float eps) {
-    for (int r = 0; r < rows; r++) {
-        float *xr = x + (size_t)r * (size_t)cols;
-        double ss = 0.0;
-        for (int j = 0; j < cols; j++) ss += (double)xr[j] * (double)xr[j];
-        float inv = 1.0f / sqrtf((float)(ss / (double)cols) + eps);
-        if (w) {
-            for (int j = 0; j < cols; j++) xr[j] = xr[j] * inv * w[j];
-        } else {
-            for (int j = 0; j < cols; j++) xr[j] *= inv;
-        }
-    }
-}
-
-static float silu_f(float x) { return x / (1.0f + expf(-x)); }
-static float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 static int ffn_eval(const BackendOps *bo, const ALinear *up, const ALinear *down,
                     int C, int F, int N, const float *x, float *norm,
@@ -403,7 +371,7 @@ static int ffn_eval(const BackendOps *bo, const ALinear *up, const ALinear *down
     (void)up;
     // caller has already normalised into `norm`; up runs in `ff`, down in `out`
     if (a_linear(bo, up, F, C, norm, N, ff, scratch)) return -1;
-    for (size_t i = 0; i < (size_t)N * (size_t)F; i++) ff[i] = silu_f(ff[i]);
+    for (size_t i = 0; i < (size_t)N * (size_t)F; i++) ff[i] = kl_silu_f(ff[i]);
     if (a_linear(bo, down, C, F, ff, N, out, scratch)) return -1;
     return 0;
 }
@@ -585,17 +553,17 @@ int audio_gemma4_encode_mel(const AudioEngine *a, const AudioMelChunk *chunk,
     for (int il = 0; il < L; il++) {
         const ALayer *l = &g4->layers[il];
         // FFN 1
-        rmsnorm_rows(cur, l->ffn_norm_w, N, C, a->eps, norm);
+        kl_rmsnorm_rows(cur, l->ffn_norm_w, N, C, a->eps, norm);
         if (ffn_eval(bo, &l->ffn_up, &l->ffn_down, C, F, N, cur, norm, ff,
                      scratch, tmp)) {
             audio_set_error("audio ffn1 failed", NULL); goto done;
         }
         if (l->ffn_post_norm_w)
-            rmsnorm_rows_inplace(tmp, l->ffn_post_norm_w, N, C, a->eps);
+            kl_rmsnorm_rows(tmp, l->ffn_post_norm_w, N, C, a->eps, tmp);
         for (size_t i = 0; i < nC; i++) cur[i] += res_weight * tmp[i];
 
         // Attention
-        if (l->attn_pre_norm_w) rmsnorm_rows(cur, l->attn_pre_norm_w, N, C, a->eps, norm);
+        if (l->attn_pre_norm_w) kl_rmsnorm_rows(cur, l->attn_pre_norm_w, N, C, a->eps, norm);
         else memcpy(norm, cur, nC * sizeof *norm);
         if (a_linear(bo, &l->attn_q, C, C, norm, N, q, scratch) ||
             a_linear(bo, &l->attn_k, C, C, norm, N, k, scratch) ||
@@ -687,11 +655,11 @@ int audio_gemma4_encode_mel(const AudioEngine *a, const AudioMelChunk *chunk,
             audio_set_error("audio attention output failed", NULL); goto done;
         }
         if (l->attn_post_norm_w)
-            rmsnorm_rows_inplace(tmp, l->attn_post_norm_w, N, C, a->eps);
+            kl_rmsnorm_rows(tmp, l->attn_post_norm_w, N, C, a->eps, tmp);
         for (size_t i = 0; i < nC; i++) cur[i] += tmp[i];
 
         // Convolution module
-        rmsnorm_rows(cur, l->conv_pre_norm_w, N, C, a->eps, norm);
+        kl_rmsnorm_rows(cur, l->conv_pre_norm_w, N, C, a->eps, norm);
         if (a_linear(bo, &l->conv_pw1, 2 * C, C, norm, N, ff, scratch)) {
             audio_set_error("audio conv pw1 failed", NULL); goto done;
         }
@@ -700,7 +668,7 @@ int audio_gemma4_encode_mel(const AudioEngine *a, const AudioMelChunk *chunk,
             const float *xr = ff + (size_t)t * 2 * C;
             float *dst = tmp + (size_t)t * C;
             for (int ch = 0; ch < C; ch++)
-                dst[ch] = xr[ch] * sigmoid_f(xr[C + ch]);
+                dst[ch] = xr[ch] * kl_sigmoid_f(xr[C + ch]);
         }
         // causal depthwise conv (kernel 5, cold state zeros at time < 0)
         for (int t = 0; t < N; t++) {
@@ -718,24 +686,24 @@ int audio_gemma4_encode_mel(const AudioEngine *a, const AudioMelChunk *chunk,
             }
         }
         if (l->conv_post_norm_w)
-            rmsnorm_rows_inplace(proj, l->conv_post_norm_w, N, C, a->eps);
-        for (size_t i = 0; i < nC; i++) proj[i] = silu_f(proj[i]);
+            kl_rmsnorm_rows(proj, l->conv_post_norm_w, N, C, a->eps, proj);
+        for (size_t i = 0; i < nC; i++) proj[i] = kl_silu_f(proj[i]);
         if (a_linear(bo, &l->conv_pw2, C, C, proj, N, tmp, scratch)) {
             audio_set_error("audio conv pw2 failed", NULL); goto done;
         }
         for (size_t i = 0; i < nC; i++) cur[i] += tmp[i];
 
         // FFN 2
-        rmsnorm_rows(cur, l->ffn_norm_1_w, N, C, a->eps, norm);
+        kl_rmsnorm_rows(cur, l->ffn_norm_1_w, N, C, a->eps, norm);
         if (ffn_eval(bo, &l->ffn_up_1, &l->ffn_down_1, C, F, N, cur, norm, ff,
                      scratch, tmp)) {
             audio_set_error("audio ffn2 failed", NULL); goto done;
         }
         if (l->ffn_post_norm_1_w)
-            rmsnorm_rows_inplace(tmp, l->ffn_post_norm_1_w, N, C, a->eps);
+            kl_rmsnorm_rows(tmp, l->ffn_post_norm_1_w, N, C, a->eps, tmp);
         for (size_t i = 0; i < nC; i++) cur[i] += res_weight * tmp[i];
 
-        if (l->ln2_w) rmsnorm_rows_inplace(cur, l->ln2_w, N, C, a->eps);
+        if (l->ln2_w) kl_rmsnorm_rows(cur, l->ln2_w, N, C, a->eps, cur);
     }
 
     // Output projection + audio multimodal embedder
@@ -755,7 +723,7 @@ int audio_gemma4_encode_mel(const AudioEngine *a, const AudioMelChunk *chunk,
     }
     res = malloc((size_t)N * (size_t)out_w * sizeof *res);
     if (!res) { audio_set_error("out of memory", NULL); goto done; }
-    rmsnorm_rows(emb_in, g4->soft_emb_norm_w, N, out_w, a->eps, res);
+    kl_rmsnorm_rows(emb_in, g4->soft_emb_norm_w, N, out_w, a->eps, res);
     int final_w = out_w;
     if (g4->mm_proj.w) {
         float *res2 = malloc((size_t)N * (size_t)a->out_dim * sizeof *res2);

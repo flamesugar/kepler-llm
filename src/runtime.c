@@ -1,6 +1,7 @@
 // runtime.c — glue: GGUF + tokenizer + weights + KV/recurrent state.
 #include "runtime.h"
 #include "kl_backend.h"
+#include "kl_math.h"
 #include "chat.h"
 #include "think.h"
 #include "model.h"
@@ -1707,15 +1708,6 @@ static int spec_argmax(const float *v, int n) {
     return b;
 }
 
-// RMS-norm one row and apply the output scale (o may alias x).
-static void rms_norm_row(const float *x, const float *w, int E, float eps, float *o) {
-    double ss = 0;
-    for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
-    float inv = 1.0f / sqrtf((float)(ss / E) + eps);
-    for (int i = 0; i < E; i++)
-        o[i] = x[i] * inv * (w ? w[i] : 1.0f);
-}
-
 // Final norm + LM head for `k` hidden rows. Norms are computed on the host,
 // rows go through batched head GEMV in blocks of up to 8 (the largest batch
 // the shipped q4k/q5k/q6k SMEM kernels cover) so one weight pass over the
@@ -1728,7 +1720,7 @@ static int spec_logits_rows(Runtime *rt, const float *hx, int k, float *xn,
     const QwModel *m = &rt->mdl->m;
     const int E = m->hp.n_embd, V = m->hp.n_vocab;
     for (int r = 0; r < k; r++)
-        rms_norm_row(hx + (size_t)r * E, m->output_norm, E, m->hp.eps,
+        kl_rmsnorm_row(hx + (size_t)r * E, m->output_norm, E, m->hp.eps,
                      xn + (size_t)r * E);
     QwGpu *G = rt->mdl->g;
     GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
@@ -1961,7 +1953,7 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     if (!acc) { free(hx); return -1; }
     for (int t = 0; t < n; t++) {
         float *x = hx + (size_t)t * E;
-        rms_norm_row(x, rt->mdl->m.output_norm, E, eps, x);
+        kl_rmsnorm_row(x, rt->mdl->m.output_norm, E, eps, x);
         for (int i = 0; i < E; i++) acc[i] += x[i];
     }
     double nrm = 0;
