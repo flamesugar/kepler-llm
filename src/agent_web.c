@@ -470,6 +470,9 @@ static char *web_resolve_redirect(const char *base, const char *loc) {
 static int web_run(char *const argv[], int timeout_ms, char **out, int *code) {
     if (out) *out = NULL;
     if (code) *code = -1;
+    // Flush stdio before fork: a failed exec must not let the child inherit
+    // and flush the parent's buffered output into the capture pipe.
+    fflush(NULL);
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
     pid_t pid = fork();
