@@ -382,6 +382,12 @@ static void gemma4_checks(const char *mmproj) {
 int main(void) {
     manifest_checks();
     wav_checks();
+    if (getenv("KLLM_TEST_FAST")) {
+        printf("audio: checkpoint checks skipped (KLLM_TEST_FAST)\n");
+        printf(fails ? "test_audio_gemma4: %d failure(s)\n"
+                     : "test_audio_gemma4: all checks passed\n", fails);
+        return fails ? 1 : 0;
+    }
 
     const char *mmproj = getenv("KEPLER_AUDIO_MMPROJ");
     char path[512];

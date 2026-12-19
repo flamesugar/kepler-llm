@@ -104,14 +104,18 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tests/test_onnx tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_stream tests/test_split tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_chat_ui tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr tests/test_tool_guard tests/test_ngram tests/test_audio tests/test_front tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_kl_cpu tests/test_sessions_cli tests/test_debug_cli tests/test_chat_oneshot tests/test_onnx_exec tools/asr_native tools/tts_native tests/test_tts tests/test_speak tests/test_slots tests/test_slot_pool tests/test_host_budget tests/test_idle_gate tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_engine_worker tests/test_engine_client tests/test_engine_proc tests/test_engine_server tests/test_specdecode tests/test_specloop tests/test_kv_pool tests/test_gpu_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_gpu_paged_forward tests/test_paged_guards tests/test_manifest tests/test_families tests/test_vision tests/test_vision_gpu tests/test_audio_gemma4 tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir tests/test_pipeline tests/test_pipelines
+# Production binaries built by default. Tests are built on demand by
+# `make test-fast`, `make test`, `make tests` or a specific tests/test_* target.
+TOOLS      := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tools/lint_ptx tools/bench_bw tools/sweep_model tools/budget tools/asr_native tools/tts_native
+TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
+              tests/test_kepler_cpp tests/bench_prefill
 
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
-all: kernels $(BINS)
+all: kernels $(TOOLS)
 
 kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX) $(ONNX_PTX)
 	@$(MAKE) --no-print-directory _kernels KDIR=$(KDIR) SM=$(SM)
@@ -167,7 +171,7 @@ kernel-packs:
 # JIT every generated pack through the driver. PTX is forward compatible only
 # upwards: a pack must assemble on the card's own SM, so run this on a machine
 # with libcuda and at least the packs it wants to ship.
-lint-packs: $(BINS)
+lint-packs: tools/lint_ptx
 	@test -n "$(SM_PACKS)" || { echo "set SM_PACKS, e.g. SM_PACKS=\"30 50 61 75 86\""; exit 1; }
 	@for sm in $(SM_PACKS); do \
 	    test -d kernels/sm_$$sm || { echo "missing kernels/sm_$$sm (run make kernel-packs)"; exit 1; }; \
@@ -180,104 +184,10 @@ $(OPS_PTX): kernels/gen_ops.py kernels/attn_tile.py kernels/attn_paged.py kernel
 $(ONNX_PTX): kernels/gen_onnx.py kernels/arch.py
 	$(PY) $< $@ $(SM)
 
-tests/test_fmt: tests/test_fmt.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_matrix: tests/test_matrix.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gemv_b: tests/test_gemv_b.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_sampler: tests/test_sampler.c src/sampler.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_ngram: tests/test_ngram.c src/ngram.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_logits: tests/test_logits.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
 tools/lint_ptx: tools/lint_ptx.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_ops: tests/test_ops.c src/gpu_ops.o $(OBJ_CORE)
-
-tests/test_attn: tests/test_attn.c src/gpu_ops.o $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gdn: tests/test_gdn.c src/gpu_ops.o $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_jsongram: tests/test_jsongram.c src/jsongram.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_embed: tests/test_embed.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_untied: tests/test_untied.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gemma4: tests/test_gemma4.c src/gemma4.o src/forward_gemma4.o $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_tok_gemma4: tests/test_tok_gemma4.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
 # Chat rendering + tool-call parsing. CPU-only: no model or GPU needed.
-tests/test_chat: tests/test_chat.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_lineedit: tests/test_lineedit.c src/lineedit.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_agent_tools: tests/test_agent_tools.c $(AGENT_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_chat_config: tests/test_chat_config.c $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) $(AGENT_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_tool_policy: tests/test_tool_policy.c $(TOOLPOLICY_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_chat_ui: tests/test_chat_ui.c $(CHATUI_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_update_check: tests/test_update_check.c $(UPDATE_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_session_log: tests/test_session_log.c $(SESSIONLOG_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_mcp: tests/test_mcp.c $(MCP_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_jstr: tests/test_jstr.c tools/serve_http.c
-	$(CC) $(CFLAGS) -Itools -o $@ $^ $(LDLIBS)
-
-tests/test_tool_guard: tests/test_tool_guard.c src/tool_guard.o
-	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDLIBS)
-
-tests/test_repack_band: tests/test_repack_band.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $< $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
-
-tests/test_think: tests/test_think.c src/think.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_prefill_b: tests/test_prefill_b.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_prefill_hyb: tests/test_prefill_hyb.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/bench_prefill: tests/bench_prefill.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_longrun: tests/test_longrun.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_llama_drift: tests/test_llama_drift.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 # Reference trace for the llama.cpp drift check; only built when libllama is
 # present, so the normal build stays independent of llama.cpp.
@@ -285,65 +195,6 @@ tools/ref_dump: tools/ref_dump.c
 	$(CC) $(CFLAGS) -I$(GGML_DIR)/../../include -I$(GGML_DIR)/../../ggml/include \
 	    -o $@ $< -L$(GGML_DIR) -lllama -lggml -lggml-base \
 	    -Wl,-rpath,$(GGML_DIR) $(LDLIBS)
-
-tests/test_decode_cpu: tests/test_decode_cpu.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gemv_cpu_b: tests/test_gemv_cpu_b.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_isa: tests/test_isa.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_launch: tests/test_launch.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_kl_queue: tests/test_kl_queue.c src/kl_queue.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gpu_driver: tests/test_gpu_driver.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_kl_device: tests/test_kl_device.c src/kl_device.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_backend: tests/test_backend.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_kl_cpu: tests/test_kl_cpu.c src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_sessions_cli: tests/test_sessions_cli.c $(SESSIONS_OBJ) $(SESSIONLOG_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-tests/test_debug_cli: tests/test_debug_cli.c tools/kepler
-	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
-
-tests/test_chat_oneshot: tests/test_chat_oneshot.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
-
-tests/chk_chat_oneshot: tests/test_chat_oneshot
-	tests/test_chat_oneshot
-
-tests/test_offload: tests/test_offload.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_stream: tests/test_stream.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_split: tests/test_split.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_snapshot: tests/test_snapshot.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_sessions: tests/test_sessions.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_kl_api: tests/test_kl_api.c src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_attn_q8: tests/test_attn_q8.c src/gpu_ops.o $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 # Independent repack check: link against ggml's dequantizers, not our own code path.
 GGML_DIR ?= $(HOME)/llama.cpp/build-v2/bin
@@ -383,118 +234,13 @@ tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/g
 tools/asr_native: tools/asr_native.c $(OBJ_CORE) src/audio_capture.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_tts: tests/test_tts.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
-
-tests/test_slots: tests/test_slots.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_slot_pool: tests/test_slot_pool.c src/slot_pool.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_host_budget: tests/test_host_budget.c src/host_budget.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_idle_gate: tests/test_idle_gate.c src/idle_gate.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -pthread
-
-tests/test_gpu_pool: tests/test_gpu_pool.c src/gpu_pool.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gpu_inventory: tests/test_gpu_inventory.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_engine_rpc: tests/test_engine_rpc.c src/engine_rpc.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
 tools/engine_worker: tools/engine_worker.c src/engine_worker.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_engine_worker: tests/test_engine_worker.c src/engine_worker.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_engine_client: tests/test_engine_client.c src/engine_worker.o src/engine_client.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_engine_proc: tests/test_engine_proc.c src/engine_proc.o src/engine_client.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_engine_server: tests/test_engine_server.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_specdecode: tests/test_specdecode.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_specloop: tests/test_specloop.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_kv_pool: tests/test_kv_pool.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_paged_attn: tests/test_paged_attn.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
-
-tests/test_gpu_kv_pool: tests/test_gpu_kv_pool.c src/gpu_ops.o $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_paged_attn_gpu: tests/test_paged_attn_gpu.c src/gpu_ops.o $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gpu_paged_forward: tests/test_gpu_paged_forward.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_paged_guards: tests/test_paged_guards.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_manifest: tests/test_manifest.c src/manifest.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_vision: tests/test_vision.c src/vision_find.o src/vision.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_vision_gpu: tests/test_vision_gpu.c src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_audio_gemma4: tests/test_audio_gemma4.c src/audio.o src/audio_gemma4.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/gguf.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/slots.o src/par.o src/gemm_f32.o src/manifest.o src/families.o src/model_dir.o src/pipelines.o src/backend_ops.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_families: tests/test_families.c src/families.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_gemm_f32: tests/test_gemm_f32.c src/gemm_f32.o src/par.o src/cpu_isa.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_backend_ops: tests/test_backend_ops.c src/backend_ops.o src/onnx_gpu.o src/onnx.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gemm_f32.o src/par.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_model_dir: tests/test_model_dir.c src/model_dir.o src/manifest.o src/families.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_pipeline: tests/test_pipeline.c src/pipeline.o src/pipelines.o src/model_dir.o src/manifest.o src/families.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_pipelines: tests/test_pipelines.c src/pipelines.o src/model_dir.o src/manifest.o src/families.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_speak: tests/test_speak.c tools/chat_speak.c src/chat_config.o src/speech_text.o src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o $(TOOLPOLICY_OBJ) $(AGENT_OBJ)
-	$(CC) $(CFLAGS) -Itools -o $@ $^ $(LDLIBS) -lm
-
 tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
-
-tests/test_onnx: tests/test_onnx.c src/onnx.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_onnx_exec: tests/test_onnx_exec.c src/onnx.o src/onnx_exec.o src/onnx_gpu.o src/gpu.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
-
-tests/test_audio: tests/test_audio.c src/audio_capture.o src/audio_output.o
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_front: tests/test_front.c src/audio_front.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
 tools/serve: tools/serve.c tools/serve_http.c tools/serve_http.h $(OBJ_MODEL) $(OBJ_CORE) $(VISIONFIND_OBJ)
@@ -509,15 +255,7 @@ tools/kepler: tools/kepler.c tools/debug_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OB
 tools/engine: tools/engine.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tests/test_config: tests/test_config.c $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
-tests/test_kl_err: tests/test_kl_err.c src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-
 # C++17 header-only RAII wrapper. CPU-only: no model or GPU needed.
-tests/test_kepler_cpp: tests/test_kepler_cpp.cpp include/kepler.hpp src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
-	$(CXX) $(CXXFLAGS) -o $@ $< src/kepler.o $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
 
 tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -617,7 +355,7 @@ avx2:
 native:
 	$(MAKE) ARCHFLAGS="-march=native" all
 
-lint: kernels $(BINS)
+lint: kernels tools/lint_ptx
 	@./tools/lint_ptx kernels
 
 # Parser fuzz: ASan/UBSan build of gguf.c and its only dependency. Kept out of
@@ -737,123 +475,76 @@ conform: conform-vision conform-onnx conform-ops conform-audio
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
 
-# Fast, model-free unit tests: no GGUF, no reference library, and a card is
-# used only when present (GPU-specific tests live in `make test`). This is the
-# per-step and CI gate; `make test` adds the real-model correctness suite.
-FAST_TESTS := tests/test_isa tests/test_untied tests/test_gemma4 tests/test_tok_gemma4 tests/test_jsongram \
-              tests/test_think tests/test_chat tests/test_lineedit \
-              tests/test_agent_tools tests/test_chat_config tests/test_tool_policy tests/test_slots \
-              tests/test_slot_pool tests/test_host_budget tests/test_idle_gate tests/test_gpu_pool tests/test_gpu_inventory tests/test_engine_rpc tests/test_kv_pool tests/test_gpu_kv_pool tests/test_paged_attn tests/test_paged_attn_gpu tests/test_gpu_paged_forward tests/test_manifest tests/test_families \
-              tests/test_gemm_f32 tests/test_backend_ops tests/test_model_dir \
-              tests/test_pipeline tests/test_pipelines tests/test_chat_ui \
-              tests/test_update_check tests/test_session_log tests/test_mcp tests/test_jstr \
-              tests/test_tool_guard tests/test_ngram tests/test_audio \
-              tests/test_front tests/test_onnx tests/test_onnx_exec \
-              tests/test_tts tests/test_speak tests/test_sampler \
-              tests/test_vision tests/test_audio_gemma4 tests/test_kl_err tests/test_launch tests/test_kl_queue tests/test_gpu_driver tests/test_kl_device tests/test_backend tests/test_sessions_cli tests/test_chat_oneshot tests/test_debug_cli tests/test_kepler_cpp
+# Test suites live in tests/suites.json so the build prerequisites and the
+# runner cannot drift apart. `make` never builds the test binaries.
+FAST_TESTS := $(shell $(PY) tests/run_tests.py --bins fast)
+TEST_BINS  := $(shell $(PY) tests/run_tests.py --bins full)
+# Only the frontends the suites actually execute; the old `all` prerequisite
+# linked all 18 tools before running a single unit test.
+FAST_TOOLS := tools/chat tools/kepler
+FULL_TOOLS := tools/chat tools/kepler tools/engine_worker
+TEST_JOBS  ?= $(shell nproc)
+FULL_TEST_JOBS ?= 1
 
-test-fast: all tests/test_kepler_cpp
-	@for t in $(FAST_TESTS); do \
-	    echo "== $$t"; ./$$t || exit 1; \
-	done
-	@KLLM_CPU_ISA=sse41 ./tests/test_gemm_f32
-	@KLLM_CPU_ISA=sse41 ./tests/test_backend_ops
-	@echo "test-fast: all checks passed"
+# All C test sources are linked into one testsuite executable: each source is
+# compiled with its main renamed and the generated dispatcher forks one child
+# per test. tests/test_* are lightweight symlinks to that binary, so invoking
+# ./tests/test_foo directly still works. The C++ wrapper and bench_prefill
+# stay standalone and link the shared non-PIC archive.
+SUITE_TESTS := $(patsubst tests/%.c,%,$(wildcard tests/test_*.c))
+SUITE_LINKS := $(addprefix tests/,$(SUITE_TESTS))
+SUITE_OBJ   := $(patsubst tests/%.c,build/tests/%.o,$(wildcard tests/test_*.c))
+TEST_LIB    := build/libkepler-tests.a
+TEST_LIB_OBJ := $(OBJ_MODEL) $(OBJ_CORE) src/kepler.o \
+                $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) \
+                $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) \
+                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) src/tool_guard.o src/remote.o \
+                src/audio_capture.o src/audio_output.o src/audio_front.o \
+                src/engine_worker.o tools/serve_http.o tools/chat_speak.o
 
-# The C++ wrapper test needs a C++17 compiler, so it is not part of the
-# default build: `make`/`make install` must work with a C compiler alone.
-# Every binary the `test` recipe runs must be rebuilt before it runs: a stale
-# test linked against an older libkepler can pass or crash for unrelated reasons.
-TEST_BINS := \
-  tests/bench_prefill tests/test_agent_tools tests/test_attn tests/test_attn_q8 tests/test_audio tests/test_audio_gemma4 tests/test_backend_ops tests/test_chat \
-  tests/test_chat_config tests/test_chat_ui tests/test_config tests/test_decode_cpu tests/test_embed tests/test_engine_client tests/test_engine_proc tests/test_engine_server \
-  tests/test_engine_worker tests/test_families tests/test_front tests/test_gdn tests/test_gemma4 tests/test_gemm_f32 tests/test_gemv_b tests/test_gemv_cpu_b \
-  tests/test_gpu_inventory tests/test_gpu_pool tests/test_isa tests/test_jsongram tests/test_jstr tests/test_kepler_cpp tests/test_kl_api tests/test_kl_cpu \
-  tests/test_kl_err tests/test_lineedit tests/test_longrun tests/test_manifest tests/test_matrix tests/test_mcp tests/test_model_dir tests/test_ngram \
-  tests/test_onnx tests/test_onnx_exec tests/test_ops tests/test_pipeline tests/test_pipelines tests/test_prefill_b tests/test_prefill_hyb tests/test_sampler \
-  tests/test_session_log tests/test_sessions tests/test_slot_pool tests/test_slots tests/test_host_budget tests/test_idle_gate tests/test_snapshot tests/test_speak tests/test_specdecode tests/test_specloop \
-  tests/test_think tests/test_tok_gemma4 tests/test_tool_guard tests/test_tts tests/test_untied tests/test_vision tests/test_vision_gpu tests/test_gpu_paged_forward tests/test_paged_guards
+$(TEST_LIB): $(TEST_LIB_OBJ) Makefile
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $(TEST_LIB_OBJ)
 
-test: all $(TEST_BINS)
-	./tests/test_isa
-	./tests/test_matrix "$(MODEL)"
-	./tests/test_gemv_b "$(MODEL)"
-	./tests/test_gemv_cpu_b "$(MODEL)"
-	./tests/test_ops
-	./tests/test_untied
-	./tests/test_gemma4
-	./tests/test_tok_gemma4
-	./tests/test_attn
-	./tests/test_attn_q8
-	./tests/test_gpu_paged_forward "$(MODEL)"
-	./tests/test_paged_guards "$(MODEL)"
-	./tests/test_gdn
-	./tests/test_jsongram
-	./tests/test_think
-	./tests/test_chat
-	./tests/test_lineedit
-	./tests/test_agent_tools
-	./tests/test_chat_config
-	./tests/test_slots
-	./tests/test_slot_pool
-	./tests/test_host_budget
-	./tests/test_idle_gate
-	./tests/test_gpu_pool
-	./tests/test_gpu_inventory
-	./tests/test_engine_worker "$(MODEL)"
-	./tests/test_engine_client "$(MODEL)"
-	./tests/test_engine_proc "$(MODEL)" tools/engine_worker
-	./tests/test_specdecode "$(MODEL)"
-	./tests/test_specloop "$(MODEL)"
-	./tests/test_engine_server "$(MODEL)" tools/engine_worker
-	./tests/test_manifest
-	./tests/test_vision
-	./tests/test_vision_gpu
-	./tests/test_audio_gemma4
-	./tests/test_families
-	./tests/test_gemm_f32
-	KLLM_CPU_ISA=sse41 ./tests/test_gemm_f32
-	./tests/test_backend_ops
-	./tests/test_model_dir
-	./tests/test_pipeline
-	./tests/test_pipelines
-	./tests/test_chat_ui
-	./tests/test_session_log
-	./tests/test_mcp
-	./tests/test_jstr
-	./tests/test_tool_guard
-	./tests/test_ngram
-	./tests/test_audio
-	./tests/test_front
-	./tests/test_onnx
-	./tests/test_onnx_exec
-	./tests/test_tts
-	./tests/test_speak
-	$(PY) tests/test_chat_compact.py "$(MODEL)"
-	$(PY) tests/test_chat_snapshot.py "$(MODEL)"
-	$(PY) tests/test_chat_prefix.py "$(MODEL)"
-	KLLM_MODEL="$(MODEL)" ./tests/test_config
-	./tests/test_sampler
-	./tests/test_embed "$(MODEL)"
-	./tests/test_snapshot "$(MODEL)"
-	KLLM_CPU=1 ./tests/test_snapshot "$(MODEL)"
-	KLLM_KV_K=3 KLLM_KV_V=1 ./tests/test_snapshot "$(MODEL)"
-	./tests/test_sessions "$(MODEL)"
-	./tests/test_kl_api "$(MODEL)"
-	./tests/test_kl_cpu "$(MODEL)"
-	./tests/test_kl_err
-	./tests/test_kepler_cpp
-	./tests/test_prefill_b "$(MODEL)"
-	KLLM_KV_K=3 KLLM_KV_V=1 ./tests/test_prefill_b "$(MODEL)"
-	KLLM_KV_K=1 KLLM_KV_V=3 ./tests/test_prefill_b "$(MODEL)"
-	./tests/test_prefill_hyb "$(MODEL)"
-	KLLM_TEST_CTX=16384 ./tests/bench_prefill "$(MODEL)" 1509
-	./tests/test_longrun "$(MODEL)" 240
+tests/test_debug_cli: tools/kepler
+tests/test_engine_proc tests/test_engine_server: tools/engine_worker
 
-	./tests/test_decode_cpu "$(MODEL)"
-	./tests/test_offload "$(MODEL)"
-	./tests/test_stream "$(MODEL)"
-	./tests/test_split "$(MODEL)"
+build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Itools -Dmain=kl_test_$*_main -c -o $@ $<
+
+build/tests/dispatch.c: tests/gen_suite.py $(wildcard tests/test_*.c) Makefile
+	@mkdir -p $(dir $@)
+	$(PY) tests/gen_suite.py $@
+
+build/tests/dispatch.o: build/tests/dispatch.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tests/testsuite: $(SUITE_OBJ) build/tests/dispatch.o $(TEST_LIB) Makefile
+	$(CC) $(CFLAGS) -o $@ $(SUITE_OBJ) build/tests/dispatch.o $(TEST_LIB) $(LDLIBS)
+
+$(SUITE_LINKS): tests/testsuite
+	@ln -sf testsuite $@
+
+tests/bench_prefill: tests/bench_prefill.c $(TEST_LIB) Makefile
+	$(CC) $(CFLAGS) -Itools -o $@ $< $(TEST_LIB) $(LDLIBS)
+
+tests/test_kepler_cpp: tests/test_kepler_cpp.cpp include/kepler.hpp $(TEST_LIB) Makefile
+	$(CXX) $(CXXFLAGS) -Itools -o $@ $< $(TEST_LIB) $(LDLIBS)
+
+tests: $(TEST_PROGS)
+
+# Fast, model-free unit tests: no GGUF, no reference library. Checkpoint
+# checks in test_vision/test_audio_gemma4 are skipped via KLLM_TEST_FAST here
+# and still run in the full suite.
+test-fast: kernels $(FAST_TOOLS) $(FAST_TESTS)
+	$(PY) tests/run_tests.py fast --model "$(MODEL)" --jobs $(TEST_JOBS)
+
+# Full suite including the real-model correctness checks. Sequential by
+# default because each model test loads its own checkpoint.
+test: kernels $(FULL_TOOLS) $(TEST_BINS)
+	$(PY) tests/run_tests.py full --model "$(MODEL)" --jobs $(FULL_TEST_JOBS)
 
 # 240-token comparison against llama.cpp itself. Needs a libllama build
 # (GGML_DIR); kept out of `make test` so the normal build has no dependency on
@@ -959,7 +650,9 @@ uninstall:
 .PHONY: dist release-tarball
 
 clean:
-	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) tests/test_kepler_cpp kernels/*.ptx
+	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
+	rm -rf build/tests
+	rm -f src/kepler.o src/tool_guard.o src/remote.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o
 	rm -f $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

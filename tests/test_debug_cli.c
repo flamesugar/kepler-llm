@@ -41,6 +41,17 @@ static char *run(const char *cmd, int *rc) {
 int main(void) {
     const char *bin = getenv("KLLM_DEBUG_BIN");
     if (!bin) bin = "./tools/kepler";
+    // Isolate the CLI from the developer's ~/models and config: `models`
+    // otherwise probes every checkpoint on disk (seconds of I/O) and the
+    // test only checks the output shape for an empty model directory.
+    char home[] = "/tmp/kdbg-home-XXXXXX";
+    if (mkdtemp(home)) {
+        setenv("HOME", home, 1);
+        unsetenv("XDG_CONFIG_HOME");
+        unsetenv("XDG_DATA_HOME");
+        unsetenv("XDG_CACHE_HOME");
+        unsetenv("XDG_STATE_HOME");
+    }
     char cmd[1024];
     int rc = 0;
 
@@ -115,6 +126,9 @@ int main(void) {
        "models prints a table with a VISION column (or an empty-dir note)");
     free(out);
 
+    char rmcmd[256];
+    snprintf(rmcmd, sizeof rmcmd, "rm -rf '%s'", home);
+    if (system(rmcmd)) { /* best effort */ }
     printf("\ntest_debug_cli: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }

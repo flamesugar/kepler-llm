@@ -399,6 +399,12 @@ static void gemma4_checks(const char *mmproj) {
 
 int main(void) {
     manifest_checks();
+    if (getenv("KLLM_TEST_FAST")) {
+        printf("vision: checkpoint checks skipped (KLLM_TEST_FAST)\n");
+        printf(fails ? "test_vision: %d failure(s)\n"
+                     : "test_vision: all checks passed\n", fails);
+        return fails ? 1 : 0;
+    }
 
     {
         const char *home = getenv("HOME");
