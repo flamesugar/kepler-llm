@@ -15,6 +15,9 @@
 // Admission-control pool shared by the LLM, vision, ASR and TTS residents.
 extern SlotPool *g_pool;
 extern Runtime *g_rt;
+extern const char *g_model_name;
+extern int g_ctx;
+extern volatile int g_done;
 
 typedef KlBuf SB;
 typedef struct { char **v; int n, cap; } ImgTemps;
@@ -41,6 +44,16 @@ void asr_cost_refresh(void);
 int handle_transcriptions(int fd, const char *head, const char *body,
                           size_t blen);
 int handle_speech(int fd, const char *body, size_t blen);
+
+// Chat/generate/embeddings endpoints and snapshot/prefix cache (serve_chat.c).
+void serve_chat_set_mode_arg(const char *arg);
+void serve_chat_init(const char *model_file, Runtime *rt);
+void serve_chat_shutdown(void);
+const char *serve_prefix_dir(void);
+int handle_generate(int fd, const char *body, size_t blen);
+int handle_chat(int fd, const char *body, size_t blen);
+int handle_openai_chat(int fd, const char *body, size_t blen);
+int handle_embed(int fd, const char *body, size_t blen, int mode);
 
 // Shared server plumbing from serve.c.
 uint64_t serve_now_ns(void);

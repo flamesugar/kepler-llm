@@ -244,8 +244,8 @@ tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir
 tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_exec_cpu.o src/onnx_exec_gpu.o src/onnx_gpu.o src/gpu.o src/gpu_tune.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
-tools/serve: tools/serve.c tools/serve_audio.c tools/serve_image.c tools/serve_queue.c tools/serve_http.c tools/serve_http.h tools/serve_internal.h tools/net_util.h $(OBJ_MODEL) $(OBJ_CORE) $(VISIONFIND_OBJ)
-	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ tools/serve.c tools/serve_audio.c tools/serve_image.c tools/serve_queue.c tools/serve_http.c $(OBJ_MODEL) $(OBJ_CORE) $(VISIONFIND_OBJ) $(LDLIBS)
+tools/serve: tools/serve.c tools/serve_chat.c tools/serve_audio.c tools/serve_image.c tools/serve_queue.c tools/serve_http.c tools/serve_http.h tools/serve_internal.h tools/net_util.h $(OBJ_MODEL) $(OBJ_CORE) $(VISIONFIND_OBJ)
+	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ tools/serve.c tools/serve_chat.c tools/serve_audio.c tools/serve_image.c tools/serve_queue.c tools/serve_http.c $(OBJ_MODEL) $(OBJ_CORE) $(VISIONFIND_OBJ) $(LDLIBS)
 
 tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
