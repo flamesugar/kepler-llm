@@ -73,6 +73,8 @@ REMOTE_OBJ := src/remote.o src/remote_cloud.o
 SESSIONLOG_OBJ := src/session_log.o
 # `kepler sessions` frontend over the journal; frontend-only.
 SESSIONS_OBJ := tools/sessions_cli.o
+# `kepler memory` editor/exporter over agent_memory.o; frontend-only.
+MEMORY_CLI_OBJ := tools/memory_cli.o
 # GitHub release check and self-update; frontend-only.
 UPDATE_OBJ := src/update_check.o
 # Vision projector discovery/compatibility for local chat models; frontend-only.
@@ -250,7 +252,10 @@ tools/serve: tools/serve.c tools/serve_chat.c tools/serve_audio.c tools/serve_im
 tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/memory_cli.o: tools/memory_cli.c tools/memory_cli.h src/agent_tools_internal.h src/kl_json.h include/kl_util.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) src/agent_memory.o $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -385,7 +390,8 @@ tools/fuzz_jstr: tools/fuzz_jstr.c tools/serve_http.c
 # stops with a clear message instead of silently doing nothing.
 MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
                   tests/test_agent_tools tests/test_mcp tests/test_think tests/test_jsongram \
-                  tests/test_sampler tests/test_jstr tests/test_ngram tests/test_audio tests/test_front
+                  tests/test_sampler tests/test_jstr tests/test_ngram tests/test_audio tests/test_front \
+                  tests/test_memory_cli
 memcheck: $(MEMCHECK_TESTS)
 	@command -v valgrind >/dev/null || { \
 	    echo "memcheck: valgrind is not installed"; exit 1; }
@@ -503,7 +509,7 @@ TEST_LIB    := build/libkepler-tests.a
 TEST_LIB_OBJ := $(OBJ_MODEL) $(OBJ_CORE) src/kepler.o \
                 $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) \
                 $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) \
-                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) src/tool_guard.o $(REMOTE_OBJ) \
+                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) \
                 src/audio_capture.o src/audio_output.o src/audio_front.o \
                 src/engine_worker.o tools/serve_http.o tools/chat_speak.o \
                 tools/chat_voice.o
@@ -659,6 +665,6 @@ clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
 	rm -rf build/tests
 	rm -f src/kepler.o src/tool_guard.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o
-	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
+	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

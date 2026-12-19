@@ -426,9 +426,11 @@ FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; ес
 `scope`) или всю память (`all=true`). `memory_save` и `memory_forget`
 требуют подтверждения (ресурс политики — `<scope>/<key>`, для `all=true` —
 `scope:<scope>` или `*`), `memory_recall` только читает. Память локальная и
-редактируемая (обычный JSONL); гибридный поиск по эмбеддингам,
-SQLite/плагины, экспорт и автоизвлечение фактов из диалога пока не
-реализованы. `open`
+редактируемая: обычный JSONL и `kepler memory list|search|set|forget|export|import|path`
+(импорт по умолчанию сливает записи, `--replace --yes` заменяет хранилище;
+экспорт/импорт используют канонический JSON-снимок `kepler-memory` v1, см.
+`docs/kepler-cli.md`). Гибридный поиск по эмбеддингам, SQLite/плагины и
+автоизвлечение фактов из диалога пока не реализованы. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)

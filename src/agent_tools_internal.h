@@ -85,6 +85,16 @@ int agent_pdf_extract(const unsigned char *data, size_t n, char **out,
 
 // Built-in local long-term memory (agent_memory.c): durable facts and
 // preferences with versions, scopes, tags, TTL and local lexical search.
+#define AGENT_MEMORY_IMPORT_MAX (4 * 1024 * 1024)
+
+typedef struct {
+    int entries;    // non-expired entries in the snapshot
+    int added;      // new entries written (all entries in replace mode)
+    int updated;    // existing entries rewritten by a merge
+    int unchanged;  // existing entries identical to the snapshot
+    int expired;    // expired snapshot entries skipped
+} AgentMemoryImportStats;
+
 int agent_memory_save(const char *key, const char *content, const char *scope,
                       const char *tags, long long ttl, char **out,
                       char **err);
@@ -92,6 +102,11 @@ int agent_memory_recall(const char *query, const char *scope, const char *tag,
                         int limit, int history, char **out, char **err);
 int agent_memory_forget(const char *key, const char *scope, int all,
                         char **out, char **err);
+int agent_memory_path(char **out, char **err);
+int agent_memory_export(const char *query, const char *scope, const char *tag,
+                        int limit, char **out, char **err);
+int agent_memory_import(const char *json, size_t len, int replace,
+                        AgentMemoryImportStats *stats, char **out, char **err);
 
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);

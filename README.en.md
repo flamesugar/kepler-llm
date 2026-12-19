@@ -430,9 +430,12 @@ key/tag matches rank higher; it supports `scope`, `tag` and `limit` (default
 entries in a scope (`all=true` + `scope`) or everything (`all=true`).
 `memory_save` and `memory_forget` need approval (policy resource
 `<scope>/<key>`, or `scope:<scope>` / `*` for `all=true`); `memory_recall`
-is read-only. Memory is local and editable (plain JSONL); hybrid embedding
-search, SQLite/plugins, export and automatic fact extraction from a dialogue
-are not implemented yet. `open` launches
+is read-only. Memory is local and editable: plain JSONL plus
+`kepler memory list|search|set|forget|export|import|path` (import merges by
+default, `--replace --yes` replaces the store; export/import use the
+canonical `kepler-memory` v1 JSON snapshot, see `docs/kepler-cli.md`).
+Hybrid embedding search, SQLite/plugins and automatic fact extraction from a
+dialogue are not implemented yet. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume

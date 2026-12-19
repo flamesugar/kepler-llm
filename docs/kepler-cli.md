@@ -38,6 +38,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler config [init|set|path]
 ./tools/kepler models [--json]      # арх., ctx, слои, vision
 ./tools/kepler sessions list|export|delete
+./tools/kepler memory list|search|set|forget|export|import|path
 ./tools/kepler debug paths|config|agents [--json]
 ```
 
@@ -437,9 +438,11 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   всю память при `all=true` (`forgot N memory/memories ...`); отсутствующая
   запись — конкретная ошибка. Лимиты валидируются (key/scope ≤64 байт,
   content ≤4096, tags ≤256, ttl 0..10 лет; управляющие символы в
-  key/scope/tags запрещены). Пока нет гибридного поиска по эмбеддингам,
-  SQLite/плагинов, экспорта/импорта и автоизвлечения фактов из диалога с
-  показом пользователю — хранилище локальное и редактируемое вручную.
+  key/scope/tags запрещены). Память можно редактировать из CLI
+  (`kepler memory`, см. ниже) и переносить каноническим JSON-снимком
+  `kepler-memory` v1 (`export`/`import`). Пока нет гибридного поиска по
+  эмбеддингам, SQLite/плагинов и автоизвлечения фактов из диалога с
+  показом пользователю.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -556,6 +559,53 @@ kepler sessions delete <ID> --yes    # журнал + .kv + .meta
 ID — имя файла без `.jsonl` (`chat-20261216-005851-294601`) или полный
 путь; модель не загружается. `delete` без `--yes` спрашивает
 подтверждение, а в неинтерактивном режиме отказывается.
+
+### Память из CLI
+
+```sh
+kepler memory list [--scope S] [--tag T] [--limit N] [--history] [--json]
+kepler memory search QUERY [--scope S] [--tag T] [--limit N] [--history] [--json]
+kepler memory set KEY CONTENT [--scope S] [--tags T] [--ttl SEC] [--json]
+kepler memory set KEY - [--scope S] [--tags T] [--ttl SEC]   # CONTENT из stdin
+kepler memory forget KEY [--scope S] [--json]
+kepler memory forget --all [--scope S] --yes [--json]
+kepler memory export [--query Q] [--scope S] [--tag T] [--limit N] [-o FILE] [--json]
+kepler memory import FILE [--replace --yes] [--json]         # FILE `-` — stdin
+kepler memory path [--json]
+```
+
+`list` выводит записи в формате `memory_recall` (сортировка по scope/key),
+`search` — лексический поиск с ранжированием (`--limit` 1..50, по умолчанию
+10), `set` сохраняет/обновляет запись (CONTENT `-` читает до 4096 байт из
+stdin), `forget` удаляет ключ, область (`--all --scope S`) или всю память.
+`forget --all` и `import --replace` требуют `--yes`; без него в
+неинтерактивном режиме команда отказывается, а в TTY спрашивает
+подтверждение. `list`/`search` с `--json` и `export` всегда печатают
+канонический снимок в stdout; `set`/`forget`/`path`/`import` с `--json`
+выводят JSON-объект (`ok`, счётчики импорта, `path`). `export -o FILE`
+пишет снимок атомарно (temp+rename, файл `0600`) и без `--json` сообщает
+путь; без `-o` или с `-o -` снимок идёт в stdout.
+
+Снимок — один JSON-объект без хвостовых данных (до 4 МиБ):
+
+```json
+{"format":"kepler-memory","version":1,"entries":[
+  {"key":"city","scope":"global","content":"Казань","tags":"city",
+   "created":1700000000,"updated":1700000100,"version":2,
+   "expires":0,"prev_updated":1700000000,"prev":"Москва"}
+]}
+```
+
+Поля записи те же, что в `memory.jsonl`; `tags`, `prev` и времена
+необязательны. `import` по умолчанию сливает снимок с хранилищем: новые
+ключи добавляются, изменённые `content`/`tags`/`expires` обновляются с
+учётом максимальной версии (+1) и сохранением прежнего значения в `prev`,
+совпадающие считаются неизменными; просроченные записи снимка
+пропускаются со счётчиком `expired`. Некорректный JSON, чужие
+`format`/`version`, дубликаты `scope`/`key`, превышение лимита записей или
+размера дают конкретную ошибку и не меняют хранилище. `--replace --yes`
+заменяет всё хранилище непустыми и неистёкшими записями снимка (атомарная
+запись).
 
 ### MCP-серверы
 
