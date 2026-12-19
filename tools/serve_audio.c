@@ -6,6 +6,7 @@
 #include <limits.h>
 #include "tts.h"
 #include "speech_text.h"
+#include "wav_util.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -273,17 +274,6 @@ static void tts_cost_refresh(void) {
         slot_pool_update(g_pool, "tts", tts_ram_mb(g_tts), tts_vram_mb(g_tts));
 }
 
-static void put_le16(uint8_t *p, unsigned v) {
-    p[0] = (uint8_t)(v & 0xff);
-    p[1] = (uint8_t)((v >> 8) & 0xff);
-}
-static void put_le32(uint8_t *p, unsigned long v) {
-    p[0] = (uint8_t)(v & 0xff);
-    p[1] = (uint8_t)((v >> 8) & 0xff);
-    p[2] = (uint8_t)((v >> 16) & 0xff);
-    p[3] = (uint8_t)((v >> 24) & 0xff);
-}
-
 // Streamed speech: headers go out first, then each sentence is synthesized
 // and written as soon as it is ready. The native TTS decoder itself streams
 // in chunks, so the client hears the first part of a long sentence while the
@@ -338,19 +328,7 @@ static int speech_stream(int fd, TtsEngine *t, const char *text, int pcm_out) {
     if (!rc) g_status = 200;
     if (!rc && !pcm_out) {
         uint8_t w[44];
-        memset(w, 0, sizeof w);
-        memcpy(w, "RIFF", 4);
-        put_le32(w + 4, 0xffffffffu);
-        memcpy(w + 8, "WAVEfmt ", 8);
-        put_le32(w + 16, 16);
-        put_le16(w + 20, 1);                    // PCM
-        put_le16(w + 22, 1);                    // mono
-        put_le32(w + 24, (unsigned long)rate);
-        put_le32(w + 28, (unsigned long)rate * 2);
-        put_le16(w + 32, 2);
-        put_le16(w + 34, 16);
-        memcpy(w + 36, "data", 4);
-        put_le32(w + 40, 0xffffffffu);
+        wav_header_pcm16(w, rate, 0xffffffffu);
         rc = swrite(fd, (const char *)w, sizeof w);
     }
 
@@ -447,18 +425,7 @@ int handle_speech(int fd, const char *body, size_t blen) {
         size_t total = 44 + data;
         uint8_t *wav = malloc(total ? total : 1);
         if (!wav) { free(s16); return reply_error(fd, 500, "Internal Server Error", "out of memory"); }
-        memcpy(wav, "RIFF", 4);
-        put_le32(wav + 4, (unsigned long)(36 + data));
-        memcpy(wav + 8, "WAVEfmt ", 8);
-        put_le32(wav + 16, 16);
-        put_le16(wav + 20, 1);              // PCM
-        put_le16(wav + 22, 1);              // mono
-        put_le32(wav + 24, (unsigned long)rate);
-        put_le32(wav + 28, (unsigned long)rate * 2);
-        put_le16(wav + 32, 2);              // block align
-        put_le16(wav + 34, 16);             // bits
-        memcpy(wav + 36, "data", 4);
-        put_le32(wav + 40, (unsigned long)data);
+        wav_header_pcm16(wav, rate, (uint32_t)data);
         memcpy(wav + 44, s16, data);
         rc = http_reply_bytes(fd, 200, "OK", "audio/wav", wav, total);
         free(wav);

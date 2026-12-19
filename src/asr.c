@@ -5,6 +5,7 @@
 // graph on src/onnx_exec.c -> greedy CTC decode with the model vocabulary.
 // No onnxruntime, no Python in the working path.
 #include "asr.h"
+#include "wav_util.h"
 #include "manifest.h"
 #include "families.h"
 #include "model_dir.h"
@@ -180,14 +181,6 @@ typedef struct { float *pcm; long n; } Wave;
 
 static void wave_free(Wave *w) { free(w->pcm); w->pcm = NULL; w->n = 0; }
 
-// Unsigned on purpose: a streamed WAV writes 0xffffffff for the RIFF and
-// data sizes, and signing that back to -1 made the reader report "audio too
-// short" for a perfectly good body.
-static uint32_t read_u32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(err, cap, "asr: cannot open %s", path); return -1; }
@@ -200,14 +193,14 @@ static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
     for (;;) {
         uint8_t ch[8];
         if (fread(ch, 1, 8, f) != 8) break;
-        long sz = (long)read_u32(ch + 4);
+        long sz = (long)wav_le32(ch + 4);
         if (!memcmp(ch, "fmt ", 4)) {
             uint8_t fbuf[40];
             long rd = sz > (long)sizeof fbuf ? (long)sizeof fbuf : sz;
             if (fread(fbuf, 1, (size_t)rd, f) != (size_t)rd) break;
             fmt = (int)(fbuf[0] | (fbuf[1] << 8));
             channels = (int)(fbuf[2] | (fbuf[3] << 8));
-            rate = (int)read_u32(fbuf + 4);
+            rate = (int)wav_le32(fbuf + 4);
             bits = (int)(fbuf[14] | (fbuf[15] << 8));
             if (sz > rd) fseek(f, sz - rd, SEEK_CUR);
         } else if (!memcmp(ch, "data", 4)) {

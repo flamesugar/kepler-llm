@@ -10,6 +10,7 @@
 #include "pipelines.h"
 #include "clocksub.h"
 #include "slots.h"
+#include "wav_util.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -312,11 +313,6 @@ int audio_encode(const AudioEngine *a, const float *samples, size_t n_samples,
 
 // ---- WAV ---------------------------------------------------------------------
 
-static uint32_t wav_u32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 int audio_wav_load(const char *path, float **samples, size_t *n_samples,
                    int *sample_rate) {
     if (samples) *samples = NULL;
@@ -338,7 +334,7 @@ int audio_wav_load(const char *path, float **samples, size_t *n_samples,
     for (;;) {
         uint8_t ch[8];
         if (fread(ch, 1, 8, f) != 8) break;
-        uint32_t sz = wav_u32(ch + 4);
+        uint32_t sz = wav_le32(ch + 4);
         if (!memcmp(ch, "fmt ", 4)) {
             uint8_t fb[40];
             size_t rd = sz > sizeof fb ? sizeof fb : sz;
@@ -346,7 +342,7 @@ int audio_wav_load(const char *path, float **samples, size_t *n_samples,
             if (rd < 16) break;
             fmt = (int)(fb[0] | (fb[1] << 8));
             channels = (int)(fb[2] | (fb[3] << 8));
-            rate = (int)wav_u32(fb + 4);
+            rate = (int)wav_le32(fb + 4);
             bits = (int)(fb[14] | (fb[15] << 8));
             have_fmt = 1;
             if (sz > rd) fseek(f, (long)(sz - rd), SEEK_CUR);

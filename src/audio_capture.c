@@ -1,6 +1,7 @@
 // audio_capture.c — see include/audio_capture.h.
 #include "audio_capture.h"
 #include "kl_util.h"
+#include "wav_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -495,22 +496,8 @@ int audio_write_wav(const char *path, const short *pcm, int n, int rate) {
     if (!path || !pcm || n < 0 || rate <= 0) return -1;
     FILE *f = fopen(path, "wb");
     if (!f) { set_err("cannot write %s: %s", path, strerror(errno)); return -1; }
-    unsigned data = (unsigned)n * 2u;
-    unsigned char h[44];
-    unsigned riff = 36u + data, fmt = 16, pcm_tag = 1, ch = 1, bits = 16;
-    unsigned rate_u = (unsigned)rate, byte_rate = rate_u * 2u, align = 2;
-    memcpy(h + 0, "RIFF", 4);
-    memcpy(h + 4, &riff, 4);
-    memcpy(h + 8, "WAVEfmt ", 8);
-    memcpy(h + 16, &fmt, 4);
-    memcpy(h + 20, &pcm_tag, 2);
-    memcpy(h + 22, &ch, 2);
-    memcpy(h + 24, &rate_u, 4);
-    memcpy(h + 28, &byte_rate, 4);
-    memcpy(h + 32, &align, 2);
-    memcpy(h + 34, &bits, 2);
-    memcpy(h + 36, "data", 4);
-    memcpy(h + 40, &data, 4);
+    uint8_t h[44];
+    wav_header_pcm16(h, rate, (uint32_t)n * 2u);
     int bad = fwrite(h, 1, sizeof h, f) != sizeof h ||
               fwrite(pcm, 2, (size_t)n, f) != (size_t)n;
     if (fclose(f) != 0) bad = 1;
