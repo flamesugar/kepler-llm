@@ -706,6 +706,7 @@ fast CPU tests under valgrind (used in CI; install valgrind to run it locally).
 |---|---|
 | [docs/kepler-cli.md](docs/kepler-cli.md) | CLI, config, voice, vision, API |
 | [docs/beginner.ru.md](docs/beginner.ru.md) | step-by-step beginner guide (Russian) |
+| [docs/libkepler.md](docs/libkepler.md) | C/C++/Python library API |
 | [docs/architecture.md](docs/architecture.md) | decode step, memory, graph, profile |
 | [docs/model-manifest.md](docs/model-manifest.md) | `kepler.json`: pipeline and edges as data |
 | [docs/formats.md](docs/formats.md) | quant formats, internal layouts, byte budget |

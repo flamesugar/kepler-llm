@@ -264,6 +264,7 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/qfmt.c` | ggml -> внутренний репак, CPU-декодеры |
 | `src/qfmt_gemv.c` | CPU GEMV: fused dots, int8/q8_K, batched prefill, worker pool |
 | `src/gpu.c` | libcuda-обёртка, JIT PTX, GEMV, граф, bench, lint |
+| `src/gpu_tune.c` | кэш автоподбора и план запуска (launch plan) |
 | `src/model.c` | hparams и веса из GGUF, arch из `general.architecture`, tied/untied head |
 | `src/forward_cpu.c` | CPU-эталон (якорь корректности) |
 | `src/gpu_model.c` | загрузка всех тензоров на GPU, KV-кэш, rope-таблица |
@@ -274,7 +275,11 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/gpu_gdn.c` | рекуррентная (GDN) ветка слоя, decode и батч |
 | `src/gpu_attn.c` | полновниманиевая ветка слоя, decode и батч |
 | `src/forward_gpu_internal.h` | общий профиль и интерфейс стадий |
-| `src/onnx.c`, `src/onnx_exec.c` | парсер ONNX и backend-neutral исполнитель графа |
+| `src/onnx.c` | парсер ONNX |
+| `src/onnx_exec.c` | backend-neutral исполнитель графа и диспетчер операторов |
+| `src/onnx_exec_cpu.c` | CPU-операторы ONNX и параллельные воркеры |
+| `src/onnx_exec_gpu.c` | диспетчеризация операторов ONNX на устройство |
+| `src/onnx_exec_internal.h` | приватные структуры/хелперы ONNX-исполнителя |
 | `src/onnx_gpu.c` | CUDA-ядра операторов ONNX |
 | `src/gemm_f32.c` | общий fp32 GEMM: `nn` для ONNX MatMul, `nt` для проектора vision |
 | `src/backend_ops.c` | реестр именованных f32-операций: CPU-эталоны и CUDA-запускалки общих ядер (`layer_norm`, `gelu`, `softmax`, `add`, `matmul`) |
@@ -288,3 +293,9 @@ in-place и out-of-place, layouts matmul и семантику осей softmax.
 | `src/manifest.c` | чтение `kepler.json`: рёбра графа и параметры пайплайна |
 | `src/model_dir.c` | общие правила: каталог/файл, путь манифеста, side-файлы, `kind` |
 | `src/families.c` | явный список семейств и их статусов (`supported`/`experimental`) |
+| `src/runtime.c`, `src/runtime_snap.c` | загрузка модели/сессий, forward-диспетчер; снапшоты префикса и restore |
+| `src/runtime_internal.h` | приватное состояние `Runtime`/`RtModel`/`RtSnap` |
+| `src/chat_ui.c`, `src/chat_ui_render.c` | состояние чата; раскладка и отрисовка кадра |
+| `tools/serve.c`, `tools/serve_http.c` | HTTP-сервер, endpoints и общий HTTP-слой |
+| `tools/serve_audio.c`, `tools/serve_image.c`, `tools/serve_queue.c` | аудио-входы/выход, изображения и vision, очередь и idle-prewarm |
+| `tools/kepler.c`, `tools/kepler_pull.c` | CLI и команда `kepler pull` |

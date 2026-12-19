@@ -710,6 +710,7 @@ kl_caps caps = kepler::device_caps(0);
 |---|---|
 | [docs/kepler-cli.md](docs/kepler-cli.md) | CLI, конфиг, голос, зрение, API |
 | [docs/beginner.ru.md](docs/beginner.ru.md) | пошаговая инструкция для новичков |
+| [docs/libkepler.md](docs/libkepler.md) | C/C++/Python API библиотеки |
 | [docs/architecture.md](docs/architecture.md) | шаг декода, память, граф, профиль |
 | [docs/model-manifest.md](docs/model-manifest.md) | `kepler.json`: пайплайн и рёбра как данные |
 | [docs/formats.md](docs/formats.md) | форматы квантов, раскладки, бюджет байт |
