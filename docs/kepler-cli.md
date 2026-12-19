@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `write_file`, `run_command` | читает/правит файлы и запускает команды |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -244,9 +244,18 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
-- `write_file`/`run_command`/MCP спрашивают подтверждение (Enter/`н`/`y` —
-  один раз, `т`/`n` — отказ, `ф`/`a` — always в сессии). `--allow-tools`
-  отключает вопросы, `--auto` подтверждает только `ask` (но не `deny`).
+- `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена
+  (`clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
+  спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
+  `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
+  подтверждает только `ask` (но не `deny`). `active_window` и `screenshot`
+  только читают и разрешены без вопроса.
+- `screenshot` поддерживает `target=active` (активное окно; при отсутствии
+  оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
+  (headless-браузер). Рабочий стол обслуживают внешние консольные
+  помощники (`hyprctl`, `xdotool`, `grim`/`gnome-screenshot`/`spectacle`/
+  `scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`,
+  `ydotool`); если нужного нет, инструмент возвращает конкретную ошибку.
 - Политики: `policy <инструмент> <шаблон> <allow|ask|deny>` в `chat.conf`,
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; побеждает последнее правило.
@@ -381,6 +390,8 @@ speak       off         # Ctrl+T / /speak last
 speak_auto  off
 speak_model             # каталог TTS; пусто = KEPLER_TTS_ONNX или ru_vits
 speak_max   0
+hands_free  off         # непрерывный голосовой цикл (--hands-free)
+wake_word               # слово вызова; пусто/any = любая речь
 dict_silence 0          # мс тишины (0 = 700)
 place       auto
 model       ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
@@ -409,6 +420,13 @@ seed        1234
 ## Голос: ASR, TTS и раскладка
 
 - `--mic` — одна фраза до паузы; `--mic-file FILE.wav` — готовый WAV.
+  `--hands-free` (или `/hands-free [on|off|wake WORD]`) — цикл без рук:
+  запись до тишины (`dict_silence`), ход, ожидание конца озвучки, снова
+  запись. Полудуплекс: во время генерации и речи микрофон закрыт.
+  «стоп»/`stop` или `Ctrl+C` возвращают к строке ввода, «выход»/`exit`
+  завершает сессию; `wake_word` (`--wake-word`) требует слово в начале
+  фразы, пустое значение принимает любую речь. В этом режиме `speak` и
+  `speak_auto` включаются на сессию.
   В интерактивном чате `Ctrl+G` — push-to-talk: скользящее окно 4 с/1.5 с,
   текст растёт в строке ввода, после отпускания полная расшифровка
   уточняет регистр/пунктуацию; отправляет только Enter. `dict_hold
@@ -445,7 +463,7 @@ seed        1234
 - Озвучка в чате: `speak on`, `Ctrl+T` (работает и при `speak off`),
   `/speak [on|off|auto|stop]`, `speak_auto on`, `speak_max N`,
   `--speak`, `--speak-auto`, `--speak-model`. Одиночный `-p` ждёт конца
-  проигрывания.
+  проигрывания; `--hands-free` ждёт его перед следующим прослушиванием.
 - Зрение: `--image FILE`; `chat --mmproj DIR|FILE` или авто-поиск
   `mmproj*.gguf` рядом с моделью/в подкаталогах/в
   `~/.local/share/kepler/vision` по `kepler.json` (`kind: vision`,

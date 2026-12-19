@@ -1,13 +1,30 @@
 // agent_tools_internal.h — private seam between the local file/shell tools
-// (agent_tools.c) and the screenshot capture backend (agent_shot.c).
+// (agent_tools.c), the screenshot backend (agent_shot.c) and the native
+// desktop helpers (agent_desktop.c).
 #ifndef KLLM_AGENT_TOOLS_INTERNAL_H
 #define KLLM_AGENT_TOOLS_INTERNAL_H
 #include <signal.h>
+#include <stddef.h>
 
 // Frontend Ctrl-C flag owned by agent_tools.c.
 volatile sig_atomic_t *agent_tools_interrupt_flag(void);
 
 // Screenshot tool backend (agent_shot.c); called by agent_tool_run().
 int agent_tool_screenshot(const char *args, char **out);
+
+// Full-screen capture primitives also used by the active-window and
+// voice-context paths.
+int agent_capture_desktop(const char *path);
+int agent_capture_url(const char *url, const char *path);
+
+// Native desktop helpers (agent_desktop.c).
+int agent_desktop_active_window(char **out);
+int agent_desktop_capture_active(const char *path, int *fell_back, char **err);
+int agent_desktop_clipboard_read(char **out);
+int agent_desktop_clipboard_write(const char *text, char **err);
+int agent_desktop_type_text(const char *text, char **err);
+int agent_desktop_press_key(const char *key, char **err);
+int agent_desktop_mouse(const char *action, int x, int y, const char *button,
+                        int amount, char **err);
 
 #endif

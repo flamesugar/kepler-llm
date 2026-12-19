@@ -161,6 +161,67 @@ static void test_sentences(void) {
     speech_free(v, n);
 }
 
+
+static void test_hands_free_text(void) {
+    char *s;
+
+    // wake_word configured: required prefix (case-insensitive Cyrillic too).
+    s = speech_wake_strip("Кеплер, открой браузер", "Кеплер");
+    check(s && !strcmp(s, "открой браузер"), "wake: configured Cyrillic prefix is stripped");
+    free(s);
+    s = speech_wake_strip("КЕПЛЕР: покажи экран", "кеплер");
+    check(s && !strcmp(s, "покажи экран"), "wake: uppercase Cyrillic folds");
+    free(s);
+    s = speech_wake_strip("kepler turn on the lights", "Kepler");
+    check(s && !strcmp(s, "turn on the lights"), "wake: ASCII case folds");
+    free(s);
+    s = speech_wake_strip("«Кеплер», который час", "кеплер");
+    check(s && !strcmp(s, "который час"), "wake: leading quote and trailing comma");
+    free(s);
+    s = speech_wake_strip("Кеплер", "кеплер");
+    check(!s, "wake: word alone has no request");
+    free(s);
+    s = speech_wake_strip("Джарвис, привет", "кеплер");
+    check(!s, "wake: other word is rejected when a wake word is set");
+    free(s);
+    s = speech_wake_strip("кеплеровец тут", "кеплер");
+    check(!s, "wake: requires a word boundary");
+    free(s);
+
+    // Empty wake word: any speech is a request; built-in calls are optional.
+    s = speech_wake_strip("просто вопрос", "");
+    check(s && !strcmp(s, "просто вопрос"), "wake: empty accepts any speech");
+    free(s);
+    s = speech_wake_strip("Джарвис, сделай это", "");
+    check(s && !strcmp(s, "сделай это"), "wake: built-in jarvis is stripped when optional");
+    free(s);
+    s = speech_wake_strip("Kepler: status", NULL);
+    check(s && !strcmp(s, "status"), "wake: built-in kepler is stripped when optional");
+    free(s);
+    s = speech_wake_strip("кеплер", "");
+    check(!s, "wake: built-in call alone is not a request");
+    free(s);
+    s = speech_wake_strip("   ", "");
+    check(!s, "wake: whitespace is empty");
+    free(s);
+    s = speech_wake_strip(NULL, "x");
+    check(!s, "wake: NULL text is empty");
+    free(s);
+
+    // Spoken controls for the loop.
+    check(speech_voice_command("стоп") == 1 &&
+          speech_voice_command("Стоп.") == 1 &&
+          speech_voice_command("stop listening") == 1,
+          "voice command: stop leaves hands-free listening");
+    check(speech_voice_command("выход") == 2 &&
+          speech_voice_command("Goodbye!") == 2,
+          "voice command: goodbye leaves the session");
+    check(speech_voice_command("открой файл") == 0 &&
+          speech_voice_command("не стоп") == 0 &&
+          speech_voice_command(NULL) == 0,
+          "voice command: ordinary requests and NULL are not commands");
+}
+
 static void test_playback_api(void) {
     check(chat_speak_busy() == 0, "api: worker starts idle");
     check(chat_speak_stop() == 0, "api: stopping an idle voice is a no-op");
@@ -175,6 +236,7 @@ static void test_playback_api(void) {
 int main(void) {
     test_prepare();
     test_sentences();
+    test_hands_free_text();
     test_playback_api();
     printf(fails ? "test_speak: %d failure(s)\n" : "test_speak: all checks passed\n",
            fails);

@@ -174,14 +174,14 @@ static const char g_playwright_py[] =
     "    pg.screenshot(path=out, full_page=True)\n"
     "    b.close()\n";
 
-static int capture_url(const char *url, const char *path) {
+int agent_capture_url(const char *url, const char *path) {
     char py[PATH_MAX];
     if (find_py("playwright", py, sizeof py)) return -1;
     const char *args[] = { url, path, NULL };
     return run_py_script(py, g_playwright_py, args);
 }
 
-static int capture_desktop(const char *path) {
+int agent_capture_desktop(const char *path) {
     const char *way = getenv("WAYLAND_DISPLAY");
     char *p = (char *)path;
 #define TRY(...) do { char *av[] = { __VA_ARGS__ }; \
@@ -210,8 +210,9 @@ static int capture_desktop(const char *path) {
 }
 
 int agent_tool_screenshot(const char *args, char **out) {
-    char url[2048] = "", raw[PATH_MAX] = "", path[PATH_MAX] = "";
+    char url[2048] = "", raw[PATH_MAX] = "", path[PATH_MAX] = "", target[32] = "";
     agent_arg_str(args, "url", url, sizeof url);
+    agent_arg_str(args, "target", target, sizeof target);
     if (agent_arg_str(args, "path", raw, sizeof raw)) raw[0] = 0;
     if (raw[0] && agent_tool_expand_path(raw, path, sizeof path) != 0) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
@@ -226,13 +227,41 @@ int agent_tool_screenshot(const char *args, char **out) {
         *out = kl_asprintf("ERROR: screenshot url must start with http:// or https://");
         return -1;
     }
-    int rc = url[0] ? capture_url(url, path) : capture_desktop(path);
-    if (rc || !file_ok(path)) {
-        const char *why = url[0] ? "Playwright is not installed or the page failed to load"
-                                 : "no screenshot backend worked (install grim/gnome-screenshot, or python3-gi for the GNOME portal)";
-        *out = kl_asprintf("ERROR: screenshot failed: %s.", why);
+    int active = !strcmp(target, "active") || !strcmp(target, "window");
+    if (target[0] && !active && strcmp(target, "desktop") && strcmp(target, "screen")) {
+        *out = kl_asprintf("ERROR: screenshot target must be \"active\" or \"desktop\"");
         return -1;
     }
+    if (url[0] && active) {
+        *out = kl_asprintf("ERROR: screenshot target=active cannot be combined with url");
+        return -1;
+    }
+    int rc;
+    int fell_back = 0;
+    char *fall_err = NULL;
+    if (url[0]) {
+        rc = agent_capture_url(url, path);
+    } else if (active) {
+        rc = agent_desktop_capture_active(path, &fell_back, &fall_err);
+    } else {
+        rc = agent_capture_desktop(path);
+    }
+    if (rc || !file_ok(path)) {
+        const char *why = url[0] ? "Playwright is not installed or the page failed to load"
+                                 : active && fall_err
+                                     ? fall_err
+                                     : "no screenshot backend worked (install grim/gnome-screenshot, or python3-gi for the GNOME portal)";
+        *out = kl_asprintf("ERROR: screenshot failed: %s.", why);
+        free(fall_err);
+        return -1;
+    }
+    if (fell_back && fall_err) {
+        *out = kl_asprintf("%s.\nScreenshot saved to %s.\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
+                           fall_err, path, path);
+        free(fall_err);
+        return 0;
+    }
+    free(fall_err);
     *out = kl_asprintf("Screenshot saved to %s.\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE, path, path);
     return 0;
 }

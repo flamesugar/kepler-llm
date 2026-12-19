@@ -182,7 +182,9 @@ static int read_policy(const char *path, PolicyRow *rows, int *n, char *files,
 
 static int cmd_agents(int json) {
     static const char *const agent_tools[] = {
-        "read_file", "list_dir", "view_image", "write_file", "run_command", "screenshot"
+        "read_file", "list_dir", "view_image", "write_file", "run_command",
+        "screenshot", "active_window", "clipboard_read", "clipboard_write",
+        "type_text", "press_key", "mouse"
     };
     static const char *const plan_tools[] = { "read_file", "list_dir", "view_image" };
     static PolicyRow rows[POLICY_MAX_LINES];
@@ -220,7 +222,9 @@ static int cmd_agents(int json) {
         return 0;
     }
     puts("chat   plain conversation, no tools");
-    printf("agent  %s\n", "read_file list_dir view_image write_file run_command screenshot");
+    printf("agent  %s\n", "read_file list_dir view_image write_file run_command "
+           "screenshot active_window clipboard_read clipboard_write type_text "
+           "press_key mouse");
     printf("plan   %s (read-only)\n", "read_file list_dir view_image");
     if (!nr) puts("policy none (read tools allow, write/exec/MCP ask)");
     else {

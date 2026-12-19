@@ -19,6 +19,21 @@ char **speech_split(const char *plain, int *n);
 
 void speech_free(char **v, int n);
 
+// ---- hands-free voice ------------------------------------------------------
+
+// Strip a leading wake word from an ASR transcript. `wake` is the configured
+// wake word; an empty string accepts any speech and only strips one of the
+// built-in forms (кеплер/kepler/джарвис/jarvis). Matching is case-insensitive,
+// ignores leading punctuation, and requires a word boundary. Returns a
+// malloc'd request, or NULL when the text is empty or consists only of a wake
+// word (or, for a non-empty `wake`, does not start with it).
+char *speech_wake_strip(const char *text, const char *wake);
+
+// Classify an already stripped hands-free transcript: 0 = ordinary request,
+// 1 = leave hands-free listening (стоп/stop/...), 2 = leave the session
+// (выход/quit/...).
+int speech_voice_command(const char *text);
+
 // Merge chunks shorter than `min` characters into a neighbour, in place.
 // The voice model clips or silences very short fragments even when the
 // reference runtime is fed the same ids, so short pieces are joined before

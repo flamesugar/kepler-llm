@@ -65,6 +65,8 @@ void chatc_defaults(ChatConfig *c) {
     // and plan.
     c->dict_hold = -1;
     c->dict_silence = 0;
+    c->hands_free = 0;
+    c->wake_word[0] = 0;
     // Speaking costs seconds of CPU/GPU, so it is opt-in: the button works,
     // the automatic mode does not surprise anyone.
     c->speak = 0;
@@ -193,6 +195,15 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "dict_silence")) {
         if (parse_int(val, 0, &c->dict_silence)) return 1;
         if (c->dict_silence > 10000) c->dict_silence = 10000;
+    } else if (!strcmp(key, "hands_free")) {
+        return parse_bool(val, &c->hands_free);
+    } else if (!strcmp(key, "wake_word")) {
+        if (!strcmp(val, "off") || !strcmp(val, "any") || !strcmp(val, "-")) {
+            c->wake_word[0] = 0;
+            return 0;
+        }
+        if (strlen(val) >= sizeof c->wake_word) return 1;
+        snprintf(c->wake_word, sizeof c->wake_word, "%s", val);
     } else if (!strcmp(key, "speak")) {
         return parse_bool(val, &c->speak);
     } else if (!strcmp(key, "speak_auto")) {
@@ -325,6 +336,8 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "dict_hold %s\n",
                    c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off") < 0;
     bad |= fprintf(f, "dict_silence %d\n", c->dict_silence) < 0;
+    bad |= fprintf(f, "hands_free %s\n", c->hands_free ? "on" : "off") < 0;
+    if (c->wake_word[0]) bad |= fprintf(f, "wake_word %s\n", c->wake_word) < 0;
     for (int i = 0; i < c->policy.n; i++) {
         const ToolPolicyRule *r = &c->policy.v[i];
         bad |= fprintf(f, "policy %s %s %s\n", r->tool, r->resource,
@@ -350,7 +363,8 @@ void chatc_print(FILE *f, const ChatConfig *c) {
                "snap_every %d\nkeep_days %d\nkeep_mb %d\nkeep_auto %s\n"
                "mouse %s\nupdate_check %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n"
                "speak %s\nspeak_auto %s\nspeak_model %s\nspeak_max %d\n"
-               "place %s\ndict_hold %s\ndict_silence %d\n",
+               "place %s\ndict_hold %s\ndict_silence %d\n"
+               "hands_free %s\nwake_word %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
@@ -365,7 +379,9 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->speak_model, c->speak_max,
             c->place[0] ? c->place : "auto",
             c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off",
-            c->dict_silence);
+            c->dict_silence,
+            c->hands_free ? "on" : "off",
+            c->wake_word[0] ? c->wake_word : "any");
     for (int i = 0; i < c->policy.n; i++) {
         const ToolPolicyRule *r = &c->policy.v[i];
         fprintf(f, "policy %s %s %s\n", r->tool, r->resource,

@@ -138,6 +138,73 @@ int main(void) {
           "command: rm -rf * is denied");
     free(cr);
 
+
+    // -- desktop resources ---------------------------------------------------
+    char *dr = agent_tool_resource("screenshot", "{\"target\":\"active\"}");
+    check(dr && !strcmp(dr, "active"),
+          "desktop: screenshot target=active has the active resource");
+    free(dr);
+    dr = agent_tool_resource("screenshot", "{}");
+    check(dr && !strcmp(dr, "desktop"),
+          "desktop: default screenshot has the desktop resource");
+    free(dr);
+    dr = agent_tool_resource("screenshot", "{\"target\":\"active\",\"path\":\"/tmp/s.png\"}");
+    check(dr && !strcmp(dr, "/tmp/s.png"),
+          "desktop: screenshot path is the policy resource when given");
+    free(dr);
+    dr = agent_tool_resource("active_window", "{}");
+    check(dr && !strcmp(dr, "active_window"),
+          "desktop: active_window resource");
+    free(dr);
+    dr = agent_tool_resource("clipboard_read", "{}");
+    check(dr && !strcmp(dr, "clipboard"),
+          "desktop: clipboard_read resource");
+    free(dr);
+    dr = agent_tool_resource("clipboard_write", "{\"text\":\"secret note\"}");
+    check(dr && !strcmp(dr, "secret note"),
+          "desktop: clipboard_write resource is its text");
+    free(dr);
+    dr = agent_tool_resource("type_text", "{\"text\":\"hello world\"}");
+    check(dr && !strcmp(dr, "hello world"),
+          "desktop: type_text resource is its text");
+    free(dr);
+    dr = agent_tool_resource("press_key", "{\"key\":\"ctrl+c\"}");
+    check(dr && !strcmp(dr, "ctrl+c"), "desktop: press_key resource is the combo");
+    free(dr);
+    dr = agent_tool_resource("mouse", "{\"action\":\"click\",\"x\":12,\"y\":34}");
+    check(dr && !strcmp(dr, "click 12,34"), "desktop: mouse click resource");
+    free(dr);
+    dr = agent_tool_resource("mouse", "{\"action\":\"scroll\",\"amount\":4}");
+    check(dr && !strcmp(dr, "scroll 4"), "desktop: mouse scroll resource");
+    free(dr);
+
+    ToolPolicy dp;
+    tool_policy_init(&dp);
+    add_t(&dp, "screenshot", "active", "ask");
+    add_t(&dp, "clipboard_write", "*password*", "deny");
+    add_t(&dp, "press_key", "alt+F4", "deny");
+    add_t(&dp, "mouse", "click *", "allow");
+    check(tool_policy_decide(&dp, "screenshot", "active", TP_ALLOW) == TP_ASK,
+          "desktop policy: screenshot active asks");
+    check(tool_policy_decide(&dp, "screenshot", "desktop", TP_ALLOW) == TP_ALLOW,
+          "desktop policy: default screenshot stays allowed");
+    check(tool_policy_decide(&dp, "clipboard_read", "clipboard", TP_ASK) == TP_ASK,
+          "desktop policy: clipboard_read keeps caller approval default");
+    check(tool_policy_decide(&dp, "clipboard_write", "my password is x", TP_ASK) == TP_DENY,
+          "desktop policy: clipboard text pattern matches");
+    check(tool_policy_decide(&dp, "type_text", "hello", TP_ASK) == TP_ASK,
+          "desktop policy: type_text keeps caller approval default");
+    check(tool_policy_decide(&dp, "press_key", "alt+F4", TP_ASK) == TP_DENY,
+          "desktop policy: key combo can be denied");
+    check(tool_policy_decide(&dp, "mouse", "click 12,34", TP_ASK) == TP_ALLOW,
+          "desktop policy: mouse click allow rule");
+    check(agent_tool_needs_approval("mouse") &&
+          agent_tool_needs_approval("press_key") &&
+          agent_tool_needs_approval("clipboard_read") &&
+          !agent_tool_needs_approval("active_window") &&
+          !agent_tool_needs_approval("screenshot"),
+          "desktop policy: approval defaults match the desktop tools");
+
     // -- chat.conf roundtrip -------------------------------------------------
     char cfgdir[PATH_MAX];
     snprintf(cfgdir, sizeof cfgdir, "%s/xdg", home);

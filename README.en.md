@@ -305,12 +305,21 @@ kepler chat model.gguf --ctx auto
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `write_file`
 and `run_command`, plus `view_image` and `screenshot` when a vision projector
-is available; `plan` is read-only (`read_file`, `list_dir`, `view_image`).
-Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n` denies,
-and `ф`/`a` always allows that tool for the session (both EN and RU layouts
-work; `--allow-tools` skips the questions for scripts, `--auto` approves the
-`ask` level but never `deny`). Declarative rules `policy <tool> <pattern>
-allow|ask|deny` with path and command wildcards live in `chat.conf`, can be
+is available, and native desktop tools `active_window`, `clipboard_read`,
+`clipboard_write`, `type_text`, `press_key` and `mouse`; `plan` is read-only
+(`read_file`, `list_dir`, `view_image`). `screenshot target=active` captures
+the focused window and says so explicitly if only a full-desktop capture is
+available; `active_window` is read-only, while clipboard and input tools ask
+for approval like writes and commands. Desktop actions use the existing
+command-line helpers (`hyprctl`, `xdotool`, `grim`/`gnome-screenshot`/
+`spectacle`/`scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`,
+`wtype`, `ydotool`) and return concrete capability errors when none is
+installed. Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n`
+denies, and `ф`/`a` always allows that tool for the session (both EN and RU
+layouts work; `--allow-tools` skips the questions for scripts, `--auto`
+approves the `ask` level but never `deny`). Declarative rules
+`policy <tool> <pattern> allow|ask|deny` with path and command wildcards live
+in `chat.conf`, can be
 added with `/policy` inside the chat, or passed for one run as
 `--policy "..."`. The
 `agent`/`plan` system prompt includes the current directory, home and the desktop directory
@@ -350,8 +359,15 @@ so `/resume` is unavailable.
 
 Voice: `Ctrl+G` in interactive chat is push-to-talk with live transcription
 in the input line (hold while speaking, release to stop); `--mic` and
-`--mic-file FILE.wav` do a one-shot voice turn. `Ctrl+T` or `/speak last`
-speaks the last answer, and `--speak-auto` speaks every reply. `--asr-list`
+`--mic-file FILE.wav` do a one-shot voice turn. For hands-free use
+`--hands-free` or `/hands-free [on|off|wake WORD]`: the chat records until
+silence, answers, waits for speech playback to finish and listens again
+(half-duplex: the microphone is closed while the reply is generated and
+spoken). Say `стоп`/`stop` or press `Ctrl+C` to return to the prompt, and
+`выход`/`exit` to leave the session; a configured `wake_word` (for example
+`--wake-word кеплер`) must start each request, while an empty wake word
+accepts any speech. `Ctrl+T` or `/speak last` speaks the last answer, and
+`--speak-auto` speaks every reply. `--asr-list`
 shows recognisers and `--asr-auto-pull` allows downloading a missing model.
 Vision is enabled with `--image`: `--mmproj` or `KEPLER_VISION_MMPROJ` wins
 when set, otherwise chat looks for a compatible `mmproj*.gguf` next to the
@@ -488,7 +504,8 @@ same machine).
   [docs/model-manifest.md](docs/model-manifest.md).
 - Recognition: native GigaAM-v4 CTC with its own 64-mel frontend; on this
   card a 4.5 s phrase transcribes in about 1 s (CPU ~5 s), no onnxruntime.
-  `Ctrl+G` in chat (streamed dictation), `--mic`/`--mic-file`,
+  `Ctrl+G` in chat (streamed dictation), `--mic`/`--mic-file`, hands-free
+  `--hands-free` (`/hands-free`, optional `--wake-word`),
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,
   `tools/asr_native` (in the source tree).
 - Vision: Qwen3.5-VL and (experimentally) Gemma 4 images via a
@@ -509,7 +526,9 @@ same machine).
   model still runs on the CPU path for images (`KLLM_CPU=1` is set only for
   a Gemma 4 mmproj); its embeddings sit between `<|image>` and `<image|>`
   without a pad token.
-  In `agent` mode `view_image` and `screenshot` tools are available.
+  In `agent` mode `view_image`, `screenshot` (including `target=active`) and
+  native desktop tools (`active_window`, clipboard, typing, keys, mouse) are
+  available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, session journal/`/resume`, remote
   llama.cpp engine support, a separate settings file, voice, mouse support

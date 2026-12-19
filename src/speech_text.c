@@ -413,6 +413,154 @@ void speech_free(char **v, int n) {
     free(v);
 }
 
+// ---- hands-free voice ------------------------------------------------------
+
+// ASCII and Russian lowercase. U+0410..U+041F (D0 90..9F) map to
+// D0 B0..BF; U+0420..U+042F (D0 A0..AF) cross the UTF-8 boundary and map to
+// D1 80..8F; Ё (D0 81) maps to ё (D1 91). Other bytes pass through unchanged.
+static void fold_utf8(const char *s, Buf *out) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; ) {
+        if (*p >= 'A' && *p <= 'Z') {
+            buf_ch(out, (char)(*p - 'A' + 'a'));
+            p++;
+        } else if (p[0] == 0xd0 && p[1] == 0x81) {           // Ё
+            buf_add(out, "\xd1\x91", 2);
+            p += 2;
+        } else if (p[0] == 0xd0 && p[1] >= 0x90 && p[1] <= 0x9f) {
+            char pair[2] = { (char)0xd0, (char)(p[1] + 0x20) };
+            buf_add(out, pair, 2);
+            p += 2;
+        } else if (p[0] == 0xd0 && p[1] >= 0xa0 && p[1] <= 0xaf) {
+            char pair[2] = { (char)0xd1, (char)(p[1] - 0x20) };
+            buf_add(out, pair, 2);
+            p += 2;
+        } else {
+            buf_ch(out, (char)*p);
+            p++;
+        }
+    }
+}
+
+// Skip punctuation and whitespace that may precede a spoken word: ASCII
+// punctuation plus the common UTF-8 quotes, dashes and ellipses. Cyrillic
+// letters (D0/D1 pairs) are never skipped.
+static const char *skip_voice_space(const char *s) {
+    while (*s) {
+        unsigned char c = (unsigned char)*s;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == ',' || c == '.' || c == '!' || c == '?' || c == ';' ||
+            c == ':' || c == '-' || c == '"' || c == '\'' ||
+            c == '(' || c == ')' || c == '[' || c == ']') {
+            s++;
+        } else if (c == 0xc2 && ((unsigned char)s[1] == 0xab ||
+                                 (unsigned char)s[1] == 0xbb ||
+                                 (unsigned char)s[1] == 0xa0)) {
+            s += 2;
+        } else if (c == 0xe2 && (unsigned char)s[1] == 0x80 &&
+                   (unsigned char)s[2] >= 0x80 && (unsigned char)s[2] <= 0xbf) {
+            s += 3;
+        } else {
+            break;
+        }
+    }
+    return s;
+}
+
+// True when the byte at `p` is not the continuation of a word. ASCII
+// alphanumerics and Cyrillic letters are word characters; spaces, punctuation,
+// quotes and other high-byte symbols are boundaries.
+static int wake_boundary(const unsigned char *p) {
+    unsigned char c = p[0];
+    if (!c) return 1;
+    if (c < 0x80)
+        return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_');
+    if ((c == 0xd0 || c == 0xd1) && p[1] >= 0x80 && p[1] <= 0xbf)
+        return 0;
+    return 1;
+}
+
+// True when folded `text` starts with folded `word` on a word boundary.
+static int wake_prefix(const char *folded, const char *word) {
+    size_t n = strlen(word);
+    if (n == 0 || strncmp(folded, word, n)) return 0;
+    return wake_boundary((const unsigned char *)folded + n);
+}
+
+char *speech_wake_strip(const char *text, const char *wake) {
+    const char *s = skip_voice_space(text ? text : "");
+    if (!*s) return NULL;
+    Buf folded = {0};
+    fold_utf8(s, &folded);
+    if (!folded.p) return NULL;
+    const char *rest = s;
+    size_t cut = 0;
+
+    if (wake && *wake) {
+        Buf wf = {0};
+        fold_utf8(skip_voice_space(wake), &wf);
+        int hit = wf.p && wake_prefix(folded.p, wf.p);
+        if (hit) cut = strlen(wf.p);
+        free(wf.p);
+        if (!hit) { free(folded.p); return NULL; }
+    } else {
+        static const char *const builtins[] = {
+            "кеплер", "kepler", "джарвис", "jarvis"
+        };
+        for (size_t i = 0; i < sizeof builtins / sizeof builtins[0]; i++) {
+            if (wake_prefix(folded.p, builtins[i])) {
+                cut = strlen(builtins[i]);
+                break;
+            }
+        }
+    }
+    // Advance `rest` by the same byte count in the original string. Folding
+    // preserves byte length for ASCII and the two-byte Cyrillic pairs above.
+    if (cut) rest += cut;
+    rest = skip_voice_space(rest);
+    free(folded.p);
+    if (!*rest) return NULL;
+    return strdup(rest);
+}
+
+static int voice_eq(const char *folded, const char *phrase) {
+    size_t n = strlen(phrase);
+    return !strncmp(folded, phrase, n) && folded[n] == 0;
+}
+
+int speech_voice_command(const char *text) {
+    const char *s = skip_voice_space(text ? text : "");
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' ||
+                 s[n - 1] == '\n' || s[n - 1] == '.' || s[n - 1] == '!' ||
+                 s[n - 1] == '?'))
+        n--;
+    char *trimmed = malloc(n + 1);
+    if (!trimmed) return 0;
+    memcpy(trimmed, s, n);
+    trimmed[n] = 0;
+    Buf f = {0};
+    fold_utf8(trimmed, &f);
+    free(trimmed);
+    if (!f.p) return 0;
+    int cmd = 0;
+    static const char *const stop[] = {
+        "стоп", "stop", "хватит", "выключись", "замолчи", "тихо",
+        "стоп слушать", "stop listening", "спать", "sleep"
+    };
+    static const char *const quit[] = {
+        "выход", "выйти", "заверши работу", "закончить", "quit", "exit",
+        "close", "goodbye"
+    };
+    for (size_t i = 0; i < sizeof stop / sizeof stop[0]; i++)
+        if (voice_eq(f.p, stop[i])) { cmd = 1; break; }
+    if (!cmd)
+        for (size_t i = 0; i < sizeof quit / sizeof quit[0]; i++)
+            if (voice_eq(f.p, quit[i])) { cmd = 2; break; }
+    free(f.p);
+    return cmd;
+}
+
 static size_t utf8_chars(const char *s) {
     size_t n = 0;
     for (; *s; s++)

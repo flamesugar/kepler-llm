@@ -57,7 +57,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # tools/chat only and stays out of libkepler.
 LINEEDIT_OBJ := src/lineedit.o
 # Local agent tools (filesystem and shell) for tools/chat; also frontend-only.
-AGENT_OBJ := src/agent_tools.o src/agent_shot.o
+AGENT_OBJ := src/agent_tools.o src/agent_shot.o src/agent_desktop.o
 # Declarative tool permissions (allow/ask/deny); frontend-only.
 TOOLPOLICY_OBJ := src/tool_policy.o
 # kepler debug paths/config/agents; manager CLI only.
@@ -214,7 +214,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c tools/chat_core.c tools/chat_session.c tools/chat_resume.c tools/chat_tui.c tools/chat_panel.c tools/chat_turn.c tools/chat_prompt.c tools/chat_cmd.c tools/chat_update.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/audio_capture.o src/audio_output.o
+tools/chat: tools/chat.c tools/chat_core.c tools/chat_session.c tools/chat_resume.c tools/chat_tui.c tools/chat_panel.c tools/chat_turn.c tools/chat_prompt.c tools/chat_cmd.c tools/chat_update.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_voice_loop.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/audio_capture.o src/audio_output.o
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -501,7 +501,8 @@ TEST_LIB_OBJ := $(OBJ_MODEL) $(OBJ_CORE) src/kepler.o \
                 $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) \
                 $(VISIONFIND_OBJ) $(SESSIONS_OBJ) src/tool_guard.o $(REMOTE_OBJ) \
                 src/audio_capture.o src/audio_output.o src/audio_front.o \
-                src/engine_worker.o tools/serve_http.o tools/chat_speak.o
+                src/engine_worker.o tools/serve_http.o tools/chat_speak.o \
+                tools/chat_voice.o
 
 $(TEST_LIB): $(TEST_LIB_OBJ) Makefile
 	@mkdir -p $(dir $@)

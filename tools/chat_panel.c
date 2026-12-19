@@ -46,6 +46,8 @@ static const SRow g_srows[] = {
     { "asr_auto_pull", "download voice model on use", "скачивать модель речи", 3, 0, 0, 0, 0, 0, 0 },
     { "speak",       "speak replies",        "озвучка ответов",   3, 0, 0, 0, 0, 0, 0 },
     { "speak_auto",  "auto-speak replies",   "озвучивать автоматически", 3, 0, 0, 0, 0, 0, 0 },
+    { "hands_free",  "hands-free voice",     "голосовой режим",   3, 0, 0, 0, 0, 0, 0 },
+    { "wake_word",   "wake word",            "слово вызова",      8, 0, 0, 0, 0, 0, 0 },
     { "place",       "device layout",        "раскладка",         7, 0, 0, 0, 0, 0, 0 },
     { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
     { "top_k",       "top_k",                "top_k",             2, 0, 0, 0, 0, 1000, 1 },
@@ -99,6 +101,7 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "update_check")) return &c->update_check;
     if (!strcmp(k, "speak")) return &c->speak;
     if (!strcmp(k, "speak_auto")) return &c->speak_auto;
+    if (!strcmp(k, "hands_free")) return &c->hands_free;
     return NULL;
 }
 
@@ -115,6 +118,8 @@ static void srow_text(const ChatConfig *c, int row, char *out, size_t cap) {
         snprintf(out, cap, "%s", c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc");
     } else if (r->kind == 7) {
         snprintf(out, cap, "%s", c->place[0] ? c->place : "auto");
+    } else if (r->kind == 8) {
+        snprintf(out, cap, "%s", c->wake_word[0] ? c->wake_word : "any");
     } else if (r->kind == 1) {
         float *p = sfloat((ChatConfig *)c, r->key);
         snprintf(out, cap, "%.2f", p ? *p : 0.0f);
@@ -164,6 +169,15 @@ static void srow_step(ChatConfig *c, Chat *chat, int row, int dir) {
             if (!strcmp(c->place, places[i])) at = i;
         at = (at + dir + n) % n;
         snprintf(c->place, sizeof c->place, "%s", places[at]);
+    } else if (r->kind == 8) {
+        static const char *wakes[] = {
+            "", "кеплер", "kepler", "джарвис", "jarvis"
+        };
+        int n = (int)(sizeof wakes / sizeof wakes[0]), at = 0;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(c->wake_word, wakes[i])) at = i;
+        at = (at + dir + n) % n;
+        snprintf(c->wake_word, sizeof c->wake_word, "%s", wakes[at]);
     } else if (r->kind == 1) {
         float *p = sfloat(c, r->key);
         if (!p) return;
@@ -183,7 +197,7 @@ static void srow_toggle(ChatConfig *c, Chat *chat, int row) {
     const SRow *r = &g_srows[row];
     if (r->kind == 0 || r->kind == 5) srow_step(c, chat, row, 1);
     else if (r->kind == 4) srow_step(c, chat, row, 1);
-    else if (r->kind == 6 || r->kind == 7) srow_step(c, chat, row, 1);
+    else if (r->kind == 6 || r->kind == 7 || r->kind == 8) srow_step(c, chat, row, 1);
     else if (r->kind == 3) {
         int *p = sbool(c, r->key);
         if (p) *p = !*p;

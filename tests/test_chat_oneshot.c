@@ -74,6 +74,17 @@ int main(void) {
        strstr(out, "\"error\":"), "a model-load failure is reported inside the JSON document");
     free(out);
 
+    snprintf(cmd, sizeof cmd, "sh -c '%s --hands-free --mic 2>&1'", chat);
+    out = run(cmd, &rc);
+    ok(rc != 0 && out && strstr(out, "--hands-free starts the interactive loop"),
+       "--hands-free rejects one-shot/mic combinations before model load");
+    free(out);
+    snprintf(cmd, sizeof cmd, "sh -c '%s --hands-free --wake-word Kepler -p hi 2>&1'", chat);
+    out = run(cmd, &rc);
+    ok(rc != 0 && out && strstr(out, "--hands-free starts the interactive loop"),
+       "--hands-free --wake-word rejects -p before model load");
+    free(out);
+
     // `/models` and the non-TTY `/model` list do not need a real model: a tiny
     // fake gateway supplies /v1/models, and the REPL only prints the list.
     {

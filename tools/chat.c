@@ -79,6 +79,10 @@ static void usage(const char *a0) {
         "      --mmproj FILE    vision projector GGUF/directory for --image\n"
         "      --mic            record one voice turn and use it as the prompt\n"
         "                       (asr_cmd or kepler-asr transcribes)\n"
+        "      --hands-free     continuous voice loop: listen, answer, speak,\n"
+        "                       listen again (Ctrl+C returns to the prompt)\n"
+        "      --wake-word W    require this word at the start of a hands-free\n"
+        "                       request (off/any = accept any speech)\n"
         "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
         "      --loopback       record system output (speakers) instead of the mic\n"
         "      --audio-src DEV  capture source for --mic: arecord -D or parec --device\n"
@@ -227,6 +231,18 @@ int main(int argc, char **argv) {
                                                                 { attach_files[n_attach++] = v; i++; }
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
+        else if (!strcmp(a, "--hands-free"))                    { c.cfg.hands_free = 1; }
+        else if (!strcmp(a, "--wake-word"))                     {
+            if (strlen(v) >= sizeof c.cfg.wake_word) {
+                fprintf(stderr, "chat: --wake-word too long\n");
+                return 1;
+            }
+            if (!strcmp(v, "off") || !strcmp(v, "any") || !strcmp(v, "-"))
+                c.cfg.wake_word[0] = 0;
+            else
+                snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "%s", v);
+            i++;
+        }
         else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }
         else if (!strcmp(a, "--loopback"))                      { setenv("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@", 1); }
         else if (!strcmp(a, "--audio-src"))                     { setenv("KEPLER_AUDIO_SRC", v, 1); i++; }
@@ -306,6 +322,12 @@ int main(int argc, char **argv) {
                changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
                saved ? trc(", saved", ", сохранены") : "", path);
         return 0;
+    }
+
+    if (c.cfg.hands_free && (mic_on || prompt || image_path || n_attach > 0)) {
+        fprintf(stderr, "chat: --hands-free starts the interactive loop; "
+                        "do not combine it with --mic, -p, --image or --file\n");
+        return 1;
     }
 
     char picked[1024] = "";
@@ -453,7 +475,8 @@ int main(int argc, char **argv) {
         c.mode = MODE_CHAT;
     }
 
-    int interactive = mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))));
+    int interactive = c.cfg.hands_free ? 1
+                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin)))));
     int exit_code = 0;
     if (interactive && (want_json || want_quiet)) {
         fprintf(stderr, "chat: --format/--quiet work only with a one-shot prompt (-p or piped stdin)\n");

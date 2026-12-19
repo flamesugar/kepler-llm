@@ -107,6 +107,15 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
                                int (*stop_poll)(void *), void *ctx,
                                void (*on_partial)(void *, const char *),
                                void *pctx);
+// Hands-free variant: record one silence-terminated turn (no push-to-talk
+// timing) and transcribe it. `failed` is set when capture itself is
+// unavailable so the caller can stop the listening loop.
+char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
+                        int (*stop_poll)(void *), void *ctx, int *failed);
+// Continuous half-duplex voice loop (tools/chat_voice_loop.c): listen, run a
+// turn, wait for TTS, repeat. Returns 1 when the user asked to leave the
+// session by voice, 0 when hands-free was switched off.
+int chat_hands_free_loop(Chat *c);
 
 // Live dictation preview in the input line (tools/chat_voice_preview.c):
 // begin snapshots the current line, show() renders base+partial in the UI

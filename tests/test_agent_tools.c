@@ -48,14 +48,21 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 6 && plan.n == 3, "tools: agent has 6, plan has 3");
+    check(all.n == 12 && plan.n == 3, "tools: agent has 12, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
     check(agent_tool_needs_approval("write_file") &&
           agent_tool_needs_approval("run_command") &&
+          agent_tool_needs_approval("clipboard_read") &&
+          agent_tool_needs_approval("clipboard_write") &&
+          agent_tool_needs_approval("type_text") &&
+          agent_tool_needs_approval("press_key") &&
+          agent_tool_needs_approval("mouse") &&
           !agent_tool_needs_approval("read_file") &&
-          !agent_tool_needs_approval("list_dir"), "tools: approval policy");
+          !agent_tool_needs_approval("list_dir") &&
+          !agent_tool_needs_approval("active_window") &&
+          !agent_tool_needs_approval("screenshot"), "tools: approval policy");
 
     char args[1024];
     snprintf(args, sizeof args, "{\"path\":\"%s\"}", file);
@@ -201,6 +208,177 @@ int main(void) {
     if (f) { size_t n = fread(imgdata, 1, sizeof imgdata - 1, f); imgdata[n] = 0; fclose(f); }
     check(!strcmp(imgdata, "PNGDATA"), "write_file: image stayed intact");
     unlink(img);
+
+    // ---- desktop tools with fake PATH backends -----------------------------
+    char dtmp[] = "/tmp/kepler-desk-XXXXXX";
+    if (mkdtemp(dtmp)) {
+        char db[512], logf[512];
+        snprintf(db, sizeof db, "%s/bin", dtmp);
+        mkdir(db, 0755);
+        snprintf(logf, sizeof logf, "%s/log", dtmp);
+        const char *old_path = getenv("PATH");
+        const char *old_disp = getenv("DISPLAY");
+        const char *old_way = getenv("WAYLAND_DISPLAY");
+
+        char pathbuf[768];
+        snprintf(pathbuf, sizeof pathbuf, "%s", db);
+        setenv("PATH", pathbuf, 1);
+        unsetenv("WAYLAND_DISPLAY");
+        setenv("DISPLAY", ":99", 1);
+
+        check(agent_tool_run("active_window", "{}", &res) == -1 &&
+              has(res, "cannot detect the active window"),
+              "desktop: active_window reports missing backend");
+        free(res); res = NULL;
+        check(agent_tool_run("type_text", "{\"text\":\"hi\"}", &res) == -1 &&
+              has(res, "no keyboard injection tool"),
+              "desktop: type_text reports missing backend");
+        free(res); res = NULL;
+        check(agent_tool_run("clipboard_read", "{}", &res) == -1 &&
+              has(res, "no clipboard reader"),
+              "desktop: clipboard_read reports missing backend");
+        free(res); res = NULL;
+
+        const char *xdo =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$1\" in\n"
+            "  getactivewindow) echo 123 ;;\n"
+            "  getwindowname) echo \"Fake Editor\" ;;\n"
+            "  getwindowgeometry) printf 'X=10\\nY=20\\nWIDTH=800\\nHEIGHT=600\\n' ;;\n"
+            "  type) exit 0 ;;\n"
+            "  key) exit 0 ;;\n"
+            "  mousemove) exit 0 ;;\n"
+            "  click) exit 0 ;;\n"
+            "esac\n";
+        char pth[600];
+        snprintf(pth, sizeof pth, "%s/xdotool", db);
+        f = fopen(pth, "w");
+        if (f) { fputs(xdo, f); fclose(f); chmod(pth, 0755); }
+
+        const char *xcl =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$*\" in\n"
+            "  *\"-o\"*) echo \"fake clipboard\" ;;\n"
+            "  *\"-in\"*) /bin/cat > \"$KEPLER_DESK_CLIP\" ;;\n"
+            "esac\n";
+        snprintf(pth, sizeof pth, "%s/xclip", db);
+        f = fopen(pth, "w");
+        if (f) { fputs(xcl, f); fclose(f); chmod(pth, 0755); }
+
+        const char *imp =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "for a in \"$@\"; do last=\"$a\"; done\n"
+            "echo PNGDATA > \"$last\"\n";
+        snprintf(pth, sizeof pth, "%s/import", db);
+        f = fopen(pth, "w");
+        if (f) { fputs(imp, f); fclose(f); chmod(pth, 0755); }
+
+        setenv("KEPLER_DESK_LOG", logf, 1);
+        char clipf[512];
+        snprintf(clipf, sizeof clipf, "%s/clip", dtmp);
+        setenv("KEPLER_DESK_CLIP", clipf, 1);
+
+        check(agent_tool_run("active_window", "{}", &res) == 0 &&
+              has(res, "Fake Editor") && has(res, "geometry: x=10 y=20 800x600") &&
+              has(res, "source: x11"),
+              "desktop: active_window parses xdotool output");
+        free(res); res = NULL;
+
+        check(agent_tool_run("clipboard_read", "{}", &res) == 0 &&
+              has(res, "fake clipboard"), "desktop: clipboard_read via xclip");
+        free(res); res = NULL;
+        check(agent_tool_run("clipboard_write", "{\"text\":\"hello clip\"}", &res) == 0,
+              "desktop: clipboard_write succeeds");
+        free(res); res = NULL;
+        f = fopen(clipf, "rb");
+        char cb[64] = "";
+        if (f) { size_t n = fread(cb, 1, sizeof cb - 1, f); cb[n] = 0; fclose(f); }
+        check(!strcmp(cb, "hello clip"), "desktop: clipboard_write sends text");
+
+        check(agent_tool_run("type_text", "{\"text\":\"hello world\"}", &res) == 0,
+              "desktop: type_text succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("press_key", "{\"key\":\"ctrl+l\"}", &res) == 0,
+              "desktop: press_key succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("mouse", "{\"action\":\"click\",\"x\":15,\"y\":25}", &res) == 0,
+              "desktop: mouse click succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("mouse", "{\"action\":\"scroll\",\"amount\":-2}", &res) == 0,
+              "desktop: mouse scroll succeeds");
+        free(res); res = NULL;
+
+        f = fopen(logf, "rb");
+        char lg[4096] = "";
+        if (f) { size_t n = fread(lg, 1, sizeof lg - 1, f); lg[n] = 0; fclose(f); }
+        check(has(lg, "type --delay 12 -- hello world") &&
+              has(lg, "key ctrl+l") &&
+              has(lg, "mousemove 15 25") &&
+              has(lg, "click --repeat 1 1") &&
+              has(lg, "click --repeat 2 5"),
+              "desktop: input helpers pass expected arguments");
+
+        check(agent_tool_run("clipboard_write", "{}", &res) == -1 &&
+              has(res, "needs a \"text\""), "desktop: clipboard_write validates text");
+        free(res); res = NULL;
+        check(agent_tool_run("type_text", "{\"text\":\"\"}", &res) == -1,
+              "desktop: type_text rejects empty text");
+        free(res); res = NULL;
+        check(agent_tool_run("press_key", "{\"key\":\"ctrl+bogus+a\"}", &res) == -1 &&
+              has(res, "unsupported modifier"),
+              "desktop: press_key validates modifiers");
+        free(res); res = NULL;
+        check(agent_tool_run("mouse", "{\"action\":\"jump\",\"x\":1,\"y\":2}", &res) == -1 &&
+              has(res, "unsupported mouse action"),
+              "desktop: mouse validates action");
+        free(res); res = NULL;
+
+        char shotpath[512];
+        snprintf(shotpath, sizeof shotpath, "%s/active.png", dtmp);
+        snprintf(args, sizeof args,
+                 "{\"target\":\"active\",\"path\":\"%s\"}", shotpath);
+        check(agent_tool_run("screenshot", args, &res) == 0 &&
+              has(res, "Screenshot saved") && !has(res, "full desktop"),
+              "desktop: screenshot target=active captures focused window");
+        free(res); res = NULL;
+        struct stat sst;
+        check(stat(shotpath, &sst) == 0 && sst.st_size > 0,
+              "desktop: active screenshot file exists");
+        unlink(shotpath);
+
+        // Without a focused-window backend, target=active falls back to a
+        // full-screen capture only and says so.
+        unlink(pth);  // import no longer available
+        const char *ff =
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do last=\"$a\"; done\n"
+            "echo FALLBACK > \"$last\"\n";
+        snprintf(pth, sizeof pth, "%s/ffmpeg", db);
+        f = fopen(pth, "w");
+        if (f) { fputs(ff, f); fclose(f); chmod(pth, 0755); }
+        check(agent_tool_run("screenshot", args, &res) == 0 &&
+              has(res, "full desktop") && has(res, "Screenshot saved"),
+              "desktop: screenshot active falls back honestly");
+        free(res); res = NULL;
+        unlink(shotpath);
+
+        check(agent_tool_run("screenshot", "{\"target\":\"weird\"}", &res) == -1 &&
+              has(res, "target must be"), "desktop: screenshot validates target");
+        free(res); res = NULL;
+
+        if (old_path) setenv("PATH", old_path, 1); else unsetenv("PATH");
+        if (old_disp) setenv("DISPLAY", old_disp, 1); else unsetenv("DISPLAY");
+        if (old_way) setenv("WAYLAND_DISPLAY", old_way, 1); else unsetenv("WAYLAND_DISPLAY");
+        unlink(logf); unlink(clipf);
+        snprintf(pth, sizeof pth, "%s/xdotool", db); unlink(pth);
+        snprintf(pth, sizeof pth, "%s/xclip", db); unlink(pth);
+        snprintf(pth, sizeof pth, "%s/import", db); unlink(pth);
+        snprintf(pth, sizeof pth, "%s/ffmpeg", db); unlink(pth);
+        rmdir(db); rmdir(dtmp);
+    }
 
     unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(spaced); rmdir(dir);
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);

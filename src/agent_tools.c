@@ -167,11 +167,43 @@ static const ChatTool g_agent[] = {
       "\"command\":{\"type\":\"string\",\"description\":\"Command line to execute.\"}},"
       "\"required\":[\"command\"]}" },
     { "screenshot",
-      "Take a screenshot and look at it. With \"url\" it renders that web page in a "
-      "headless browser (Playwright); without it, it captures the desktop.",
+      "Take a screenshot and look at it. Use target \"active\" for the focused "
+      "window or omit target for the full desktop. With \"url\" it renders that "
+      "web page in a headless browser (Playwright).",
       "{\"type\":\"object\",\"properties\":{"
       "\"url\":{\"type\":\"string\",\"description\":\"Web page URL to render (http/https). Omit to capture the desktop.\"},"
-      "\"path\":{\"type\":\"string\",\"description\":\"Optional output PNG path.\"}},"
+      "\"path\":{\"type\":\"string\",\"description\":\"Optional output PNG path.\"},"
+      "\"target\":{\"type\":\"string\",\"description\":\"active for the focused window, desktop for the whole screen (default).\"}},"
+      "\"required\":[]}" },
+    { "active_window",
+      "Describe the currently focused window: title, application, id, source and geometry.",
+      "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
+    { "clipboard_read",
+      "Read text from the system clipboard.",
+      "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
+    { "clipboard_write",
+      "Replace the system clipboard with text.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"text\":{\"type\":\"string\",\"description\":\"Text to copy to the clipboard.\"}},"
+      "\"required\":[\"text\"]}" },
+    { "type_text",
+      "Type text into the focused window using simulated keyboard input.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"text\":{\"type\":\"string\",\"description\":\"Text to type.\"}},"
+      "\"required\":[\"text\"]}" },
+    { "press_key",
+      "Press a key or key combination in the focused window, e.g. Return, ctrl+l, alt+Tab, ctrl+shift+t.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"key\":{\"type\":\"string\",\"description\":\"Key or combo such as Return, ctrl+l, alt+Tab.\"}},"
+      "\"required\":[\"key\"]}" },
+    { "mouse",
+      "Move or click the mouse pointer, or scroll the wheel (xdotool/ydotool).",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"action\":{\"type\":\"string\",\"description\":\"click (default), double_click, move or scroll.\"},"
+      "\"x\":{\"type\":\"integer\",\"description\":\"Absolute screen x coordinate.\"},"
+      "\"y\":{\"type\":\"integer\",\"description\":\"Absolute screen y coordinate.\"},"
+      "\"button\":{\"type\":\"string\",\"description\":\"left (default), middle or right.\"},"
+      "\"amount\":{\"type\":\"integer\",\"description\":\"Scroll clicks; negative scrolls down.\"}},"
       "\"required\":[]}" },
 };
 
@@ -181,7 +213,10 @@ AgentToolSet agent_tools(int plan) {
 }
 
 int agent_tool_needs_approval(const char *name) {
-    return name && (!strcmp(name, "write_file") || !strcmp(name, "run_command"));
+    return name && (!strcmp(name, "write_file") || !strcmp(name, "run_command") ||
+                    !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
+                    !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
+                    !strcmp(name, "mouse"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -317,6 +352,29 @@ char *agent_tool_summary(const char *name, const char *args) {
             for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
             return kl_asprintf("run_command($ %s)", cmd);
         }
+    } else if (!strcmp(name, "clipboard_write")) {
+        char *text = agent_arg_dup(args, "text");
+        size_t n = text ? strlen(text) : 0;
+        free(text);
+        return kl_asprintf("clipboard_write(%zu bytes)", n);
+    } else if (!strcmp(name, "type_text")) {
+        char *text = agent_arg_dup(args, "text");
+        size_t n = text ? strlen(text) : 0;
+        free(text);
+        return kl_asprintf("type_text(%zu chars)", n);
+    } else if (!strcmp(name, "press_key")) {
+        char key[96];
+        if (agent_arg_str(args, "key", key, sizeof key) == 0)
+            return kl_asprintf("press_key(%s)", key);
+    } else if (!strcmp(name, "mouse")) {
+        char action[32] = "click", button[32] = "left";
+        agent_arg_str(args, "action", action, sizeof action);
+        agent_arg_str(args, "button", button, sizeof button);
+        int x = agent_arg_int(args, "x", 0), y = agent_arg_int(args, "y", 0);
+        int amount = agent_arg_int(args, "amount", 0);
+        if (!strcmp(action, "scroll"))
+            return kl_asprintf("mouse(scroll %d)", amount ? amount : -3);
+        return kl_asprintf("mouse(%s x=%d y=%d %s)", action, x, y, button);
     }
     return strdup(name);
 }
@@ -356,13 +414,37 @@ char *agent_tool_resource(const char *name, const char *args) {
         char *url = agent_arg_dup(args, "url");
         if (url && *url) return url;
         free(url);
+        char target[32] = "";
+        agent_arg_str(args, "target", target, sizeof target);
+        int active = !strcmp(target, "active") || !strcmp(target, "window");
         if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
             char path[PATH_MAX];
             if (agent_tool_expand_path(raw, path, sizeof path) == 0)
                 return strdup(path);
             return strdup(raw);
         }
-        return strdup("desktop");
+        return strdup(active ? "active" : "desktop");
+    }
+    if (!strcmp(name, "active_window")) return strdup("active_window");
+    if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
+    if (!strcmp(name, "clipboard_write") || !strcmp(name, "type_text")) {
+        char *text = agent_arg_dup(args, "text");
+        return text ? text : strdup("");
+    }
+    if (!strcmp(name, "press_key")) {
+        char key[96];
+        if (agent_arg_str(args, "key", key, sizeof key) == 0)
+            return strdup(key);
+        return strdup("");
+    }
+    if (!strcmp(name, "mouse")) {
+        char action[32] = "click";
+        agent_arg_str(args, "action", action, sizeof action);
+        int x = agent_arg_int(args, "x", 0), y = agent_arg_int(args, "y", 0);
+        int amount = agent_arg_int(args, "amount", 0);
+        if (!strcmp(action, "scroll"))
+            return kl_asprintf("scroll %d", amount ? amount : -3);
+        return kl_asprintf("%s %d,%d", action, x, y);
     }
     return strdup(args ? args : "");
 }
@@ -813,6 +895,94 @@ static int tool_view_image(const char *args, char **out) {
     return 0;
 }
 
+// ---- desktop tools ---------------------------------------------------------
+
+static int tool_active_window(char **out) {
+    return agent_desktop_active_window(out);
+}
+
+static int tool_clipboard_read(char **out) {
+    return agent_desktop_clipboard_read(out);
+}
+
+static int tool_clipboard_write(const char *args, char **out) {
+    char *text = agent_arg_dup(args, "text");
+    if (!text) {
+        *out = strdup("ERROR: clipboard_write needs a \"text\" string.");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_desktop_clipboard_write(text, &err);
+    size_t n = strlen(text);
+    free(text);
+    if (rc) {
+        *out = err ? err : strdup("ERROR: clipboard write failed.");
+        return -1;
+    }
+    free(err);
+    *out = kl_asprintf("Copied %zu bytes to the clipboard.", n);
+    return 0;
+}
+
+static int tool_type_text(const char *args, char **out) {
+    char *text = agent_arg_dup(args, "text");
+    if (!text || !*text) {
+        free(text);
+        *out = strdup("ERROR: type_text needs a non-empty \"text\" string.");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_desktop_type_text(text, &err);
+    size_t n = strlen(text);
+    free(text);
+    if (rc) {
+        *out = err ? err : strdup("ERROR: typing failed.");
+        return -1;
+    }
+    free(err);
+    *out = kl_asprintf("Typed %zu characters.", n);
+    return 0;
+}
+
+static int tool_press_key(const char *args, char **out) {
+    char key[96];
+    if (agent_arg_str(args, "key", key, sizeof key) || !key[0]) {
+        *out = strdup("ERROR: press_key needs a non-empty \"key\" string.");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_desktop_press_key(key, &err);
+    if (rc) {
+        *out = err ? err : strdup("ERROR: key press failed.");
+        return -1;
+    }
+    free(err);
+    *out = kl_asprintf("Pressed %s.", key);
+    return 0;
+}
+
+static int tool_mouse(const char *args, char **out) {
+    char action[32] = "click", button[32] = "left";
+    agent_arg_str(args, "action", action, sizeof action);
+    agent_arg_str(args, "button", button, sizeof button);
+    if (!action[0]) snprintf(action, sizeof action, "click");
+    if (!button[0]) snprintf(button, sizeof button, "left");
+    int x = agent_arg_int(args, "x", 0), y = agent_arg_int(args, "y", 0);
+    int amount = agent_arg_int(args, "amount", 0);
+    char *err = NULL;
+    int rc = agent_desktop_mouse(action, x, y, button, amount, &err);
+    if (rc) {
+        *out = err ? err : strdup("ERROR: mouse action failed.");
+        return -1;
+    }
+    free(err);
+    if (!strcmp(action, "scroll"))
+        *out = kl_asprintf("Scrolled %d.", amount ? amount : -3);
+    else
+        *out = kl_asprintf("Mouse %s at %d,%d.", action, x, y);
+    return 0;
+}
+
 // ---- dispatch --------------------------------------------------------------
 
 int agent_tool_run(const char *name, const char *args, char **out) {
@@ -824,6 +994,14 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
-    *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, view_image, write_file, run_command, screenshot.", name);
+    if (!strcmp(name, "active_window")) return tool_active_window(out);
+    if (!strcmp(name, "clipboard_read")) return tool_clipboard_read(out);
+    if (!strcmp(name, "clipboard_write")) return tool_clipboard_write(args, out);
+    if (!strcmp(name, "type_text")) return tool_type_text(args, out);
+    if (!strcmp(name, "press_key")) return tool_press_key(args, out);
+    if (!strcmp(name, "mouse")) return tool_mouse(args, out);
+    *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
+                       "view_image, write_file, run_command, screenshot, active_window, "
+                       "clipboard_read, clipboard_write, type_text, press_key, mouse.", name);
     return -1;
 }

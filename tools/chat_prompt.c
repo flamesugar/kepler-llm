@@ -274,7 +274,11 @@ char *mode_rules_alloc(const Chat *c) {
     else if (c->mode == MODE_AGENT)
         base = "You are in agent mode. Use read_file and list_dir to understand "
                "the workspace, and write_file or run_command to complete the task. "
-               "Check the result, then give a short summary.";
+               "For the screen use screenshot with target=\"active\" (or "
+               "active_window to identify the focused window). clipboard_read, "
+               "clipboard_write, type_text, press_key and mouse can read or "
+               "control the desktop when the user asks. Check the result, then "
+               "give a short summary.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, ".");
@@ -287,9 +291,11 @@ char *mode_rules_alloc(const Chat *c) {
         "absolute path; do not use run_command with echo/cat redirection for "
         "file creation. For 'desktop' or 'рабочий стол' use the Desktop "
         "directory above. Never overwrite an existing screenshot or image "
-        "unless the user explicitly asks. If a tool call is denied by the user "
-        "or the permission policy, do not retry it with another spelling or "
-        "tool: explain the limitation in your answer.";
+        "unless the user explicitly asks. Do not use desktop input tools unless "
+        "the user asks to type, click, press a key or change the clipboard; "
+        "if an approval prompt appears, wait for the user. If a tool call is "
+        "denied by the user or the permission policy, do not retry it with "
+        "another spelling or tool: explain the limitation in your answer.";
     size_t cap = strlen(base) + strlen(extra) + strlen(cwd) + strlen(home) +
                  strlen(desk) + 32;
     char *out = malloc(cap);

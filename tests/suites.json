@@ -43,6 +43,7 @@
     {"bin": "tests/test_onnx_exec"},
     {"bin": "tests/test_tts"},
     {"bin": "tests/test_speak"},
+    {"bin": "tests/test_voice_loop"},
     {"bin": "tests/test_sampler"},
     {"bin": "tests/test_vision", "env": {"KLLM_TEST_FAST": "1"}},
     {"bin": "tests/test_audio_gemma4", "env": {"KLLM_TEST_FAST": "1"}},

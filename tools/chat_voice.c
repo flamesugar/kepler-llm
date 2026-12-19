@@ -306,29 +306,32 @@ static void voice_stream_feed(void *ctx, const short *pcm, int n) {
 // Record one voice turn from the default microphone and transcribe it.
 // With `stop_poll` the REPL holds the turn open for as long as the
 // push-to-talk key is held; `on_partial` receives live windowed text.
-char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
+static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                                int (*stop_poll)(void *), void *ctx,
+                               int push_to_talk,
                                void (*on_partial)(void *, const char *),
-                               void *pctx) {
+                               void *pctx, int *failed) {
+    if (failed) *failed = 0;
     AudioCapture *cap = audio_capture_open(16000);
     const int ru = voice_ru(cfg);
     if (!cap) {
         chat_log(ru ? "[voice: не удалось открыть микрофон: %s]\n"
                     : "[voice: cannot open microphone: %s]\n", audio_error());
+        if (failed) *failed = 1;
         return NULL;
     }
     VoiceStream vs;
     int streaming = 0;
     // Live windows are only meaningful while the user holds the key; the
     // one-shot --mic path keeps its single silence-terminated recording.
-    if (stop_poll) {
+    if (push_to_talk && stop_poll) {
         AsrEngine *asr = native_get(cfg, ru, 1);
         if (asr && voice_stream_start(&vs, asr, on_partial, pctx) == 0)
             streaming = 1;
     }
     const char *src = getenv("KEPLER_AUDIO_SRC");
     const char *srcarg = src ? src : "";
-    const char *stop = stop_poll
+    const char *stop = push_to_talk && stop_poll
         ? (ru ? " (отпустите Ctrl+G — стоп)" : " (release Ctrl+G to stop)") : "";
     if (ru) {
         if (src && *src)
@@ -349,16 +352,19 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
         rc = audio_record_push_to_talk_feed(cap, 16000, max_ms, &clip,
                                             stop_poll, ctx,
                                             voice_stream_feed, &vs);
-    else if (stop_poll)
+    else if (push_to_talk && stop_poll)
         rc = audio_record_push_to_talk(cap, 16000, max_ms, &clip,
                                        stop_poll, ctx);
     else
-        rc = audio_record_until_silence(cap, 16000, max_ms, hang, &clip);
+        rc = audio_record_until_silence_ex(cap, 16000, max_ms, hang, &clip,
+                                           stop_poll, ctx);
     if (streaming) voice_stream_stop(&vs);
     audio_capture_close(cap);
     if (rc || clip.n == 0) {
-        chat_log(ru ? "[voice: речь не обнаружена]\n"
-                    : "[voice: no speech detected]\n");
+        if (rc && failed) *failed = 1;
+        else
+            chat_log(ru ? "[voice: речь не обнаружена]\n"
+                        : "[voice: no speech detected]\n");
         audio_clip_free(&clip);
         return NULL;
     }
@@ -370,12 +376,29 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
         chat_log(ru ? "[voice: не удалось сохранить запись: %s]\n"
                     : "[voice: cannot save recording: %s]\n", audio_error());
         audio_clip_free(&clip);
+        if (failed) *failed = 1;
         return NULL;
     }
     audio_clip_free(&clip);
     char *text = chat_voice_transcribe(wav, cfg);
     unlink(wav);
     return text;
+}
+
+char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
+                               int (*stop_poll)(void *), void *ctx,
+                               void (*on_partial)(void *, const char *),
+                               void *pctx) {
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 1,
+                             on_partial, pctx, NULL);
+}
+
+// Hands-free: one silence-terminated turn, no push-to-talk timing. `failed`
+// is set when the microphone or recorder is unavailable, so a listening loop
+// can stop instead of retrying forever.
+char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
+                        int (*stop_poll)(void *), void *ctx, int *failed) {
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL, failed);
 }
 
 char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,

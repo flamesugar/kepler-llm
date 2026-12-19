@@ -1,0 +1,773 @@
+// agent_desktop.c — native desktop helpers for the local agent tools.
+//
+// The engine stays free of toolkit headers: active window, clipboard and
+// keyboard input are delegated to the small command-line tools already
+// present on X11 and Wayland desktops (xdotool/import/wl-copy/wtype, ...).
+// Every helper reports a concrete reason when no backend is available and
+// falls back to a full-desktop capture with an explicit flag instead of
+// pretending it captured the focused window.
+#include "agent_tools.h"
+#include "agent_tools_internal.h"
+#include "clocksub.h"
+#include "kl_util.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+// ---- small helpers ---------------------------------------------------------
+
+static int have_exe(const char *name) {
+    const char *path = getenv("PATH");
+    if (!path || !name || !*name) return 0;
+    char buf[PATH_MAX];
+    const char *p = path;
+    for (;;) {
+        const char *c = strchr(p, ':');
+        size_t n = c ? (size_t)(c - p) : strlen(p);
+        if (n && n + strlen(name) + 2 < sizeof buf) {
+            memcpy(buf, p, n);
+            buf[n] = '/';
+            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
+            if (access(buf, X_OK) == 0) return 1;
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    return 0;
+}
+
+static int has_wayland(void) {
+    const char *w = getenv("WAYLAND_DISPLAY");
+    return w && *w;
+}
+
+static int file_ok(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+typedef struct {
+    char *p;
+    size_t n, cap;
+    int truncated;
+} DBuf;
+
+static int dbuf_add(DBuf *b, const char *s, size_t n, size_t max) {
+    if (max && b->n >= max) { b->truncated = 1; return 0; }
+    size_t take = n;
+    if (max && b->n + take > max) { take = max - b->n; b->truncated = 1; }
+    if (b->n + take + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < b->n + take + 1) cap *= 2;
+        char *np = realloc(b->p, cap);
+        if (!np) return -1;
+        b->p = np;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, take);
+    b->n += take;
+    b->p[b->n] = 0;
+    return 0;
+}
+
+// Run argv with optional stdin text and a hard deadline. `out` (if non-NULL)
+// receives stdout; stderr is discarded. When `out` is NULL stdout goes to
+// /dev/null so a helper that daemonizes (wl-copy, xclip) cannot hold a pipe
+// open and stall the caller.
+static int run_argv(char *const argv[], const char *in, size_t in_n,
+                    int timeout_ms, char **out, size_t max_out) {
+    if (out) *out = NULL;
+    int outp[2] = { -1, -1 }, inp[2] = { -1, -1 };
+    if (out && pipe(outp)) return -1;
+    if (in && pipe(inp)) {
+        if (outp[0] >= 0) { close(outp[0]); close(outp[1]); }
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        for (int i = 0; i < 2; i++) {
+            if (outp[i] >= 0) close(outp[i]);
+            if (inp[i] >= 0) close(inp[i]);
+        }
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        if (in) {
+            dup2(inp[0], STDIN_FILENO);
+            close(inp[0]); close(inp[1]);
+        }
+        if (out) {
+            dup2(outp[1], STDOUT_FILENO);
+            close(outp[0]); close(outp[1]);
+        }
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            if (!out) dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            close(dn);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    if (outp[0] >= 0) close(outp[1]);
+    if (inp[0] >= 0) close(inp[0]);
+    if (inp[1] >= 0) fcntl(inp[1], F_SETFL, O_NONBLOCK);
+
+    DBuf b = {0};
+    long deadline = kllm_mono_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
+    size_t written = 0;
+    int wfd = inp[1], rfd = out ? outp[0] : -1;
+    int status = 0, exited = 0, gotsig = 0;
+    struct sigaction sa_old, sa_ign;
+    memset(&sa_ign, 0, sizeof sa_ign);
+    sa_ign.sa_handler = SIG_IGN;
+    sigemptyset(&sa_ign.sa_mask);
+    sigaction(SIGPIPE, &sa_ign, &sa_old);
+
+    for (;;) {
+        if (wfd < 0 && rfd < 0 && exited) break;
+        pid_t wr = waitpid(pid, &status, WNOHANG);
+        if (wr == pid) exited = 1;
+        long left = deadline - kllm_mono_ms();
+        if (left <= 0) { gotsig = 1; break; }
+        struct pollfd pfds[2];
+        int nf = 0, wi = -1, ri = -1;
+        if (wfd >= 0) { pfds[nf] = (struct pollfd){ wfd, POLLOUT, 0 }; wi = nf++; }
+        if (rfd >= 0) { pfds[nf] = (struct pollfd){ rfd, POLLIN, 0 }; ri = nf++; }
+        if (nf == 0) {
+            if (exited) break;
+            usleep(5 * 1000);
+            continue;
+        }
+        int pr = poll(pfds, (nfds_t)nf, (int)(left > 50 ? 50 : left));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (wi >= 0 && (pfds[wi].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t w = write(wfd, in + written, in_n - written);
+            if (w > 0) written += (size_t)w;
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0 || written >= in_n) { close(wfd); wfd = -1; }
+        }
+        if (ri >= 0 && (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char tmp[4096];
+            ssize_t r = read(rfd, tmp, sizeof tmp);
+            if (r > 0) {
+                if (dbuf_add(&b, tmp, (size_t)r, max_out)) break;
+            } else if (r == 0 || (r < 0 && errno != EINTR)) {
+                close(rfd); rfd = -1;
+            }
+        }
+    }
+    if (gotsig || !exited) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    if (wfd >= 0) close(wfd);
+    if (rfd >= 0) close(rfd);
+    sigaction(SIGPIPE, &sa_old, NULL);
+
+    if (out) {
+        if (b.p) *out = b.p;
+        else *out = strdup("");
+        if (!*out) return -1;
+    } else {
+        free(b.p);
+    }
+    if (gotsig) return -1;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int run_simple(char *const argv[], int timeout_ms) {
+    return run_argv(argv, NULL, 0, timeout_ms, NULL, 0);
+}
+
+// Trim trailing CR/LF from a malloc'd command output.
+static void trim_tail(char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
+                 s[n - 1] == ' ' || s[n - 1] == '\t'))
+        s[--n] = 0;
+}
+
+// ---- active window ---------------------------------------------------------
+
+typedef struct {
+    char title[512];
+    char app[256];
+    char id[64];
+    char wm[32];
+    int x, y, w, h;
+    int have_geom;
+} ActiveWin;
+
+// Extract the first JSON value for a top-level key: string or [x, y].
+static int json_val_start(const char *json, const char *key, const char **out) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = json ? strstr(json, pat) : NULL;
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\n') p++;
+    *out = p;
+    return 1;
+}
+
+static int json_string(const char *json, const char *key, char *out, size_t cap) {
+    const char *p = NULL;
+    if (!json_val_start(json, key, &p) || *p != '"') return 0;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) {
+            char e = *p++;
+            if (e == 'n') c = '\n';
+            else if (e == 't') c = '\t';
+            else if (e == 'r') c = '\r';
+            else c = e;
+        }
+        if (n + 1 < cap) out[n++] = c;
+    }
+    if (*p == '"') p++;
+    out[n] = 0;
+    return n > 0;
+}
+
+static int json_int(const char *json, const char *key, int *out) {
+    const char *p = NULL;
+    if (!json_val_start(json, key, &p)) return 0;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+// Parse `"key":[a,b]` (or `"key": [a, b]`).
+static int json_pair(const char *json, const char *key, int *a, int *b) {
+    const char *p = NULL;
+    if (!json_val_start(json, key, &p) || *p != '[') return 0;
+    p++;
+    char *end = NULL;
+    long x = strtol(p, &end, 10);
+    if (end == p) return 0;
+    p = end;
+    while (*p == ' ' || *p == ',') p++;
+    long y = strtol(p, &end, 10);
+    if (end == p) return 0;
+    *a = (int)x;
+    *b = (int)y;
+    return 1;
+}
+
+static int active_hyprland(ActiveWin *w) {
+    if (!has_wayland() || !have_exe("hyprctl")) return 0;
+    char *json = NULL;
+    char *av[] = { "hyprctl", "activewindow", "-j", NULL };
+    if (run_argv(av, NULL, 0, 1500, &json, 128 * 1024) != 0 || !json) {
+        free(json);
+        return 0;
+    }
+    int ok = 0;
+    if (json_string(json, "title", w->title, sizeof w->title)) ok = 1;
+    if (json_string(json, "class", w->app, sizeof w->app)) ok = 1;
+    int pid = 0;
+    if (json_int(json, "pid", &pid) && pid > 0) {
+        snprintf(w->id, sizeof w->id, "%d", pid);
+        ok = 1;
+    }
+    int ax = 0, ay = 0, sw = 0, sh = 0;
+    if (json_pair(json, "at", &ax, &ay) && json_pair(json, "size", &sw, &sh)) {
+        w->x = ax; w->y = ay; w->w = sw; w->h = sh;
+        w->have_geom = 1;
+    }
+    snprintf(w->wm, sizeof w->wm, "hyprland");
+    free(json);
+    return ok;
+}
+
+static int active_x11(ActiveWin *w) {
+    if (!have_exe("xdotool")) return 0;
+    char *id = NULL;
+    char *av1[] = { "xdotool", "getactivewindow", NULL };
+    if (run_argv(av1, NULL, 0, 1500, &id, 128) != 0 || !id) {
+        free(id);
+        return 0;
+    }
+    trim_tail(id);
+    if (!*id) { free(id); return 0; }
+    snprintf(w->id, sizeof w->id, "%s", id);
+    char *title = NULL;
+    char *av2[] = { "xdotool", "getwindowname", id, NULL };
+    if (run_argv(av2, NULL, 0, 1500, &title, 1024) == 0 && title) {
+        trim_tail(title);
+        snprintf(w->title, sizeof w->title, "%s", title);
+    }
+    free(title);
+    char *geo = NULL;
+    char *av3[] = { "xdotool", "getwindowgeometry", "--shell", id, NULL };
+    if (run_argv(av3, NULL, 0, 1500, &geo, 2048) == 0 && geo) {
+        int x = 0, y = 0, ww = 0, hh = 0, got = 0;
+        char *line = geo;
+        while (line && *line) {
+            char *nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            if (sscanf(line, "X=%d", &x) == 1) got |= 1;
+            else if (sscanf(line, "Y=%d", &y) == 1) got |= 2;
+            else if (sscanf(line, "WIDTH=%d", &ww) == 1) got |= 4;
+            else if (sscanf(line, "HEIGHT=%d", &hh) == 1) got |= 8;
+            line = nl ? nl + 1 : NULL;
+        }
+        if (got == 15) {
+            w->x = x; w->y = y; w->w = ww; w->h = hh;
+            w->have_geom = 1;
+        }
+    }
+    free(geo);
+    if (have_exe("xprop")) {
+        char *cls = NULL;
+        char *av4[] = { "xprop", "-id", id, "WM_CLASS", NULL };
+        if (run_argv(av4, NULL, 0, 1500, &cls, 1024) == 0 && cls) {
+            // WM_CLASS(STRING) = "instance", "Class"
+            char *q = strrchr(cls, '"');
+            if (q && q > cls) {
+                char *p = q - 1;
+                while (p > cls && *p != '"') p--;
+                if (*p == '"' && q > p + 1) {
+                    size_t n = (size_t)(q - p - 1);
+                    if (n >= sizeof w->app) n = sizeof w->app - 1;
+                    memcpy(w->app, p + 1, n);
+                    w->app[n] = 0;
+                }
+            }
+        }
+        free(cls);
+    }
+    snprintf(w->wm, sizeof w->wm, "x11");
+    free(id);
+    return w->title[0] || w->app[0] || w->id[0];
+}
+
+static int active_info(ActiveWin *w) {
+    memset(w, 0, sizeof *w);
+    if (active_hyprland(w)) return 1;
+    if (active_x11(w)) return 1;
+    return 0;
+}
+
+int agent_desktop_active_window(char **out) {
+    if (!out) return -1;
+    *out = NULL;
+    ActiveWin w;
+    if (!active_info(&w)) {
+        *out = strdup("ERROR: cannot detect the active window on this desktop. "
+                      "Install xdotool (X11), hyprctl (Hyprland) or capture the "
+                      "full desktop instead.");
+        return -1;
+    }
+    DBuf b = {0};
+    char line[768];
+    if (w.title[0]) {
+        snprintf(line, sizeof line, "title: %s\n", w.title);
+        dbuf_add(&b, line, strlen(line), 0);
+    }
+    if (w.app[0]) {
+        snprintf(line, sizeof line, "app: %s\n", w.app);
+        dbuf_add(&b, line, strlen(line), 0);
+    }
+    if (w.id[0]) {
+        snprintf(line, sizeof line, "id: %s\n", w.id);
+        dbuf_add(&b, line, strlen(line), 0);
+    }
+    if (w.wm[0]) {
+        snprintf(line, sizeof line, "source: %s\n", w.wm);
+        dbuf_add(&b, line, strlen(line), 0);
+    }
+    if (w.have_geom) {
+        snprintf(line, sizeof line, "geometry: x=%d y=%d %dx%d\n",
+                 w.x, w.y, w.w, w.h);
+        dbuf_add(&b, line, strlen(line), 0);
+    }
+    if (!b.p) { *out = strdup("ERROR: out of memory"); return -1; }
+    trim_tail(b.p);
+    *out = b.p;
+    return 0;
+}
+
+// Capture the focused window when the desktop lets us; otherwise fall back to
+// the whole desktop and say so in *err with *fell_back set.
+int agent_desktop_capture_active(const char *path, int *fell_back, char **err) {
+    if (fell_back) *fell_back = 0;
+    if (err) *err = NULL;
+    if (!path || !*path) {
+        if (err) *err = strdup("empty screenshot path");
+        return -1;
+    }
+    ActiveWin w;
+    int have = active_info(&w);
+    char *p = (char *)path;
+
+    // Hyprland: grim can crop to the exact focused-window rectangle.
+    if (have && !strcmp(w.wm, "hyprland") && w.have_geom &&
+        w.w > 0 && w.h > 0 && have_exe("grim")) {
+        char geo[64];
+        snprintf(geo, sizeof geo, "%d,%d %dx%d", w.x, w.y, w.w, w.h);
+        char *av[] = { "grim", "-g", geo, p, NULL };
+        if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
+        unlink(path);
+    }
+    // GNOME / KDE Wayland helpers can capture the focused window themselves.
+    if (have_exe("gnome-screenshot")) {
+        char *av[] = { "gnome-screenshot", "-w", "-f", p, NULL };
+        if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
+        unlink(path);
+    }
+    if (have_exe("spectacle")) {
+        char *av[] = { "spectacle", "-a", "-b", "-n", "-o", p, NULL };
+        if (run_simple(av, 15000) == 0 && file_ok(path)) return 0;
+        unlink(path);
+    }
+    // X11: capture the active window id directly (or the focused window via
+    // scrot when only that is installed).
+    if (have && !strcmp(w.wm, "x11") && w.id[0]) {
+        if (have_exe("import")) {
+            char *av[] = { "import", "-window", w.id, p, NULL };
+            if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
+            unlink(path);
+        }
+        if (have_exe("maim")) {
+            char *av[] = { "maim", "-i", w.id, p, NULL };
+            if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
+            unlink(path);
+        }
+        if (have_exe("scrot")) {
+            char *av[] = { "scrot", "-u", "-o", p, NULL };
+            if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
+            unlink(path);
+        }
+    }
+    char *why = NULL;
+    if (agent_capture_desktop(path) == 0 && file_ok(path)) {
+        if (fell_back) *fell_back = 1;
+        if (err) *err = strdup("active-window capture is not supported by this "
+                               "desktop; captured the full desktop instead");
+        return 0;
+    }
+    if (err) {
+        *err = why ? why : strdup("no active-window or desktop capture backend worked "
+                                  "(install grim, gnome-screenshot, spectacle, "
+                                  "xdotool+import/maim/scrot, or python3-gi for the GNOME portal)");
+    }
+    return -1;
+}
+
+// ---- clipboard -------------------------------------------------------------
+
+static const int CLIP_MAX = 64 * 1024;
+
+int agent_desktop_clipboard_read(char **out) {
+    if (!out) return -1;
+    *out = NULL;
+    int tried = 0;
+    if (has_wayland() && have_exe("wl-paste")) {
+        tried++;
+        char *av[] = { "wl-paste", "--no-newline", NULL };
+        if (run_argv(av, NULL, 0, 2000, out, (size_t)CLIP_MAX) == 0) return 0;
+    }
+    if (have_exe("xclip")) {
+        tried++;
+        char *av[] = { "xclip", "-selection", "clipboard", "-o", NULL };
+        if (run_argv(av, NULL, 0, 2000, out, (size_t)CLIP_MAX) == 0) return 0;
+    }
+    if (have_exe("xsel")) {
+        tried++;
+        char *av[] = { "xsel", "--clipboard", "--output", NULL };
+        if (run_argv(av, NULL, 0, 2000, out, (size_t)CLIP_MAX) == 0) return 0;
+    }
+    if (!has_wayland() && have_exe("wl-paste")) {
+        tried++;
+        char *av[] = { "wl-paste", "--no-newline", NULL };
+        if (run_argv(av, NULL, 0, 2000, out, (size_t)CLIP_MAX) == 0) return 0;
+    }
+    if (out) {
+        *out = tried
+            ? strdup("ERROR: could not read the clipboard (no selection or the helper failed)")
+            : strdup("ERROR: no clipboard reader available (install wl-clipboard, xclip or xsel)");
+    }
+    return -1;
+}
+
+int agent_desktop_clipboard_write(const char *text, char **err) {
+    if (err) *err = NULL;
+    if (!text) text = "";
+    size_t n = strlen(text);
+    if (n > 256 * 1024) {
+        if (err) *err = strdup("clipboard text is too large (limit 256 KiB)");
+        return -1;
+    }
+    int tried = 0;
+    if (has_wayland() && have_exe("wl-copy")) {
+        tried++;
+        char *av[] = { "wl-copy", NULL };
+        if (run_argv(av, text, n, 3000, NULL, 0) == 0) return 0;
+    }
+    if (have_exe("xclip")) {
+        tried++;
+        char *av[] = { "xclip", "-selection", "clipboard", "-in", NULL };
+        if (run_argv(av, text, n, 3000, NULL, 0) == 0) return 0;
+    }
+    if (have_exe("xsel")) {
+        tried++;
+        char *av[] = { "xsel", "--clipboard", "--input", NULL };
+        if (run_argv(av, text, n, 3000, NULL, 0) == 0) return 0;
+    }
+    if (!has_wayland() && have_exe("wl-copy")) {
+        tried++;
+        char *av[] = { "wl-copy", NULL };
+        if (run_argv(av, text, n, 3000, NULL, 0) == 0) return 0;
+    }
+    if (err) {
+        *err = tried
+            ? strdup("clipboard writer failed (is a graphical session running?)")
+            : strdup("no clipboard writer available (install wl-clipboard, xclip or xsel)");
+    }
+    return -1;
+}
+
+// ---- keyboard input --------------------------------------------------------
+
+int agent_desktop_type_text(const char *text, char **err) {
+    if (err) *err = NULL;
+    if (!text || !*text) {
+        if (err) *err = strdup("nothing to type");
+        return -1;
+    }
+    if (strlen(text) > 8192) {
+        if (err) *err = strdup("text is too long to type (limit 8192 bytes)");
+        return -1;
+    }
+    int tried = 0;
+    if (has_wayland() && have_exe("wtype")) {
+        tried++;
+        char *av[] = { "wtype", "--", (char *)text, NULL };
+        if (run_simple(av, 15000) == 0) return 0;
+    }
+    if (have_exe("xdotool")) {
+        tried++;
+        char *av[] = { "xdotool", "type", "--delay", "12", "--", (char *)text, NULL };
+        if (run_simple(av, 15000) == 0) return 0;
+    }
+    if (have_exe("ydotool")) {
+        tried++;
+        char *av[] = { "ydotool", "type", (char *)text, NULL };
+        if (run_simple(av, 15000) == 0) return 0;
+    }
+    if (err) {
+        *err = tried
+            ? strdup("typing failed (the helper could not reach the focused window)")
+            : strdup("no keyboard injection tool available (install wtype, xdotool or ydotool)");
+    }
+    return -1;
+}
+
+static int key_name_ok(const char *s) {
+    if (!s || !*s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (!isalnum(*p) && *p != '_' && *p != '-' && *p != '.') return 0;
+    return 1;
+}
+
+static const char *wtype_mod(const char *tok) {
+    if (!strcasecmp(tok, "ctrl") || !strcasecmp(tok, "control")) return "ctrl";
+    if (!strcasecmp(tok, "alt")) return "alt";
+    if (!strcasecmp(tok, "shift")) return "shift";
+    if (!strcasecmp(tok, "super") || !strcasecmp(tok, "win") ||
+        !strcasecmp(tok, "meta") || !strcasecmp(tok, "logo")) return "logo";
+    return NULL;
+}
+
+int agent_desktop_press_key(const char *combo, char **err) {
+    if (err) *err = NULL;
+    if (!combo || !*combo || strlen(combo) > 64) {
+        if (err) *err = strdup("bad key combo");
+        return -1;
+    }
+    // Split on '+': ctrl+shift+t, Return, alt+Tab.
+    char buf[96];
+    snprintf(buf, sizeof buf, "%s", combo);
+    char *parts[8];
+    int np = 0, too_many = 0;
+    char *p = buf;
+    for (;;) {
+        if (np >= 7) { too_many = 1; break; }
+        parts[np++] = p;
+        char *plus = strchr(p, '+');
+        if (!plus) break;
+        *plus = 0;
+        p = plus + 1;
+    }
+    if (too_many || np == 0 || !key_name_ok(parts[np - 1])) {
+        if (err) *err = strdup("bad key combo: expected Return, ctrl+l, alt+Tab, ...");
+        return -1;
+    }
+    const char *mods[7];
+    int nm = 0;
+    for (int i = 0; i < np - 1; i++) {
+        if (!key_name_ok(parts[i])) {
+            if (err) *err = strdup("bad key modifier");
+            return -1;
+        }
+        const char *wm = wtype_mod(parts[i]);
+        if (!wm) {
+            if (err) *err = strdup("unsupported modifier (use ctrl, alt, shift, super)");
+            return -1;
+        }
+        mods[nm++] = wm;
+    }
+    int tried = 0;
+    if (has_wayland() && have_exe("wtype")) {
+        tried++;
+        char *av[32];
+        int n = 0;
+        av[n++] = "wtype";
+        for (int i = 0; i < nm; i++) {
+            av[n++] = "-M";
+            av[n++] = (char *)mods[i];
+        }
+        av[n++] = "-k";
+        av[n++] = parts[np - 1];
+        for (int i = nm - 1; i >= 0; i--) {
+            av[n++] = "-m";
+            av[n++] = (char *)mods[i];
+        }
+        av[n] = NULL;
+        if (run_simple(av, 5000) == 0) return 0;
+    }
+    if (have_exe("xdotool")) {
+        tried++;
+        char *av[] = { "xdotool", "key", (char *)combo, NULL };
+        if (run_simple(av, 5000) == 0) return 0;
+    }
+    if (have_exe("ydotool")) {
+        tried++;
+        char *av[] = { "ydotool", "key", (char *)combo, NULL };
+        if (run_simple(av, 5000) == 0) return 0;
+    }
+    if (err) {
+        *err = tried
+            ? strdup("key press failed (the helper could not reach the focused window)")
+            : strdup("no keyboard injection tool available (install wtype, xdotool or ydotool)");
+    }
+    return -1;
+}
+
+// ---- mouse -----------------------------------------------------------------
+
+int agent_desktop_mouse(const char *action, int x, int y, const char *button,
+                        int amount, char **err) {
+    if (err) *err = NULL;
+    if (!action || !*action) action = "click";
+    if (x < 0 || y < 0) {
+        if (err) *err = strdup("mouse coordinates must be non-negative");
+        return -1;
+    }
+    if (!strcmp(action, "scroll")) {
+        int tried = 0;
+        if (have_exe("xdotool")) {
+            tried++;
+            int clicks = amount ? amount : -3;
+            char repeat[32];
+            snprintf(repeat, sizeof repeat, "%d", clicks < 0 ? -clicks : clicks);
+            char *av[] = { "xdotool", "click", "--repeat", repeat,
+                           clicks < 0 ? "5" : "4", NULL };
+            if (run_simple(av, 5000) == 0) return 0;
+        }
+        const char *dir = (amount >= 0) ? "5" : "4";
+        int clicks = amount < 0 ? -amount : amount;
+        if (clicks <= 0) clicks = 3;
+        if (have_exe("ydotool")) {
+            tried++;
+            for (int i = 0; i < clicks; i++) {
+                char *av[] = { "ydotool", "click", (char *)dir, NULL };
+                if (run_simple(av, 5000) != 0) break;
+                if (i + 1 == clicks) return 0;
+            }
+        }
+        if (err) {
+            *err = tried
+                ? strdup("scroll failed (the helper could not reach the pointer)")
+                : strdup("no pointer injection tool available (install xdotool or ydotool)");
+        }
+        return -1;
+    }
+    int is_move = !strcmp(action, "move");
+    int is_click = !strcmp(action, "click");
+    int is_double = !strcmp(action, "double_click") || !strcmp(action, "double");
+    if (!is_move && !is_click && !is_double) {
+        if (err) *err = strdup("unsupported mouse action (use click, double_click, move or scroll)");
+        return -1;
+    }
+    if (!button || !*button) button = "left";
+    if (strcmp(button, "left") && strcmp(button, "right") &&
+        strcmp(button, "middle")) {
+        if (err) *err = strdup("mouse button must be left, right or middle");
+        return -1;
+    }
+    char xs[32], ys[32];
+    snprintf(xs, sizeof xs, "%d", x);
+    snprintf(ys, sizeof ys, "%d", y);
+    int tried = 0;
+    if (have_exe("xdotool")) {
+        tried++;
+        char *av[] = { "xdotool", "mousemove", xs, ys, NULL };
+        if (run_simple(av, 5000) == 0) {
+            if (is_move) return 0;
+            const char *num = !strcmp(button, "left") ? "1" :
+                              !strcmp(button, "middle") ? "2" : "3";
+            char *ck[] = { "xdotool", "click", "--repeat",
+                           is_double ? "2" : "1", (char *)num, NULL };
+            if (run_simple(ck, 5000) == 0) return 0;
+        }
+    }
+    if (have_exe("ydotool")) {
+        tried++;
+        char *mv[] = { "ydotool", "mousemove", "--absolute",
+                       "-x", xs, "-y", ys, NULL };
+        if (run_simple(mv, 5000) == 0) {
+            if (is_move) return 0;
+            const char *btn = !strcmp(button, "left") ? "0xC0" :
+                              !strcmp(button, "right") ? "0xC1" : "0xC2";
+            char *ck[] = { "ydotool", "click", (char *)btn, NULL };
+            if (run_simple(ck, 5000) == 0) {
+                if (!is_double) return 0;
+                if (run_simple(ck, 5000) == 0) return 0;
+            }
+        }
+    }
+    if (err) {
+        *err = tried
+            ? strdup("mouse input failed (the helper could not reach the display)")
+            : strdup("no pointer injection tool available (install xdotool or ydotool)");
+    }
+    return -1;
+}

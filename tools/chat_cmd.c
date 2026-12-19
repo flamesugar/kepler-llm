@@ -257,6 +257,8 @@ void help(void) {
           "  /session         суммарная статистика сессии\n"
           "  /settings        панель настроек (s — сохранить)\n"
           "  /set key value   изменить и сохранить настройку\n"
+          "  /speak [last|on|off|auto|stop]  озвучка ответов\n"
+          "  /hands-free [on|off|wake WORD]  непрерывный голосовой режим\n"
           "  /policy [tool pattern allow|ask|deny | clear]  правила доступа\n"
           "  /update [check]  обновить программу (check — только проверить)\n"
           "  /mode chat|agent|plan  сменить режим (контекст сохраняется)\n"
@@ -300,6 +302,8 @@ void help(void) {
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
       "  /set key value   change one setting and save it\n"
+      "  /speak [last|on|off|auto|stop]  spoken replies (Ctrl+T speaks last)\n"
+      "  /hands-free [on|off|wake WORD]  continuous listen/answer/speak loop\n"
       "  /policy [tool pattern allow|ask|deny | clear]  tool permission rules\n"
       "  /update [check]  update to the latest release (check only reports)\n"
       "  /mode chat|agent|plan  switch mode (keeps the conversation)\n"
@@ -460,7 +464,9 @@ int handle_cmd(Chat *c, char *line) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
                    "max_steps policy compact compact_pct mcp log snap snap_every "
-                   "keep_days keep_mb keep_auto mouse update_check model ctx seed lang\n");
+                   "keep_days keep_mb keep_auto mouse update_check model ctx seed lang "
+                   "speak speak_auto speak_model speak_max hands_free wake_word "
+                   "asr_model asr_cmd asr_auto_pull dict_hold dict_silence place\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -583,6 +589,34 @@ int handle_cmd(Chat *c, char *line) {
         } else {
             chat_log("usage: /speak [last|on|off|auto|stop]\n");
         }
+    } else if (!strcmp(cmd, "hands-free") || !strcmp(cmd, "hands_free")) {
+        if (!*arg) c->cfg.hands_free = !c->cfg.hands_free;
+        else if (!strcmp(arg, "on")) c->cfg.hands_free = 1;
+        else if (!strcmp(arg, "off")) c->cfg.hands_free = 0;
+        else if (!strncmp(arg, "wake", 4) && (arg[4] == ' ' || !arg[4])) {
+            const char *w = arg + 4;
+            while (*w == ' ') w++;
+            if (strlen(w) >= sizeof c->cfg.wake_word) {
+                chat_log("usage: /hands-free [on|off|wake WORD|wake off]\n");
+                return 0;
+            }
+            if (!*w || !strcmp(w, "off") || !strcmp(w, "any") || !strcmp(w, "-"))
+                c->cfg.wake_word[0] = 0;
+            else
+                snprintf(c->cfg.wake_word, sizeof c->cfg.wake_word, "%s", w);
+        } else {
+            chat_log("usage: /hands-free [on|off|wake WORD|wake off]\n");
+            return 0;
+        }
+        if (c->cfg.hands_free) {
+            c->cfg.speak = 1;
+            c->cfg.speak_auto = 1;
+        }
+        cfg_from_chat(c);
+        chatc_save(&c->cfg);
+        chat_log("[hands_free=%s%s%s]\n", c->cfg.hands_free ? "on" : "off",
+                 c->cfg.wake_word[0] ? " wake_word=" : "",
+                 c->cfg.wake_word[0] ? c->cfg.wake_word : "");
     } else {
         chat_log("unknown command /%s (try /help)\n", cmd);
     }

@@ -489,6 +489,12 @@ void repl(Chat *c) {
                chat_backend(c), chat_ctx(c), mode_name(c->mode));
     }
     for (;;) {
+        if (c->cfg.hands_free) {
+            int ex = chat_hands_free_loop(c);
+            if (ex) break;
+            if (!tty) chat_log("\n");
+            continue;
+        }
         if (!tty) chat_log("\n");
         char *line = read_message(c, mode_prompt(c->mode), tty);
         if (!line) {

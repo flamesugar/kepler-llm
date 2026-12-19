@@ -74,6 +74,8 @@ int main(void) {
           "defaults: spoken replies are opt-in");
     check(c.dict_hold == -1,
           "defaults: dictation holds the line in agent/plan (auto)");
+    check(c.hands_free == 0 && c.wake_word[0] == 0,
+          "defaults: hands-free off, any speech accepted");
     check(!strcmp(c.place, "auto"), "defaults: device layout auto");
 
     // Missing files are fine.
@@ -172,6 +174,24 @@ int main(void) {
           "set: negative dictation pause rejected");
     check(chatc_set(&c, "dict_silence", "900") == 0 && c.dict_silence == 900,
           "set: dictation pause for the save");
+    check(chatc_set(&c, "hands_free", "on") == 0 && c.hands_free == 1,
+          "set: hands_free on");
+    check(chatc_set(&c, "hands_free", "maybe") == 1 && c.hands_free == 1,
+          "set: junk hands_free rejected without changes");
+    check(chatc_set(&c, "wake_word", "кеплер") == 0 &&
+          !strcmp(c.wake_word, "кеплер"), "set: wake_word");
+    check(chatc_set(&c, "wake_word", "off") == 0 && c.wake_word[0] == 0,
+          "set: wake_word off means any speech");
+    check(chatc_set(&c, "wake_word", "any") == 0 && c.wake_word[0] == 0,
+          "set: wake_word any means any speech");
+    char longwake[96];
+    memset(longwake, 'w', sizeof longwake - 1);
+    longwake[sizeof longwake - 1] = 0;
+    check(chatc_set(&c, "wake_word", longwake) == 1 && c.wake_word[0] == 0,
+          "set: overly long wake_word rejected");
+    check(chatc_set(&c, "wake_word", "кеплер") == 0 &&
+          !strcmp(c.wake_word, "кеплер"),
+          "set: wake_word for the save");
     check(chatc_set(&c, "dict_hold", "on") == 0 && c.dict_hold == 1,
           "set: dict_hold on for the save");
     check(chatc_set(&c, "update_check", "off") == 0 && c.update_check == 0,
@@ -198,8 +218,15 @@ int main(void) {
           d.speak == 1 && d.speak_auto == 1 && d.speak_max == 800 &&
           !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1 &&
           d.dict_silence == 900 && !strcmp(d.place, "sequential") &&
+          d.hands_free == 1 && !strcmp(d.wake_word, "кеплер") &&
           d.mouse == 1,
           "reload: values round-trip (path with a space, seed, mode, compaction)");
+    {
+        const char *saved = slurp(user);
+        check(strstr(saved, "hands_free on\n") &&
+              strstr(saved, "wake_word кеплер\n"),
+              "save: hands_free and wake_word are persisted");
+    }
     check(strstr(slurp(user), "settings v2") != NULL,
           "save: file carries the v2 header");
 
@@ -250,7 +277,8 @@ int main(void) {
           strstr(buf, "temp 0.2") && strstr(buf, "lang ru") &&
           strstr(buf, "compact off") && strstr(buf, "compact_pct 75") &&
           strstr(buf, "mcp off") && strstr(buf, "dict_hold auto") &&
-          strstr(buf, "dict_silence 0"),
+          strstr(buf, "dict_silence 0") && strstr(buf, "hands_free off") &&
+          strstr(buf, "wake_word any"),
           "print: key value lines");
 
     // Two saves in a row leave no temp file behind.
