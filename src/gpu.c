@@ -66,6 +66,17 @@ typedef struct {
 static GpuSlot g_slots[GPU_MAX_SLOTS];
 static _Thread_local int g_slot = 0;
 static _Thread_local int g_bound_slot = -1;
+
+// Drop cached single/batch/tile kernels for one format in every slot so a
+// launch-config change loads the new tile (and retries absent tiles).
+static void forget_format(qfmt_t f) {
+    for (int sl = 0; sl < GPU_MAX_SLOTS; sl++) {
+        g_slots[sl].fn_ok[f] = 0;
+        memset(g_slots[sl].fnb_ok[f], 0, sizeof g_slots[sl].fnb_ok[f]);
+        g_slots[sl].fnt_ok[f] = 0;
+        g_slots[sl].fnt_bad[f] = 0;
+    }
+}
 #define GS (&g_slots[g_slot])
 #define S0 (&g_slots[0])
 
@@ -194,6 +205,27 @@ size_t gpu_tensor_qbytes(const QTensor *t) {
     return (size_t)t->Mp * t->K;
 }
 
+// The quantized source can be deinterleaved for the CPU while `raw_il` holds
+// the original per-head q|gate order the GPU kernel expects.
+typedef struct {
+    const uint16_t *sc, *mn;
+    const uint8_t *q;
+    size_t nb;
+} TensorSrc;
+
+static void tensor_src(const QTensor *t, TensorSrc *s) {
+    s->nb = (size_t)t->nb;
+    s->sc = t->sc;
+    s->mn = t->mn;
+    s->q = t->q;
+    if (t->raw_il) {
+        size_t scb = (size_t)t->Mp * s->nb * 2;
+        s->sc = (const uint16_t *)t->raw_il;
+        s->mn = t->mn ? (const uint16_t *)((const char *)t->raw_il + scb) : NULL;
+        s->q = (const uint8_t *)t->raw_il + scb * (t->mn ? 2 : 1);
+    }
+}
+
 int gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q) {
     if (!t || !dst_q) return -1;
     if (t->fmt == QF_F32) {
@@ -203,28 +235,20 @@ int gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q) {
         memcpy(dst_q, src, qb);
         return 0;
     }
-    size_t nb = (size_t)t->nb;
-    const uint16_t *sc_src = t->sc;
-    const uint16_t *mn_src = t->mn;
-    const uint8_t  *q_src  = t->q;
-    if (t->raw_il) {
-        size_t scb = (size_t)t->Mp * nb * 2;
-        sc_src = (const uint16_t *)t->raw_il;
-        mn_src = t->mn ? (const uint16_t *)((const char *)t->raw_il + scb) : NULL;
-        q_src  = (const uint8_t *)t->raw_il + scb * (t->mn ? 2 : 1);
-    }
+    TensorSrc src;
+    tensor_src(t, &src);
     size_t sb = gpu_tensor_sbytes(t), qb = gpu_tensor_qbytes(t);
-    if (!dst_s || !sb || !qb || !sc_src || !q_src) return -1;
+    if (!dst_s || !sb || !qb || !src.sc || !src.q) return -1;
     if (t->mn) {
-        if (!mn_src) return -1;
-        size_t n = (size_t)t->Mp * nb;
+        if (!src.mn) return -1;
+        size_t n = (size_t)t->Mp * src.nb;
         uint32_t *sm = (uint32_t *)dst_s;
         for (size_t i = 0; i < n; i++)
-            sm[i] = (uint32_t)sc_src[i] | ((uint32_t)mn_src[i] << 16);
+            sm[i] = (uint32_t)src.sc[i] | ((uint32_t)src.mn[i] << 16);
     } else {
-        memcpy(dst_s, sc_src, sb);
+        memcpy(dst_s, src.sc, sb);
     }
-    memcpy(dst_q, q_src, qb);
+    memcpy(dst_q, src.q, qb);
     return 0;
 }
 
@@ -374,19 +398,12 @@ static const char *fmt_file(qfmt_t f) {
 }
 
 int gpu_set_launch(int R, int W) {   // explicit override for every format
-    for (int f = 0; f < QF_NFMT; f++) { g_R[f] = R; g_W[f] = W; }
-    for (int sl = 0; sl < GPU_MAX_SLOTS; sl++) {
-        memset(g_slots[sl].fn_ok, 0, sizeof g_slots[sl].fn_ok);
-        memset(g_slots[sl].fnb_ok, 0, sizeof g_slots[sl].fnb_ok);
-    }
+    for (int f = 0; f < QF_NFMT; f++) { g_R[f] = R; g_W[f] = W; forget_format((qfmt_t)f); }
     return 0;
 }
 int gpu_set_launch_fmt(qfmt_t f, int R, int W) {
     g_R[f] = R; g_W[f] = W;
-    for (int sl = 0; sl < GPU_MAX_SLOTS; sl++) {
-        g_slots[sl].fn_ok[f] = 0;
-        for (int b = 0; b < 15; b++) g_slots[sl].fnb_ok[f][b] = 0;
-    }
+    forget_format(f);
     return 0;
 }
 
@@ -402,7 +419,7 @@ static void parse_cfg(void) {
         for (int f = 0; f < QF_NFMT; f++)
             if (!strcmp(name, qf_name((qfmt_t)f))) {
                 g_R[f] = R; g_W[f] = W;
-                for (int sl = 0; sl < GPU_MAX_SLOTS; sl++) g_slots[sl].fn_ok[f] = 0;
+                forget_format((qfmt_t)f);
             }
     }
 }
@@ -754,18 +771,41 @@ int gpu_graph_supported(void) {
            (g_drv.cuGraphInstantiateWithFlags || g_drv.cuGraphInstantiate);
 }
 
+// Read a PTX file into a NUL-terminated buffer. *opened distinguishes an open
+// failure from a short read for the caller's error message.
+static char *read_ptx_file(const char *path, size_t *len, int *opened) {
+    if (opened) *opened = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (opened) *opened = 1;
+    if (fseek(fp, 0, SEEK_END)) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET)) { fclose(fp); return NULL; }
+    char *ptx = malloc((size_t)sz + 1);
+    if (!ptx || fread(ptx, 1, (size_t)sz, fp) != (size_t)sz) {
+        fclose(fp);
+        free(ptx);
+        return NULL;
+    }
+    ptx[sz] = 0;
+    fclose(fp);
+    if (len) *len = (size_t)sz;
+    return ptx;
+}
+
 static CUfunction get_fn(qfmt_t f) {
     if (GS->fn_ok[f]) return GS->fn[f];
     const char *base = fmt_file(f);
     if (!base) { snprintf(errbuf, sizeof errbuf, "no kernel for fmt %d", f); return NULL; }
     char path[512];
     snprintf(path, sizeof path, "%s/%s_R%dW%d.ptx", kllm_kernels_dir(), base, g_R[f], g_W[f]);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { snprintf(errbuf, sizeof errbuf, "cannot open %s", path); return NULL; }
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    char *ptx = malloc(sz + 1);
-    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); return NULL; }
-    ptx[sz] = 0; fclose(fp);
+    int opened = 0;
+    char *ptx = read_ptx_file(path, NULL, &opened);
+    if (!ptx) {
+        if (!opened) snprintf(errbuf, sizeof errbuf, "cannot open %s", path);
+        else snprintf(errbuf, sizeof errbuf, "read %s", path);
+        return NULL;
+    }
     void *mod = NULL;
     int r = GD->module_load(&g_drv, ptx, &mod);
     free(ptx);
@@ -795,24 +835,21 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     // B>=3: prefer the shared-memory tile when this format has one. It keeps the
     // batch width off the 63-register budget; the register kernel stays the B=2
     // path and the fallback for formats without a shared-memory generator.
+    char *ptx = NULL;
     if (B >= 3 && g_Rs[f] > 0) {
         int sr = g_Rs[f], sw = g_Ws[f];
         char spath[512];
         snprintf(spath, sizeof spath, "%s/gemv_b%d_%s_R%dW%d.ptx", kllm_kernels_dir(), B, base + 5, sr, sw);
-        FILE *sfp = fopen(spath, "rb");
-        if (sfp) { fclose(sfp); rr = sr; ww = sw; snprintf(path, sizeof path, "%s", spath); }
+        ptx = read_ptx_file(spath, NULL, NULL);
+        if (ptx) { rr = sr; ww = sw; snprintf(path, sizeof path, "%s", spath); }
     }
-    FILE *fp = fopen(path, "rb");
-    if (!fp && B == 4 && f == QF_Q8) {
+    if (!ptx) ptx = read_ptx_file(path, NULL, NULL);
+    if (!ptx && B == 4 && f == QF_Q8) {
         rr = 4; ww = 4;
         snprintf(path, sizeof path, "%s/gemv_b4_%s_R4W4.ptx", kllm_kernels_dir(), base + 5);
-        fp = fopen(path, "rb");
+        ptx = read_ptx_file(path, NULL, NULL);
     }
-    if (!fp) { snprintf(errbuf, sizeof errbuf, "cannot open %s", path); return NULL; }
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    char *ptx = malloc(sz + 1);
-    if (fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); return NULL; }
-    ptx[sz] = 0; fclose(fp);
+    if (!ptx) { snprintf(errbuf, sizeof errbuf, "cannot open %s", path); return NULL; }
     void *mod = NULL;
     int r = GD->module_load(&g_drv, ptx, &mod);
     free(ptx);
@@ -854,12 +891,8 @@ static CUfunction get_tile(qfmt_t f) {
     if (!base) { GS->fnt_bad[f] = 1; return NULL; }
     char path[512];
     snprintf(path, sizeof path, "%s/gemm_tile_%s.ptx", kllm_kernels_dir(), base + 5);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { GS->fnt_bad[f] = 1; return NULL; }
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    char *ptx = malloc(sz + 1);
-    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); GS->fnt_bad[f] = 1; return NULL; }
-    ptx[sz] = 0; fclose(fp);
+    char *ptx = read_ptx_file(path, NULL, NULL);
+    if (!ptx) { GS->fnt_bad[f] = 1; return NULL; }
     void *mod = NULL;
     int r = GD->module_load(&g_drv, ptx, &mod);
     free(ptx);
@@ -979,41 +1012,32 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
         g->ready = 1;
         return 0;
     }
-    size_t nb = (size_t)t->nb;
+    TensorSrc src;
+    tensor_src(t, &src);
     CUresult r;
-    // attn_q is deinterleaved for the CPU, but the attention kernel wants the
-    // original per-head q|gate order; `raw_il` holds that packed block.
-    const uint16_t *sc_src = t->sc;
-    const uint16_t *mn_src = t->mn;
-    const uint8_t  *q_src  = t->q;
-    if (t->raw_il) {
-        size_t scb = (size_t)t->Mp * nb * 2;
-        sc_src = (const uint16_t *)t->raw_il;
-        mn_src = t->mn ? (const uint16_t *)((const char *)t->raw_il + scb) : NULL;
-        q_src  = (const uint8_t *)t->raw_il + scb * (t->mn ? 2 : 1);
-    }
     if (t->mn) {
         // Q4_K/Q5_K: pack (scale, min) into one u32 per 32-weight block. The
         // kernel then issues one coalesced 4-byte load per chunk instead of two
         // scattered 2-byte ones, and the 32 B sector carries data we use.
         // Measured on Q4_K: 11.8 -> ~15.5 GB/s.
-        size_t n = (size_t)t->Mp * nb;
+        size_t n = (size_t)t->Mp * src.nb;
         uint32_t *sm = malloc(n * 4);
         if (!sm) { snprintf(errbuf, sizeof errbuf, "oom packing scales"); return -1; }
         for (size_t i = 0; i < n; i++)
-            sm[i] = (uint32_t)sc_src[i] | ((uint32_t)mn_src[i] << 16);
+            sm[i] = (uint32_t)src.sc[i] | ((uint32_t)src.mn[i] << 16);
         if ((r = GD->mem_alloc(&g_drv, n * 4, &g->s))) { free(sm); snprintf(errbuf, sizeof errbuf, "cuMemAlloc sm (%d)", r); return -1; }
         if ((r = GD->h2d(&g_drv, g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
         free(sm);
         g->mn = g->s;
     } else {
-        if ((r = GD->mem_alloc(&g_drv, (size_t)t->Mp * nb * 2, &g->s))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
-        if ((r = GD->h2d(&g_drv, g->s, sc_src, (size_t)t->Mp * nb * 2))) { snprintf(errbuf, sizeof errbuf, "H2D scales (%d)", r); return -1; }
+        size_t sb = gpu_tensor_sbytes(t);
+        if ((r = GD->mem_alloc(&g_drv, sb, &g->s))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
+        if ((r = GD->h2d(&g_drv, g->s, src.sc, sb))) { snprintf(errbuf, sizeof errbuf, "H2D scales (%d)", r); return -1; }
         g->mn = g->s;
     }
-    size_t qb = (t->fmt == QF_Q4 || t->fmt == QF_Q4K) ? (size_t)t->Mp * nb * 16 : (size_t)t->Mp * t->K;
+    size_t qb = gpu_tensor_qbytes(t);
     if ((r = GD->mem_alloc(&g_drv, qb, &g->q))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc quants (%d)", r); return -1; }
-    if ((r = GD->h2d(&g_drv, g->q, q_src, qb))) { snprintf(errbuf, sizeof errbuf, "H2D quants (%d)", r); return -1; }
+    if ((r = GD->h2d(&g_drv, g->q, src.q, qb))) { snprintf(errbuf, sizeof errbuf, "H2D quants (%d)", r); return -1; }
     g->ready = 1;
     return 0;
 }
@@ -1140,16 +1164,25 @@ void gpu_clear_shapes(void) {
     GS->g_nrule = 0;
 }
 
-double gpu_bench_async(GpuTensor *g, int iters) {
+static double gpu_bench_common(GpuTensor *g, int iters, int warmup,
+                               int (*step)(GpuTensor *)) {
     static float *sx = NULL;
-    if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
+    static int sx_n = 0;
+    if (g->K > sx_n) {
+        float *ns = realloc(sx, (size_t)g->K * 4);
+        if (!ns) return -1;
+        sx = ns;
+        for (int i = sx_n; i < g->K; i++) sx[i] = 0;
+        sx_n = g->K;
+    }
+    for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f;
     GD->h2d(&g_drv, (CUdeviceptr)GS->g_x, sx, (size_t)g->K * 4);
-    for (int i = 0; i < 20; i++) if (launch_nosync(g)) return -1;
+    for (int i = 0; i < warmup; i++) if (step(g)) return -1;
     GD->sync(&g_drv);
     double best = 1e30;
-    for (int round = 0; round < 3; round++) {
+    for (int round = 0; round < 3; round++) {          // clocks drift; keep the best round
         double t0 = kllm_now_ms();
-        for (int i = 0; i < iters; i++) if (launch_nosync(g)) return -1;
+        for (int i = 0; i < iters; i++) if (step(g)) return -1;
         GD->sync(&g_drv);
         double ms = kllm_dt_ms(t0) / iters;
         if (ms < best) best = ms;
@@ -1157,31 +1190,21 @@ double gpu_bench_async(GpuTensor *g, int iters) {
     return best;
 }
 
+double gpu_bench_async(GpuTensor *g, int iters) {
+    return gpu_bench_common(g, iters, 20, launch_nosync);
+}
+
 double gpu_bench(GpuTensor *g, int iters) {
-    static float *sx = NULL;
-    if (!sx) { sx = calloc((size_t)g->K, 4); for (int i = 0; i < g->K; i++) sx[i] = (float)(i % 17) * 0.01f; }
-    GD->h2d(&g_drv, (CUdeviceptr)GS->g_x, sx, (size_t)g->K * 4);
-    for (int i = 0; i < 10; i++) if (launch(g)) return -1;
-    GD->sync(&g_drv);
-    double best = 1e30;
-    for (int round = 0; round < 3; round++) {          // clocks drift; keep the best round
-        double t0 = kllm_now_ms();
-        for (int i = 0; i < iters; i++) if (launch(g)) return -1;
-        GD->sync(&g_drv);
-        double t1 = kllm_now_ms();
-        double ms = (t1 - t0) / iters;
-        if (ms < best) best = ms;
-    }
-    return best;
+    return gpu_bench_common(g, iters, 10, launch);
 }
 
 int gpu_load_module(const char *path, const char *entry, void **fnout) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { snprintf(errbuf, sizeof errbuf, "cannot open %s", path); return -1; }
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    char *ptx = malloc(sz + 1);
-    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); snprintf(errbuf, sizeof errbuf, "read %s", path); return -1; }
-    ptx[sz] = 0; fclose(fp);
+    int opened = 0;
+    char *ptx = read_ptx_file(path, NULL, &opened);
+    if (!ptx) {
+        snprintf(errbuf, sizeof errbuf, "%s %s", opened ? "read" : "cannot open", path);
+        return -1;
+    }
     void *mod = NULL;
     int r = GD->module_load(&g_drv, ptx, &mod);
     free(ptx);
@@ -1194,12 +1217,12 @@ int gpu_load_module(const char *path, const char *entry, void **fnout) {
 // file once per kernel used to JIT it 16+ times; this keeps startup cheap and
 // keeps every function in a single module.
 int gpu_load_module_multi(const char *path, const char *const *names, void **fns, int n) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { snprintf(errbuf, sizeof errbuf, "cannot open %s", path); return -1; }
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    char *ptx = malloc(sz + 1);
-    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); snprintf(errbuf, sizeof errbuf, "read %s", path); return -1; }
-    ptx[sz] = 0; fclose(fp);
+    int opened = 0;
+    char *ptx = read_ptx_file(path, NULL, &opened);
+    if (!ptx) {
+        snprintf(errbuf, sizeof errbuf, "%s %s", opened ? "read" : "cannot open", path);
+        return -1;
+    }
     void *mod = NULL;
     int r = GD->module_load(&g_drv, ptx, &mod);
     free(ptx);
@@ -1316,12 +1339,16 @@ const char *gpu_last_error(void) { return errbuf; }
 // JIT-compile a PTX file without caching it: catches invalid PTX before benchmarking.
 int gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, char *err, int errlen) {
     char jitlog[8192] = {0};
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { snprintf(err, errlen, "cannot open"); return -1; }
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    char *ptx = malloc(sz + 1);
-    if (!ptx || fread(ptx, 1, sz, fp) != (size_t)sz) { fclose(fp); free(ptx); snprintf(err, errlen, "read failed"); return -1; }
-    ptx[sz] = 0; fclose(fp);
+    if (load_driver()) {
+        snprintf(err, errlen, "CUDA driver unavailable%s%s", errbuf[0] ? ": " : "", errbuf);
+        return -1;
+    }
+    int opened = 0;
+    char *ptx = read_ptx_file(path, NULL, &opened);
+    if (!ptx) {
+        snprintf(err, errlen, "%s", opened ? "read failed" : "cannot open");
+        return -1;
+    }
     CUmodule mod;
     if (!g_drv.cuModuleLoadDataEx) g_drv.cuModuleLoadDataEx = (void*)dlsym(culib, "cuModuleLoadDataEx");
     CUresult r;
