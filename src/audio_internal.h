@@ -1,8 +1,8 @@
 // audio_internal.h — state shared by audio.c and the architecture loaders.
 //
 // audio.c owns the engine shell, metadata peek, WAV loading and the slot
-// registry; audio_gemma4.c owns the gemma4a weights, log-mel frontend and CPU
-// Conformer encoder.
+// registry; audio_gemma4.c owns the gemma4a weights and CPU Conformer
+// encoder, and audio_gemma4_mel.c owns the log-mel frontend.
 #ifndef KLLM_AUDIO_INTERNAL_H
 #define KLLM_AUDIO_INTERNAL_H
 #include "slots.h"
@@ -34,7 +34,8 @@ float *audio_load_mat(GgufFile *g, const char *name, int rows, int cols);
 float *audio_load_f32_opt(GgufFile *g, const char *name, size_t want);
 float *audio_load_mat_opt(GgufFile *g, const char *name, int rows, int cols);
 
-// Gemma 4 audio tower (audio_gemma4.c).
+// Gemma 4 audio tower (audio_gemma4.c) and log-mel frontend
+// (audio_gemma4_mel.c).
 int  audio_gemma4_load(struct AudioEngine *a, GgufFile *g);
 void audio_gemma4_free(struct AudioEngine *a);
 int  audio_gemma4_preprocess(const struct AudioEngine *a, const float *samples,
