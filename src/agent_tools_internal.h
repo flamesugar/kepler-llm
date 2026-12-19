@@ -59,6 +59,11 @@ int agent_browser_read_page(int tab, int max_chars, int max_links, char **out);
 int agent_doc_write(const char *path, const char *format, const char *title,
                     const char *content, char **out, char **err);
 
+// Native PDF text extraction (agent_pdf_read.c): returns allocated UTF-8 text
+// or a concrete error for encrypted, malformed or image-only PDFs.
+int agent_pdf_extract(const unsigned char *data, size_t n, char **out,
+                      char **err);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

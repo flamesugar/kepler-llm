@@ -368,16 +368,29 @@ Every `webSocketDebuggerUrl` must be loopback on the same port; an
 unreachable/invalid endpoint, missing tab and CDP errors return a concrete
 error. Its policy resource is `tab:<N>` (`policy read_page ...
 allow|ask|deny`).
+`read_file` (no approval, also available in `plan`) reads a text file as
+numbered lines with `offset`/`limit` and `[truncated]` markers; binary files
+with a NUL byte are rejected. If a file starts with `%PDF-` (within the first
+1024 bytes), `read_file` extracts selectable text natively with no helpers or
+libraries: it parses objects and streams (`FlateDecode` through a built-in
+zlib/Deflate decoder, `ASCIIHexDecode`/`ASCII85Decode`), `/ObjStm` object
+streams, the page tree with inherited resources, `/ToUnicode` CMaps
+(`bfchar`/`bfrange`/`codespacerange`, Type0 `Identity-H`) and simple WinAnsi
+fonts, then emits the text as the same numbered lines with `offset`/`limit`.
+Encrypted, malformed or text-less (scanned) PDFs return a concrete error;
+limits are 64 MiB per file and 8 MiB of extracted text.
 `write_doc` builds a document from Markdown-like text (`#` headings,
 paragraphs, `-`/`1.` lists, `---` rules): formats `txt`, `md`, `csv`, `json`
 (validated), `html` (standalone styled page), `docx` (WordprocessingML),
-`xlsx` (CSV into an Excel sheet) and `pdf` (A4, wrapping by real glyph
+`xlsx` (CSV into an Excel sheet), `pptx` (PowerPoint: `#`/`##` and `---`
+start a new slide, `###` is a bold subheading, a body-only first slide gets
+the `title`) and `pdf` (A4, wrapping by real glyph
 advances, multiple pages; embeds a TrueType font as Type0/Identity-H with a
 ToUnicode map, so Cyrillic text can be copied and searched). The format comes
 from the path extension or the `format` argument; `title` sets the HTML
-title, DOCX heading, XLSX sheet name and PDF title. `.docx`/`.xlsx` are
-packed by a built-in ZIP writer (stored entries, CRC32) with no `zip` or
-office suite. For PDF the font is taken from `KEPLER_PDF_FONT` or looked up
+title, DOCX heading, XLSX sheet name, PDF title and PPTX title.
+`.docx`/`.xlsx`/`.pptx` are packed by a built-in ZIP writer (stored entries,
+CRC32) with no `zip` or office suite. For PDF the font is taken from `KEPLER_PDF_FONT` or looked up
 among DejaVu Sans, Liberation Sans, FreeSans, Noto Sans and fonts in
 `~/.local/share/fonts`/`~/.fonts`; when none is found the tool returns a
 concrete error. It needs approval; its policy resource is the file path. `open` launches

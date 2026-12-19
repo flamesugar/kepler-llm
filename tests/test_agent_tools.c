@@ -268,6 +268,220 @@ static int doc_tool(const char *path, const char *format, const char *title,
     return rc;
 }
 
+
+// ---- PDF read_file fixtures -----------------------------------------------
+
+static uint32_t adler32_test(const unsigned char *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; i++) {
+        a = (a + p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+// Wrap bytes in a zlib stream using stored Deflate blocks (level 0).
+static unsigned char *zlib_stored_test(const unsigned char *in, size_t n,
+                                       size_t *outn) {
+    size_t cap = 2 + 5 + n + 4;
+    unsigned char *o = malloc(cap);
+    if (!o) return NULL;
+    size_t k = 0;
+    o[k++] = 0x78;
+    o[k++] = 0x01;
+    o[k++] = 0x01; // BFINAL=1, BTYPE=00 (stored)
+    o[k++] = (unsigned char)(n & 0xFF);
+    o[k++] = (unsigned char)((n >> 8) & 0xFF);
+    o[k++] = (unsigned char)(~n & 0xFF);
+    o[k++] = (unsigned char)(((~n) >> 8) & 0xFF);
+    memcpy(o + k, in, n);
+    k += n;
+    uint32_t ad = adler32_test(in, n);
+    o[k++] = (unsigned char)(ad >> 24);
+    o[k++] = (unsigned char)(ad >> 16);
+    o[k++] = (unsigned char)(ad >> 8);
+    o[k++] = (unsigned char)ad;
+    *outn = k;
+    return o;
+}
+
+static void pdf_fixture_obj(KlBuf *b, int num, const char *body) {
+    kl_buf_addf(b, "%d 0 obj\n%s\nendobj\n", num, body);
+}
+
+static void pdf_fixture_stream(KlBuf *b, int num, const char *extra,
+                               const unsigned char *data, size_t len) {
+    kl_buf_addf(b, "%d 0 obj\n<< /Length %zu%s%s >>\nstream\n", num, len,
+                (extra && *extra) ? " " : "", extra ? extra : "");
+    kl_buf_add(b, data, len);
+    kl_buf_s(b, "\nendstream\nendobj\n");
+}
+
+static int pdf_fixture_save(const char *path, KlBuf *b) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { kl_buf_free(b); return -1; }
+    int ok = (b->n == 0 || fwrite(b->p, 1, b->n, f) == b->n);
+    if (fclose(f) != 0) ok = 0;
+    kl_buf_free(b);
+    return ok ? 0 : -1;
+}
+
+static void pdf_fixture_end(KlBuf *b, const char *trailer_extra) {
+    kl_buf_s(b, "trailer\n<< /Size 99 /Root 1 0 R");
+    if (trailer_extra) {
+        kl_buf_s(b, " ");
+        kl_buf_s(b, trailer_extra);
+    }
+    kl_buf_s(b, " >>\n%%EOF\n");
+}
+
+// Fixed-Huffman Flate stream of "BT /F1 12 Tf 72 720 Td <0001..0007> Tj ET".
+static const unsigned char pdf_flate_cyr[] = {
+    0x78, 0xda, 0x73, 0x0a, 0x51, 0xd0, 0x77, 0x33, 0x54, 0x30, 0x34, 0x52,
+    0x08, 0x49, 0x53, 0x30, 0x37, 0x02, 0x22, 0x03, 0x85, 0x90, 0x14, 0x05,
+    0x1b, 0x03, 0x03, 0x03, 0x43, 0x20, 0x36, 0x02, 0x62, 0x63, 0x20, 0x36,
+    0x01, 0x62, 0x53, 0x20, 0x36, 0x03, 0x62, 0x73, 0x3b, 0x85, 0x90, 0x2c,
+    0x05, 0xd7, 0x10, 0x00, 0x6f, 0xcb, 0x0c, 0x61
+};
+
+// Dynamic-Huffman Flate stream of a WinAnsi text block with four lines.
+static const unsigned char pdf_flate_dyn[] = {
+    0x78, 0xda, 0x35, 0x90, 0xcd, 0x4e, 0x03, 0x31, 0x0c, 0x84, 0xef, 0x7d,
+    0x8a, 0x39, 0x82, 0x54, 0x2d, 0xb4, 0x17, 0xee, 0x08, 0xb8, 0xc0, 0x71,
+    0x79, 0x80, 0x34, 0x71, 0xb7, 0x2e, 0xf9, 0x6b, 0x62, 0x2f, 0x85, 0xa7,
+    0xc7, 0xdb, 0x15, 0x52, 0x0e, 0xb1, 0x1d, 0xcf, 0x7c, 0x93, 0xe7, 0x11,
+    0x0f, 0x6f, 0x3b, 0xec, 0xf6, 0x18, 0x8f, 0x78, 0xda, 0xdb, 0x79, 0xc4,
+    0x18, 0x70, 0xf7, 0x4e, 0x35, 0x52, 0x43, 0x28, 0x5e, 0x13, 0x65, 0x01,
+    0x5d, 0xa5, 0x39, 0x2f, 0x5c, 0x32, 0x84, 0xba, 0x0c, 0x18, 0x4f, 0x84,
+    0x8b, 0xb2, 0xff, 0xc2, 0xa1, 0x95, 0xef, 0x8c, 0x63, 0xb9, 0xe2, 0xac,
+    0xa9, 0x76, 0x94, 0xd9, 0x16, 0xc5, 0xc6, 0xd1, 0xfd, 0xfe, 0x98, 0xc2,
+    0x34, 0x6c, 0x3e, 0x4a, 0xa3, 0x04, 0xae, 0x5d, 0x93, 0x35, 0x62, 0x69,
+    0xe8, 0x2c, 0x70, 0x89, 0x64, 0x0b, 0x5f, 0x72, 0x27, 0x2f, 0x24, 0xda,
+    0xe0, 0x02, 0x57, 0xee, 0x9e, 0xf3, 0x04, 0x8a, 0x6c, 0xc3, 0x4e, 0xc1,
+    0x16, 0x40, 0xac, 0x3d, 0x95, 0x60, 0xd6, 0xa9, 0xda, 0x32, 0x67, 0xcf,
+    0x81, 0x83, 0x1a, 0x97, 0x8a, 0xd9, 0x1c, 0x4c, 0x1e, 0x24, 0xab, 0x34,
+    0x21, 0xb9, 0x29, 0x3b, 0xb8, 0xc8, 0x17, 0x75, 0xc3, 0xe6, 0xd3, 0xe0,
+    0x33, 0x27, 0xd3, 0x46, 0xe2, 0xe5, 0x32, 0x5b, 0xe9, 0xd2, 0x76, 0xa1,
+    0xef, 0xc8, 0xa5, 0x4b, 0xd3, 0x60, 0xf9, 0xa8, 0x79, 0x16, 0x77, 0x4b,
+    0xa8, 0x31, 0xba, 0xe4, 0xcb, 0xaa, 0xbc, 0x3c, 0xe2, 0xce, 0x8b, 0xd3,
+    0x4d, 0x92, 0xab, 0x3d, 0x06, 0x39, 0x03, 0x4f, 0xc6, 0x54, 0xd6, 0x00,
+    0x66, 0x25, 0xc3, 0xe6, 0x65, 0x91, 0x74, 0x2a, 0x04, 0x6e, 0x6a, 0x24,
+    0x6b, 0x56, 0xce, 0x68, 0x54, 0x1b, 0x9d, 0x28, 0x07, 0x6a, 0x16, 0xdc,
+    0x1a, 0x73, 0x89, 0x5a, 0xcd, 0x8e, 0x0c, 0xc7, 0x92, 0x82, 0x7a, 0x27,
+    0x78, 0x8e, 0xf1, 0xff, 0x87, 0x2c, 0x90, 0xe2, 0xa8, 0x13, 0x3b, 0x41,
+    0x5e, 0x80, 0x50, 0x5d, 0xb3, 0x42, 0xdb, 0x70, 0x8f, 0xf1, 0x8c, 0xd7,
+    0xf1, 0x0f, 0x42, 0xcf, 0x9f, 0x2a
+};
+
+
+static int make_pdf_win_fixture(const char *path) {
+    static const char content1[] =
+        "BT /F1 12 Tf 72 720 Td (Hello PDF & more) Tj 0 -14 Td (Second line) Tj ET";
+    static const char content2[] =
+        "BT /F1 12 Tf 72 720 Td (Page two) Tj ET";
+    static const char digits[] = "0123456789ABCDEF";
+    size_t z1n = 0;
+    unsigned char *z1 = zlib_stored_test((const unsigned char *)content1,
+                                         strlen(content1), &z1n);
+    if (!z1) return -1;
+    KlBuf hex2 = {0};
+    for (size_t i = 0; content2[i]; i++) {
+        unsigned char c = (unsigned char)content2[i];
+        kl_buf_c(&hex2, digits[c >> 4]);
+        kl_buf_c(&hex2, digits[c & 15]);
+    }
+    kl_buf_c(&hex2, '>');
+    KlBuf b = {0};
+    kl_buf_s(&b, "%PDF-1.4\n");
+    pdf_fixture_obj(&b, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf_fixture_obj(&b, 2, "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>");
+    pdf_fixture_obj(&b, 3, "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>");
+    pdf_fixture_obj(&b, 4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    pdf_fixture_obj(&b, 5, "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>");
+    pdf_fixture_stream(&b, 6, "/Filter /FlateDecode", z1, z1n);
+    pdf_fixture_stream(&b, 7, "/Filter /ASCIIHexDecode",
+                       (const unsigned char *)(hex2.p ? hex2.p : ""), hex2.n);
+    pdf_fixture_end(&b, NULL);
+    free(z1);
+    kl_buf_free(&hex2);
+    return pdf_fixture_save(path, &b);
+}
+
+static int make_pdf_cyr_fixture(const char *path) {
+    static const char cmap[] =
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "1 begincodespacerange\n"
+        "<0000> <FFFF>\n"
+        "endcodespacerange\n"
+        "5 beginbfchar\n"
+        "<0001> <041F>\n"
+        "<0002> <0440>\n"
+        "<0003> <0438>\n"
+        "<0004> <0432>\n"
+        "<0005> <0435>\n"
+        "endbfchar\n"
+        "1 beginbfrange\n"
+        "<0006> <0007> <0442>\n"
+        "endbfrange\n"
+        "endcmap\n"
+        "end\n"
+        "end\n";
+    KlBuf b = {0};
+    kl_buf_s(&b, "%PDF-1.5\n");
+    pdf_fixture_obj(&b, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf_fixture_obj(&b, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf_fixture_obj(&b, 3, "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>");
+    pdf_fixture_obj(&b, 4, "<< /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /ToUnicode 6 0 R >>");
+    pdf_fixture_stream(&b, 5, "/Filter /FlateDecode", pdf_flate_cyr,
+                       sizeof pdf_flate_cyr);
+    pdf_fixture_stream(&b, 6, NULL, (const unsigned char *)cmap,
+                       strlen(cmap));
+    pdf_fixture_end(&b, NULL);
+    return pdf_fixture_save(path, &b);
+}
+
+static int make_pdf_dyn_fixture(const char *path) {
+    KlBuf b = {0};
+    kl_buf_s(&b, "%PDF-1.5\n");
+    pdf_fixture_obj(&b, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+    pdf_fixture_obj(&b, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf_fixture_obj(&b, 3, "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>");
+    pdf_fixture_obj(&b, 4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    pdf_fixture_stream(&b, 5, "/Filter /FlateDecode", pdf_flate_dyn,
+                       sizeof pdf_flate_dyn);
+    pdf_fixture_end(&b, NULL);
+    return pdf_fixture_save(path, &b);
+}
+
+// kind: 0 encrypted, 1 malformed (no /Pages), 2 scanned page with no text.
+static int make_pdf_error_fixture(const char *path, int kind) {
+    KlBuf b = {0};
+    kl_buf_s(&b, "%PDF-1.4\n");
+    if (kind == 0) {
+        static const char body[] = "BT /F1 12 Tf 72 720 Td (secret) Tj ET";
+        pdf_fixture_obj(&b, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+        pdf_fixture_obj(&b, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pdf_fixture_obj(&b, 3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+        pdf_fixture_stream(&b, 4, NULL, (const unsigned char *)body,
+                           strlen(body));
+        pdf_fixture_end(&b, "/Encrypt 9 0 R");
+    } else if (kind == 1) {
+        pdf_fixture_obj(&b, 1, "<< /Type /Catalog >>");
+        pdf_fixture_end(&b, NULL);
+    } else {
+        static const char body[] = "q 100 0 0 100 0 0 cm /Im1 Do Q";
+        pdf_fixture_obj(&b, 1, "<< /Type /Catalog /Pages 2 0 R >>");
+        pdf_fixture_obj(&b, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pdf_fixture_obj(&b, 3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+        pdf_fixture_stream(&b, 4, NULL, (const unsigned char *)body,
+                           strlen(body));
+        pdf_fixture_end(&b, NULL);
+    }
+    return pdf_fixture_save(path, &b);
+}
+
 // ---- fake loopback Chrome DevTools Protocol server for read_page ----------
 
 static int test_read_n(int fd, void *buf, size_t n) {
@@ -2030,6 +2244,9 @@ int main(void) {
     {
         char p_txt[512], p_md[512], p_html[512], p_json[512], p_csv[512];
         char p_docx[512], p_xlsx[512], p_pdf[512], p_pdf2[512], p_bad[512];
+        char p_pptx[512], p_pptx2[512];
+        char p_win[512], p_cyr[512], p_dyn[512];
+        char p_enc[512], p_malf[512], p_scan[512];
         snprintf(p_txt, sizeof p_txt, "%s/out.txt", dir);
         snprintf(p_md, sizeof p_md, "%s/out.md", dir);
         snprintf(p_html, sizeof p_html, "%s/out.html", dir);
@@ -2040,6 +2257,14 @@ int main(void) {
         snprintf(p_pdf, sizeof p_pdf, "%s/out.pdf", dir);
         snprintf(p_pdf2, sizeof p_pdf2, "%s/long.pdf", dir);
         snprintf(p_bad, sizeof p_bad, "%s/out.bin", dir);
+        snprintf(p_pptx, sizeof p_pptx, "%s/slides.pptx", dir);
+        snprintf(p_pptx2, sizeof p_pptx2, "%s/title.pptx", dir);
+        snprintf(p_win, sizeof p_win, "%s/win.pdf", dir);
+        snprintf(p_cyr, sizeof p_cyr, "%s/cyr.pdf", dir);
+        snprintf(p_dyn, sizeof p_dyn, "%s/dyn.pdf", dir);
+        snprintf(p_enc, sizeof p_enc, "%s/enc.pdf", dir);
+        snprintf(p_malf, sizeof p_malf, "%s/malf.pdf", dir);
+        snprintf(p_scan, sizeof p_scan, "%s/scan.pdf", dir);
 
         const char *md =
             "# Заголовок\n\n"
@@ -2155,6 +2380,78 @@ int main(void) {
               "write_doc: XLSX writes numbers and quoted CSV fields");
         free(z);
 
+        // PPTX: real OOXML slides, title/body shapes, lists and core props.
+        const char *slides =
+            "# Первый слайд\n\n"
+            "Текст с **жирным**, <тегом> & \"кавычками\".\n\n"
+            "- пункт раз\n- пункт два\n\n"
+            "1. шаг один\n2. шаг два\n\n"
+            "### Подробности\n\n"
+            "## Второй слайд\nТекст второго.\n\n"
+            "---\n\n"
+            "Третий слайд";
+        check(doc_tool(p_pptx, NULL, "Презентация", slides, &res2) == 0 &&
+              has(res2, "(pptx)") && has(res2, "wrote "),
+              "write_doc: PPTX created");
+        free(res2); res2 = NULL;
+        size_t pzlen = 0;
+        unsigned char *pz = (unsigned char *)read_file_all(p_pptx, &pzlen);
+        check(pz && pzlen > 4 && pz[0] == 'P' && pz[1] == 'K' && pz[2] == 3 && pz[3] == 4,
+              "write_doc: PPTX starts with a ZIP header");
+        check(pz && zip_lookup(pz, pzlen, "[Content_Types].xml", "presentationml.presentation.main+xml") == 1 &&
+              zip_lookup(pz, pzlen, "[Content_Types].xml", "/ppt/slides/slide3.xml") == 1 &&
+              zip_lookup(pz, pzlen, "_rels/.rels", "ppt/presentation.xml") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/presentation.xml", "<p:sldId id=\"256\" r:id=\"rId2\"/>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/presentation.xml", "<p:sldId id=\"258\" r:id=\"rId4\"/>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/presentation.xml", "<p:sldSz cx=\"12192000\" cy=\"6858000\"") == 1,
+              "write_doc: PPTX package lists presentation and three slides");
+        check(pz && zip_lookup(pz, pzlen, "ppt/_rels/presentation.xml.rels", "slides/slide3.xml") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/_rels/presentation.xml.rels", "slideMasters/slideMaster1.xml") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/_rels/presentation.xml.rels", "theme/theme1.xml") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slideMasters/slideMaster1.xml", "<p:clrMap ") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slideLayouts/slideLayout1.xml", "type=\"blank\"") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/theme/theme1.xml", "<a:clrScheme ") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/_rels/slide3.xml.rels", "slideLayout1.xml") == 1,
+              "write_doc: PPTX master, layout, theme and slide rels are valid");
+        check(pz && zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "<a:t>Первый слайд</a:t>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "Текст с жирным, &lt;тегом&gt; &amp; &quot;кавычками&quot;.") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "<a:buChar char=\"\xE2\x80\xA2\"/>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "<a:buAutoNum type=\"arabicPeriod\" startAt=\"2\"/>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "<a:t>Подробности</a:t>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "sz=\"2200\"") == 1,
+              "write_doc: PPTX slide renders title, text, bullets, numbers and subheading");
+        check(pz && zip_lookup(pz, pzlen, "ppt/slides/slide2.xml", "<a:t>Второй слайд</a:t>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide2.xml", "Текст второго.") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide3.xml", "Третий слайд") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide3.xml", "name=\"Title\"") == 0,
+              "write_doc: PPTX headings and rules start new slides");
+        check(pz && zip_lookup(pz, pzlen, "docProps/core.xml", "<dc:title>Презентация</dc:title>") == 1 &&
+              zip_lookup(pz, pzlen, "docProps/core.xml", "dcterms:W3CDTF") == 1 &&
+              zip_lookup(pz, pzlen, "docProps/core.xml", "Kepler write_doc") == 1 &&
+              zip_lookup(pz, pzlen, "docProps/app.xml", "<Slides>3</Slides>") == 1,
+              "write_doc: PPTX metadata records title, timestamp and slide count");
+        free(pz);
+
+        check(doc_tool(p_pptx2, NULL, "Титул", "- один\n- два", &res2) == 0,
+              "write_doc: PPTX with titled lead slide created");
+        free(res2); res2 = NULL;
+        pz = (unsigned char *)read_file_all(p_pptx2, &pzlen);
+        check(pz && zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "<a:t>Титул</a:t>") == 1 &&
+              zip_lookup(pz, pzlen, "ppt/slides/slide1.xml", "<a:t>один</a:t>") == 1 &&
+              zip_lookup(pz, pzlen, "docProps/app.xml", "<Slides>1</Slides>") == 1,
+              "write_doc: PPTX title argument titles a body-only first slide");
+        free(pz);
+        unlink(p_pptx2);
+
+        check(doc_tool(p_bad, "pptx", "Формат", "Текст", &res2) == 0 &&
+              has(res2, "(pptx)"), "write_doc: explicit pptx format overrides extension");
+        free(res2); res2 = NULL;
+        pz = (unsigned char *)read_file_all(p_bad, &pzlen);
+        check(pz && pzlen > 4 && pz[0] == 'P' && pz[1] == 'K',
+              "write_doc: explicit pptx format writes a ZIP package");
+        free(pz);
+        unlink(p_bad);
+
         // PDF: embedded TrueType, ToUnicode, xref, title and multi-page flow.
         const char *old_font = getenv("KEPLER_PDF_FONT");
         char *saved_font = old_font ? strdup(old_font) : NULL;
@@ -2212,12 +2509,90 @@ int main(void) {
             check(pdf && pages > 1 && pdf_xref_ok(pdf, plen),
                   "write_doc: multi-page PDF has pages and valid xref");
             free(pdf);
+
+            char pdfargs[600];
+            char *pdfres = NULL;
+            snprintf(pdfargs, sizeof pdfargs, "{\"path\":\"%s\"}", p_pdf);
+            check(agent_tool_run("read_file", pdfargs, &pdfres) == 0 &&
+                  has(pdfres, "     1\tОтчёт") &&
+                  has(pdfres, "Заголовок") &&
+                  has(pdfres, "жирный") &&
+                  has(pdfres, "• пункт один") &&
+                  has(pdfres, "1. шаг один") &&
+                  has(pdfres, "Итог") &&
+                  has(pdfres, "<tag> & \"цитата\""),
+                  "read_file: extracts Cyrillic text from generated PDF");
+            free(pdfres);
             unlink(p_pdf2);
         } else {
             check(doc_tool(p_pdf, NULL, "Отчёт", md, &res2) == -1 &&
                   has(res2, "no TrueType font found"),
                   "write_doc: PDF reports missing font on this system");
             free(res2); res2 = NULL;
+        }
+
+        // read_file native PDF extraction: filters, ToUnicode, errors.
+        {
+            char rargs[600];
+            char *rr = NULL;
+            check(make_pdf_win_fixture(p_win) == 0,
+                  "read_file PDF fixture: WinAnsi pages with stored Flate and ASCIIHex");
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_win);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 &&
+                  has(rr, "     1\tHello PDF & more") &&
+                  has(rr, "     2\tSecond line") &&
+                  has(rr, "     4\tPage two"),
+                  "read_file: extracts WinAnsi pages, stored Flate and ASCIIHex");
+            free(rr); rr = NULL;
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":2,\"limit\":1}", p_win);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 &&
+                  has(rr, "     2\tSecond line") && !has(rr, "Hello PDF") &&
+                  has(rr, "truncated"),
+                  "read_file: extracted PDF text honors offset, limit and truncation");
+            free(rr); rr = NULL;
+
+            check(make_pdf_cyr_fixture(p_cyr) == 0,
+                  "read_file PDF fixture: Type0 ToUnicode with fixed Flate");
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_cyr);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 &&
+                  has(rr, "     1\tПривету"),
+                  "read_file: extracts Cyrillic via ToUnicode bfchar and bfrange");
+            free(rr); rr = NULL;
+
+            check(make_pdf_dyn_fixture(p_dyn) == 0,
+                  "read_file PDF fixture: dynamic-Huffman Flate");
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_dyn);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 &&
+                  has(rr, "     1\tKepler document extraction test.") &&
+                  has(rr, "Duis aute irure dolor in reprehenderit") &&
+                  strstr(rr, "Lorem ipsum") < strstr(rr, "Duis aute irure"),
+                  "read_file: extracts text from dynamic-Huffman Flate stream");
+            free(rr); rr = NULL;
+
+            check(make_pdf_error_fixture(p_enc, 0) == 0,
+                  "read_file PDF fixture: encrypted trailer");
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_enc);
+            check(agent_tool_run("read_file", rargs, &rr) == -1 &&
+                  has(rr, "encrypted PDF is not supported"),
+                  "read_file: rejects encrypted PDF with a concrete error");
+            free(rr); rr = NULL;
+
+            check(make_pdf_error_fixture(p_malf, 1) == 0,
+                  "read_file PDF fixture: malformed catalog");
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_malf);
+            check(agent_tool_run("read_file", rargs, &rr) == -1 &&
+                  has(rr, "no /Pages tree"),
+                  "read_file: reports malformed PDF structure concretely");
+            free(rr); rr = NULL;
+
+            check(make_pdf_error_fixture(p_scan, 2) == 0,
+                  "read_file PDF fixture: image-only page");
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == -1 &&
+                  has(rr, "no extractable text"),
+                  "read_file: reports PDFs without selectable text");
+            free(rr);
         }
 
         char *sum = agent_tool_summary("write_doc", "{\"path\":\"out.docx\"}");
@@ -2242,6 +2617,9 @@ int main(void) {
 
         unlink(p_txt); unlink(p_md); unlink(p_html); unlink(p_csv);
         unlink(p_docx); unlink(p_xlsx); unlink(p_pdf); unlink(p_pdf2);
+        unlink(p_pptx); unlink(p_pptx2);
+        unlink(p_win); unlink(p_cyr); unlink(p_dyn);
+        unlink(p_enc); unlink(p_malf); unlink(p_scan);
     }
 
     unlink(report); unlink(cyr);

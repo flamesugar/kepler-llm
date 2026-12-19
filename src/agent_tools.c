@@ -138,7 +138,7 @@ int agent_tool_expand_path(const char *in, char *out, size_t cap) {
 
 static const ChatTool g_agent[] = {
     { "read_file",
-      "Read a UTF-8 text file. Returns numbered lines; large files are truncated. Path may start with ~ or Desktop/.",
+      "Read a UTF-8 text file or extract selectable text from a PDF. Returns numbered lines; large files are truncated. Path may start with ~ or Desktop/.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
       "\"offset\":{\"type\":\"integer\",\"description\":\"First line to return (1-based).\"},"
@@ -214,14 +214,15 @@ static const ChatTool g_agent[] = {
     { "write_doc",
       "Create a document from Markdown-like text. Formats: txt, md, csv, json "
       "(validated), html (styled standalone page), docx (Word), xlsx (Excel; "
-      "\"content\" is CSV) and pdf (embedded TrueType font, selectable Unicode "
+      "\"content\" is CSV), pptx (PowerPoint slides; #/## headings and --- "
+      "start slides) and pdf (embedded TrueType font, selectable Unicode "
       "and Cyrillic). The format is taken from the file extension unless "
       "\"format\" is given. Markdown supports #/##/### headings, paragraphs, "
       "- bullet and 1. numbered lists, and --- rules.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"Output path; the extension selects the format. May start with ~ or Desktop/.\"},"
-      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: txt, md, csv, json, html, docx, xlsx or pdf.\"},"
-      "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, PDF title, XLSX sheet name).\"},"
+      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: txt, md, csv, json, html, docx, xlsx, pptx or pdf.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, PPTX/PDF title, XLSX sheet name).\"},"
       "\"content\":{\"type\":\"string\",\"description\":\"Markdown-like body, or CSV rows for xlsx.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
     { "run_command",
@@ -767,6 +768,49 @@ char *agent_tool_resource(const char *name, const char *args) {
 
 typedef KlBuf Buf;
 
+#define READ_PDF_MAX_BYTES (64u * 1024u * 1024u)
+
+static int format_extracted_lines(const char *path, const char *txt, size_t len,
+                                  int off, int lim, char **out) {
+    KlBuf b = {0};
+    size_t pos = 0;
+    int lineno = 0, kept = 0, truncated = 0;
+    while (pos < len) {
+        lineno++;
+        size_t start = pos;
+        while (pos < len && txt[pos] != '\n') pos++;
+        size_t end = pos;
+        if (pos < len && txt[pos] == '\n') pos++;
+        if (lineno < off) continue;
+        if (kept >= lim || b.n >= READ_MAX_BYTES) { truncated = 1; break; }
+        char num[32];
+        int nn = snprintf(num, sizeof num, "%6d\t", lineno);
+        if (kl_buf_add(&b, num, (size_t)nn) ||
+            kl_buf_add(&b, txt + start, end - start) || kl_buf_c(&b, '\n')) {
+            free(b.p);
+            *out = strdup("ERROR: out of memory reading extracted text.");
+            return -1;
+        }
+        kept++;
+    }
+    if (kept == 0) {
+        if (lineno == 0)
+            *out = kl_asprintf("(%s is empty)", path);
+        else
+            *out = kl_asprintf("(offset %d is past the end of %s, %d lines)",
+                               off, path, lineno);
+        free(b.p);
+        return 0;
+    }
+    if (truncated && kl_buf_s(&b, "\n[truncated: use offset/limit to read further]\n")) {
+        free(b.p);
+        *out = strdup("ERROR: out of memory reading extracted text.");
+        return -1;
+    }
+    *out = b.p ? b.p : strdup("(empty)");
+    return 0;
+}
+
 static int tool_read_file(const char *args, char **out) {
     char path[PATH_MAX], raw[PATH_MAX];
     if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
@@ -788,6 +832,55 @@ static int tool_read_file(const char *args, char **out) {
         *out = kl_asprintf("ERROR: cannot open %s: %s", path, strerror(errno));
         return -1;
     }
+    unsigned char head[1024];
+    size_t hlen = fread(head, 1, sizeof head, f);
+    int is_pdf = 0;
+    for (size_t i = 0; i + 5 <= hlen; i++)
+        if (!memcmp(head + i, "%PDF-", 5)) { is_pdf = 1; break; }
+    if (is_pdf) {
+        rewind(f);
+        clearerr(f);
+        KlBuf pdfbytes = {0};
+        char chunk[65536];
+        size_t nr;
+        while ((nr = fread(chunk, 1, sizeof chunk, f)) > 0) {
+            if (pdfbytes.n + nr > READ_PDF_MAX_BYTES) {
+                kl_buf_free(&pdfbytes);
+                fclose(f);
+                *out = kl_asprintf("ERROR: %s: PDF is too large to read (limit %u MiB).",
+                                   path, READ_PDF_MAX_BYTES / (1024u * 1024u));
+                return -1;
+            }
+            if (kl_buf_add(&pdfbytes, chunk, nr)) {
+                kl_buf_free(&pdfbytes);
+                fclose(f);
+                *out = strdup("ERROR: out of memory reading PDF.");
+                return -1;
+            }
+        }
+        int rerr = ferror(f);
+        fclose(f);
+        if (rerr) {
+            kl_buf_free(&pdfbytes);
+            *out = kl_asprintf("ERROR: cannot read %s: %s", path, strerror(errno));
+            return -1;
+        }
+        char *text = NULL, *perr = NULL;
+        int prc = agent_pdf_extract((const unsigned char *)(pdfbytes.p ? pdfbytes.p : ""),
+                                    pdfbytes.n, &text, &perr);
+        kl_buf_free(&pdfbytes);
+        if (prc) {
+            free(text);
+            *out = perr ? perr : strdup("ERROR: cannot extract text from PDF.");
+            return -1;
+        }
+        int frc = format_extracted_lines(path, text ? text : "", text ? strlen(text) : 0,
+                                         off, lim, out);
+        free(text);
+        return frc;
+    }
+    rewind(f);
+    clearerr(f);
     Buf b = {0};
     char *line = NULL;
     size_t lcap = 0;

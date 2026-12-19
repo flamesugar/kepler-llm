@@ -1,11 +1,12 @@
 // agent_docs.c — native document writer for the interactive agent.
 //
 // Turns a small Markdown subset (headings, paragraphs, bullet/numbered lists,
-// rules) into a standalone HTML page, a real WordprocessingML .docx or a PDF
-// with an embedded TrueType font (agent_pdf.c), and a CSV table into an .xlsx
-// sheet. Text formats (txt/md/csv/json) are written as-is, with JSON validated
-// first. OOXML packages are built by a minimal built-in ZIP writer (stored
-// entries, CRC32), so there is no zip/unzip or office-suite dependency.
+// rules) into a standalone HTML page, a real WordprocessingML .docx, a
+// PowerPoint .pptx or a PDF with an embedded TrueType font (agent_pdf.c), and
+// a CSV table into an .xlsx sheet. Text formats (txt/md/csv/json) are written
+// as-is, with JSON validated first. OOXML packages are built by a minimal
+// built-in ZIP writer (stored entries, CRC32), so there is no zip/unzip or
+// office-suite dependency.
 // Everything is UTF-8; Cyrillic works everywhere without external tools.
 #include "agent_tools_internal.h"
 #include "agent_docs_internal.h"
@@ -63,7 +64,7 @@ static int put_u32(KlBuf *b, uint32_t v) {
 }
 
 typedef struct {
-    const char *name;
+    char *name;
     const char *data;
     size_t n;
     uint32_t crc;
@@ -96,22 +97,28 @@ static int zip_add(Zip *z, const char *name, const char *data, size_t n) {
         z->v = p;
         z->cap = nc;
     }
-    ZipEnt *e = &z->v[z->n++];
-    e->name = name;
+    size_t nl = strlen(name);
+    if (nl > 0xFFFF) return -1;
+    char *copy = strdup(name);
+    if (!copy) return -1;
+    ZipEnt *e = &z->v[z->n];
+    memset(e, 0, sizeof *e);
+    e->name = copy;
     e->data = data;
     e->n = n;
     e->crc = crc32_bytes(data, n);
     e->off = (uint32_t)z->out.n;
-    size_t nl = strlen(name);
-    if (nl > 0xFFFF) return -1;
     if (put_u32(&z->out, 0x04034b50u) || put_u16(&z->out, 20) ||
         put_u16(&z->out, 0x0800) || put_u16(&z->out, 0) ||
         put_u16(&z->out, z->dos_time) || put_u16(&z->out, z->dos_date) ||
         put_u32(&z->out, e->crc) || put_u32(&z->out, (uint32_t)n) ||
         put_u32(&z->out, (uint32_t)n) || put_u16(&z->out, (unsigned)nl) ||
         put_u16(&z->out, 0) || kl_buf_add(&z->out, name, nl) ||
-        kl_buf_add(&z->out, data, n))
+        kl_buf_add(&z->out, data, n)) {
+        free(copy);
         return -1;
+    }
+    z->n++;
     return 0;
 }
 
@@ -144,6 +151,7 @@ static int zip_finish(Zip *z, KlBuf *out) {
 }
 
 static void zip_free(Zip *z) {
+    for (int i = 0; i < z->n; i++) free(z->v[i].name);
     free(z->v);
     kl_buf_free(&z->out);
     memset(z, 0, sizeof *z);
@@ -694,6 +702,397 @@ static int build_xlsx(const char *title, const char *content, KlBuf *zipout) {
 }
 
 // ---- public entry ----------------------------------------------------------
+// ---- PPTX rendering --------------------------------------------------------
+
+#define PPTX_MAX_SLIDES 500
+
+typedef struct {
+    char *title;
+    KlBuf body;
+    int num;
+} PptSlide;
+
+typedef struct {
+    PptSlide *v;
+    int n, cap;
+} PptSlides;
+
+static void pptx_free(PptSlides *ss) {
+    for (int i = 0; i < ss->n; i++) {
+        free(ss->v[i].title);
+        kl_buf_free(&ss->v[i].body);
+    }
+    free(ss->v);
+    memset(ss, 0, sizeof *ss);
+}
+
+static int pptx_add_slide(PptSlides *ss) {
+    if (ss->n == ss->cap) {
+        int nc = ss->cap ? ss->cap * 2 : 4;
+        PptSlide *p = realloc(ss->v, (size_t)nc * sizeof *p);
+        if (!p) return -1;
+        ss->v = p;
+        ss->cap = nc;
+    }
+    memset(&ss->v[ss->n], 0, sizeof ss->v[ss->n]);
+    ss->n++;
+    return 0;
+}
+
+static int pptx_slide_has(const PptSlide *s) {
+    return (s->title && *s->title) || s->body.n > 0;
+}
+
+// Add one DrawingML paragraph. Inline markdown markers (**, `) are stripped
+// and XML metacharacters escaped, matching DOCX; Cyrillic stays UTF-8.
+static int pptx_para(KlBuf *b, const char *text, int kind, int num) {
+    const char *pr = "<a:pPr marL=\"0\" indent=\"0\"><a:buNone/></a:pPr>";
+    if (kind == 1)
+        pr = "<a:pPr marL=\"342900\" indent=\"-342900\"><a:buFont typeface=\"Arial\"/>"
+             "<a:buChar char=\"\xE2\x80\xA2\"/></a:pPr>";
+    else if (kind == 2) {
+        kl_buf_s(b, "<a:p><a:pPr marL=\"342900\" indent=\"-342900\">"
+                    "<a:buFont typeface=\"Arial\"/><a:buAutoNum type=\"arabicPeriod\" startAt=\"");
+        kl_buf_addf(b, "%d\"/></a:pPr>", num < 1 ? 1 : num);
+        goto run;
+    }
+    kl_buf_s(b, "<a:p>");
+    kl_buf_s(b, pr);
+run:
+    kl_buf_s(b, "<a:r><a:rPr lang=\"ru-RU\"");
+    kl_buf_addf(b, " sz=\"%d\"", kind == 3 ? 2200 : 2000);
+    if (kind == 3) kl_buf_s(b, " b=\"1\"");
+    kl_buf_s(b, " dirty=\"0\"><a:solidFill><a:srgbClr val=\"1F2937\"/>"
+                "</a:solidFill><a:latin typeface=\"Arial\"/><a:cs typeface=\"Arial\"/>"
+                "</a:rPr><a:t>");
+    docx_text(b, text ? text : "");
+    kl_buf_s(b, "</a:t></a:r></a:p>");
+    return 0;
+}
+
+static int pptx_parse_slides(const char *title, const DocBlocks *bs,
+                             PptSlides *ss, char **err) {
+    if (pptx_add_slide(ss)) return -1;
+    PptSlide *cur = &ss->v[ss->n - 1];
+    for (int i = 0; i < bs->n; i++) {
+        const DocBlk *blk = &bs->v[i];
+        if (blk->kind == BLK_HEAD && blk->level <= 2) {
+            if (pptx_slide_has(cur)) {
+                if (ss->n >= PPTX_MAX_SLIDES) {
+                    if (err)
+                        *err = kl_asprintf("ERROR: too many PPTX slides (limit %d).",
+                                           PPTX_MAX_SLIDES);
+                    return -1;
+                }
+                if (pptx_add_slide(ss)) return -1;
+                cur = &ss->v[ss->n - 1];
+            }
+            free(cur->title);
+            cur->title = strdup(blk->text);
+            if (!cur->title) return -1;
+            cur->num = 0;
+        } else if (blk->kind == BLK_RULE) {
+            if (pptx_slide_has(cur)) {
+                if (ss->n >= PPTX_MAX_SLIDES) {
+                    if (err)
+                        *err = kl_asprintf("ERROR: too many PPTX slides (limit %d).",
+                                           PPTX_MAX_SLIDES);
+                    return -1;
+                }
+                if (pptx_add_slide(ss)) return -1;
+                cur = &ss->v[ss->n - 1];
+            }
+        } else if (blk->kind == BLK_HEAD) {
+            if (pptx_para(&cur->body, blk->text, 3, 0)) return -1;
+            cur->num = 0;
+        } else if (blk->kind == BLK_PARA) {
+            if (pptx_para(&cur->body, blk->text, 0, 0)) return -1;
+            cur->num = 0;
+        } else if (blk->kind == BLK_BULLET) {
+            if (pptx_para(&cur->body, blk->text, 1, 0)) return -1;
+            cur->num = 0;
+        } else if (blk->kind == BLK_NUM) {
+            cur->num++;
+            if (pptx_para(&cur->body, blk->text, 2, cur->num)) return -1;
+        }
+    }
+    if (title && *title && !(ss->v[0].title && *ss->v[0].title)) {
+        free(ss->v[0].title);
+        ss->v[0].title = strdup(title);
+        if (!ss->v[0].title) return -1;
+    }
+    return 0;
+}
+
+static void pptx_tree_props(KlBuf *x) {
+    kl_buf_s(x, "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/>"
+                "<p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/>"
+                "<a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/>"
+                "<a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>");
+}
+
+static int pptx_slide_xml(const PptSlide *s, KlBuf *x) {
+    kl_buf_s(x, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">"
+                "<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"FFFFFF\"/>"
+                "</a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>");
+    pptx_tree_props(x);
+    int has_title = s->title && *s->title;
+    if (has_title) {
+        kl_buf_s(x, "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/>"
+                    "<p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>"
+                    "<a:off x=\"685800\" y=\"502920\"/><a:ext cx=\"10820400\" cy=\"1005840\"/>"
+                    "</a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/>"
+                    "</p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"91440\" tIns=\"45720\" "
+                    "rIns=\"91440\" bIns=\"45720\" anchor=\"t\"><a:normAutofit/></a:bodyPr>"
+                    "<a:lstStyle/><a:p><a:pPr algn=\"l\"/><a:r><a:rPr lang=\"ru-RU\" sz=\"3200\" "
+                    "b=\"1\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"0F172A\"/></a:solidFill>"
+                    "<a:latin typeface=\"Arial\"/><a:cs typeface=\"Arial\"/></a:rPr><a:t>");
+        docx_text(x, s->title);
+        kl_buf_s(x, "</a:t></a:r></a:p></p:txBody></p:sp>");
+    }
+    if (s->body.n > 0) {
+        kl_buf_s(x, "<p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Content 1\"/>"
+                    "<p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>"
+                    "<a:off x=\"685800\" y=\"1828800\"/><a:ext cx=\"10820400\" cy=\"4343400\"/>"
+                    "</a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/>"
+                    "</p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"91440\" tIns=\"45720\" "
+                    "rIns=\"91440\" bIns=\"45720\" anchor=\"t\"><a:normAutofit/></a:bodyPr>"
+                    "<a:lstStyle/>");
+        if (kl_buf_add(x, s->body.p, s->body.n)) return -1;
+        kl_buf_s(x, "</p:txBody></p:sp>");
+    }
+    // Slim accent bar along the top edge.
+    kl_buf_s(x, "<p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Accent\"/>"
+                "<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm>"
+                "<a:off x=\"0\" y=\"0\"/><a:ext cx=\"12192000\" cy=\"76200\"/></a:xfrm>"
+                "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill>"
+                "<a:srgbClr val=\"2563EB\"/></a:solidFill><a:ln><a:noFill/></a:ln>"
+                "</p:spPr></p:sp>");
+    kl_buf_s(x, "</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>\n");
+    return 0;
+}
+
+static int build_pptx(const char *title, const DocBlocks *bs, KlBuf *zipout,
+                      char **err) {
+    PptSlides ss = {0};
+    if (pptx_parse_slides(title, bs, &ss, err)) {
+        if (err && !*err)
+            *err = strdup("ERROR: out of memory building the PPTX presentation.");
+        pptx_free(&ss);
+        return -1;
+    }
+    int nsl = ss.n;
+    const char *core_title = (title && *title) ? title :
+                             (ss.v[0].title && *ss.v[0].title) ? ss.v[0].title : "";
+    char stamp[40];
+    time_t now = time(NULL);
+    struct tm tmv;
+    if (gmtime_r(&now, &tmv) && strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &tmv) == 0)
+        snprintf(stamp, sizeof stamp, "2026-01-01T00:00:00Z");
+    else if (!*stamp)
+        snprintf(stamp, sizeof stamp, "2026-01-01T00:00:00Z");
+
+    KlBuf ct = {0}, pres = {0}, prels = {0}, core = {0}, app = {0};
+    KlBuf pxml = {0}, sxml = {0};
+    Zip z = {0};
+    zip_dos_time(&z);
+    int rc = -1;
+
+    // [Content_Types].xml
+    kl_buf_s(&ct, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                  "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+                  "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+                  "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+                  "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>"
+                  "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>"
+                  "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>"
+                  "<Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+    for (int i = 0; i < nsl; i++)
+        kl_buf_addf(&ct, "<Override PartName=\"/ppt/slides/slide%d.xml\" "
+                         "ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>", i + 1);
+    kl_buf_s(&ct, "<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>"
+                  "<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>"
+                  "</Types>");
+
+    static const char root_rels[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>"
+        "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/>"
+        "</Relationships>";
+
+    // docProps/core.xml
+    kl_buf_s(&core, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                    "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" "
+                    "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" "
+                    "xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+                    "<dc:title>");
+    xml_escape(&core, core_title);
+    kl_buf_s(&core, "</dc:title><dc:creator>Kepler write_doc</dc:creator>"
+                    "<cp:lastModifiedBy>Kepler write_doc</cp:lastModifiedBy>"
+                    "<dcterms:created xsi:type=\"dcterms:W3CDTF\">");
+    kl_buf_s(&core, stamp);
+    kl_buf_s(&core, "</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">");
+    kl_buf_s(&core, stamp);
+    kl_buf_s(&core, "</dcterms:modified></cp:coreProperties>");
+
+    kl_buf_s(&app, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                   "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" "
+                   "xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">"
+                   "<Application>Kepler write_doc</Application><PresentationFormat>Widescreen</PresentationFormat><Slides>");
+    kl_buf_addf(&app, "%d", nsl);
+    kl_buf_s(&app, "</Slides></Properties>");
+
+    // presentation.xml and its relationships
+    kl_buf_s(&pres, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                    "<p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+                    "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+                    "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" saveSubsetFonts=\"1\">"
+                    "<p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>"
+                    "<p:sldIdLst>");
+    for (int i = 0; i < nsl; i++)
+        kl_buf_addf(&pres, "<p:sldId id=\"%d\" r:id=\"rId%d\"/>", 256 + i, i + 2);
+    kl_buf_s(&pres, "</p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/>"
+                    "<p:notesSz cx=\"6858000\" cy=\"9144000\"/><p:defaultTextStyle>"
+                    "<a:defPPr><a:defRPr lang=\"en-US\"/></a:defPPr>"
+                    "<a:lvl1pPr marL=\"0\" algn=\"l\" defTabSz=\"914400\" rtl=\"0\" eaLnBrk=\"1\" latinLnBrk=\"0\" hangingPunct=\"1\">"
+                    "<a:defRPr sz=\"1800\" kern=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/>"
+                    "</a:solidFill><a:latin typeface=\"+mn-lt\"/><a:ea typeface=\"+mn-ea\"/>"
+                    "<a:cs typeface=\"+mn-cs\"/></a:defRPr></a:lvl1pPr></p:defaultTextStyle></p:presentation>");
+
+    kl_buf_s(&prels, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                     "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                     "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>");
+    for (int i = 0; i < nsl; i++)
+        kl_buf_addf(&prels, "<Relationship Id=\"rId%d\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide%d.xml\"/>", i + 2, i + 1);
+    kl_buf_addf(&prels, "<Relationship Id=\"rId%d\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/></Relationships>", nsl + 2);
+
+    static const char master[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<p:sldMaster xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">"
+        "<p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg>"
+        "<p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+        "<p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/>"
+        "<a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld>"
+        "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" "
+        "accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" "
+        "accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>"
+        "<p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst>"
+        "<p:txStyles><p:titleStyle><a:lvl1pPr algn=\"l\" defTabSz=\"914400\" rtl=\"0\" eaLnBrk=\"1\" "
+        "latinLnBrk=\"0\" hangingPunct=\"1\"><a:defRPr sz=\"4400\" kern=\"1200\"><a:solidFill>"
+        "<a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mj-lt\"/>"
+        "<a:ea typeface=\"+mj-ea\"/><a:cs typeface=\"+mj-cs\"/></a:defRPr></a:lvl1pPr></p:titleStyle>"
+        "<p:bodyStyle><a:lvl1pPr marL=\"342900\" indent=\"-342900\" algn=\"l\" defTabSz=\"914400\" "
+        "rtl=\"0\" eaLnBrk=\"1\" latinLnBrk=\"0\" hangingPunct=\"1\"><a:defRPr sz=\"3200\" kern=\"1200\">"
+        "<a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/>"
+        "<a:ea typeface=\"+mn-ea\"/><a:cs typeface=\"+mn-cs\"/></a:defRPr></a:lvl1pPr></p:bodyStyle>"
+        "<p:otherStyle><a:defPPr><a:defRPr lang=\"en-US\"/></a:defPPr></p:otherStyle></p:txStyles>"
+        "</p:sldMaster>";
+
+    static const char master_rels[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"../theme/theme1.xml\"/>"
+        "</Relationships>";
+
+    static const char layout[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<p:sldLayout xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" "
+        "xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" type=\"blank\" preserve=\"1\">"
+        "<p:cSld name=\"Blank\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/>"
+        "<p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/>"
+        "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr></p:spTree></p:cSld>"
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>";
+
+    static const char layout_rels[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/>"
+        "</Relationships>";
+
+    static const char theme[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Kepler\">"
+        "<a:themeElements><a:clrScheme name=\"Kepler\">"
+        "<a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1>"
+        "<a:lt1><a:sysClr val=\"window\" lastClr=\"FFFFFF\"/></a:lt1>"
+        "<a:dk2><a:srgbClr val=\"1F2937\"/></a:dk2><a:lt2><a:srgbClr val=\"F3F4F6\"/></a:lt2>"
+        "<a:accent1><a:srgbClr val=\"2563EB\"/></a:accent1>"
+        "<a:accent2><a:srgbClr val=\"0D9488\"/></a:accent2>"
+        "<a:accent3><a:srgbClr val=\"D97706\"/></a:accent3>"
+        "<a:accent4><a:srgbClr val=\"7C3AED\"/></a:accent4>"
+        "<a:accent5><a:srgbClr val=\"DC2626\"/></a:accent5>"
+        "<a:accent6><a:srgbClr val=\"65A30D\"/></a:accent6>"
+        "<a:hlink><a:srgbClr val=\"2563EB\"/></a:hlink>"
+        "<a:folHlink><a:srgbClr val=\"7C3AED\"/></a:folHlink></a:clrScheme>"
+        "<a:fontScheme name=\"Kepler\"><a:majorFont><a:latin typeface=\"Arial\"/><a:ea typeface=\"\"/>"
+        "<a:cs typeface=\"\"/></a:majorFont><a:minorFont><a:latin typeface=\"Arial\"/><a:ea typeface=\"\"/>"
+        "<a:cs typeface=\"\"/></a:minorFont></a:fontScheme>"
+        "<a:fmtScheme name=\"Kepler\"><a:fillStyleLst>"
+        "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+        "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+        "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst>"
+        "<a:lnStyleLst>"
+        "<a:ln w=\"6350\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/></a:ln>"
+        "<a:ln w=\"12700\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/></a:ln>"
+        "<a:ln w=\"19050\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill><a:prstDash val=\"solid\"/></a:ln>"
+        "</a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle>"
+        "<a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle>"
+        "</a:effectStyleLst><a:bgFillStyleLst>"
+        "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+        "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+        "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+        "</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>";
+
+    static const char slide_rels[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>"
+        "</Relationships>";
+
+    if (zip_add(&z, "[Content_Types].xml", ct.p, ct.n) ||
+        zip_add(&z, "_rels/.rels", root_rels, sizeof root_rels - 1) ||
+        zip_add(&z, "docProps/core.xml", core.p, core.n) ||
+        zip_add(&z, "docProps/app.xml", app.p, app.n) ||
+        zip_add(&z, "ppt/presentation.xml", pres.p, pres.n) ||
+        zip_add(&z, "ppt/_rels/presentation.xml.rels", prels.p, prels.n) ||
+        zip_add(&z, "ppt/slideMasters/slideMaster1.xml", master, sizeof master - 1) ||
+        zip_add(&z, "ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels, sizeof master_rels - 1) ||
+        zip_add(&z, "ppt/slideLayouts/slideLayout1.xml", layout, sizeof layout - 1) ||
+        zip_add(&z, "ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels, sizeof layout_rels - 1) ||
+        zip_add(&z, "ppt/theme/theme1.xml", theme, sizeof theme - 1))
+        goto done;
+
+    for (int i = 0; i < nsl; i++) {
+        kl_buf_free(&sxml);
+        memset(&sxml, 0, sizeof sxml);
+        if (pptx_slide_xml(&ss.v[i], &sxml)) goto done;
+        char nbuf[64];
+        snprintf(nbuf, sizeof nbuf, "ppt/slides/slide%d.xml", i + 1);
+        if (zip_add(&z, nbuf, sxml.p ? sxml.p : "", sxml.n)) goto done;
+        snprintf(nbuf, sizeof nbuf, "ppt/slides/_rels/slide%d.xml.rels", i + 1);
+        if (zip_add(&z, nbuf, slide_rels, sizeof slide_rels - 1)) goto done;
+    }
+    if (zip_finish(&z, zipout)) goto done;
+    rc = 0;
+done:
+    if (rc && err && !*err)
+        *err = strdup("ERROR: cannot build PPTX (out of memory or invalid content).");
+    zip_free(&z);
+    kl_buf_free(&ct); kl_buf_free(&pres); kl_buf_free(&prels);
+    kl_buf_free(&core); kl_buf_free(&app); kl_buf_free(&pxml); kl_buf_free(&sxml);
+    pptx_free(&ss);
+    return rc;
+}
+
 
 static int write_atomic(const char *path, const void *data, size_t n, char **err) {
     char tmpl[4096];
@@ -779,10 +1178,15 @@ int agent_doc_write(const char *path, const char *format, const char *title,
         if (agent_doc_parse_blocks(content, &bs)) rc = -1;
         else rc = agent_pdf_build(title, &bs, &payload, err);
         agent_doc_blocks_free(&bs);
+    } else if (fmt_is(fmt, "pptx")) {
+        DocBlocks bs = {0};
+        if (agent_doc_parse_blocks(content, &bs)) rc = -1;
+        else rc = build_pptx(title, &bs, &payload, err);
+        agent_doc_blocks_free(&bs);
     } else {
         if (err)
             *err = kl_asprintf("ERROR: unsupported document format \"%s\" "
-                               "(use txt, md, csv, json, html, docx, xlsx or pdf).", fmt);
+                               "(use txt, md, csv, json, html, docx, xlsx, pdf or pptx).", fmt);
         return -1;
     }
 
