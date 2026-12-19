@@ -304,7 +304,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`search_text`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
+`search_text`, `fetch_url`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -321,7 +321,18 @@ case-insensitively (ASCII and Cyrillic) and returns matching lines as
 `<path>:<line>: <text>` (sorted by path and line; `limit` defaults to 20, max
 200). Binary files (containing a NUL byte), files over 1 MiB and `.git`
 directories are skipped, symlinked directories are not followed, with the same
-traversal bounds and unreadable-directory note. `open` launches
+traversal bounds and unreadable-directory note. `fetch_url` (read-only) loads
+an http:// or https:// page through the installed `curl` helper (argv, no
+shell) and returns `title`, `url`, `content-type` and readable text: HTML has
+scripts, styles, comments and boilerplate removed, entities decoded and block
+tags turned into line breaks; `max_chars` defaults to 8000 (max 48000) and
+marks cuts with `[truncated]`. It rejects non-HTTP schemes (`file://`), URL
+credentials, local and private addresses (`localhost`, `*.local`, `127/8`,
+`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `::1`, `fc00::/7`,
+`fe80::/10`, etc.) — including every DNS answer and every redirect (up to 5,
+each hop pinned through `curl --resolve`) — as well as binary bodies, pages
+over 2 MiB and types such as `application/pdf`. Its policy resource is the URL
+(`policy fetch_url ... allow|ask|deny`). `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -346,7 +357,7 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 `cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
-capture is available; `find_files`, `search_text`, `active_window`,
+capture is available; `find_files`, `search_text`, `fetch_url`, `active_window`,
 `list_windows`, `system_info` and `list_processes` are read-only, while
 clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
@@ -355,12 +366,12 @@ actions use the existing command-line helpers (`xdg-open`/`gio`,
 `xprop`,
 `xdotool`, `grim`/`gnome-screenshot`/
 `spectacle`/`scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`,
-`wtype`, `ydotool`) and return concrete capability errors when none is
+`wtype`, `ydotool`, `curl`) and return concrete capability errors when none is
 installed. Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n`
 denies, and `ф`/`a` always allows that tool for the session (both EN and RU
 layouts work; `--allow-tools` skips the questions for scripts, `--auto`
 approves the `ask` level but never `deny`). Declarative rules
-`policy <tool> <pattern> allow|ask|deny` with path and command wildcards live
+`policy <tool> <pattern> allow|ask|deny` with path, command and URL wildcards live
 in `chat.conf`, can be
 added with `/policy` inside the chat, or passed for one run as
 `--policy "..."`. The
@@ -574,7 +585,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

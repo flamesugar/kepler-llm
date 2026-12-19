@@ -45,6 +45,10 @@ int agent_find_files(const char *path, const char *query, int limit,
 int agent_search_text(const char *path, const char *query, int limit,
                       char **out);
 
+// Read-only web fetch and readable-text extraction (agent_web.c).
+int agent_web_canonical_url(const char *in, char **out);
+int agent_web_fetch(const char *url, int max_chars, char **out);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

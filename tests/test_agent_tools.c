@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 24 && plan.n == 3, "tools: agent has 24, plan has 3");
+    check(all.n == 25 && plan.n == 3, "tools: agent has 25, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -73,6 +73,7 @@ int main(void) {
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("find_files") &&
           !agent_tool_needs_approval("search_text") &&
+          !agent_tool_needs_approval("fetch_url") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
 
@@ -833,6 +834,240 @@ int main(void) {
         unlink(xpp);
         unlink(hyp);
         rmdir(db); rmdir(dtmp);
+    }
+
+    // ---- web tools with a fake curl helper -------------------------------
+    char wtmp[] = "/tmp/kepler-web-test-XXXXXX";
+    if (mkdtemp(wtmp)) {
+        char wbin[512], wempty[512], wlog[512], wcurl[512];
+        snprintf(wbin, sizeof wbin, "%s/bin", wtmp);
+        snprintf(wempty, sizeof wempty, "%s/empty", wtmp);
+        mkdir(wbin, 0755);
+        mkdir(wempty, 0755);
+        snprintf(wlog, sizeof wlog, "%s/log", wtmp);
+        snprintf(wcurl, sizeof wcurl, "%s/curl", wbin);
+        const char *old_wpath = getenv("PATH");
+        char *saved_wpath = old_wpath ? strdup(old_wpath) : NULL;
+        const char *old_wlog = getenv("KEPLER_WEB_LOG");
+        char *saved_wlog = old_wlog ? strdup(old_wlog) : NULL;
+        setenv("KEPLER_WEB_LOG", wlog, 1);
+        setenv("PATH", wbin, 1);
+
+        const char *fake_curl =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_WEB_LOG\"\n"
+            "out=\"\"; url=\"\"\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --output) out=\"$2\"; shift 2 ;;\n"
+            "    --url) url=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "case \"$url\" in\n"
+            "  */page)\n"
+            "    printf '%s' '<!doctype html><html><head><title>Fake &amp; Title</title>"
+            "<style>body { color: red; }</style><script>alert(\"x\")</script></head>"
+            "<body><h1>Hello &laquo;world&raquo;</h1><p>One&nbsp;two &mdash; three.</p>"
+            "<ul><li>first</li><li>second</li></ul></body></html>' > \"$out\"\n"
+            "    printf '200\\ttext/html; charset=utf-8\\t\\n'\n"
+            "    ;;\n"
+            "  */plain)\n"
+            "    printf 'plain text line\\nsecond <line> &amp;\\n' > \"$out\"\n"
+            "    printf '200\\ttext/plain; charset=utf-8\\t\\n'\n"
+            "    ;;\n"
+            "  */redir)\n"
+            "    printf 'redirect body' > \"$out\"\n"
+            "    printf '302\\ttext/html\\thttp://93.184.216.35/final\\n'\n"
+            "    ;;\n"
+            "  */final)\n"
+            "    printf '<html><head><title>Final Page</title></head>"
+            "<body>Arrived after redirect.</body></html>' > \"$out\"\n"
+            "    printf '200\\ttext/html\\t\\n'\n"
+            "    ;;\n"
+            "  */local-redir)\n"
+            "    printf '302\\ttext/html\\thttp://127.0.0.1/secret\\n'\n"
+            "    ;;\n"
+            "  */notfound)\n"
+            "    printf '<html><title>Nope</title></html>' > \"$out\"\n"
+            "    printf '404\\ttext/html\\t\\n'\n"
+            "    ;;\n"
+            "  */pdf)\n"
+            "    printf '%s' '%PDF-1.4 fake' > \"$out\"\n"
+            "    printf '200\\tapplication/pdf\\t\\n'\n"
+            "    ;;\n"
+            "  */binary)\n"
+            "    { printf 'abc'; printf '\\0'; printf 'def'; } > \"$out\"\n"
+            "    printf '200\\ttext/plain\\t\\n'\n"
+            "    ;;\n"
+            "  */long)\n"
+            "    printf '%s' '<html><head><title>Long</title></head><body>' > \"$out\"\n"
+            "    i=0\n"
+            "    while [ \"$i\" -lt 80 ]; do\n"
+            "      printf '%s' 'abcdefghij' >> \"$out\"\n"
+            "      i=$((i+1))\n"
+            "    done\n"
+            "    printf '%s' '</body></html>' >> \"$out\"\n"
+            "    printf '200\\ttext/html\\t\\n'\n"
+            "    ;;\n"
+            "  */fail)\n"
+            "    echo 'curl: (7) Failed to connect' >&2\n"
+            "    exit 7\n"
+            "    ;;\n"
+            "  *)\n"
+            "    printf '<html><body>default</body></html>' > \"$out\"\n"
+            "    printf '200\\ttext/html\\t\\n'\n"
+            "    ;;\n"
+            "esac\n";
+        f = fopen(wcurl, "w");
+        if (f) { fputs(fake_curl, f); fclose(f); chmod(wcurl, 0755); }
+
+        char *sum = agent_tool_summary("fetch_url",
+                                       "{\"url\":\"http://93.184.216.34/page\"}");
+        check(sum && !strcmp(sum, "fetch_url(http://93.184.216.34/page)"),
+              "web: fetch_url summary carries the URL");
+        free(sum);
+        char *rsc = agent_tool_resource("fetch_url",
+                                        "{\"url\":\"http://93.184.216.34/page\"}");
+        check(rsc && !strcmp(rsc, "http://93.184.216.34/page"),
+              "web: fetch_url policy resource is the URL");
+        free(rsc);
+        rsc = agent_tool_resource("fetch_url",
+                                  "{\"url\":\" HTTP://93.184.216.34:80/page#frag\"}");
+        check(rsc && !strcmp(rsc, "http://93.184.216.34/page"),
+              "web: fetch_url policy resource is canonicalized");
+        free(rsc);
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/page\"}", &res) == 0 &&
+              has(res, "title: Fake & Title") &&
+              has(res, "url: http://93.184.216.34/page") &&
+              has(res, "content-type: text/html") &&
+              has(res, "Hello \xC2\xABworld\xC2\xBB") &&
+              has(res, "One two \xE2\x80\x94 three.") &&
+              has(res, "first\nsecond") &&
+              !has(res, "alert") && !has(res, "color: red"),
+              "web: fetch_url extracts readable HTML text");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/plain\"}", &res) == 0 &&
+              has(res, "content-type: text/plain") &&
+              has(res, "plain text line\nsecond <line> &amp;"),
+              "web: fetch_url returns plain text verbatim");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/long\",\"max_chars\":25}",
+                             &res) == 0 && has(res, "[truncated]") &&
+              has(res, "title: Long"),
+              "web: fetch_url truncates extracted text");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/redir\"}", &res) == 0 &&
+              has(res, "title: Final Page") &&
+              has(res, "Arrived after redirect.") &&
+              has(res, "url: http://93.184.216.35/final"),
+              "web: fetch_url follows a validated redirect");
+        free(res); res = NULL;
+        f = fopen(wlog, "rb");
+        char wlg[4096] = "";
+        if (f) { size_t n = fread(wlg, 1, sizeof wlg - 1, f); wlg[n] = 0; fclose(f); }
+        check(has(wlg, "--url http://93.184.216.35/final") &&
+              has(wlg, "--proto =http,https") &&
+              has(wlg, "--max-redirs 0"),
+              "web: curl gets strict protocol and no-follow arguments");
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/local-redir\"}", &res) == -1 &&
+              has(res, "blocked private/local address 127.0.0.1"),
+              "web: fetch_url blocks a redirect to a private address");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/notfound\"}", &res) == -1 &&
+              has(res, "HTTP 404"), "web: fetch_url reports HTTP errors");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/pdf\"}", &res) == -1 &&
+              has(res, "unsupported content type") && has(res, "application/pdf"),
+              "web: fetch_url rejects non-text content types");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/binary\"}", &res) == -1 &&
+              has(res, "binary"), "web: fetch_url rejects binary bodies");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/fail\"}", &res) == -1 &&
+              has(res, "Failed to connect"), "web: fetch_url surfaces curl errors");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url", "{}", &res) == -1 &&
+              has(res, "needs a non-empty \"url\""),
+              "web: fetch_url requires a URL");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"file:///etc/passwd\"}", &res) == -1 &&
+              has(res, "only supports http:// and https://"),
+              "web: fetch_url rejects file URLs");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://localhost/\"}", &res) == -1 &&
+              has(res, "blocked host") && has(res, "localhost"),
+              "web: fetch_url blocks localhost names");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://127.0.0.1/\"}", &res) == -1 &&
+              has(res, "blocked private/local address"),
+              "web: fetch_url blocks loopback addresses");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://10.0.0.1/\"}", &res) == -1 &&
+              has(res, "blocked private/local address"),
+              "web: fetch_url blocks private IPv4 ranges");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://192.168.1.1/\"}", &res) == -1 &&
+              has(res, "blocked private/local address"),
+              "web: fetch_url blocks LAN addresses");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://169.254.169.254/latest\"}", &res) == -1 &&
+              has(res, "blocked private/local address"),
+              "web: fetch_url blocks link-local metadata addresses");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://[::1]/\"}", &res) == -1 &&
+              has(res, "blocked private/local address"),
+              "web: fetch_url blocks IPv6 loopback");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://user:pass@93.184.216.34/\"}", &res) == -1 &&
+              has(res, "credentials"), "web: fetch_url rejects URL credentials");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34:99999/\"}", &res) == -1 &&
+              has(res, "invalid port"), "web: fetch_url validates the port");
+        free(res); res = NULL;
+
+        setenv("PATH", wempty, 1);
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/page\"}", &res) == -1 &&
+              has(res, "requires curl"),
+              "web: fetch_url reports a missing curl helper");
+        free(res); res = NULL;
+
+        if (saved_wpath) setenv("PATH", saved_wpath, 1); else unsetenv("PATH");
+        if (saved_wlog) setenv("KEPLER_WEB_LOG", saved_wlog, 1);
+        else unsetenv("KEPLER_WEB_LOG");
+        free(saved_wpath);
+        free(saved_wlog);
+        unlink(wlog); unlink(wcurl);
+        rmdir(wbin); rmdir(wempty); rmdir(wtmp);
     }
 
     unlink(report); unlink(cyr);

@@ -174,6 +174,14 @@ static const ChatTool g_agent[] = {
       "\"query\":{\"type\":\"string\",\"description\":\"Non-empty substring to find (case-insensitive, ASCII/Cyrillic).\"},"
       "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum matching lines to show (default 20, max 200).\"}},"
       "\"required\":[\"query\"]}" },
+    { "fetch_url",
+      "Fetch an http:// or https:// page and return its readable text. HTML is "
+      "reduced to the title and main text; private/local addresses and "
+      "non-HTTP schemes are blocked. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"url\":{\"type\":\"string\",\"description\":\"http:// or https:// URL to fetch.\"},"
+      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum extracted text characters to return (default 8000, max 48000).\"}},"
+      "\"required\":[\"url\"]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -430,6 +438,10 @@ char *agent_tool_summary(const char *name, const char *args) {
             snprintf(path, sizeof path, ".");
         agent_arg_str(args, "query", query, sizeof query);
         return kl_asprintf("%s(%s, \"%s\")", name, path, query);
+    } else if (!strcmp(name, "fetch_url")) {
+        char url[240];
+        if (agent_arg_str(args, "url", url, sizeof url) == 0 && url[0])
+            return kl_asprintf("fetch_url(%s)", url);
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -559,6 +571,16 @@ char *agent_tool_resource(const char *name, const char *args) {
         char cwd[PATH_MAX];
         if (getcwd(cwd, sizeof cwd)) return strdup(cwd);
         return strdup(".");
+    }
+    if (!strcmp(name, "fetch_url")) {
+        char *url = agent_arg_dup(args, "url");
+        if (!url) return strdup("");
+        char *norm = NULL;
+        if (agent_web_canonical_url(url, &norm) == 0) {
+            free(url);
+            return norm;
+        }
+        return url;
     }
     if (!strcmp(name, "run_command")) {
         char *cmd = agent_arg_dup(args, "command");
@@ -829,6 +851,23 @@ static int tool_search_text(const char *args, char **out) {
     int lim = agent_arg_int(args, "limit", 20);
     if (agent_search_text(path, query, lim, out) != 0) {
         if (!*out) *out = strdup("ERROR: search_text failed.");
+        return -1;
+    }
+    return 0;
+}
+
+static int tool_fetch_url(const char *args, char **out) {
+    char *url = agent_arg_dup(args, "url");
+    if (!url || !url[0]) {
+        free(url);
+        *out = strdup("ERROR: fetch_url needs a non-empty \"url\".");
+        return -1;
+    }
+    int max_chars = agent_arg_int(args, "max_chars", 8000);
+    int rc = agent_web_fetch(url, max_chars, out);
+    free(url);
+    if (rc != 0) {
+        if (!*out) *out = strdup("ERROR: fetch_url failed.");
         return -1;
     }
     return 0;
@@ -1387,6 +1426,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "view_image")) return tool_view_image(args, out);
     if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
+    if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
@@ -1407,7 +1447,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, find_files, search_text, write_file, run_command, screenshot, open, "
+                       "view_image, find_files, search_text, fetch_url, write_file, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

@@ -296,7 +296,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
-`find_files`, `search_text`, `write_file`, `run_command`, при подключённом vision-проекторе
+`find_files`, `search_text`, `fetch_url`, `write_file`, `run_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -314,7 +314,18 @@ kepler chat model.gguf --ctx auto
 `<путь>:<строка>: <текст>` (отсортированы по пути и номеру строки, `limit`
 по умолчанию 20, максимум 200); бинарные файлы (с NUL-байтом), файлы больше
 1 МиБ и каталоги `.git` пропускаются, симлинки-каталоги не обходятся, те же
-границы обхода и пометки о недоступных каталогах. `open`
+границы обхода и пометки о недоступных каталогах. `fetch_url` (только чтение)
+загружает http:// или https:// страницу через установленный `curl` (argv без
+shell) и возвращает `title`, `url`, `content-type` и читаемый текст: HTML
+очищается от скриптов, стилей, комментариев и служебных тегов, сущности
+раскрываются, блочные теги дают переносы; `max_chars` — по умолчанию 8000,
+максимум 48000, обрезка помечается `[truncated]`. Отвергаются не-HTTP схемы
+(`file://`), URL с логином/паролем, локальные и приватные адреса
+(`localhost`, `*.local`, `127/8`, `10/8`, `172.16/12`, `192.168/16`,
+`169.254/16`, `::1`, `fc00::/7`, `fe80::/10` и т.п.) — включая каждый
+DNS-ответ и каждый редирект (до 5, адрес закрепляется через `curl --resolve`),
+а также бинарные тела, страницы больше 2 МиБ и типы вроде `application/pdf`.
+Ресурс политики — URL (`policy fetch_url ... allow|ask|deny`). `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -339,20 +350,20 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а буфер обмена, ввод, запуск `open`,
 `volume`, `player`, `brightness`, `notify`, `kill_process` и `window`
 требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
 `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`, `xprop`,
 `xdotool`, `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
-`wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`), а при их
+`wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`, `curl`), а при их
 отсутствии возвращается конкретная ошибка. Запись и команды сначала
 спрашивают подтверждение:
 Enter/`н`/`y` — разрешить один раз, `т`/`n` — отказать, `ф`/`a` — всегда до
 конца сессии (работают обе раскладки; `--allow-tools` снимает вопросы для
 скриптов, `--auto` подтверждает `ask`-уровень, но не `deny`). Правила
-`policy <tool> <pattern> allow|ask|deny` с шаблонами путей и команд
+`policy <tool> <pattern> allow|ask|deny` с шаблонами путей, команд и URL
 задаются в `chat.conf`, командой `/policy` в чате или флагом
 `--policy "..."` на один запуск. В системный промпт `agent`/`plan` подставляются текущий каталог,
 дом и каталог рабочего стола (из XDG `user-dirs.dirs`), а инструменты
@@ -577,7 +588,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными

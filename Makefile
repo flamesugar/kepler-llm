@@ -57,7 +57,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # tools/chat only and stays out of libkepler.
 LINEEDIT_OBJ := src/lineedit.o
 # Local agent tools (filesystem and shell) for tools/chat; also frontend-only.
-AGENT_OBJ := src/agent_tools.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o
+AGENT_OBJ := src/agent_tools.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o
 # Declarative tool permissions (allow/ask/deny); frontend-only.
 TOOLPOLICY_OBJ := src/tool_policy.o
 # kepler debug paths/config/agents; manager CLI only.
