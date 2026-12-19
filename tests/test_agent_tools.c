@@ -379,9 +379,16 @@ int main(void) {
               "desktop: volume down succeeds");
         free(res); res = NULL;
         check(agent_tool_run("volume", "{\"action\":\"mute\"}", &res) == 0 &&
-              agent_tool_run("volume", "{\"action\":\"unmute\"}", &res) == 0 &&
-              agent_tool_run("volume", "{\"action\":\"toggle\"}", &res) == 0,
-              "desktop: volume mute/unmute/toggle succeed");
+              has(res, "Volume: 35% (muted)"),
+              "desktop: volume mute succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"unmute\"}", &res) == 0 &&
+              has(res, "Volume: 35% (muted)"),
+              "desktop: volume unmute succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"toggle\"}", &res) == 0 &&
+              has(res, "Volume: 35% (muted)"),
+              "desktop: volume toggle succeeds");
         free(res); res = NULL;
 
         check(agent_tool_run("player", "{}", &res) == 0 &&
@@ -456,9 +463,15 @@ int main(void) {
               "desktop: volume falls back to pactl");
         free(res); res = NULL;
         check(agent_tool_run("volume", "{\"action\":\"set\",\"percent\":50}", &res) == 0 &&
-              agent_tool_run("volume", "{\"action\":\"up\",\"step\":3}", &res) == 0 &&
-              agent_tool_run("volume", "{\"action\":\"mute\"}", &res) == 0,
-              "desktop: pactl volume actions succeed");
+              has(res, "Volume: 42% (muted)"),
+              "desktop: pactl volume set succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"up\",\"step\":3}", &res) == 0 &&
+              has(res, "Volume: 42% (muted)"),
+              "desktop: pactl volume up succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"mute\"}", &res) == 0,
+              "desktop: pactl volume mute succeeds");
         free(res); res = NULL;
         f = fopen(logf, "rb");
         lg[0] = 0;
