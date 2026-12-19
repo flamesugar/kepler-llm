@@ -12,6 +12,7 @@
 #include "ngram.h"
 #include "tokenizer.h"
 #include "slots.h"
+#include "config.h"
 #include <stdint.h>
 
 // RtModel is the shared part: weights, tokenizer, the GPU weight upload and
@@ -102,6 +103,23 @@ struct RtSnap {
 };
 
 const char *rt_set_error(const char *fmt, ...);
+
+// GPU planning and weight upload (runtime_gpu.c).
+void rt_plan_cfg_kv(KeplerConfig *kc);
+int  rt_pick_il0(RtModel *r, const char *path, int ctx, int *out,
+                 unsigned long long free_b, unsigned long long total_b);
+int  rt_pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *ffn_gpu,
+                       unsigned long long *cpu_bytes,
+                       unsigned long long free_b, unsigned long long total_b);
+void rt_slot_register(RtModel *r, double t0);
+QwGpu *rt_gpu_new_layers(QwModel *m, int max_t, int il0);
+QwGpu *rt_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu);
+QwGpu *rt_gpu_new_stream(QwModel *m, int max_t, int resident_layers);
+QwGpu *rt_try_auto_stream(RtModel *r, const char *path,
+                          unsigned long long dev_free, unsigned long long dev_total,
+                          int *resident_out, unsigned long long *host_out);
+int  rt_gpu_new_split(RtModel *r, const char *dev_env);
+
 
 // Architecture-neutral accessors. Gemma 4 keeps its hparams in Gm4Model and
 // has no GPU path yet; the Qwen3.5 fields stay untouched.
