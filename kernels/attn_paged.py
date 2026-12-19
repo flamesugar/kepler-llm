@@ -17,7 +17,7 @@ def emit():
     e(".visible .entry attn_paged_f32(")
     for p in ("q_ptr", "kblocks", "vblocks", "ktable", "vtable", "out_ptr",
               "scores_ptr", "qpos_ptr", "kpage_stride", "vpage_stride",
-              "row_stride"):
+              "row_stride", "out_stride"):
         e(f"    .param .u64 {p},")
     for p in ("B", "max_blocks", "max_t", "hd", "nkv", "rep", "nhead",
               "bpb", "gate_type"):
@@ -41,6 +41,7 @@ def emit():
     e("    ld.param.u64 %rd20, [kpage_stride];")
     e("    ld.param.u64 %rd21, [vpage_stride];")
     e("    ld.param.u64 %rd22, [row_stride];")
+    e("    ld.param.u64 %rd23, [out_stride];")
     e("    ld.param.f32 %f20, [scale];")
     e("    ld.param.u32 %r0, [hd];")
     e("    ld.param.u32 %r2, [rep];")
@@ -73,8 +74,11 @@ def emit():
     e("    mul.lo.u32 %r19, %r16, %r5;")    # bh * max_t
     e("    mul.wide.u32 %rd12, %r19, 4;")
     e("    add.s64 %rd12, %rd6, %rd12;")    # score row base
-    e("    mul.lo.u32 %r18, %r16, %r0;")
-    e("    mul.wide.u32 %rd13, %r18, 4;")
+    e("    cvt.u64.u32 %rd13, %r12;")
+    e("    mul.lo.u64 %rd13, %rd13, %rd23;")
+    e("    mul.lo.u32 %r18, %r13, %r0;")
+    e("    mul.wide.u32 %rd24, %r18, 4;")
+    e("    add.s64 %rd13, %rd13, %rd24;")
     e("    add.s64 %rd25, %rd5, %rd13;")    # out head base
 
     # ---- pass 1: scores --------------------------------------------------
@@ -241,7 +245,7 @@ def _emit_q8(e):
     e(".visible .entry attn_paged_q8(")
     for p in ("q_ptr", "kblocks", "vblocks", "ktable", "vtable", "out_ptr",
               "scores_ptr", "qpos_ptr", "kpage_stride", "vpage_stride",
-              "row_stride"):
+              "row_stride", "out_stride"):
         e(f"    .param .u64 {p},")
     for p in ("B", "max_blocks", "max_t", "hd", "nkv", "rep", "nhead",
               "bpb", "gate_type"):
@@ -265,6 +269,7 @@ def _emit_q8(e):
     e("    ld.param.u64 %rd20, [kpage_stride];")
     e("    ld.param.u64 %rd21, [vpage_stride];")
     e("    ld.param.u64 %rd22, [row_stride];")
+    e("    ld.param.u64 %rd23, [out_stride];")
     e("    ld.param.f32 %f20, [scale];")
     e("    ld.param.u32 %r0, [hd];")
     e("    ld.param.u32 %r2, [rep];")
@@ -297,8 +302,11 @@ def _emit_q8(e):
     e("    mul.lo.u32 %r19, %r16, %r5;")      # bh * max_t
     e("    mul.wide.u32 %rd12, %r19, 4;")
     e("    add.s64 %rd12, %rd6, %rd12;")      # score row base
-    e("    mul.lo.u32 %r18, %r16, %r0;")
-    e("    mul.wide.u32 %rd13, %r18, 4;")
+    e("    cvt.u64.u32 %rd13, %r12;")
+    e("    mul.lo.u64 %rd13, %rd13, %rd23;")
+    e("    mul.lo.u32 %r18, %r13, %r0;")
+    e("    mul.wide.u32 %rd24, %r18, 4;")
+    e("    add.s64 %rd13, %rd13, %rd24;")
     e("    add.s64 %rd25, %rd5, %rd13;")      # out head base
 
     # ---- pass 1: scores (q8 K: int8 * per-row scale) ---------------------

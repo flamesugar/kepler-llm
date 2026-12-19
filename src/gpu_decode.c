@@ -120,6 +120,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
     if (!xhs[hsl]) xhs[hsl] = malloc((size_t)m->hp.n_embd * 4);
     float *xh = xhs[hsl];
     if (!xh) return -1;
+    if (S->paged && qw_gpu_state_reserve(S, pos + 1)) return -1;
     if (no_graph < 0) {
         no_graph = getenv("KLLM_NOGRAPH") != NULL;
         const char *pv = getenv("KLLM_PROF");

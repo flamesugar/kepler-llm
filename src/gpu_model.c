@@ -606,8 +606,10 @@ static void clear_state(QwGpuState *s) {
         s->kseq[il] = s->vseq[il] = NULL;
         s->d_ktbl[il] = s->d_vtbl[il] = 0;
     }
+    s->paged_share = NULL;
     s->paged = 0;
     s->paged_kind = s->paged_bpb = s->paged_max_blocks = 0;
+    s->paged_len = 0;
     s->d_scores = s->d_pos = 0;
     s->d_mpos = 0;
     s->d_x = s->d_xn = s->d_attn = 0;
@@ -653,8 +655,13 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
         } else if (s->paged) {
             const size_t rb = paged_kv_row_bytes(h, s->paged_kind);
             const int bpb = s->paged_bpb, maxb = s->paged_max_blocks;
-            s->kpool[il] = kv_pool_new_gpu(bpb, maxb, rb);
-            s->vpool[il] = kv_pool_new_gpu(bpb, maxb, rb);
+            if (s->paged_share) {
+                s->kpool[il] = s->paged_share->kpool[il];
+                s->vpool[il] = s->paged_share->vpool[il];
+            } else {
+                s->kpool[il] = kv_pool_new_gpu(bpb, maxb, rb);
+                s->vpool[il] = kv_pool_new_gpu(bpb, maxb, rb);
+            }
             if (!s->kpool[il] || !s->vpool[il]) {
                 fprintf(stderr, "paged KV pool: %s\n", gpu_last_error());
                 bad = 1;
@@ -662,9 +669,7 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
             if (!bad) {
                 s->kseq[il] = kv_seq_new(s->kpool[il]);
                 s->vseq[il] = kv_seq_new(s->vpool[il]);
-                if (!s->kseq[il] || !s->vseq[il] ||
-                    kv_seq_set_len(s->kseq[il], max_t) ||
-                    kv_seq_set_len(s->vseq[il], max_t)) {
+                if (!s->kseq[il] || !s->vseq[il]) {
                     fprintf(stderr, "paged KV sequence allocation failed\n");
                     bad = 1;
                 }
@@ -807,7 +812,9 @@ static void free_state(QwGpuState *s) {
         gpu_ops_free(s->d_kscale[il]); gpu_ops_free(s->d_vscale[il]);
         gpu_ops_free(s->d_apart[il]); gpu_ops_free(s->d_aml[il]);
         kv_seq_free(s->kseq[il]); kv_seq_free(s->vseq[il]);
-        kv_pool_free(s->kpool[il]); kv_pool_free(s->vpool[il]);
+        if (!s->paged_share) {
+            kv_pool_free(s->kpool[il]); kv_pool_free(s->vpool[il]);
+        }
         gpu_ops_free(s->d_ktbl[il]); gpu_ops_free(s->d_vtbl[il]);
         gpu_ops_free(s->d_conv_state[il]);
         gpu_ops_state_free(s->gdn_state[il]);
@@ -841,6 +848,155 @@ static void free_weights(QwGpu *g) {
     }
     gpu_ops_free(g->d_output_norm); gpu_ops_free(g->d_rope);
     g->has_output = 0;
+}
+
+int qw_gpu_paged_kind(const QwModel *m, const QwGpu *w, int *kind_out) {
+    int kind = -1;
+    if (!m || !w || !paged_state_kind(m, w, &kind, NULL)) return 0;
+    if (kind_out) *kind_out = kind;
+    return 1;
+}
+
+QwGpuPagedShare *qw_gpu_paged_share_new(const QwModel *m, const QwGpu *w,
+                                        int max_blocks, int *kind_out) {
+    if (!m || !w || max_blocks <= 0) return NULL;
+    int kind = -1;
+    const char *why = NULL;
+    if (!paged_state_kind(m, w, &kind, &why)) {
+        if (why) fprintf(stderr, "[paged] batch unavailable: %s\n", why);
+        return NULL;
+    }
+    const QwHparams *h = &m->hp;
+    const size_t rb = paged_kv_row_bytes(h, kind);
+    QwGpuPagedShare *sh = calloc(1, sizeof *sh);
+    if (!sh) return NULL;
+    sh->n_layer = h->n_layer;
+    sh->bpb = 64;
+    sh->max_blocks = max_blocks;
+    sh->pool_blocks = max_blocks * QW_PAGED_SHARE_SEQS;
+    if (sh->pool_blocks < max_blocks) { free(sh); return NULL; }
+    sh->kind = kind;
+    sh->row_bytes = rb;
+    for (int il = 0; il < h->n_layer; il++) {
+        if (m->layers[il].is_recr) continue;
+        sh->kpool[il] = kv_pool_new_gpu(sh->bpb, sh->pool_blocks, rb);
+        sh->vpool[il] = kv_pool_new_gpu(sh->bpb, sh->pool_blocks, rb);
+        if (!sh->kpool[il] || !sh->vpool[il]) {
+            qw_gpu_paged_share_free(sh);
+            return NULL;
+        }
+    }
+    if (kind_out) *kind_out = kind;
+    return sh;
+}
+
+void qw_gpu_paged_share_free(QwGpuPagedShare *sh) {
+    if (!sh) return;
+    for (int il = 0; il < sh->n_layer && il < QW_MAX_LAYER; il++) {
+        kv_pool_free(sh->kpool[il]);
+        kv_pool_free(sh->vpool[il]);
+    }
+    free(sh);
+}
+
+QwGpuState *qw_gpu_state_new_shared(const QwModel *m, const QwGpu *w,
+                                    int max_t, QwGpuPagedShare *sh) {
+    if (!m || !w || !sh) return NULL;
+    if (qw_gpu_select(w)) return NULL;
+    QwGpuState *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->n_layer = w->n_layer;
+    s->dev_slot = w->dev_slot;
+    if (max_t <= 0 || max_t > w->max_t) max_t = w->max_t;
+    s->max_t = max_t;
+    s->kv_chunk = 128;
+    s->kv_nchunk = (max_t + s->kv_chunk - 1) / s->kv_chunk;
+    s->attn_ng = attn_ng(m->hp.n_head, max_t);
+    s->paged = 1;
+    s->paged_kind = sh->kind;
+    s->paged_bpb = sh->bpb;
+    s->paged_max_blocks = (max_t + s->paged_bpb - 1) / s->paged_bpb;
+    if (s->paged_max_blocks > sh->max_blocks || max_t > sh->max_blocks * sh->bpb) {
+        free(s);
+        return NULL;
+    }
+    s->paged_share = sh;
+    if (alloc_state(s, w, m, max_t)) { s->paged_share = NULL; qw_gpu_state_free(s); return NULL; }
+    return s;
+}
+
+// Re-upload a sequence's live page ids into its device table row. Needed
+// whenever kv_seq grows/truncates/forked outside the fixed phase-1 pool.
+void qw_gpu_state_sync_tables(QwGpuState *s) {
+    if (!s || !s->paged) return;
+    for (int il = 0; il < s->n_layer; il++) {
+        if (!s->kseq[il]) continue;
+        if (kv_seq_upload_table(s->kseq[il], s->d_ktbl[il], s->paged_max_blocks) ||
+            kv_seq_upload_table(s->vseq[il], s->d_vtbl[il], s->paged_max_blocks)) {
+            fprintf(stderr, "paged KV table sync failed: %s\n", gpu_last_error());
+            return;
+        }
+    }
+}
+
+// Grow/shrink every paged layer's live sequence to `n_tokens`. Full pages
+// stay shared across forked sessions; a partial tail is copied on write by
+// kv_seq_truncate/kv_seq_reserve. Device tables are re-uploaded only when
+// the live page count changes.
+int qw_gpu_state_reserve(QwGpuState *s, int n_tokens) {
+    if (!s || !s->paged) return 0;
+    if (n_tokens < 0 || n_tokens > s->max_t) return -1;
+    if (n_tokens == s->paged_len) return 0;
+    int any = 0;
+    for (int il = 0; il < s->n_layer; il++) {
+        if (!s->kseq[il] || !s->vseq[il]) continue;
+        if (kv_seq_set_len(s->kseq[il], n_tokens) ||
+            kv_seq_set_len(s->vseq[il], n_tokens)) return -1;
+        any = 1;
+    }
+    s->paged_len = n_tokens;
+    // Truncation may copy-on-write a shared partial tail even when the block
+    // count stays the same, so re-upload whenever the live range changed.
+    if (any) qw_gpu_state_sync_tables(s);
+    return 0;
+}
+
+// Fork `src`'s live sequence (KV pages via refcounted kv_seq_fork plus the
+// recurrent GDN/conv state) into `dst`. Both states must borrow the same
+// paged-share arenas.
+int qw_gpu_state_clone_prefix(QwGpuState *dst, const QwGpuState *src,
+                              const QwModel *m) {
+    if (!dst || !src || !m || !dst->paged || !src->paged ||
+        !dst->paged_share || dst->paged_share != src->paged_share ||
+        dst->n_layer != src->n_layer || dst->max_t != src->max_t)
+        return -1;
+    if (dst->paged_kind != src->paged_kind || dst->paged_bpb != src->paged_bpb)
+        return -1;
+    const QwHparams *h = &m->hp;
+    const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
+    const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
+    const size_t sbytes = (size_t)VH * KD * KD * 4;
+    const size_t cbytes = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+    for (int il = 0; il < dst->n_layer; il++) {
+        if (src->kseq[il] || src->vseq[il]) {
+            if (!src->kseq[il] || !src->vseq[il]) return -1;
+            KvSeq *ks = kv_seq_fork(src->kseq[il]);
+            KvSeq *vs = kv_seq_fork(src->vseq[il]);
+            if (!ks || !vs) { kv_seq_free(ks); kv_seq_free(vs); return -1; }
+            kv_seq_free(dst->kseq[il]); kv_seq_free(dst->vseq[il]);
+            dst->kseq[il] = ks; dst->vseq[il] = vs;
+        }
+        if (src->gdn_state[il] && dst->gdn_state[il] &&
+            gpu_mem_copy((unsigned long long)(uintptr_t)dst->gdn_state[il],
+                         (unsigned long long)(uintptr_t)src->gdn_state[il], sbytes))
+            return -1;
+        if (src->d_conv_state[il] && dst->d_conv_state[il] &&
+            gpu_mem_copy(dst->d_conv_state[il], src->d_conv_state[il], cbytes))
+            return -1;
+    }
+    dst->paged_len = src->paged_len;
+    qw_gpu_state_sync_tables(dst);
+    return 0;
 }
 
 QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t) {
@@ -891,6 +1047,7 @@ void qw_gpu_state_reset(QwGpuState *s, const QwModel *m) {
     size_t bytes = sbytes > cbytes ? sbytes : cbytes;
     float *zero = calloc(1, bytes);
     if (!zero) return;
+    if (s->paged) qw_gpu_state_reserve(s, 0);
     for (int il = 0; il < h->n_layer && il < s->n_layer; il++) {
         if (!m->layers[il].is_recr) continue;
         if (s->gdn_state[il])

@@ -6,6 +6,7 @@
 // explicitly rejects speculative drafts, snapshots/restores and keeps two
 // sessions on one shared RtModel isolated.
 #include "runtime.h"
+#include "gpu_batch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,6 +125,30 @@ static void default_guards(const char *model) {
         check(rt_kv_bytes_per_token(p) == rt_kv_bytes_per_token(d),
               "paged q8 and dense q8 KV bytes per token agree");
         free(hcopy);
+
+        // Fork/batch runtime guards: only paged sessions on one shared
+        // model/arena can fork or batch; bad requests fail without state changes.
+        check(rt_session_fork(NULL) == NULL && rt_session_fork(d) == NULL,
+              "fork rejects NULL and dense sessions");
+        Runtime *mix[2] = { p, d };
+        Runtime *only_p[1] = { p };
+        Runtime *bad_null[2] = { p, NULL };
+        RtBatch *one = rt_batch_new(only_p, 1);
+        int bpos = rt_pos(p);
+        check(rt_batch_new(NULL, 1) == NULL && rt_batch_new(only_p, 0) == NULL &&
+              rt_batch_new(only_p, GPU_PAGED_BATCH_MAX + 1) == NULL &&
+              rt_batch_new(mix, 2) == NULL && rt_batch_new(bad_null, 2) == NULL,
+              "batch rejects invalid sizes, dense/mixed rows and NULL rows");
+        check(one != NULL && rt_batch_size(one) == 1 && rt_batch_size(NULL) == 0,
+              "batch accepts a single paged session");
+        int bad1[1] = { -1 }, bad2[1] = { rt_n_vocab(p) };
+        check(rt_batch_feed(NULL, ids, 1, NULL, NULL) == -1 &&
+              one && rt_batch_feed(one, bad1, 1, NULL, NULL) == -1 &&
+              rt_batch_feed(one, bad2, 1, NULL, NULL) == -1 &&
+              rt_batch_feed(one, ids, 1, NULL, NULL) == -1 &&
+              rt_pos(p) == bpos,
+              "batch feed rejects invalid tokens/outputs without advancing pos");
+        rt_batch_free(one);
 
         // Both sessions share one weights handle; interleave their decode and
         // require identical greedy continuations.

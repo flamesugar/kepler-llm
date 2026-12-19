@@ -138,6 +138,26 @@ int      rt_snapshot_len(const RtSnap *s);
 size_t   rt_snapshot_bytes(const RtSnap *s);
 // len if `ids[0..len)` matches the snapshot, else 0.
 int      rt_snapshot_match(const RtSnap *s, const int *ids, int n);
+// Fork a paged GPU session at its current prefix: the child borrows the same
+// model and shared page arena, shares every full KV page with the parent
+// (refcounted), copies the parent's partial tail page and recurrent GDN/conv
+// state, and starts with the parent's history/position/logits. Both sessions
+// can then append independently; writes to a shared partial page copy-on-write
+// so neither corrupts the other. Only for sessions with paged KV active.
+Runtime *rt_session_fork(Runtime *src);
+
+// A paged GPU batch over B existing sessions on one shared model/arena. Each
+// rt_batch_step feeds one token per session at that session's own position,
+// updates each session's history/position and optionally returns row-major
+// logits [B][n_vocab] and per-row greedy argmax. All sessions must be paged
+// and share the same RtModel plan/context. The batch does not own sessions.
+typedef struct RtBatch RtBatch;
+RtBatch *rt_batch_new(Runtime *const *rts, int B);
+void     rt_batch_free(RtBatch *b);
+int      rt_batch_size(const RtBatch *b);
+int      rt_batch_feed(RtBatch *b, const int *tokens, int with_head,
+                       float *logits, int *argmax);
+
 // Persist a snapshot to a file, or read one back for this runtime. The file
 // carries a model/plan fingerprint and a payload checksum, so a snapshot from
 // another model, KV format or split is rejected instead of being restored.

@@ -178,7 +178,8 @@ int main(void) {
     size_t row_bytes = kv_pool_row_bytes(kp);
     int kr = gpu_ops_attn_paged_f32(dq, dk, dv, dkt, dvt, dout, dsc, dpos,
                                     B, MAXBL, 32, D, KVH, GROUP, H, BPB,
-                                    page_bytes, page_bytes, row_bytes, scale, 0);
+                                    page_bytes, page_bytes, row_bytes,
+                                    (unsigned long long)H * D * 4, scale, 0);
     check(kr == 0, "paged attention kernel launches");
     float out[3][4][8];
     gpu_mem_d2h(out, dout, sizeof out);
@@ -202,7 +203,8 @@ int main(void) {
     gpu_mem_h2d(dqp, gatepos, sizeof gatepos);
     kr = gpu_ops_attn_paged_f32(dqp, dk, dv, dkt, dvt, dout, dsc, dpos,
                                 B, MAXBL, 32, D, KVH, GROUP, H, BPB,
-                                page_bytes, page_bytes, row_bytes, scale, 1);
+                                page_bytes, page_bytes, row_bytes,
+                                (unsigned long long)H * D * 4, scale, 1);
     check(kr == 0, "swish-gated launch succeeds");
     float out2[3][4][8];
     gpu_mem_d2h(out2, dout, sizeof out2);
@@ -284,7 +286,7 @@ int main(void) {
         int q8r = gpu_ops_attn_paged_q8(dq, dkq, dvq, dktq, dvtq, dout, dsc,
                                         dpos, B, MAXBL, 32, D, KVH, GROUP, H,
                                         BPB, qpage_bytes, qpage_bytes,
-                                        qrow_bytes, scale, 0);
+                                        qrow_bytes, (unsigned long long)H * D * 4, scale, 0);
         check(q8r == 0, "q8 paged attention kernel launches");
         float outq[3][4][8];
         gpu_mem_d2h(outq, dout, sizeof outq);
@@ -304,7 +306,7 @@ int main(void) {
         q8r = gpu_ops_attn_paged_q8(dqp, dkq, dvq, dktq, dvtq, dout, dsc,
                                     dpos, B, MAXBL, 32, D, KVH, GROUP, H, BPB,
                                     qpage_bytes, qpage_bytes, qrow_bytes,
-                                    scale, 1);
+                                    (unsigned long long)H * D * 4, scale, 1);
         check(q8r == 0, "q8 swish-gated launch succeeds");
         float outq2[3][4][8];
         gpu_mem_d2h(outq2, dout, sizeof outq2);
@@ -327,12 +329,13 @@ int main(void) {
         int badq = gpu_ops_attn_paged_q8(dq, dkq, dvq, dktq, dvtq, dout, dsc,
                                          dpos, B, MAXBL, 32, 512, KVH, GROUP,
                                          H, BPB, qpage_bytes, qpage_bytes,
-                                         qrow_bytes, scale, 0);
+                                         qrow_bytes, (unsigned long long)H * D * 4, scale, 0);
         check(badq != 0, "q8 head_dim > 256 is rejected");
         badq = gpu_ops_attn_paged_q8(dq, dkq, dvq, dktq, dvtq, dout, dsc,
                                      dpos, B, MAXBL, 32, D, KVH, GROUP, H,
                                      BPB, qpage_bytes, qpage_bytes,
-                                     qrow_bytes - 1, scale, 0);
+                                     qrow_bytes - 1,
+                                     (unsigned long long)H * D * 4, scale, 0);
         check(badq != 0, "q8 row_stride smaller than a packed row is rejected");
 
         gpu_ops_free(dkq); gpu_ops_free(dvq);
@@ -343,7 +346,8 @@ int main(void) {
 
     int bad = gpu_ops_attn_paged_f32(dq, dk, dv, dkt, dvt, dout, dsc, dpos,
                                      B, MAXBL, 32, 512, KVH, GROUP, H, BPB,
-                                     page_bytes, page_bytes, row_bytes, scale, 0);
+                                     page_bytes, page_bytes, row_bytes,
+                                    (unsigned long long)H * D * 4, scale, 0);
     check(bad != 0, "head_dim > 256 is rejected");
 
     gpu_ops_free(dk); gpu_ops_free(dv); gpu_ops_free(dkt); gpu_ops_free(dvt);
