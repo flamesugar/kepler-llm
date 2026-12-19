@@ -40,7 +40,7 @@ char *speech_wake_strip(const char *text, const char *wake);
 
 // Classify an already stripped hands-free transcript: 0 = ordinary request,
 // 1 = leave hands-free listening (стоп/stop/...), 2 = leave the session
-// (выход/quit/...).
+// (выход/quit/...), 3 = replay the last answer (повтори/repeat/...).
 int speech_voice_command(const char *text);
 
 // Classify a spoken tool-approval answer: 1 = yes once, 2 = always for the

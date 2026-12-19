@@ -5,6 +5,7 @@
 // microphone is closed while the answer is generated and spoken, so the model
 // never records its own voice. Ctrl+C leaves hands-free listening and returns
 // to the ordinary prompt; push-to-talk (Ctrl+G) and Ctrl+T keep working there.
+// Spoken controls also include "повтори"/"repeat" to replay the last answer.
 #include "chat_internal.h"
 #include "speech_text.h"
 
@@ -94,6 +95,19 @@ int chat_hands_free_loop(Chat *c) {
             chat_log(ru ? "[hands-free: до свидания]\n"
                         : "[hands-free: goodbye]\n");
             return 1;
+        }
+        if (cmd == 3) {
+            free(request);
+            const char *answer = last_answer(c);
+            if (answer && *answer) {
+                chat_log(ru ? "[hands-free: повторяю]\n"
+                            : "[hands-free: repeating]\n");
+                chat_speak_play(&c->cfg, answer);
+            } else {
+                chat_log(ru ? "[hands-free: нечего повторять]\n"
+                            : "[hands-free: nothing to repeat]\n");
+            }
+            continue;
         }
 
         chat_log(ru ? "[hands-free: «%s»]\n" : "[hands-free: \"%s\"]\n", request);

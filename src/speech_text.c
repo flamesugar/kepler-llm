@@ -656,11 +656,19 @@ int speech_voice_command(const char *text) {
         "выход", "выйти", "заверши работу", "закончить", "quit", "exit",
         "close", "goodbye"
     };
+    static const char *const again[] = {
+        "повтори", "повтори еще раз", "повтори ещё раз", "еще раз",
+        "ещё раз", "скажи еще раз", "скажи ещё раз", "repeat", "say again",
+        "again"
+    };
     for (size_t i = 0; i < sizeof stop / sizeof stop[0]; i++)
         if (voice_eq(f.p, stop[i])) { cmd = 1; break; }
     if (!cmd)
         for (size_t i = 0; i < sizeof quit / sizeof quit[0]; i++)
             if (voice_eq(f.p, quit[i])) { cmd = 2; break; }
+    if (!cmd)
+        for (size_t i = 0; i < sizeof again / sizeof again[0]; i++)
+            if (voice_eq(f.p, again[i])) { cmd = 3; break; }
     free(f.p);
     return cmd;
 }

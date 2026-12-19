@@ -26,6 +26,13 @@ void run_turn(Chat *c, const char *line) {
     snprintf(run_turn_last, sizeof run_turn_last, "%s", line ? line : "");
 }
 
+// chat_turn.c is not part of the test library; the loop only asks it for the
+// last reply when the user says "повтори". NULL exercises "nothing to repeat".
+const char *last_answer(const Chat *c) {
+    (void)c;
+    return NULL;
+}
+
 // Include the implementation so this test can call the loop without linking
 // the chat frontend (run_turn is stubbed above).
 #include "../tools/chat_voice_loop.c"
@@ -126,6 +133,7 @@ int main(void) {
     g_intr = 0;
     put_text(queue,
              "привет без обращения\n"
+             "Кеплер, повтори\n"
              "Кеплер, открой браузер\n"
              "Кеплер, стоп\n");
     Chat c;
@@ -135,7 +143,7 @@ int main(void) {
     snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
     int ex = chat_hands_free_loop(&c);
     check(ex == 0 && run_turn_calls == 1 && !strcmp(run_turn_last, "открой браузер"),
-          "loop: wake word gates requests and 'stop' leaves the loop");
+          "loop: wake word, repeat control, request and 'stop'");
     check(!c.cfg.hands_free && c.cfg.speak && c.cfg.speak_auto,
           "loop: stop clears hands_free and keeps spoken replies on");
 

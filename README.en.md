@@ -365,8 +365,9 @@ silence, answers, waits for speech playback to finish and listens again
 (half-duplex: the microphone is closed while the reply is generated and
 spoken). Tool approval in this mode is spoken too: say "yes", "no" or
 "always" instead of pressing a key (an unclear answer counts as no). Say
-`стоп`/`stop` or press `Ctrl+C` to return to the prompt, and
-`выход`/`exit` to leave the session; a configured `wake_word` (for example
+`стоп`/`stop` or press `Ctrl+C` to return to the prompt, `выход`/`exit`
+leaves the session, and `повтори`/`repeat` replays the last answer without a
+new model request; a configured `wake_word` (for example
 `--wake-word кеплер`) must start each request, while an empty wake word
 accepts any speech. `Ctrl+T` or `/speak last` speaks the last answer, and
 `--speak-auto` speaks every reply (sentence by sentence as the reply streams,

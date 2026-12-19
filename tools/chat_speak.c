@@ -42,6 +42,7 @@ typedef struct {
     // Streaming reply mode: raw model text is cut into speakable pieces as
     // it arrives, so synthesis starts before the whole answer exists.
     int stream_active, stream_jobs;
+    int stream_chars, stream_limited; // speak_max budget over one reply
     char *stream_buf;
     size_t stream_n, stream_cap;
     char stream_model[512], stream_lang[8];
@@ -298,6 +299,63 @@ static SpeakJob *job_pop_locked(void) {
     return j;
 }
 
+// Queue one speakable piece of the streamed reply, enforcing speak_max over
+// the whole reply instead of per piece. Over-budget text is cut at sentence
+// boundaries; the very first sentence is always spoken, as in batch mode.
+static int stream_push_locked(const char *text) {
+    if (!text || !*text) return 0;
+    size_t len = strlen(text);
+    int max = g_s.stream_max;
+    if (max > 0 && g_s.stream_chars + (int)len > max) {
+        if (g_s.stream_chars >= max) { g_s.stream_limited = 1; return 0; }
+        int sn = 0;
+        char **sv = speech_sentences(text, g_s.stream_lang, &sn);
+        if (!sv) return 0;
+        size_t need = 0;
+        int keep = 0;
+        for (; keep < sn; keep++) {
+            size_t l = strlen(sv[keep]);
+            if (g_s.stream_chars + (int)(need + l) > max) {
+                if (keep == 0 && g_s.stream_chars == 0) { need += l; keep++; }
+                break;
+            }
+            need += l;
+        }
+        if (keep == 0) {
+            g_s.stream_limited = 1;
+            speech_free(sv, sn);
+            return 0;
+        }
+        if (keep < sn) g_s.stream_limited = 1;
+        char *joined = malloc(need + (size_t)keep + 1);
+        if (!joined) { speech_free(sv, sn); return 0; }
+        size_t o = 0;
+        for (int i = 0; i < keep; i++) {
+            if (i) joined[o++] = ' ';
+            size_t l = strlen(sv[i]);
+            memcpy(joined + o, sv[i], l);
+            o += l;
+        }
+        joined[o] = 0;
+        speech_free(sv, sn);
+        SpeakJob *j = job_new(joined, g_s.stream_model, g_s.stream_lang,
+                              g_s.stream_max, 1);
+        free(joined);
+        if (!j) return 0;
+        job_push_locked(j);
+        g_s.stream_jobs++;
+        g_s.stream_chars += (int)need;
+        return 1;
+    }
+    SpeakJob *j = job_new(text, g_s.stream_model, g_s.stream_lang,
+                          g_s.stream_max, 1);
+    if (!j) return 0;
+    job_push_locked(j);
+    g_s.stream_jobs++;
+    if (max > 0) g_s.stream_chars += (int)len;
+    return 1;
+}
+
 static int worker_start_locked(void) {
     if (g_s.thread_started) return 0;
     if (pthread_create(&g_s.thread, NULL, speak_worker, NULL)) return -1;
@@ -474,6 +532,8 @@ int chat_speak_stream_start(const ChatConfig *cfg) {
     }
     g_s.stream_active = 1;
     g_s.stream_jobs = 0;
+    g_s.stream_chars = 0;
+    g_s.stream_limited = 0;
     g_s.stream_n = 0;
     if (g_s.stream_buf) g_s.stream_buf[0] = 0;
     snprintf(g_s.stream_model, sizeof g_s.stream_model, "%s",
@@ -489,6 +549,11 @@ int chat_speak_stream_feed(const char *text, size_t len) {
     if (!text || !len) return 0;
     pthread_mutex_lock(&g_s.m);
     if (!g_s.stream_active || g_s.stop) {
+        pthread_mutex_unlock(&g_s.m);
+        return 0;
+    }
+    if (g_s.stream_max > 0 && g_s.stream_chars >= g_s.stream_max) {
+        g_s.stream_limited = 1;
         pthread_mutex_unlock(&g_s.m);
         return 0;
     }
@@ -517,14 +582,9 @@ int chat_speak_stream_feed(const char *text, size_t len) {
         memmove(g_s.stream_buf, g_s.stream_buf + cut, g_s.stream_n - cut);
         g_s.stream_n -= cut;
         g_s.stream_buf[g_s.stream_n] = 0;
-        SpeakJob *j = job_new(piece, g_s.stream_model, g_s.stream_lang,
-                              g_s.stream_max, 1);
+        int q = stream_push_locked(piece);
         free(piece);
-        if (j) {
-            job_push_locked(j);
-            g_s.stream_jobs++;
-            queued = 1;
-        }
+        if (q) queued = 1;
     }
     if (queued) pthread_cond_signal(&g_s.cv);
     pthread_mutex_unlock(&g_s.m);
@@ -534,40 +594,33 @@ int chat_speak_stream_feed(const char *text, size_t len) {
 // Finish a streamed reply and queue whatever text is still pending. Returns
 // how many pieces were queued over the whole stream (0 = nothing was spoken).
 int chat_speak_stream_end(void) {
-    int jobs;
+    int jobs, limited, max;
     pthread_mutex_lock(&g_s.m);
     if (!g_s.stream_active) {
         pthread_mutex_unlock(&g_s.m);
         return 0;
     }
     g_s.stream_active = 0;
-    int queued = 0;
-    if (!g_s.stop && g_s.stream_n > 0) {
-        SpeakJob *j = job_new(g_s.stream_buf, g_s.stream_model,
-                              g_s.stream_lang, g_s.stream_max, 1);
-        g_s.stream_n = 0;
-        if (g_s.stream_buf) g_s.stream_buf[0] = 0;
-        if (j) {
-            job_push_locked(j);
-            g_s.stream_jobs++;
-            queued = 1;
-        }
-    } else {
-        g_s.stream_n = 0;
-        if (g_s.stream_buf) g_s.stream_buf[0] = 0;
-    }
-    (void)queued;
+    if (!g_s.stop && g_s.stream_n > 0)
+        stream_push_locked(g_s.stream_buf);
+    g_s.stream_n = 0;
+    if (g_s.stream_buf) g_s.stream_buf[0] = 0;
     pthread_cond_signal(&g_s.cv);       // wake the worker to drain/close too
     jobs = g_s.stream_jobs;
     g_s.stream_jobs = 0;
+    limited = g_s.stream_limited;
+    max = g_s.stream_max;
+    g_s.stream_limited = 0;
     pthread_mutex_unlock(&g_s.m);
+    if (limited)
+        fprintf(stderr, "speak: voice limited by speak_max (%d characters)\n", max);
     return jobs;
 }
 
 // Ask the worker to stop. Returns 1 when something was playing or queued.
 int chat_speak_stop(void) {
     pthread_mutex_lock(&g_s.m);
-    int was = g_s.working || g_s.head;
+    int was = g_s.working || g_s.ao_open || g_s.head;
     g_s.stop = 1;
     jobs_free(g_s.head);           // queued but not started: cancel outright
     g_s.head = g_s.tail = NULL;

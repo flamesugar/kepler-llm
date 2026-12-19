@@ -216,7 +216,13 @@ static void test_hands_free_text(void) {
     check(speech_voice_command("выход") == 2 &&
           speech_voice_command("Goodbye!") == 2,
           "voice command: goodbye leaves the session");
+    check(speech_voice_command("повтори") == 3 &&
+          speech_voice_command("Повтори ещё раз!") == 3 &&
+          speech_voice_command("Repeat") == 3 &&
+          speech_voice_command("say again") == 3,
+          "voice command: repeat replays the last answer");
     check(speech_voice_command("открой файл") == 0 &&
+          speech_voice_command("повтори это") == 0 &&
           speech_voice_command("не стоп") == 0 &&
           speech_voice_command(NULL) == 0,
           "voice command: ordinary requests and NULL are not commands");
