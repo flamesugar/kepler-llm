@@ -286,6 +286,20 @@ char *j_arr_str_next(J *arr) {
 }
 
 // ---- HTTP ----
+const char *find_ci(const char *h, const char *needle) {
+    if (!h || !needle) return NULL;
+    size_t n = strlen(needle);
+    for (; *h; h++) {
+        size_t i = 0;
+        while (i < n && h[i] &&
+               (h[i] == needle[i] ||
+                (h[i] >= 'A' && h[i] <= 'Z' && h[i] + 32 == needle[i])))
+            i++;
+        if (i == n) return h;
+    }
+    return NULL;
+}
+
 // Total header/body budgets, not per-read: a client that dribbles a byte every
 // few seconds still has to finish within the deadline. The env overrides exist
 // so the stress test does not wait 30/120 s.

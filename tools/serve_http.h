@@ -58,6 +58,8 @@ int  j_arr_next(J *arr, J *elem);
 char *j_arr_str_next(J *arr);
 
 // ---- HTTP ----
+// Case-insensitive substring search, used for header names/parameters.
+const char *find_ci(const char *h, const char *needle);
 int read_header(int fd, char *buf, size_t cap);
 int get_content_length(const char *head);
 int parse_req_line(const char *head, int *method, char *path, size_t pathsz);
