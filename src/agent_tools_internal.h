@@ -54,6 +54,11 @@ int agent_web_search(const char *query, int limit, int offline, char **out);
 // Native Chrome DevTools Protocol page reader (agent_browser.c).
 int agent_browser_read_page(int tab, int max_chars, int max_links, char **out);
 
+// Native document writer (agent_docs.c): Markdown-lite to html/docx,
+// CSV to xlsx, plus txt/md/csv/json passthrough.
+int agent_doc_write(const char *path, const char *format, const char *title,
+                    const char *content, char **out, char **err);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

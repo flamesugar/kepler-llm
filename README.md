@@ -296,7 +296,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
-`find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `run_command`, при подключённом vision-проекторе
+`find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `write_doc`, `run_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -361,7 +361,16 @@ CDP-клиент без `curl` и shell по `KEPLER_CDP_URL` (по умолча
 100 (`0` скрывает ссылки). Каждый `webSocketDebuggerUrl` проверяется на
 loopback и тот же порт; недоступный/неверный эндпоинт, отсутствие вкладки и
 ошибки CDP возвращают конкретную ошибку. Ресурс политики — `tab:<N>`
-(`policy read_page ... allow|ask|deny`). `open`
+(`policy read_page ... allow|ask|deny`).
+`write_doc` создаёт документ из markdown-подобного текста (заголовки `#`,
+абзацы, списки `-`/`1.`, разделитель `---`): форматы `txt`, `md`, `csv`,
+`json` (проверяется на валидность), `html` (самостоятельная страница со
+стилями), `docx` (WordprocessingML) и `xlsx` (CSV в лист Excel). Формат
+берётся из расширения пути или аргумента `format`; `title` задаёт
+заголовок HTML, шапку DOCX и имя листа XLSX. `.docx`/`.xlsx` собираются
+нативным ZIP-писателем (stored-записи, CRC32) без `zip`, office-пакетов и
+шрифтов — UTF-8 и кириллица работают как есть. Требует подтверждения,
+ресурс политики — путь файла. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -387,7 +396,8 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
 `search_text`, `fetch_url`, `web_search`, `active_window`, `list_windows`, `system_info` и
-`list_processes` только читают, а `read_page`, буфер обмена, ввод, запуск
+`list_processes` только читают, а `write_file`, `write_doc`, `run_command`,
+`read_page`, буфер обмена, ввод, запуск
 `open`, `volume`, `player`, `brightness`, `notify`, `kill_process` и
 `window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
@@ -624,7 +634,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_doc`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными

@@ -304,7 +304,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`search_text`, `fetch_url`, `web_search`, `read_page`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
+`search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `write_doc` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -367,7 +367,15 @@ marks cuts), `max_links` defaults to 20, maxes out at 100 (`0` hides links).
 Every `webSocketDebuggerUrl` must be loopback on the same port; an
 unreachable/invalid endpoint, missing tab and CDP errors return a concrete
 error. Its policy resource is `tab:<N>` (`policy read_page ...
-allow|ask|deny`). `open` launches
+allow|ask|deny`).
+`write_doc` builds a document from Markdown-like text (`#` headings,
+paragraphs, `-`/`1.` lists, `---` rules): formats `txt`, `md`, `csv`, `json`
+(validated), `html` (standalone styled page), `docx` (WordprocessingML) and
+`xlsx` (CSV into an Excel sheet). The format comes from the path extension or
+the `format` argument; `title` sets the HTML title, DOCX heading and XLSX
+sheet name. `.docx`/`.xlsx` are packed by a built-in ZIP writer (stored
+entries, CRC32) with no `zip`, office suite or fonts — UTF-8 and Cyrillic
+work as-is. It needs approval; its policy resource is the file path. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -394,7 +402,7 @@ close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
 capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `active_window`,
 `list_windows`, `system_info` and `list_processes` are read-only, while
-`read_page`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
+`write_file`, `write_doc`, `run_command`, `read_page`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,
 `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
@@ -620,7 +628,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_doc`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

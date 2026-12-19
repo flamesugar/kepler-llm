@@ -211,6 +211,19 @@ static const ChatTool g_agent[] = {
       "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
       "\"content\":{\"type\":\"string\",\"description\":\"Complete new file contents.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
+    { "write_doc",
+      "Create a document from Markdown-like text. Formats: txt, md, csv, json "
+      "(validated), html (styled standalone page), docx (Word) and xlsx (Excel; "
+      "\"content\" is CSV). The format is taken from the file extension unless "
+      "\"format\" is given. Markdown supports #/##/### headings, paragraphs, "
+      "- bullet and 1. numbered lists, and --- rules. Everything is UTF-8 and "
+      "Cyrillic works without extra fonts.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\",\"description\":\"Output path; the extension selects the format. May start with ~ or Desktop/.\"},"
+      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: txt, md, csv, json, html, docx or xlsx.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, XLSX sheet name).\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Markdown-like body, or CSV rows for xlsx.\"}},"
+      "\"required\":[\"path\",\"content\"]}" },
     { "run_command",
       "Run a shell command with /bin/sh -c and return its output and exit code. Use write_file rather than echo/cat redirection to create files.",
       "{\"type\":\"object\",\"properties\":{"
@@ -326,7 +339,8 @@ AgentToolSet agent_tools(int plan) {
 }
 
 int agent_tool_needs_approval(const char *name) {
-    return name && (!strcmp(name, "write_file") || !strcmp(name, "run_command") ||
+    return name && (!strcmp(name, "write_file") || !strcmp(name, "write_doc") ||
+                    !strcmp(name, "run_command") ||
                     !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
                     !strcmp(name, "mouse") || !strcmp(name, "open") ||
@@ -498,6 +512,12 @@ char *agent_tool_summary(const char *name, const char *args) {
         free(content);
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
             return kl_asprintf("write_file(%s, %zu bytes)", path, n);
+    } else if (!strcmp(name, "write_doc")) {
+        char path[512], format[32] = "";
+        agent_arg_str(args, "format", format, sizeof format);
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return format[0] ? kl_asprintf("write_doc(%s, %s)", path, format)
+                             : kl_asprintf("write_doc(%s)", path);
     } else if (!strcmp(name, "run_command")) {
         char cmd[160];
         if (agent_arg_str(args, "command", cmd, sizeof cmd) == 0) {
@@ -600,7 +620,7 @@ char *agent_tool_resource(const char *name, const char *args) {
     if (!name) return strdup("");
     char raw[1024];
     if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
-        !strcmp(name, "view_image")) {
+        !strcmp(name, "write_doc") || !strcmp(name, "view_image")) {
         if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
             char path[PATH_MAX];
             if (agent_tool_expand_path(raw, path, sizeof path) == 0)
@@ -1027,6 +1047,36 @@ static int tool_write_file(const char *args, char **out) {
         return -1;
     }
     *out = kl_asprintf("wrote %zu bytes to %s", n, path);
+    return 0;
+}
+
+static int tool_write_doc(const char *args, char **out) {
+    char raw[PATH_MAX], path[PATH_MAX], format[32] = "";
+    if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
+        *out = strdup("ERROR: write_doc needs a non-empty \"path\".");
+        return -1;
+    }
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
+        return -1;
+    }
+    agent_arg_str(args, "format", format, sizeof format);
+    char *title = agent_arg_dup(args, "title");
+    char *content = agent_arg_dup(args, "content");
+    if (!content) {
+        free(title);
+        *out = strdup("ERROR: write_doc needs \"content\" (may be an empty string).");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_doc_write(path, format[0] ? format : NULL, title, content, out, &err);
+    free(title);
+    free(content);
+    if (rc != 0) {
+        *out = err ? err : strdup("ERROR: write_doc failed.");
+        return -1;
+    }
+    free(err);
     return 0;
 }
 
@@ -1540,6 +1590,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "web_search")) return tool_web_search(args, out);
     if (!strcmp(name, "read_page")) return tool_read_page(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
+    if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
     if (!strcmp(name, "open")) return tool_open(args, out);
@@ -1559,7 +1610,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, find_files, search_text, fetch_url, web_search, read_page, write_file, run_command, screenshot, open, "
+                       "view_image, find_files, search_text, fetch_url, web_search, read_page, write_file, write_doc, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

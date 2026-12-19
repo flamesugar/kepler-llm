@@ -1,5 +1,6 @@
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
+#include "kl_util.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -51,6 +52,103 @@ static void remove_tree(const char *path) {
     }
 }
 
+
+// ---- write_doc helpers ----------------------------------------------------
+
+static char *read_file_all(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *b = malloc((size_t)sz + 1);
+    if (!b) { fclose(f); return NULL; }
+    size_t got = fread(b, 1, (size_t)sz, f);
+    fclose(f);
+    b[got] = 0;
+    if (len) *len = got;
+    return b;
+}
+
+static uint32_t test_crc32(const unsigned char *p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static uint16_t zle16(const unsigned char *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static uint32_t zle32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Validate a stored-entry ZIP we produced (local headers, CRC32, central
+// directory, EOCD, entry count). Returns 1 when entry `want` exists (and
+// contains `sub` when non-NULL), 0 when it is missing, -1 when malformed.
+static int zip_lookup(const unsigned char *z, size_t n, const char *want,
+                      const char *sub) {
+    size_t off = 0;
+    int found = 0, entries = 0;
+    while (off + 30 <= n && zle32(z + off) == 0x04034b50u) {
+        uint32_t crc = zle32(z + off + 14);
+        uint32_t cs = zle32(z + off + 18), us = zle32(z + off + 22);
+        uint16_t nl = zle16(z + off + 26), xl = zle16(z + off + 28);
+        size_t d0 = off + 30u + nl + xl;
+        if (d0 > n || d0 + cs > n || cs != us) return -1;
+        if (test_crc32(z + d0, cs) != crc) return -1;
+        entries++;
+        char nm[256];
+        if (nl >= sizeof nm) return -1;
+        memcpy(nm, z + off + 30, nl);
+        nm[nl] = 0;
+        if (!strcmp(nm, want)) {
+            found = 1;
+            if (sub) {
+                char *data = malloc(cs + 1);
+                if (!data) return -1;
+                memcpy(data, z + d0, cs);
+                data[cs] = 0;
+                found = strstr(data, sub) != NULL;
+                free(data);
+            }
+        }
+        off = d0 + cs;
+    }
+    if (entries == 0 || off + 4 > n || zle32(z + off) != 0x02014b50u) return -1;
+    if (n < 22 || zle32(z + n - 22) != 0x06054b50u) return -1;
+    if (zle16(z + n - 22 + 10) != entries) return -1;
+    return found;
+}
+
+static int doc_tool(const char *path, const char *format, const char *title,
+                    const char *content, char **out) {
+    KlBuf b = {0};
+    kl_buf_s(&b, "{\"path\":\"");
+    kl_json_escape(&b, path);
+    if (format) {
+        kl_buf_s(&b, "\",\"format\":\"");
+        kl_json_escape(&b, format);
+    }
+    if (title) {
+        kl_buf_s(&b, "\",\"title\":\"");
+        kl_json_escape(&b, title);
+    }
+    if (content) {
+        kl_buf_s(&b, "\",\"content\":\"");
+        kl_json_escape(&b, content);
+    }
+    kl_buf_s(&b, "\"}");
+    int rc = agent_tool_run("write_doc", b.p, out);
+    kl_buf_free(&b);
+    return rc;
+}
 
 // ---- fake loopback Chrome DevTools Protocol server for read_page ----------
 
@@ -388,11 +486,12 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 27 && plan.n == 3, "tools: agent has 27, plan has 3");
+    check(all.n == 28 && plan.n == 3, "tools: agent has 28, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
     check(agent_tool_needs_approval("write_file") &&
+          agent_tool_needs_approval("write_doc") &&
           agent_tool_needs_approval("run_command") &&
           agent_tool_needs_approval("clipboard_read") &&
           agent_tool_needs_approval("clipboard_write") &&
@@ -1807,6 +1906,153 @@ int main(void) {
             }
             close(lfd);
         }
+    }
+
+    // ---- write_doc: native documents (text, HTML, DOCX, XLSX) -------------
+    {
+        char p_txt[512], p_md[512], p_html[512], p_json[512], p_csv[512];
+        char p_docx[512], p_xlsx[512], p_bad[512];
+        snprintf(p_txt, sizeof p_txt, "%s/out.txt", dir);
+        snprintf(p_md, sizeof p_md, "%s/out.md", dir);
+        snprintf(p_html, sizeof p_html, "%s/out.html", dir);
+        snprintf(p_json, sizeof p_json, "%s/out.json", dir);
+        snprintf(p_csv, sizeof p_csv, "%s/out.csv", dir);
+        snprintf(p_docx, sizeof p_docx, "%s/out.docx", dir);
+        snprintf(p_xlsx, sizeof p_xlsx, "%s/out.xlsx", dir);
+        snprintf(p_bad, sizeof p_bad, "%s/out.bin", dir);
+
+        const char *md =
+            "# Заголовок\n\n"
+            "Первый **жирный** абзац с `кодом`.\n\n"
+            "- пункт один\n- пункт два\n\n"
+            "1. шаг один\n2. шаг два\n\n"
+            "---\n\n"
+            "## Итог\nТекст <tag> & \"цитата\".";
+        char *res2 = NULL;
+        size_t len = 0;
+
+        check(doc_tool(p_md, NULL, NULL, md, &res2) == 0 &&
+              has(res2, "wrote ") && has(res2, "(md)"),
+              "write_doc: markdown writable");
+        free(res2); res2 = NULL;
+        char *body = read_file_all(p_md, &len);
+        check(body && len == strlen(md) && !strcmp(body, md),
+              "write_doc: markdown bytes preserved");
+        free(body);
+
+        check(doc_tool(p_txt, NULL, NULL, "привет\nмир", &res2) == 0 &&
+              has(res2, "(txt)"), "write_doc: txt format by extension");
+        free(res2); res2 = NULL;
+        body = read_file_all(p_txt, &len);
+        check(body && !strcmp(body, "привет\nмир"),
+              "write_doc: txt preserves Cyrillic and newlines");
+        free(body);
+
+        check(doc_tool(p_bad, "csv", NULL, "a,b\n1,2\n", &res2) == 0 &&
+              has(res2, "(csv)"), "write_doc: explicit format overrides extension");
+        free(res2); res2 = NULL;
+        check(doc_tool(p_bad, NULL, NULL, "x", &res2) == -1 &&
+              has(res2, "unsupported document format"),
+              "write_doc: unknown extension reports unsupported format");
+        free(res2); res2 = NULL;
+        unlink(p_bad);
+
+        check(doc_tool(p_csv, NULL, NULL, "a,b\n1,2\n", &res2) == 0,
+              "write_doc: csv passthrough");
+        free(res2); res2 = NULL;
+        check(doc_tool(p_json, NULL, NULL, "{\"a\":[1,2]}", &res2) == 0,
+              "write_doc: valid JSON accepted");
+        free(res2); res2 = NULL;
+        body = read_file_all(p_json, &len);
+        check(body && !strcmp(body, "{\"a\":[1,2]}"),
+              "write_doc: JSON bytes preserved");
+        free(body);
+        unlink(p_json);
+        check(doc_tool(p_json, NULL, NULL, "{\"a\":", &res2) == -1 &&
+              has(res2, "invalid JSON"),
+              "write_doc: invalid JSON rejected");
+        free(res2); res2 = NULL;
+
+        check(doc_tool(p_html, NULL, "Отчёт", md, &res2) == 0, "write_doc: HTML created");
+        free(res2); res2 = NULL;
+        body = read_file_all(p_html, &len);
+        check(body && has(body, "<!doctype html>") &&
+              has(body, "<meta charset=\"utf-8\">") &&
+              has(body, "<title>Отчёт</title>") &&
+              has(body, "<h1 class=\"doc-title\">Отчёт</h1>") &&
+              has(body, "<h1>Заголовок</h1>") &&
+              has(body, "<h2>Итог</h2>"),
+              "write_doc: HTML has title, headings and meta");
+        check(body && has(body, "<strong>жирный</strong>") &&
+              has(body, "<code>кодом</code>") &&
+              has(body, "<ul>") && has(body, "<li>пункт один</li>") &&
+              has(body, "<ol>") && has(body, "<li>шаг один</li>") &&
+              has(body, "<hr>"),
+              "write_doc: HTML renders inline markup and lists");
+        check(body && has(body, "&lt;tag&gt; &amp; &quot;цитата&quot;") &&
+              !has(body, "<tag>"),
+              "write_doc: HTML escapes raw markup");
+        free(body);
+
+        check(doc_tool(p_docx, NULL, "Отчёт", md, &res2) == 0 &&
+              has(res2, "(docx)"), "write_doc: DOCX created");
+        free(res2); res2 = NULL;
+        size_t zlen = 0;
+        unsigned char *z = (unsigned char *)read_file_all(p_docx, &zlen);
+        check(z && zlen > 4 && z[0] == 'P' && z[1] == 'K' && z[2] == 3 && z[3] == 4,
+              "write_doc: DOCX starts with a ZIP header");
+        check(z && zip_lookup(z, zlen, "[Content_Types].xml", "wordprocessingml.document.main+xml") == 1 &&
+              zip_lookup(z, zlen, "_rels/.rels", "word/document.xml") == 1,
+              "write_doc: DOCX package parts and CRCs are valid");
+        check(z && zip_lookup(z, zlen, "word/document.xml", "Отчёт") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "Заголовок") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "жирный") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "<w:b/>") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "\xD0\xBF\xD1\x83\xD0\xBD\xD0\xBA\xD1\x82") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "1. шаг один") == 1,
+              "write_doc: DOCX body has headings, formatting, lists and Cyrillic");
+        check(z && zip_lookup(z, zlen, "word/document.xml", "pBdr") == 1 &&
+              zip_lookup(z, zlen, "word/document.xml", "**") == 0 &&
+              zip_lookup(z, zlen, "word/document.xml", "&lt;tag&gt;") == 1,
+              "write_doc: DOCX renders rule, strips markers and escapes XML");
+        free(z);
+
+        const char *csv = "Товар,Цена\nЯблоко,42\n\"a,b\",3.5\n";
+        check(doc_tool(p_xlsx, NULL, "Таблица", csv, &res2) == 0 &&
+              has(res2, "(xlsx)"), "write_doc: XLSX created");
+        free(res2); res2 = NULL;
+        z = (unsigned char *)read_file_all(p_xlsx, &zlen);
+        check(z && zlen > 4 && z[0] == 'P' && z[1] == 'K' && z[2] == 3 && z[3] == 4,
+              "write_doc: XLSX starts with a ZIP header");
+        check(z && zip_lookup(z, zlen, "xl/workbook.xml", "sheet name=\"Таблица\"") == 1 &&
+              zip_lookup(z, zlen, "xl/_rels/workbook.xml.rels", "worksheets/sheet1.xml") == 1 &&
+              zip_lookup(z, zlen, "xl/worksheets/sheet1.xml", "Товар") == 1,
+              "write_doc: XLSX workbook names the sheet and links it");
+        check(z && zip_lookup(z, zlen, "xl/worksheets/sheet1.xml", "<v>42</v>") == 1 &&
+              zip_lookup(z, zlen, "xl/worksheets/sheet1.xml", "<v>3.5</v>") == 1 &&
+              zip_lookup(z, zlen, "xl/worksheets/sheet1.xml", ">a,b<") == 1 &&
+              zip_lookup(z, zlen, "xl/worksheets/sheet1.xml", "r=\"B3\"") == 1,
+              "write_doc: XLSX writes numbers and quoted CSV fields");
+        free(z);
+
+        char *sum = agent_tool_summary("write_doc", "{\"path\":\"out.docx\"}");
+        check(sum && !strcmp(sum, "write_doc(out.docx)"),
+              "write_doc: summary names the file");
+        free(sum);
+        sum = agent_tool_summary("write_doc", "{\"path\":\"out.xlsx\",\"format\":\"xlsx\"}");
+        check(sum && !strcmp(sum, "write_doc(out.xlsx, xlsx)"),
+              "write_doc: summary includes explicit format");
+        free(sum);
+        char *r = agent_tool_resource("write_doc", "{\"path\":\"out.docx\"}");
+        check(r && !strcmp(r, "out.docx"), "write_doc: policy resource is the path");
+        free(r);
+        check(doc_tool(p_txt, NULL, NULL, NULL, &res2) == -1 &&
+              has(res2, "needs \"content\""),
+              "write_doc: missing content is rejected");
+        free(res2);
+
+        unlink(p_txt); unlink(p_md); unlink(p_html); unlink(p_csv);
+        unlink(p_docx); unlink(p_xlsx);
     }
 
     unlink(report); unlink(cyr);

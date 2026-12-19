@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `write_doc`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -244,7 +244,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
-- `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
+- `write_file`/`write_doc`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
   а также `read_page` (`open`, `volume`, `player`, `brightness`, `notify`,
   `kill_process`, `window`, `clipboard_read`, `clipboard_write`, `type_text`,
   `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз,
@@ -340,6 +340,21 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   loopback и на том же порту; неверный/недоступный `KEPLER_CDP_URL`, выход
   `tab` за диапазон, отсутствие вкладок и ошибки CDP дают конкретную
   ошибку. Ресурс политики — `tab:<N>` (`policy read_page ... allow|ask|deny`).
+- `write_doc` (с подтверждением; ресурс политики — путь) создаёт документ
+  из markdown-подобного `content`: заголовки `#`…`######`, абзацы (строки
+  склеиваются пробелом), маркированные `- `/`* `, нумерованные `1. ` и
+  правило `---`/`***`/`___`. Форматы: `txt`, `md`, `csv` (как есть), `json`
+  (проверяется `kl_json`), `html` (готовая страница со стилями, экранирует
+  текст, `**жирный**`, `*курсив*`, `` `код` ``), `docx` (WordprocessingML:
+  заголовки, жирные шапки, списки, границы, поля A4) и `xlsx` (входной
+  `content` — CSV с кавычками/запятыми/переводами строк до 10000 строк и
+  256 колонок; числа пишутся числами, остальное inline-строками). Формат —
+  расширение пути (`html`/`htm`, `md`/`markdown`) или `format`; `title` —
+  `<title>`/шапка DOCX/имя листа XLSX (до 31 байта, запрещённые символы
+  заменяются на `_`). `.docx`/`.xlsx` собираются нативным ZIP-писателем
+  (stored, CRC32) без `zip` и офисных пакетов; XML экранируется, кириллица
+  UTF-8 без шрифтов. Лимиты: 1 МиБ входа, 16 МиБ выхода; запись атомарная
+  (temp + `rename`).
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -386,7 +401,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; для `fetch_url` шаблон
   применяется к URL, для `web_search` — к канонизированному запросу,
-  для `read_page` — к `tab:<N>`, для `write_file`/`read_file` — к пути,
+  для `read_page` — к `tab:<N>`, для `write_file`/`write_doc`/`read_file` — к пути,
   для `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с
