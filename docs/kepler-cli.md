@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -249,9 +249,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
-  подтверждает только `ask` (но не `deny`). `find_files`, `active_window`,
-  `list_windows`, `system_info`, `list_processes` и `screenshot` только читают
-  и разрешены без вопроса.
+  подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
+  `active_window`, `list_windows`, `system_info`, `list_processes` и
+  `screenshot` только читают и разрешены без вопроса.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -260,6 +260,15 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   обходятся, псевдофайловые системы `proc`/`sys`/`dev`/`run` под `/`
   пропускаются, глубина ограничена 16, счётчики обрезаны до 50000 записей и
   2000 совпадений, а недоступные каталоги отмечаются в конце вывода.
+- `search_text` (без подтверждения) рекурсивно ищет `query` без учёта регистра
+  (ASCII и кириллица) в текстовых файлах под `path` (по умолчанию текущий
+  каталог) и выводит заголовок `search: N matches ...`, затем строки
+  `<путь>:<строка>: <текст>` (до 240 байт, управляющие символы заменены
+  пробелами), отсортированные по пути и номеру строки. `limit` — по умолчанию
+  20, максимум 200. Бинарные файлы (NUL-байт), файлы больше 1 МиБ и каталоги
+  `.git` пропускаются, симлинки-каталоги не обходятся, псевдофайловые системы
+  `proc`/`sys`/`dev`/`run` под `/` пропускаются, глубина ограничена 16,
+  обход — 50000 записей и 2000 совпадений.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по

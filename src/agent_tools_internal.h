@@ -42,6 +42,8 @@ int agent_system_info(char **out);
 // Read-only recursive path search (agent_search.c).
 int agent_find_files(const char *path, const char *query, int limit,
                      char **out);
+int agent_search_text(const char *path, const char *query, int limit,
+                      char **out);
 
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);

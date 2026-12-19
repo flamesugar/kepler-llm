@@ -304,7 +304,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`write_file` and `run_command`, plus `view_image` and `screenshot` when a
+`search_text`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -315,7 +315,13 @@ the current directory) whose relative path contains the `query` substring
 case-insensitively (ASCII and Cyrillic); `limit` defaults to 20, max 200.
 Results are sorted, directories end with `/`, symlinked directories are not
 followed, `proc`/`sys`/`dev`/`run` under `/` are skipped, the depth is capped
-at 16 and unreadable directories are noted at the end. `open` launches
+at 16 and unreadable directories are noted at the end. `search_text`
+recursively searches text files under `path` for the `query` substring
+case-insensitively (ASCII and Cyrillic) and returns matching lines as
+`<path>:<line>: <text>` (sorted by path and line; `limit` defaults to 20, max
+200). Binary files (containing a NUL byte), files over 1 MiB and `.git`
+directories are skipped, symlinked directories are not followed, with the same
+traversal bounds and unreadable-directory note. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -340,10 +346,10 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 `cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
-capture is available; `find_files`, `active_window`, `list_windows`,
-`system_info` and `list_processes` are read-only, while clipboard, input,
-`open`, `volume`, `player`, `brightness`, `notify`, `kill_process` and
-`window` ask for approval like writes and commands. Desktop
+capture is available; `find_files`, `search_text`, `active_window`,
+`list_windows`, `system_info` and `list_processes` are read-only, while
+clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
+`kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,
 `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
 `xprop`,
@@ -568,7 +574,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 23 && plan.n == 3, "tools: agent has 23, plan has 3");
+    check(all.n == 24 && plan.n == 3, "tools: agent has 24, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -72,6 +72,7 @@ int main(void) {
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("find_files") &&
+          !agent_tool_needs_approval("search_text") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
 
@@ -117,10 +118,13 @@ int main(void) {
     char report[512], cyr[512];
     snprintf(report, sizeof report, "%s/report.txt", sub);
     f = fopen(report, "wb");
-    if (f) { fputs("report", f); fclose(f); }
+    if (f) {
+        fputs("first report line\nnothing here\nSecond REPORT line\n", f);
+        fclose(f);
+    }
     snprintf(cyr, sizeof cyr, "%s/Отчёт.txt", sub);
     f = fopen(cyr, "wb");
-    if (f) { fputs("cyr", f); fclose(f); }
+    if (f) { fputs("Итоговый Отчёт\n", f); fclose(f); }
     snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"REPORT\"}", dir);
     check(agent_tool_run("find_files", args, &res) == 0 &&
           has(res, "find: 1 matches for \"REPORT\"") &&
@@ -156,6 +160,45 @@ int main(void) {
     check(agent_tool_run("find_files", args, &res) == -1 &&
           has(res, "not a directory"),
           "find_files: a file path is not a directory");
+    free(res); res = NULL;
+
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"report\"}", dir);
+    check(agent_tool_run("search_text", args, &res) == 0 &&
+          has(res, "search: 2 matches for \"report\"") &&
+          has(res, "sub/report.txt:1: first report line") &&
+          has(res, "sub/report.txt:3: Second REPORT line"),
+          "search_text: recursive case-insensitive line matches");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"отчёт\"}", dir);
+    check(agent_tool_run("search_text", args, &res) == 0 &&
+          has(res, "sub/Отчёт.txt:1: Итоговый Отчёт"),
+          "search_text: Cyrillic case folding in contents");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"report\",\"limit\":1}", dir);
+    check(agent_tool_run("search_text", args, &res) == 0 &&
+          has(res, "search: 2 matches") && has(res, "[truncated]") &&
+          has(res, "first report line") && !has(res, "Second REPORT line"),
+          "search_text: limit truncates matches");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"ab\"}", dir);
+    check(agent_tool_run("search_text", args, &res) == 0 &&
+          has(res, "No text matching") && !has(res, "blob.bin"),
+          "search_text: skips binary files");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\"}", dir);
+    check(agent_tool_run("search_text", args, &res) == -1 &&
+          has(res, "needs a non-empty \"query\""),
+          "search_text: requires a query");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"x\"}", missing);
+    check(agent_tool_run("search_text", args, &res) == -1 &&
+          has(res, "cannot open directory"),
+          "search_text: missing directory is an error");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"x\"}", file);
+    check(agent_tool_run("search_text", args, &res) == -1 &&
+          has(res, "not a directory"),
+          "search_text: a file path is not a directory");
     free(res); res = NULL;
 
     char created[512];
