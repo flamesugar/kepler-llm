@@ -12,6 +12,7 @@
 // Control-plane endpoints are answered here: /api/version, /api/tags, /api/ps.
 #include "clocksub.h"
 #include "kl_util.h"
+#include "net_util.h"
 #include "config.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -214,32 +215,6 @@ static int read_body(int fd, char **out, size_t *outlen, long len) {
     return 0;
 }
 
-static int port_free(int port) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 0;
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((unsigned short)port);
-    int ok = bind(s, (struct sockaddr *)&a, sizeof a) == 0;
-    close(s);
-    return ok;
-}
-
-static int pick_port(int start) {
-    for (int p = start; p < start + 200; p++) if (port_free(p)) return p;
-    return -1;
-}
-
-// Do not let a stalled client hold the accept loop (slowloris).
-static void sock_timeouts(int fd) {
-    struct timeval rv = { 30, 0 }, sv = { 60, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof rv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof sv);
-}
-
 static int connect_local(int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -429,7 +404,7 @@ static char g_self_dir[1024];
 
 // Starts tools/serve for `path`; returns 0 when it answers, -1 otherwise.
 static int backend_start(const char *path, int ctx) {
-    int port = pick_port(g_kc.port + 1);
+    int port = ku_pick_port(g_kc.port + 1);
     if (port < 0) return -1;
 
     char bin[1200], port_s[16], ctx_s[16];
@@ -627,7 +602,7 @@ int main(int argc, char **argv) {
         if (!(pfd.revents & POLLIN)) continue;
         int c = accept(g_srv, NULL, NULL);
         if (c < 0) continue;
-        sock_timeouts(c);
+        ku_sock_timeouts(c);
 
         char head[8192], target[1024], ctype[128];
         if (read_header(c, head, sizeof head) < 0) { close(c); continue; }

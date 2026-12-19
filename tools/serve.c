@@ -18,6 +18,7 @@
 #include "vision_find.h"
 #include "vision.h"
 #include "kl_util.h"
+#include "net_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1695,15 +1696,6 @@ static int handle_embed(int fd, const char *body, size_t blen, int mode) {
     return rc;
 }
 
-// A client that opens a connection and dribbles bytes must not pin the single
-// accept loop forever. Reads (header + body) time out at 30 s; writes get a
-// longer budget so a slow reader can still drain a streamed answer.
-static void sock_timeouts(int fd) {
-    struct timeval rv = { 30, 0 }, sv = { 60, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof rv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof sv);
-}
-
 static int srv_listen(const char *host, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
@@ -1729,7 +1721,7 @@ static int find_mmproj(const char *model, char *out, size_t cap) {
 
 
 int serve_connection(int c) {
-    sock_timeouts(c);
+    ku_sock_timeouts(c);
 
     char head[8192];
     int hlen = read_header(c, head, sizeof head);

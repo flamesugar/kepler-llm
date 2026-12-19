@@ -21,6 +21,7 @@
 #include "kepler_pull.h"
 #include "vision_find.h"
 #include "kl_util.h"
+#include "net_util.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -296,9 +297,8 @@ static void runs_dir(char *out, size_t cap) {
     snprintf(out, cap, "%s/.local/share/kepler/runs", home());
 }
 
-static int run_path(const char *name, char *out, size_t cap) {
+static void run_path(const char *name, char *out, size_t cap) {
     snprintf(out, cap, "%s/%s.json", g_dir, name);
-    return 0;
 }
 
 static int alive(int pid) { return pid > 0 && kill(pid, 0) == 0; }
@@ -336,32 +336,14 @@ static void run_save(const Run *r) {
     fclose(f);
 }
 
-static int port_free(int port) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return 0;
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((unsigned short)port);
-    int free_ = bind(s, (struct sockaddr *)&a, sizeof a) == 0;
-    close(s);
-    return free_;
-}
+// Visit every loadable run record in the registry directory. The callback may
+// unlink the current record; readdir tolerates that on the supported systems.
+typedef void (*RunVisit)(const char *path, const Run *r, void *ctx);
 
-static int pick_port(int start) {
-    for (int p = start; p < start + 200; p++)
-        if (port_free(p)) return p;
-    return -1;
-}
-
-static int list_runs(void) {
+static void for_each_run(RunVisit fn, void *ctx) {
     DIR *d = opendir(g_dir);
-    if (!d) return 0;
+    if (!d) return;
     struct dirent *e;
-    int n = 0;
     while ((e = readdir(d))) {
         size_t l = strlen(e->d_name);
         if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
@@ -369,14 +351,27 @@ static int list_runs(void) {
         snprintf(path, sizeof path, "%s/%s", g_dir, e->d_name);
         Run r;
         if (run_load(path, &r)) continue;
-        printf("%-28s %-8d %-6d %s\n", r.name, r.pid, r.port,
-               alive(r.pid) ? "running" : "stale");
-        printf("    model: %s\n    log:   %s\n", r.model, r.log);
-        n++;
+        fn(path, &r, ctx);
     }
     closedir(d);
+}
+
+static void list_run_cb(const char *path, const Run *r, void *ctx) {
+    (void)path;
+    printf("%-28s %-8d %-6d %s\n", r->name, r->pid, r->port,
+           alive(r->pid) ? "running" : "stale");
+    printf("    model: %s\n    log:   %s\n", r->model, r->log);
+    (*(int *)ctx)++;
+}
+
+static int list_runs(void) {
+    int n = 0;
+    for_each_run(list_run_cb, &n);
     return n;
 }
+
+static void tail_log(const char *path);
+static void sibling_bin(const char *name, char *out, size_t cap);
 
 // ------------------------------------------------------------ commands
 
@@ -625,9 +620,7 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
             if (!strcmp(pass[i], "--settings")) settings_only = 1;
         if (settings_only) {
             char binpath[4200];
-            const char *slash = strrchr(g_exe, '/');
-            if (slash) snprintf(binpath, sizeof binpath, "%.*s/chat", (int)(slash - g_exe), g_exe);
-            else snprintf(binpath, sizeof binpath, "./tools/chat");
+            sibling_bin("chat", binpath, sizeof binpath);
             char *args[3] = { binpath, "--settings", NULL };
             execv(binpath, args);
             perror(binpath);
@@ -698,9 +691,7 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     }
     const char *bin = chat ? "chat" : "serve";
     char binpath[4200];
-    const char *slash = strrchr(g_exe, '/');
-    if (slash) snprintf(binpath, sizeof binpath, "%.*s/%s", (int)(slash - g_exe), g_exe, bin);
-    else snprintf(binpath, sizeof binpath, "./tools/%s", bin);
+    sibling_bin(bin, binpath, sizeof binpath);
 
     if (chat) {
         // Replace this process with the terminal chat. Anything we did not
@@ -737,8 +728,8 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     kl_mkdir_p(g_dir);
     char name[256];
     base_name(path, name, sizeof name);
-    if (!port_free(port)) {
-        int p2 = pick_port(port + 1);
+    if (!ku_port_free(port)) {
+        int p2 = ku_pick_port(port + 1);
         if (p2 < 0) { fprintf(stderr, "kepler: no free port near %d\n", port); free(path); return 1; }
         fprintf(stderr, "kepler: port %d busy, using %d\n", port, p2);
         port = p2;
@@ -790,14 +781,7 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         run_path(name, pathj, sizeof pathj);
         unlink(pathj);
         fprintf(stderr, "kepler: %s failed to start\n", name);
-        FILE *lf = fopen(r.log, "r");
-        if (lf) {
-            char line[400], last[3][400] = {{0}};
-            int k = 0;
-            while (fgets(line, sizeof line, lf)) { snprintf(last[k % 3], sizeof last[0], "%s", line); k++; }
-            fclose(lf);
-            for (int j = 0; j < 3; j++) if (last[j][0]) fputs(last[j], stderr);
-        }
+        tail_log(r.log);
         fprintf(stderr, "(full log: %s)\n", r.log);
         free(path);
         return 1;
@@ -822,6 +806,13 @@ static int engine_running(Run *r) {
     return alive(r->pid);
 }
 
+static void kill_engine_child(const char *path, const Run *r, void *ctx) {
+    (void)ctx;
+    if (strcmp(r->owner, "engine")) return;
+    if (alive(r->pid)) kill(r->pid, SIGKILL);
+    unlink(path);
+}
+
 static int engine_stop_wait(int quiet) {
     Run r;
     if (!engine_running(&r)) { if (!quiet) puts("engine is not running"); return 0; }
@@ -832,21 +823,7 @@ static int engine_stop_wait(int quiet) {
     engine_path(p, sizeof p);
     unlink(p);
     // The engine may have been killed before it could unload its child.
-    DIR *d = opendir(g_dir);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            size_t l = strlen(e->d_name);
-            if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
-            char path[1200];
-            snprintf(path, sizeof path, "%s/%s", g_dir, e->d_name);
-            Run c;
-            if (run_load(path, &c) || strcmp(c.owner, "engine")) continue;
-            if (alive(c.pid)) kill(c.pid, SIGKILL);
-            unlink(path);
-        }
-        closedir(d);
-    }
+    for_each_run(kill_engine_child, NULL);
     if (!quiet) printf("stopped engine (pid %d)\n", r.pid);
     return 1;
 }
@@ -867,26 +844,25 @@ static void stop_one(const char *name) {
     unlink(path);
 }
 
-static void stop_all_runs(void) {
-    DIR *d = opendir(g_dir);
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        size_t n = strlen(e->d_name);
-        if (n < 6 || strcmp(e->d_name + n - 5, ".json")) continue;
-        char nm[256];
-        snprintf(nm, sizeof nm, "%s", e->d_name);
-        nm[n - 5] = 0;
-        stop_one(nm);
-    }
-    closedir(d);
+static void stop_all_cb(const char *path, const Run *r, void *ctx) {
+    (void)ctx;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    char nm[256];
+    snprintf(nm, sizeof nm, "%s", base);
+    size_t l = strlen(nm);
+    if (l >= 5) nm[l - 5] = 0;
+    stop_one(nm);
 }
 
-static int spawned_bin(const char *name, char *out, size_t cap) {
+static void stop_all_runs(void) {
+    for_each_run(stop_all_cb, NULL);
+}
+
+static void sibling_bin(const char *name, char *out, size_t cap) {
     const char *slash = strrchr(g_exe, '/');
     if (slash) snprintf(out, cap, "%.*s/%s", (int)(slash - g_exe), g_exe, name);
     else snprintf(out, cap, "./tools/%s", name);
-    return 0;
 }
 
 static void tail_log(const char *path) {
@@ -917,7 +893,7 @@ static int cmd_start(KeplerConfig *c, int argc, char **argv) {
         return 0;
     }
 
-    if (!port_free(port)) {
+    if (!ku_port_free(port)) {
         fprintf(stderr,
             "kepler: port %d is busy; the engine keeps a stable address for API clients,\n"
             "        so it will not drift to another port. Pass --port N (for example\n"
@@ -926,7 +902,7 @@ static int cmd_start(KeplerConfig *c, int argc, char **argv) {
     }
 
     char binpath[4200], port_s[16], ctx_s[16], idle_s[16];
-    spawned_bin("engine", binpath, sizeof binpath);
+    sibling_bin("engine", binpath, sizeof binpath);
     snprintf(port_s, sizeof port_s, "%d", port);
     snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
     snprintf(idle_s, sizeof idle_s, "%d", idle);
@@ -968,6 +944,16 @@ static int cmd_start(KeplerConfig *c, int argc, char **argv) {
     return 1;
 }
 
+static void ps_json_cb(const char *path, const Run *r, void *ctx) {
+    (void)path;
+    int *first = ctx;
+    printf("%s{\"name\":\"%s\",\"model\":\"%s\",\"pid\":%d,\"port\":%d,"
+           "\"status\":\"%s\",\"owner\":\"%s\"}",
+           *first ? "" : ",", r->name, r->model, r->pid, r->port,
+           alive(r->pid) ? "running" : "stale", r->owner);
+    *first = 0;
+}
+
 static int cmd_ps(void) {
     runs_dir(g_dir, sizeof g_dir);
     Run er;
@@ -979,25 +965,8 @@ static int cmd_ps(void) {
         else
             printf("null");
         printf(",\"models\":[");
-        DIR *jd = opendir(g_dir);
         int first = 1;
-        if (jd) {
-            struct dirent *e;
-            while ((e = readdir(jd))) {
-                size_t l = strlen(e->d_name);
-                if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
-                char jp[1200];
-                snprintf(jp, sizeof jp, "%s/%s", g_dir, e->d_name);
-                Run r;
-                if (run_load(jp, &r)) continue;
-                printf("%s{\"name\":\"%s\",\"model\":\"%s\",\"pid\":%d,\"port\":%d,"
-                       "\"status\":\"%s\",\"owner\":\"%s\"}",
-                       first ? "" : ",", r.name, r.model, r.pid, r.port,
-                       alive(r.pid) ? "running" : "stale", r.owner);
-                first = 0;
-            }
-            closedir(jd);
-        }
+        for_each_run(ps_json_cb, &first);
         Slot sv[64];
         char se[256];
         int ns = slot_list(sv, 64, 1, se, sizeof se);
@@ -1053,6 +1022,19 @@ static int cmd_ps(void) {
 
 typedef struct { char name[256]; int pid, port, is_engine; } StopItem;
 
+typedef struct { StopItem *it; int n, max; } StopCollect;
+
+static void collect_stop_cb(const char *path, const Run *r, void *ctx) {
+    (void)path;
+    StopCollect *sc = ctx;
+    if (sc->n >= sc->max || !alive(r->pid)) return;
+    StopItem *it = &sc->it[sc->n++];
+    snprintf(it->name, sizeof it->name, "%s", r->name);
+    it->pid = r->pid;
+    it->port = r->port;
+    it->is_engine = 0;
+}
+
 static int collect_stop_items(StopItem *it, int max) {
     int n = 0;
     Run er;
@@ -1063,24 +1045,9 @@ static int collect_stop_items(StopItem *it, int max) {
         it[n].is_engine = 1;
         n++;
     }
-    DIR *d = opendir(g_dir);
-    if (!d) return n;
-    struct dirent *e;
-    while ((e = readdir(d)) && n < max) {
-        size_t l = strlen(e->d_name);
-        if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
-        char path[1200];
-        snprintf(path, sizeof path, "%s/%s", g_dir, e->d_name);
-        Run r;
-        if (run_load(path, &r) || !alive(r.pid)) continue;
-        snprintf(it[n].name, sizeof it[n].name, "%s", r.name);
-        it[n].pid = r.pid;
-        it[n].port = r.port;
-        it[n].is_engine = 0;
-        n++;
-    }
-    closedir(d);
-    return n;
+    StopCollect sc = { it, n, max };
+    for_each_run(collect_stop_cb, &sc);
+    return sc.n;
 }
 
 static void stop_item(const StopItem *it) {
@@ -1204,7 +1171,7 @@ int main(int argc, char **argv) {
         char *path = resolve_model(&c, model_arg, model_arg == NULL);
         if (!path) return 1;
         char binpath[4200];
-        spawned_bin("bench", binpath, sizeof binpath);
+        sibling_bin("bench", binpath, sizeof binpath);
         char *args[32];
         int n = 0;
         args[n++] = binpath;
