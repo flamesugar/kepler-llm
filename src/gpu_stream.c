@@ -236,8 +236,8 @@ void qw_gpu_stream_layer_begin(QwGpu *g, int il) {
     int next = il + 1;
     if (next < g->il1 && g->stream_host[next]) {
         int nslot = (next - g->stream_from) % QW_STREAM_SLOTS;
-        if (!stream_prefetch(g, next, nslot))
-            ;   // on failure layer_begin(next) falls back to stream_load_sync
+        // On failure layer_begin(next) falls back to stream_load_sync.
+        (void)stream_prefetch(g, next, nslot);
     }
 }
 

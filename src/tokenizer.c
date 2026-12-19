@@ -622,11 +622,11 @@ static int bpe_piece(const Tokenizer *t, const unsigned char *s, int len, int *o
         if (sym[n - 1] < 0) { free(sym); return -1; }   // no single-byte token
     }
     while (n > 1) {
-        int best = -1, best_pos = -1, best_mid = -1;
+        int best = -1, best_mid = -1;
         for (int i = 0; i + 1 < n; i++) {
             int mid;
             int r = merge_lookup(t, sym[i], sym[i + 1], &mid);
-            if (r >= 0 && (best < 0 || r < best)) { best = r; best_pos = i; best_mid = mid; }
+            if (r >= 0 && (best < 0 || r < best)) { best = r; best_mid = mid; }
         }
         if (best < 0) break;
         // merge every occurrence of this pair in one pass

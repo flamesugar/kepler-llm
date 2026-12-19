@@ -296,27 +296,9 @@ QF_AVX_FN static void gdn_head_avx(float *s, const float *q, const float *k,
     (void)lda;
 }
 
-// Attention helpers for the head worker. The score dot keeps the double
-// accumulation (now 4-wide) so softmax scores match the scalar path to the
-// last few ulps; the V accumulation is elementwise, so the AVX1 form is
+// Attention helpers for the head worker. The score dot is 8-wide in float
+// (avx_dot_ps below); the V accumulation is elementwise, so the AVX1 form is
 // bit-identical to `oh[i] += p * vt[i]`.
-QF_AVX_FN static double avx_dot_pd(const float *a, const float *b, int n) {
-    __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
-    int i = 0;
-    for (; i + 8 <= n; i += 8) {
-        __m256 pa = _mm256_loadu_ps(a + i), pb = _mm256_loadu_ps(b + i);
-        d0 = _mm256_add_pd(d0, _mm256_mul_pd(
-                 _mm256_cvtps_pd(_mm256_castps256_ps128(pa)),
-                 _mm256_cvtps_pd(_mm256_castps256_ps128(pb))));
-        d1 = _mm256_add_pd(d1, _mm256_mul_pd(
-                 _mm256_cvtps_pd(_mm256_extractf128_ps(pa, 1)),
-                 _mm256_cvtps_pd(_mm256_extractf128_ps(pb, 1))));
-    }
-    double s = hsum_pd256(d0) + hsum_pd256(d1);
-    for (; i < n; i++) s += (double)a[i] * b[i];
-    return s;
-}
-
 // Float twin of the score dot: 8-wide, no float<->double conversion, two
 // chains. The softmax subtracts the max and exponentiates, so a relative
 // error of ~1e-6 in the score is far below the resolution of the weights and
@@ -629,7 +611,7 @@ static void gdn_heads_run_b(int VH, int B, const float *qkv, int CD, int KEYD,
     else for (int hh = 0; hh < VH; hh++) gdn_b_worker(&a, hh);
 }
 
-static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_norm, prof_ffn, prof_gdngpu, prof_cpugdn;
+static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_gdngpu;
 // Batched-prefix breakdown, printed under KLLM_PROF=1 once per chunk.
 static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total, prof_b_ffn, prof_b_norm, prof_b_conv, prof_b_ssmn;
 static long   prof_b_chunks, prof_b_tokens;
@@ -1049,7 +1031,6 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
     const int VH = h->ssm_dt_rank;                    // 16
     const int CD = conv_dim_of(h);                    // 6144
     const int KEYD = KD * h->ssm_n_group;             // 2048
-    const float kq_scale = 1.0f / sqrtf((float)D);
 
     float *x      = calloc(E, 4);
     float *xn     = calloc(E, 4);
@@ -1080,7 +1061,6 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
             GEMV(m, g, &L->wgate, G ? &G->wgate : NULL, xn, z);
 
 
-            double _tc = kllm_now_ms();
             // conv1d over history + current, then SiLU
             float *cs = st->conv[il];
             int hist = h->ssm_conv_kernel - 1;

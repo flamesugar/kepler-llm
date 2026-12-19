@@ -244,7 +244,6 @@ static int handle_prefill_auto(Worker *w, const ErpcHeader *h, ErpcReader *r,
         int m = rt_snapshot_match(w->parked[i].snap, ids, ni);
         if (m > best) { best = m; best_i = i; }
     }
-    int rc = 0;
     if (best_i >= 0) {
         if (rt_restore(w->rt, w->parked[best_i].snap)) {
             free(ids);
