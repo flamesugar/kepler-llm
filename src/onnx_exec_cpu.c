@@ -1437,7 +1437,6 @@ int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
     // columns in blocks of MI_JB, so each B slice is loaded once and reused by
     // MI_IB activation rows instead of being re-streamed per row. Integer dot
     // products are exact, so the blocked order is bit-identical.
-    enum { MI_IB = 6, MI_JB = 384 };
     int64_t nblk = (M + MI_IB - 1) / MI_IB;
     int nthreads = par_threads();
     int32_t *acc = malloc((size_t)nthreads * MI_IB * MI_JB * sizeof(int32_t));

@@ -21,8 +21,8 @@ typedef struct {
     int isa;            // 0 = SSE, 1 = AVX1 float pairing, 2 = AVX2
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    unsigned gen, seen;
-    int done, stop;
+    unsigned gen;
+    int done;
 } GemvPool;
 
 static GemvPool g_pool;
@@ -1513,9 +1513,8 @@ static void *gemv_worker(void *arg) {
     unsigned seen = 0;
     pthread_mutex_lock(&g_pool.mu);
     for (;;) {
-        while (!g_pool.stop && g_pool.gen == seen)
+        while (g_pool.gen == seen)
             pthread_cond_wait(&g_pool.cv, &g_pool.mu);
-        if (g_pool.stop) break;
         seen = g_pool.gen;
         const QTensor *t = g_pool.t;
         const float *x = g_pool.x;

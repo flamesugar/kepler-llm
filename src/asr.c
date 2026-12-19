@@ -217,7 +217,6 @@ static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
         } else {
             fseek(f, sz + (sz & 1), SEEK_CUR);
         }
-        if (data_off >= 0 && fmt) { /* keep scanning is unnecessary past data */ }
         if (data_off >= 0) break;
     }
     if (data_off < 0 || bits != 16 || fmt != 1 || channels < 1) {
@@ -564,10 +563,8 @@ struct AsrStream {
     float *pcm;
     long n, cap;
     long next_end;             // sample count that triggers the next window
-    int first_done;
     char **words;              // committed complete words (owned strings)
     int nwords, wcap;
-    int updates;
 };
 
 AsrStream *asr_stream_open(AsrEngine *a, char *err, size_t cap) {
@@ -611,7 +608,7 @@ int asr_stream_ready(const AsrStream *s, int final) {
 static int is_punct(char c) {
     return c == '.' || c == ',' || c == '!' || c == '?' || c == ';' ||
            c == ':' || c == '-' || c == '"' || c == '\'' || c == '(' ||
-           c == ')' || c == '[' || c == ']' || c == 0x2c; // ASCII subset
+           c == ')' || c == '[' || c == ']'; // ASCII subset
 }
 
 // Normalise one word for hypothesis matching: drop edge punctuation and fold
@@ -774,12 +771,10 @@ char *asr_stream_update(AsrStream *s, int final, char *err, size_t cap) {
     char *out = stream_render(s, tail, ntail);
     free_words(w, nw);
     if (!out) { snprintf(err, cap, "asr: oom"); return NULL; }
-    s->updates++;
     if (!final) {
         // Schedule the next window relative to the audio actually seen, so a
         // slow worker catches up instead of queueing stale windows.
         s->next_end = end + (long)ASR_RATE * ASR_STREAM_STRIDE_MS / 1000;
-        s->first_done = 1;
     }
     return out;
 }

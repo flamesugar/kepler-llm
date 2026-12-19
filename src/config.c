@@ -700,7 +700,6 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     unsigned long long reserve_mb = c->reserve_mb > 0 ? (unsigned long long)c->reserve_mb : 0;
     if (!reserve_mb) {
         unsigned long long total = total_b;
-        if (!total && !probe) total = 0;
         if (total) {
             reserve_mb = total / 20 >> 20;
             if (reserve_mb < 64) reserve_mb = 64;

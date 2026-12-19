@@ -162,31 +162,19 @@ static char *c_str(Cur *c) {
             case '\\': tmp[0] = '\\'; break;
             case '/': tmp[0] = '/'; break;
             case 'u': {
-                unsigned cp = 0; int okhex = 1;
-                for (int i = 0; i < 4; i++) {
-                    if (p + i >= c->e) { okhex = 0; break; }
-                    char h = p[i];
-                    cp <<= 4;
-                    if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
-                    else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
-                    else { okhex = 0; break; }
-                }
-                if (okhex) {
-                    p += 4;
-                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-                    if (cp <= 0x7F) { tmp[0] = (char)cp; tn = 1; }
-                    else if (cp <= 0x7FF) {
-                        tmp[0] = (char)(0xC0 | (cp >> 6));
-                        tmp[1] = (char)(0x80 | (cp & 0x3F)); tn = 2;
-                    } else {
-                        tmp[0] = (char)(0xE0 | (cp >> 12));
-                        tmp[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        tmp[2] = (char)(0x80 | (cp & 0x3F)); tn = 3;
+                unsigned cp = 0;
+                if (p + 4 > c->e || kl_hex4(p, &cp)) { tmp[0] = '?'; break; }
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF &&
+                    p + 6 <= c->e && p[0] == '\\' && p[1] == 'u') {
+                    unsigned lo = 0;
+                    if (!kl_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        p += 6;
                     }
-                } else {
-                    tmp[0] = '?';
                 }
+                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                tn = kl_utf8_put(tmp, cp);
                 break;
             }
             default: tmp[0] = esc; break;

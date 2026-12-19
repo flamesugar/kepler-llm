@@ -219,12 +219,6 @@ static void gdn_head(float *s, const float *q, const float *k, const float *v,
 // graph. Here the state row and both dot products fit in ymm registers: eight
 // floats per load, four doubles per accumulator. The state rows still get the
 // same float ops, so they stay bit-identical to the SSE path.
-QF_AVX_FN static inline double hsum_pd256(__m256d v) {
-    __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
-    s = _mm_add_pd(s, _mm_unpackhi_pd(s, s));
-    return _mm_cvtsd_f64(s);
-}
-
 QF_AVX_FN static inline float hsum_ps256(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     s = _mm_add_ps(s, _mm_movehl_ps(s, s));
@@ -611,7 +605,7 @@ static void gdn_heads_run_b(int VH, int B, const float *qkv, int CD, int KEYD,
     else for (int hh = 0; hh < VH; hh++) gdn_b_worker(&a, hh);
 }
 
-static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_gdngpu;
+static double prof_gemv, prof_gdn, prof_attn, prof_gdngpu;
 // Batched-prefix breakdown, printed under KLLM_PROF=1 once per chunk.
 static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total, prof_b_ffn, prof_b_norm, prof_b_conv, prof_b_ssmn;
 static long   prof_b_chunks, prof_b_tokens;
@@ -1034,8 +1028,6 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
 
     float *x      = calloc(E, 4);
     float *xn     = calloc(E, 4);
-    float *proj   = calloc(F > CD ? F : CD + E, 4);
-    float *tmp    = calloc(F, 4);
     float *attn   = calloc(E, 4);
 
     int *p3 = st->mpos + (size_t)pos * 3;
@@ -1100,16 +1092,12 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
                 decay[hh] = expf(sp * L->ssm_a[hh]);
                 bt[hh] = 1.0f / (1.0f + expf(-beta[hh]));
             }
-            // q/k are grouped (ssm_n_group key heads), v/state are per
-            // value head (ssm_dt_rank). Normalise once per key head and
-            // let `rep` value heads share it; 0.8B has rep=1, 4B rep=2.
+            // q/k are grouped (ssm_n_group key heads); normalise once per
+            // key head.
             for (int hh = 0; hh < h->ssm_n_group; hh++) {
                 l2norm(q + hh * KD, KD, h->eps);
                 l2norm(k + hh * KD, KD, h->eps);
             }
-            int rep = (h->ssm_n_group > 0) ? VH / h->ssm_n_group : 1;
-            if (rep < 1) rep = 1;
-            (void)rep;
             gdn_heads_run(VH, q, k, v, decay, bt, KD, h->ssm_n_group,
                           Sall, gout);
             memcpy(q, gout, (size_t)VH * KD * 4);
@@ -1175,13 +1163,12 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
     }
     if (getenv("KLLM_PROF") && !out_x) {
         double tot = kllm_dt_ms(_t_start);
-        prof_total += tot;
         fprintf(stderr, "[prof] token: %.2f  gemv: %.2f  gdn: %.2f (gpu %.2f)  attn: %.2f  other: %.2f ms\n",
                 tot, prof_gemv, prof_gdn, prof_gdngpu, prof_attn,
                 tot - prof_gemv - prof_gdn - prof_attn);
-        prof_gemv = prof_gdn = prof_conv = prof_attn = prof_gdngpu = 0;
+        prof_gemv = prof_gdn = prof_attn = prof_gdngpu = 0;
     }
-    free(x); free(xn); free(proj); free(tmp); free(attn);
+    free(x); free(xn); free(attn);
 }
 
 void qw_forward(QwModel *m, QwState *st, int token, int pos, float *logits) {

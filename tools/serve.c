@@ -315,16 +315,14 @@ static int http_stream_start(int fd) {
     return rc;
 }
 
-// Think/session splitter: separates reasoning from the final answer, like Ollama.
-// answer, like Ollama. Streaming emits thinking chunks first, then content.
+// Think/session splitter: separates reasoning from the final answer, like
+// Ollama. Streaming emits thinking chunks first, then content.
 typedef struct {
     int state;   // 0 = before think, 1 = in think, 2 = after think
-    char buf[128];
-    int blen;
 } ThinkSplit;
 
 static void think_reset(ThinkSplit *ts) {
-    ts->state = 0; ts->blen = 0;
+    ts->state = 0;
 }
 
 // Feed one generated piece. Calls cb_think / cb_content with the routed bytes.
@@ -393,15 +391,6 @@ static void sink_content(void *ctx, const char *s, int len) {
             c->aborted = 1;
     }
     free(buf);
-}
-
-// Split a finished generation into thinking + final content. Returns freshly
-// allocated strings (caller frees); either may be NULL.
-// Открывающий тег  think уже есть в промпте (шаблоне), поэтому в сгенерированном
-// тексте ищем закрывающий  answer: всё до него — thinking, после — ответ.
-static void split_think(const char *resp, int assume_open,
-                        char **thinking_out, char **content_out) {
-    think_split_final_ex(resp, assume_open, thinking_out, content_out);
 }
 
 static int ndjson_chunk(int fd, int chat, const char *model, const char *created,
@@ -918,14 +907,14 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
 
     if (!stream && wire_oai) {
         char *thinking = NULL, *content = NULL;
-        split_think(resp ? resp : "", think, &thinking, &content);
+        think_split_final_ex(resp ? resp : "", think, &thinking, &content);
         if (oai_reply(fd, model, oai_id, oai_ts, content ? content : "", reason, n, gen, tcalls)) {
             free(ids); free(resp); free(thinking); free(content); jm_free(jm); return -1;
         }
         free(thinking); free(content);
     } else if (!stream) {
         char *thinking = NULL, *content = NULL;
-        split_think(resp ? resp : "", think, &thinking, &content);
+        think_split_final_ex(resp ? resp : "", think, &thinking, &content);
         char *b = NULL; size_t nb = 0, cb = 0;
         char tmp[32];
         BUF_S(b, nb, cb, "{\"model\":\"");
@@ -1203,7 +1192,7 @@ static int oai_tool_stream(int fd, const char *model, const char *text, int thin
     snprintf(cid, sizeof cid, "call_%s_", id);
 
     char *all = NULL; size_t rn = 0, rc = 0;
-    int gen = 0, done = 0, why = 0;   // why: 1 eos, 2 stop string, 3 length
+    int gen = 0, why = 0;   // why: 1 eos, 2 stop string, 3 length
     while (npred < 0 || gen < npred) {
         if (g_done) { why = 3; break; }
         if (gen + 4 >= rt_n_ctx(g_rt)) { why = 3; break; }
@@ -1224,7 +1213,6 @@ static int oai_tool_stream(int fd, const char *model, const char *text, int thin
         gen++;
         if (rt_feed(g_rt, tok)) break;
     }
-    (void)done;
 
     ChatToolCalls tc;
     char *clean = NULL;
@@ -1233,7 +1221,7 @@ static int oai_tool_stream(int fd, const char *model, const char *text, int thin
     // as content would hide the truncation, so it becomes a length stop.
     if (!tc.n && all && strstr(all, "<tool_call>") && !strstr(all, "</tool_call>")) why = 3;
     char *thinking = NULL, *content = NULL;
-    split_think(clean ? clean : "", think, &thinking, &content);
+    think_split_final_ex(clean ? clean : "", think, &thinking, &content);
     // `why`: 0 the loop ended at the limit, 1 eos, 2 stop string, 3 context
     // or a truncated tool block. Only eos/stop-string mean the model finished
     // on its own; everything else is a length stop.

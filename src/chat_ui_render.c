@@ -586,11 +586,7 @@ static void draw_sel_row(Out *o, const char *s, int c0, int c1) {
             o_puts(o, C_RESET);
             rev = 0;
         }
-        if (col >= c0 && col <= c1) {
-            o_add(o, s + i, adv);
-        } else {
-            o_add(o, s + i, adv);
-        }
+        o_add(o, s + i, adv);
         col += w;
         i += adv;
     }

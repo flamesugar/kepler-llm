@@ -1566,8 +1566,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     if (parse_url(r->url, host, sizeof host, port, sizeof port, &tls) || tls) {
         if (err) snprintf(err, errcap, "bad engine URL");
         kl_buf_free(&req);
-        r->hist_n = old_n;
-        if (r->hist) r->hist[old_n] = 0;
+        hist_rollback(r, old_n);
         return -1;
     }
     Hr h;
@@ -1576,8 +1575,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     if (http_start(host, port, "POST", "/completion", NULL, req.p, req.n, 600000,
                    &h, &status, err, errcap)) {
         kl_buf_free(&req);
-        r->hist_n = old_n;
-        if (r->hist) r->hist[old_n] = 0;
+        hist_rollback(r, old_n);
         return -1;
     }
     kl_buf_free(&req);
@@ -1612,16 +1610,14 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     if (out.n == 0 && !final && !aborted) {
         snprintf(err, errcap, "engine closed the stream");
         kl_buf_free(&out);
-        r->hist_n = old_n;
-        if (r->hist) r->hist[old_n] = 0;
+        hist_rollback(r, old_n);
         return -1;
     }
     if (hist_add(r, out.p ? out.p : "", out.n) ||
         hist_add(r, "<|im_end|>", 10)) {
         snprintf(err, errcap, "out of memory");
         kl_buf_free(&out);
-        r->hist_n = old_n;
-        if (r->hist) r->hist[old_n] = 0;
+        hist_rollback(r, old_n);
         return -1;
     }
     int after = remote_token_count(r, r->hist);

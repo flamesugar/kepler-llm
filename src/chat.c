@@ -929,7 +929,6 @@ int chat_parse_calls_mode(const char *text, ChatMode m, ChatToolCalls *out, char
     SB c = {0};
     c.p = malloc((size_t)(text == NULL ? 1 : strlen(text)) + 1);
     if (!c.p) return -1;
-    c.cap = strlen(start) + (size_t)(start - text) + 2;
     size_t pre = (size_t)(text ? start - text : 0);
     memcpy(c.p, text ? text : "", pre); c.n = pre;
     const char *rest = text + (end - text);
@@ -943,7 +942,7 @@ int chat_parse_calls_mode(const char *text, ChatMode m, ChatToolCalls *out, char
 
 // Parse "<function=NAME>...params...</function>" between p and end.
 static int parse_function(const char *p, const char *end, ChatToolCall *call) {
-    const char *fn = "<function=", *pfe = "</function>";
+    const char *fn = "<function=";
     while (p < end && (*p == '\n' || *p == ' ' || *p == '\r' || *p == '\t')) p++;
     if (strncmp(p, fn, strlen(fn))) return -1;
     const char *name0 = p + strlen(fn);
@@ -988,7 +987,6 @@ static int parse_function(const char *p, const char *end, ChatToolCall *call) {
         free(key);
         q = pe + strlen(pex);
     }
-    (void)pfe;
     if (kl_buf_c(&a, '}')) { free(a.p); return -1; }
     call->args = a.p;
     return 0;
