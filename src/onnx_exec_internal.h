@@ -79,6 +79,52 @@ void ox_ot_release(OtTensor *t);
 int ox_ot_host(OnnxExec *x, OtTensor *t);
 int ox_ot_dev(OnnxExec *x, OtTensor *t);
 void ox_ot_view_dev(OtTensor *o, const OtTensor *a);
+OtTensor *ox_ot_from_onnx(const OnnxTensor *t);
+
+// CPU operator kind numbers (dispatch tables and onnx_exec_cpu.c).
+enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS,
+       EW_GE, EW_LE, EW_GT, EW_POW };
+enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32,
+       UN_TANH, UN_EXP, UN_NEG, UN_CEIL, UN_ERF, UN_RELU, UN_LEAKY,
+       UN_SOFTPLUS };
+enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
+enum { SM_SOFTMAX, SM_LOGSOFTMAX };
+
+// ---- CPU operator implementations (defined in onnx_exec_cpu.c) -------------
+int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
+int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param, char *err, size_t cap);
+int ox_exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_concat(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_squeeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_unsqueeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_split(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_expand(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_range(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_clip(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_reduce(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
+int ox_exec_softmax(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
+int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_constant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_constant_of_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_layer_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_gather_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_gather_elements(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_cumsum(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_nonzero(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_random_normal_like(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_logical(OnnxExec *x, const OnnxNode *n, int is_and, char *err, size_t cap);
 
 // ---- device dispatch (defined in onnx_exec_gpu.c) -------------------------
 int ox_gp_ew(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
