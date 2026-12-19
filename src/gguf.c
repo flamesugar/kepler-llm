@@ -324,7 +324,7 @@ GgufTensor *gguf_find(GgufFile *g, const char *name) {
 const void *gguf_last_mapping(size_t *len) { if (len) *len = last_map_len; return last_map; }
 uint64_t gguf_data_start(const GgufFile *g) { return g->data_start; }
 
-const uint8_t *gguf_tensor_data(GgufFile *g, const GgufTensor *t) { return g->data + g->data_start + t->off; }
+const uint8_t *gguf_tensor_data(const GgufFile *g, const GgufTensor *t) { return g->data + g->data_start + t->off; }
 
 GgufKV *gguf_kv(GgufFile *g, const char *key) {
     for (int i = 0; i < g->n_kv; i++) if (!strcmp(g->kv[i].key, key)) return &g->kv[i];

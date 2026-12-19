@@ -42,7 +42,7 @@ int   gguf_open(GgufFile *g, const char *path);
 const char *gguf_error(const GgufFile *g);
 void  gguf_close(GgufFile *g);
 GgufTensor *gguf_find(GgufFile *g, const char *name);
-const uint8_t *gguf_tensor_data(GgufFile *g, const GgufTensor *t);
+const uint8_t *gguf_tensor_data(const GgufFile *g, const GgufTensor *t);
 // Range of the read-only file mapping (NULL when the file was read instead)
 // and the offset of the tensor data section inside it.
 const void *gguf_last_mapping(size_t *len);
