@@ -60,9 +60,21 @@ struct OtDev {
 
 // ---- shared tensor/executor helpers (defined in onnx_exec.c) --------------
 int ox_fail(char *err, size_t cap, const char *fmt, ...);
+
+// Flat range [lo, hi) for a worker whose share is one contiguous chunk.
+static inline void ox_par_span(size_t n, int nt, int id,
+                               size_t *lo, size_t *hi, size_t *chunk) {
+    size_t c = (n + (size_t)nt - 1) / (size_t)nt;
+    *chunk = c;
+    *lo = (size_t)id * c;
+    *hi = *lo + c < n ? *lo + c : n;
+}
 size_t ox_dtype_size(int dtype);
 const OnnxAttr *ox_attr_i(const OnnxNode *n, const char *name, int64_t *out);
 int64_t ox_i64_at(const OtTensor *t, size_t i);
+void ox_i_store(OtTensor *t, size_t i, int64_t v);
+void ox_conv_attrs(const OnnxNode *n, int64_t *group, int64_t *stride,
+                   int64_t *dil, int64_t *p0, int64_t *p1);
 void ox_strides_of(const int64_t *dims, int nd, size_t *st);
 int ox_bcast_dims(const OtTensor *a, const OtTensor *b, int64_t *out, int *nd);
 int ox_bcast_dims3(const OtTensor *c, int64_t *out, int nd);

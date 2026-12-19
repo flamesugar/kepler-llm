@@ -650,6 +650,23 @@ int64_t ox_i64_at(const OtTensor *t, size_t i) {
     }
 }
 
+// Store an integer result into a tensor of any integer dtype. Elementwise
+// arithmetic on shapes (Pow/Add/Sub/Mul on int64 tensors) lands here.
+void ox_i_store(OtTensor *t, size_t i, int64_t v) {
+    switch (t->dtype) {
+    case ONNX_INT64:  ((int64_t *)t->data)[i] = v; break;
+    case ONNX_INT32:  ((int32_t *)t->data)[i] = (int32_t)v; break;
+    case ONNX_UINT32: ((uint32_t *)t->data)[i] = (uint32_t)v; break;
+    case ONNX_UINT64: ((uint64_t *)t->data)[i] = (uint64_t)v; break;
+    case ONNX_INT16:  ((int16_t *)t->data)[i] = (int16_t)v; break;
+    case ONNX_UINT16: ((uint16_t *)t->data)[i] = (uint16_t)v; break;
+    case ONNX_INT8:   ((int8_t *)t->data)[i] = (int8_t)v; break;
+    case ONNX_UINT8:
+    case ONNX_BOOL:   ((uint8_t *)t->data)[i] = (uint8_t)v; break;
+    default: break;
+    }
+}
+
 // Row-major strides for a shape.
 void ox_strides_of(const int64_t *dims, int nd, size_t *st) {
     size_t s = 1;
