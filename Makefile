@@ -65,7 +65,7 @@ DEBUG_OBJ := tools/debug_cli.o
 # Chat settings (system + user files); also frontend-only.
 CHATCFG_OBJ := src/chat_config.o
 # Full-screen chat UI (transcript, palette, mouse); frontend-only.
-CHATUI_OBJ := src/chat_ui.o
+CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o
 # MCP stdio client for agent mode; frontend-only.
 MCP_OBJ := src/mcp.o
 # Append-only journal of a chat session; frontend-only.
