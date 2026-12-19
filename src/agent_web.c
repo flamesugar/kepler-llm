@@ -6,20 +6,26 @@
 // blocking (including DNS results and every redirect hop), redirect following,
 // content-type checks, HTML-to-text extraction, search-result parsing
 // (DuckDuckGo HTML and JSON/SearXNG). Bodies are capped at 2 MiB,
-// redirects at 5 hops and queries at 512 bytes.
+// redirects at 5 hops and queries at 512 bytes. Successfully extracted pages
+// are cached under $XDG_CACHE_HOME/kepler/web (private, atomically written,
+// bounded by entries and bytes) for offline fetch_url and local cache search
+// through web_search offline=true; KEPLER_WEB_CACHE=0 disables caching.
 #include "agent_tools_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +34,12 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #define WEB_MAX_URL       2048
 #define WEB_MAX_BODY      (2 * 1024 * 1024)
@@ -42,6 +53,10 @@
 #define WEB_SEARCH_MAX_RESULTS   40
 #define WEB_SEARCH_QUERY_MAX     512
 #define WEB_SEARCH_DEFAULT_URL   "https://lite.duckduckgo.com/lite/?q={query}"
+#define WEB_CACHE_MAX_ENTRIES    200
+#define WEB_CACHE_MAX_BYTES      (32 * 1024 * 1024)
+#define WEB_CACHE_MAX_FILE       (WEB_MAX_BODY + 8192)
+#define WEB_CACHE_MAX_TERMS      16
 
 typedef struct {
     char url[4096];
@@ -1169,11 +1184,24 @@ static void web_ctype_base(const char *in, char *ct, size_t cap) {
     ct[cn] = 0;
 }
 
-// Turn a fetched response into the final tool output.
-static int render_response(const char *url, const char *ctype_in,
-                           const char *body, size_t blen, int max_chars,
-                           char **out, char **err) {
-    *out = NULL;
+// Extract readable document fields from one fetched response.
+typedef struct {
+    char *title;
+    char *text;
+    char ctype[128];
+    int is_html;
+} WebExtract;
+
+static void web_extract_free(WebExtract *e) {
+    if (!e) return;
+    free(e->title);
+    free(e->text);
+    memset(e, 0, sizeof *e);
+}
+
+static int extract_response(const char *ctype_in, const char *body, size_t blen,
+                            WebExtract *e, char **err) {
+    memset(e, 0, sizeof *e);
     if (err) *err = NULL;
     if (blen && memchr(body, 0, blen)) {
         if (err) *err = strdup("ERROR: fetch_url: response looks binary (NUL byte); only HTML/text pages are supported.");
@@ -1219,14 +1247,6 @@ static int render_response(const char *url, const char *ctype_in,
             return -1;
         }
     }
-
-    size_t tlen = strlen(text);
-    size_t cut = utf8_cut(text, tlen, max_chars);
-    int truncated = 0;
-    if (cut < tlen) {
-        text[cut] = 0;
-        truncated = 1;
-    }
     // Trim title whitespace and cap it.
     if (title) {
         char *t = title;
@@ -1236,21 +1256,47 @@ static int render_response(const char *url, const char *ctype_in,
         if (tn > 300) t[300] = 0;
         if (t != title) memmove(title, t, strlen(t) + 1);
     }
+    e->title = title;
+    e->text = text;
+    e->is_html = is_html;
+    snprintf(e->ctype, sizeof e->ctype, "%s", ct);
+    return 0;
+}
+
+// Format one document as the final tool output. `cache_note` is non-NULL
+// when the text came from the local offline cache.
+static int format_page(const char *url, const char *title, const char *ctype,
+                       int is_html, const char *text, int max_chars,
+                       const char *cache_note, char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!text) text = "";
+    size_t tlen = strlen(text);
+    size_t cut = utf8_cut(text, tlen, max_chars);
+    int truncated = cut < tlen;
 
     WBuf b = {0};
-    if (title && *title) wb_addf(&b, "title: %s\n", title);
-    wb_addf(&b, "url: %s\n", url);
-    wb_addf(&b, "content-type: %s\n---\n", ct);
-    if (*text) wb_s(&b, text);
-    else wb_s(&b, is_html ? "(no readable text extracted; the page may require JavaScript or a browser)" : "(empty response)");
-    if (truncated) wb_s(&b, "\n[truncated]");
-    free(title);
-    free(text);
-    if (!b.p) {
+    int bad = 0;
+    if (title && *title) bad |= (wb_addf(&b, "title: %s\n", title) != 0);
+    bad |= (wb_addf(&b, "url: %s\n", url) != 0);
+    bad |= (wb_addf(&b, "content-type: %s\n", ctype) != 0);
+    if (cache_note && *cache_note)
+        bad |= (wb_addf(&b, "cache: %s\n", cache_note) != 0);
+    bad |= (wb_s(&b, "---\n") != 0);
+    if (cut) {
+        bad |= (wb_add(&b, text, cut) != 0);
+    } else {
+        bad |= (wb_s(&b, is_html ? "(no readable text extracted; the page may require JavaScript or a browser)"
+                                 : "(empty response)") != 0);
+    }
+    if (truncated) bad |= (wb_s(&b, "\n[truncated]") != 0);
+    if (bad || !b.p) {
+        wb_free(&b);
         if (err) *err = strdup("ERROR: out of memory");
         return -1;
     }
-    *out = wb_take(&b);
+    if (out) *out = wb_take(&b);
+    else wb_free(&b);
     return 0;
 }
 
@@ -2330,18 +2376,22 @@ static int json_parse_search(const char *body, size_t len, int want,
 // ---- public entry ----------------------------------------------------------
 
 static int render_search_results(const char *query, const WebResults *rs,
-                                 char **out, char **err) {
-    *out = NULL;
+                                 int cached, char **out, char **err) {
+    if (out) *out = NULL;
     if (err) *err = NULL;
     WBuf b = {0};
-    wb_addf(&b, "search: %d result%s for \"%s\"", rs->n,
-            rs->n == 1 ? "" : "s", query);
+    int bad = 0;
+    bad |= (wb_addf(&b, "search: %d %sresult%s for \"%s\"", rs->n,
+                    cached ? "cached " : "", rs->n == 1 ? "" : "s",
+                    query) != 0);
     for (int i = 0; i < rs->n; i++) {
-        wb_addf(&b, "\n[%d] %s\n    %s", i + 1, rs->v[i].title, rs->v[i].url);
+        bad |= (wb_addf(&b, "\n[%d] %s\n    %s", i + 1, rs->v[i].title,
+                        rs->v[i].url) != 0);
         if (rs->v[i].snippet && *rs->v[i].snippet)
-            wb_addf(&b, "\n    %s", rs->v[i].snippet);
+            bad |= (wb_addf(&b, "\n    %s", rs->v[i].snippet) != 0);
     }
-    if (!b.p) {
+    if (bad || !b.p) {
+        wb_free(&b);
         if (err) *err = strdup("ERROR: out of memory");
         return -1;
     }
@@ -2349,7 +2399,626 @@ static int render_search_results(const char *query, const WebResults *rs,
     return 0;
 }
 
-int agent_web_fetch(const char *raw_url, int max_chars, char **out) {
+// ---- disk page cache and offline search ------------------------------------
+
+typedef struct {
+    char *request;
+    char *url;
+    char *title;
+    char *ctype;
+    char *text;
+    long long fetched;
+} WebCacheEntry;
+
+static void web_cache_entry_free(WebCacheEntry *e) {
+    if (!e) return;
+    free(e->request);
+    free(e->url);
+    free(e->title);
+    free(e->ctype);
+    free(e->text);
+    memset(e, 0, sizeof *e);
+}
+
+static int web_cache_disabled(void) {
+    const char *v = getenv("KEPLER_WEB_CACHE");
+    if (!v || !*v) return 0;
+    return !strcmp(v, "0") || !strcasecmp(v, "false") ||
+           !strcasecmp(v, "off") || !strcasecmp(v, "no");
+}
+
+// $XDG_CACHE_HOME/kepler/web, falling back to $HOME/.cache/kepler/web.
+static char *web_cache_dir(void) {
+    if (web_cache_disabled()) return NULL;
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] == '/') {
+        size_t n = strlen(xdg);
+        while (n > 1 && xdg[n - 1] == '/') n--;
+        return kl_asprintf("%.*s/kepler/web", (int)n, xdg);
+    }
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/') return NULL;
+    size_t n = strlen(home);
+    while (n > 1 && home[n - 1] == '/') n--;
+    return kl_asprintf("%.*s/.cache/kepler/web", (int)n, home);
+}
+
+static int web_cache_mkdir_p(const char *dir) {
+    if (!dir || !*dir || strlen(dir) >= PATH_MAX) return -1;
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+    struct stat st;
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    return 0;
+}
+
+static uint64_t web_cache_hash(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static char *web_cache_path(const char *dir, const char *request) {
+    return kl_asprintf("%s/%016llx.page", dir,
+                       (unsigned long long)web_cache_hash(request));
+}
+
+static int cache_next_line(char **pp, const char **line, size_t *len) {
+    char *p = *pp;
+    if (!p || !*p) return -1;
+    char *nl = strchr(p, '\n');
+    if (!nl) return -1;
+    *line = p;
+    *len = (size_t)(nl - p);
+    *pp = nl + 1;
+    return 0;
+}
+
+static int cache_field(const char *line, size_t len, const char *prefix,
+                       char **out) {
+    size_t pl = strlen(prefix);
+    if (len < pl || memcmp(line, prefix, pl) != 0) return -1;
+    char *s = kl_strndup(line + pl, len - pl);
+    if (!s) return -1;
+    *out = s;
+    return 0;
+}
+
+// Read and validate one cache entry. Regular files only, no symlink follow,
+// canonical public http/https URLs only.
+static int web_cache_read(const char *path, WebCacheEntry *e) {
+    memset(e, 0, sizeof *e);
+    struct stat lst;
+    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        lst.st_size < 0 || lst.st_size > WEB_CACHE_MAX_FILE)
+        return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || st.st_size > WEB_CACHE_MAX_FILE) {
+        close(fd);
+        return -1;
+    }
+    size_t size = (size_t)st.st_size;
+    char *buf = malloc(size + 1);
+    if (!buf) { close(fd); return -1; }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t r = read(fd, buf + got, size - got);
+        if (r > 0) got += (size_t)r;
+        else if (r < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    if (got != size || memchr(buf, 0, size)) { free(buf); return -1; }
+    buf[size] = 0;
+
+    char *p = buf;
+    const char *line = NULL;
+    size_t ll = 0;
+    char *req = NULL, *url = NULL, *title_raw = NULL, *ct_raw = NULL,
+         *fetched_s = NULL;
+    char *title = NULL, *ctype = NULL, *text = NULL;
+    if (cache_next_line(&p, &line, &ll) != 0 || ll != 18 ||
+        memcmp(line, "KEPLER-WEB-CACHE-1", 18) != 0) goto fail;
+    if (cache_next_line(&p, &line, &ll) != 0 ||
+        cache_field(line, ll, "request: ", &req) != 0) goto fail;
+    if (cache_next_line(&p, &line, &ll) != 0 ||
+        cache_field(line, ll, "url: ", &url) != 0) goto fail;
+    if (cache_next_line(&p, &line, &ll) != 0 ||
+        cache_field(line, ll, "title: ", &title_raw) != 0) goto fail;
+    if (cache_next_line(&p, &line, &ll) != 0 ||
+        cache_field(line, ll, "content-type: ", &ct_raw) != 0) goto fail;
+    if (cache_next_line(&p, &line, &ll) != 0 ||
+        cache_field(line, ll, "fetched: ", &fetched_s) != 0) goto fail;
+    if (cache_next_line(&p, &line, &ll) != 0 || ll != 3 ||
+        memcmp(line, "---", 3) != 0) goto fail;
+
+    char *endp = NULL;
+    errno = 0;
+    long long fetched = strtoll(fetched_s, &endp, 10);
+    if (errno || !endp || *endp || fetched < 0) goto fail;
+    title = normalize_text_cap(title_raw, strlen(title_raw), 300);
+    if (!title) goto fail;
+    char ctbuf[128];
+    web_ctype_base(ct_raw, ctbuf, sizeof ctbuf);
+    if (!ctbuf[0]) goto fail;
+    for (char *q = ctbuf; *q; q++)
+        if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = ' ';
+    ctype = strdup(ctbuf);
+    if (!ctype) goto fail;
+
+    WebUrl u;
+    char *uerr = NULL;
+    if (web_parse_url(req, &u, &uerr) != 0 || strcmp(u.url, req) != 0 ||
+        host_is_blocked_syntactic(u.host)) {
+        free(uerr);
+        goto fail;
+    }
+    free(uerr);
+    uerr = NULL;
+    if (web_parse_url(url, &u, &uerr) != 0 || strcmp(u.url, url) != 0 ||
+        host_is_blocked_syntactic(u.host)) {
+        free(uerr);
+        goto fail;
+    }
+    free(uerr);
+    text = strdup(p);
+    if (!text) goto fail;
+
+    e->request = req; req = NULL;
+    e->url = url; url = NULL;
+    e->title = title; title = NULL;
+    e->ctype = ctype; ctype = NULL;
+    e->fetched = fetched;
+    e->text = text; text = NULL;
+    free(title_raw); free(ct_raw); free(fetched_s); free(buf);
+    return 0;
+fail:
+    free(req); free(url); free(title_raw); free(ct_raw); free(fetched_s);
+    free(title); free(ctype); free(text); free(buf);
+    return -1;
+}
+
+typedef struct {
+    char name[256];
+    time_t sec;
+    long nsec;
+    off_t size;
+} CacheFile;
+
+static int cache_file_cmp(const void *a, const void *b) {
+    const CacheFile *x = a, *y = b;
+    if (x->sec != y->sec) return x->sec < y->sec ? -1 : 1;
+    if (x->nsec != y->nsec) return x->nsec < y->nsec ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+static void web_cache_prune(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    CacheFile *files = NULL;
+    int n = 0, cap = 0;
+    long long total = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        size_t nl = strlen(de->d_name);
+        if (nl <= 5 || strcmp(de->d_name + nl - 5, ".page") != 0) continue;
+        if (n >= 4096) break;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >=
+            (int)sizeof path)
+            continue;
+        struct stat st;
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 64;
+            CacheFile *nf = realloc(files, (size_t)nc * sizeof *nf);
+            if (!nf) break;
+            files = nf;
+            cap = nc;
+        }
+        CacheFile *cf = &files[n++];
+        snprintf(cf->name, sizeof cf->name, "%s", de->d_name);
+        cf->sec = st.st_mtim.tv_sec;
+        cf->nsec = st.st_mtim.tv_nsec;
+        cf->size = st.st_size;
+        total += (long long)st.st_size;
+    }
+    closedir(d);
+    if (n > WEB_CACHE_MAX_ENTRIES || total > WEB_CACHE_MAX_BYTES) {
+        qsort(files, (size_t)n, sizeof *files, cache_file_cmp);
+        int extra = n > WEB_CACHE_MAX_ENTRIES ? n - WEB_CACHE_MAX_ENTRIES : 0;
+        for (int i = 0; i < n && (i < extra || total > WEB_CACHE_MAX_BYTES); i++) {
+            char path[PATH_MAX];
+            if (snprintf(path, sizeof path, "%s/%s", dir, files[i].name) >=
+                (int)sizeof path)
+                continue;
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+                unlink(path) == 0)
+                total -= (long long)st.st_size;
+        }
+    }
+    free(files);
+}
+
+// Best-effort atomic cache write; file is 0600, directory 0700.
+static void web_cache_store(const char *request, const char *url,
+                            const char *title, const char *ctype,
+                            const char *text) {
+    if (!request || !*request || !url || !*url || !text) return;
+    if (web_cache_disabled()) return;
+    char *dir = web_cache_dir();
+    if (!dir) return;
+    if (web_cache_mkdir_p(dir) != 0) { free(dir); return; }
+
+    char *norm_title = normalize_text_cap(title ? title : "",
+                                          title ? strlen(title) : 0, 300);
+    if (!norm_title) { free(dir); return; }
+    char ctbuf[128];
+    web_ctype_base(ctype ? ctype : "", ctbuf, sizeof ctbuf);
+    if (!ctbuf[0]) snprintf(ctbuf, sizeof ctbuf, "text/plain");
+    for (char *q = ctbuf; *q; q++)
+        if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = ' ';
+    WBuf b = {0};
+    int bad = 0;
+    bad |= (wb_addf(&b, "KEPLER-WEB-CACHE-1\nrequest: %s\nurl: %s\n"
+                        "title: %s\ncontent-type: %s\nfetched: %lld\n---\n",
+                    request, url, norm_title, ctbuf,
+                    (long long)time(NULL)) != 0);
+    if (!bad) bad |= (wb_s(&b, text) != 0);
+    free(norm_title);
+    if (bad || !b.p || b.n > WEB_CACHE_MAX_FILE) {
+        wb_free(&b);
+        free(dir);
+        return;
+    }
+    char *path = web_cache_path(dir, request);
+    char tmpl[PATH_MAX];
+    if (path && snprintf(tmpl, sizeof tmpl, "%s/.tmp-XXXXXX", dir) <
+                    (int)sizeof tmpl) {
+        int fd = mkstemp(tmpl);
+        if (fd >= 0) {
+            fchmod(fd, 0600);
+            size_t off = 0;
+            int wr_ok = 1;
+            while (off < b.n) {
+                ssize_t w = write(fd, b.p + off, b.n - off);
+                if (w > 0) off += (size_t)w;
+                else if (w < 0 && errno == EINTR) continue;
+                else { wr_ok = 0; break; }
+            }
+            if (close(fd) != 0) wr_ok = 0;
+            if (wr_ok && rename(tmpl, path) == 0) {
+                web_cache_prune(dir);
+            } else {
+                unlink(tmpl);
+            }
+        }
+    }
+    free(path);
+    wb_free(&b);
+    free(dir);
+}
+
+// Returns 0 on hit, -1 on miss, -2 when disabled, -3 when no cache location.
+static int web_cache_lookup(const char *canon_request, WebCacheEntry *e) {
+    memset(e, 0, sizeof *e);
+    if (web_cache_disabled()) return -2;
+    char *dir = web_cache_dir();
+    if (!dir) return -3;
+    char *path = web_cache_path(dir, canon_request);
+    free(dir);
+    if (!path) return -1;
+    int rc = web_cache_read(path, e);
+    free(path);
+    if (rc != 0) return -1;
+    if (strcmp(e->request, canon_request) != 0) {
+        web_cache_entry_free(e);
+        return -1;
+    }
+    return 0;
+}
+
+static char *web_cache_note(long long fetched) {
+    time_t t = (time_t)fetched;
+    struct tm tmv;
+    char buf[64] = "";
+    if (gmtime_r(&t, &tmv))
+        strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S UTC", &tmv);
+    if (buf[0]) return kl_asprintf("hit (fetched %s)", buf);
+    return kl_asprintf("hit (fetched epoch %lld)", fetched);
+}
+
+// Lowercase ASCII and Cyrillic (same folding as agent_search.c) so offline
+// cache matches ignore case in both languages.
+static char *cache_fold_dup(const char *s) {
+    size_t n = strlen(s);
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    const unsigned char *p = (const unsigned char *)s;
+    size_t o = 0;
+    while (*p) {
+        unsigned char c = *p;
+        if (c < 0x80) {
+            out[o++] = (char)tolower(c);
+            p++;
+            continue;
+        }
+        if (c == 0xd0 && p[1] >= 0x80 && p[1] <= 0xbf) {
+            unsigned cp = 0x400u + (unsigned)(p[1] - 0x80);
+            if (cp == 0x401u) cp = 0x451u;
+            else if (cp >= 0x410u && cp <= 0x42fu) cp += 0x20;
+            else if (cp >= 0x400u && cp <= 0x40fu) cp += 0x50;
+            if (cp >= 0x80u) {
+                out[o++] = (char)(0xc0u | (cp >> 6));
+                out[o++] = (char)(0x80u | (cp & 0x3fu));
+            } else {
+                out[o++] = (char)cp;
+            }
+            p += 2;
+            continue;
+        }
+        out[o++] = (char)c;
+        p++;
+    }
+    out[o] = 0;
+    return out;
+}
+
+static void cache_needles_free(char **needles, int n) {
+    if (!needles) return;
+    for (int i = 0; i < n; i++) free(needles[i]);
+    free(needles);
+}
+
+static int cache_split_query(const char *query, char ***out, int *out_n) {
+    *out = NULL;
+    *out_n = 0;
+    char **needles = NULL;
+    int n = 0, cap = 0;
+    const char *p = query;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != ' ') p++;
+        size_t len = (size_t)(p - s);
+        if (n >= WEB_CACHE_MAX_TERMS) {
+            cache_needles_free(needles, n);
+            return -2;
+        }
+        char *tok = kl_strndup(s, len);
+        if (!tok) { cache_needles_free(needles, n); return -1; }
+        char *fold = cache_fold_dup(tok);
+        free(tok);
+        if (!fold) { cache_needles_free(needles, n); return -1; }
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 8;
+            char **nn = realloc(needles, (size_t)nc * sizeof *nn);
+            if (!nn) { free(fold); cache_needles_free(needles, n); return -1; }
+            needles = nn;
+            cap = nc;
+        }
+        needles[n++] = fold;
+    }
+    if (n == 0) { free(needles); return -1; }
+    *out = needles;
+    *out_n = n;
+    return 0;
+}
+
+static char *cache_make_snippet(const char *text, const char *folded,
+                                char **needles, int n) {
+    if (!text || !*text) return strdup("");
+    size_t len = strlen(text);
+    size_t pos = 0;
+    int found = 0;
+    for (int i = 0; i < n; i++) {
+        const char *hit = strstr(folded, needles[i]);
+        if (hit) {
+            pos = (size_t)(hit - folded);
+            found = 1;
+            break;
+        }
+    }
+    size_t start = found && pos > 100 ? pos - 100 : 0;
+    while (start > 0 && ((unsigned char)text[start] & 0xC0) == 0x80) start--;
+    size_t end = pos + 280;
+    if (!found || end > len) end = len;
+    if (end > start && end < len)
+        while (end > start && ((unsigned char)text[end] & 0xC0) == 0x80) end--;
+    char *clean = normalize_text_cap(text + start, end - start, 240);
+    if (!clean) return NULL;
+    if (!*clean) {
+        free(clean);
+        clean = normalize_text_cap(text, len, 200);
+        if (!clean) return NULL;
+    }
+    char *res = kl_asprintf("%s%s%s", start > 0 ? "... " : "", clean,
+                            end < len ? " ..." : "");
+    free(clean);
+    return res;
+}
+
+typedef struct {
+    char *title;
+    char *url;
+    char *snippet;
+    int score;
+    long long fetched;
+} CacheHit;
+
+static int cache_hit_cmp(const void *a, const void *b) {
+    const CacheHit *x = a, *y = b;
+    if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    if (x->fetched != y->fetched) return x->fetched > y->fetched ? -1 : 1;
+    return strcmp(x->url, y->url);
+}
+
+static int web_cache_search(const char *query, int limit, char **out) {
+    if (out) *out = NULL;
+    if (!out) return -1;
+    char **needles = NULL;
+    int ntok = 0;
+    int sr = cache_split_query(query, &needles, &ntok);
+    if (sr == -2) {
+        *out = kl_asprintf("ERROR: web_search: query has too many terms for "
+                           "offline cache search (max %d).",
+                           WEB_CACHE_MAX_TERMS);
+        return -1;
+    }
+    if (sr != 0) {
+        *out = strdup("ERROR: out of memory");
+        return -1;
+    }
+    if (web_cache_disabled()) {
+        cache_needles_free(needles, ntok);
+        *out = strdup("ERROR: web_search: offline cache is disabled.");
+        return -1;
+    }
+    char *dir = web_cache_dir();
+    if (!dir) {
+        cache_needles_free(needles, ntok);
+        *out = strdup("ERROR: web_search: cannot locate cache directory "
+                      "(set HOME or XDG_CACHE_HOME).");
+        return -1;
+    }
+    DIR *d = opendir(dir);
+    if (!d) {
+        int e = errno;
+        free(dir);
+        cache_needles_free(needles, ntok);
+        WebResults empty = {0};
+        if (e == ENOENT) {
+            char *err = NULL;
+            int rc = render_search_results(query, &empty, 1, out, &err);
+            if (rc != 0) *out = err ? err : strdup("ERROR: out of memory");
+            return rc;
+        }
+        *out = kl_asprintf("ERROR: web_search: cannot read cache directory: %s",
+                           strerror(e));
+        return -1;
+    }
+
+    CacheHit *hits = NULL;
+    int nh = 0, cap = 0, oom = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        size_t nl = strlen(de->d_name);
+        if (nl <= 5 || strcmp(de->d_name + nl - 5, ".page") != 0) continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >=
+            (int)sizeof path)
+            continue;
+        WebCacheEntry e;
+        if (web_cache_read(path, &e) != 0) continue;
+        char *ft = cache_fold_dup(e.title ? e.title : "");
+        char *fu = cache_fold_dup(e.url ? e.url : "");
+        char *fx = cache_fold_dup(e.text ? e.text : "");
+        if (!ft || !fu || !fx) {
+            oom = 1;
+        } else {
+            int all = 1, score = 0;
+            for (int i = 0; i < ntok; i++) {
+                int m = 0;
+                if (strstr(ft, needles[i])) { score += 10; m = 1; }
+                if (strstr(fu, needles[i])) { score += 5; m = 1; }
+                if (strstr(fx, needles[i])) { score += 1; m = 1; }
+                if (!m) { all = 0; break; }
+            }
+            if (all) {
+                char *snippet = cache_make_snippet(e.text ? e.text : "",
+                                                   fx, needles, ntok);
+                if (!snippet) {
+                    oom = 1;
+                } else {
+                    if (nh == cap) {
+                        int nc = cap ? cap * 2 : 16;
+                        CacheHit *nhi = realloc(hits, (size_t)nc * sizeof *nhi);
+                        if (!nhi) {
+                            free(snippet);
+                            oom = 1;
+                        } else {
+                            hits = nhi;
+                            cap = nc;
+                        }
+                    }
+                    if (!oom) {
+                        CacheHit *h = &hits[nh++];
+                        h->title = e.title; e.title = NULL;
+                        h->url = e.url; e.url = NULL;
+                        h->snippet = snippet;
+                        h->score = score;
+                        h->fetched = e.fetched;
+                    }
+                }
+            }
+        }
+        free(ft);
+        free(fu);
+        free(fx);
+        web_cache_entry_free(&e);
+        if (oom) break;
+    }
+    closedir(d);
+    free(dir);
+    cache_needles_free(needles, ntok);
+
+    if (oom) {
+        for (int i = 0; i < nh; i++) {
+            free(hits[i].title);
+            free(hits[i].url);
+            free(hits[i].snippet);
+        }
+        free(hits);
+        *out = strdup("ERROR: out of memory");
+        return -1;
+    }
+    if (nh > 1) qsort(hits, (size_t)nh, sizeof *hits, cache_hit_cmp);
+    WebResults rs = {0};
+    int want = limit < nh ? limit : nh;
+    for (int i = 0; i < want; i++) {
+        char *t = hits[i].title; hits[i].title = NULL;
+        char *u = hits[i].url; hits[i].url = NULL;
+        char *s = hits[i].snippet; hits[i].snippet = NULL;
+        if (web_results_push(&rs, t, u, s) != 0) {
+            oom = 1;
+            break;
+        }
+    }
+    for (int i = 0; i < nh; i++) {
+        free(hits[i].title);
+        free(hits[i].url);
+        free(hits[i].snippet);
+    }
+    free(hits);
+    if (oom) {
+        web_results_free(&rs);
+        *out = strdup("ERROR: out of memory");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = render_search_results(query, &rs, 1, out, &err);
+    if (rc != 0) *out = err ? err : strdup("ERROR: out of memory");
+    web_results_free(&rs);
+    return rc;
+}
+
+int agent_web_fetch(const char *raw_url, int max_chars, int offline,
+                    char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
     if (!raw_url || !*raw_url) {
@@ -2359,24 +3028,76 @@ int agent_web_fetch(const char *raw_url, int max_chars, char **out) {
     if (max_chars <= 0) max_chars = WEB_DEFAULT_CHARS;
     if (max_chars > WEB_MAX_CHARS) max_chars = WEB_MAX_CHARS;
 
+    if (offline) {
+        WebUrl u;
+        char *perr = NULL;
+        if (web_parse_url(raw_url, &u, &perr) != 0) {
+            *out = perr ? perr : strdup("ERROR: fetch_url: invalid URL.");
+            return -1;
+        }
+        free(perr);
+        WebCacheEntry e;
+        int lr = web_cache_lookup(u.url, &e);
+        if (lr == -2) {
+            *out = strdup("ERROR: fetch_url: offline cache is disabled.");
+            return -1;
+        }
+        if (lr == -3) {
+            *out = strdup("ERROR: fetch_url: cannot locate cache directory "
+                          "(set HOME or XDG_CACHE_HOME).");
+            return -1;
+        }
+        if (lr != 0) {
+            *out = kl_asprintf("ERROR: fetch_url: no cached copy of %s (offline).",
+                               u.url);
+            return -1;
+        }
+        char *note = web_cache_note(e.fetched);
+        char *err = NULL;
+        int is_html = !strcmp(e.ctype, "text/html") ||
+                      !strcmp(e.ctype, "application/xhtml+xml");
+        int rc = format_page(e.url, e.title, e.ctype, is_html, e.text,
+                             max_chars, note, out, &err);
+        free(note);
+        web_cache_entry_free(&e);
+        if (rc != 0) {
+            *out = err ? err : strdup("ERROR: fetch_url failed.");
+            return -1;
+        }
+        return 0;
+    }
+
     WebResponse r;
     char *err = NULL;
     if (fetch_response(raw_url, &r, &err) != 0) {
         *out = err ? err : strdup("ERROR: fetch_url failed.");
         return -1;
     }
-    char *render_err = NULL;
-    int rc = render_response(r.url, r.ctype, r.body ? r.body : "", r.blen,
-                             max_chars, out, &render_err);
-    web_response_free(&r);
-    if (rc != 0) {
-        *out = render_err ? render_err : strdup("ERROR: fetch_url failed.");
+    WebExtract doc;
+    char *xerr = NULL;
+    if (extract_response(r.ctype, r.body ? r.body : "", r.blen, &doc,
+                         &xerr) != 0) {
+        web_response_free(&r);
+        *out = xerr ? xerr : strdup("ERROR: fetch_url failed.");
         return -1;
     }
-    return 0;
+    char *req = NULL;
+    agent_web_canonical_url(raw_url, &req);
+    char *render_err = NULL;
+    int rc = format_page(r.url, doc.title, doc.ctype, doc.is_html, doc.text,
+                         max_chars, NULL, out, &render_err);
+    if (rc == 0 && req)
+        web_cache_store(req, r.url, doc.title, doc.ctype, doc.text);
+    if (rc != 0)
+        *out = render_err ? render_err : strdup("ERROR: fetch_url failed.");
+    free(req);
+    web_extract_free(&doc);
+    web_response_free(&r);
+    return rc;
 }
 
-int agent_web_search(const char *raw_query, int limit, char **out) {
+int agent_web_search(const char *raw_query, int limit, int offline,
+                     char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
     if (limit <= 0) limit = WEB_SEARCH_DEFAULT_LIMIT;
@@ -2386,6 +3107,11 @@ int agent_web_search(const char *raw_query, int limit, char **out) {
     if (canonical_query_ex(raw_query, &query, &qerr) != 0) {
         *out = qerr ? qerr : strdup("ERROR: web_search: invalid query.");
         return -1;
+    }
+    if (offline) {
+        int rc = web_cache_search(query, limit, out);
+        free(query);
+        return rc;
     }
     const char *tmpl = getenv("KEPLER_WEB_SEARCH_URL");
     if (!tmpl || !*tmpl) tmpl = WEB_SEARCH_DEFAULT_URL;
@@ -2450,7 +3176,8 @@ int agent_web_search(const char *raw_query, int limit, char **out) {
         return -1;
     }
     free(perr);
-    int rc = render_search_results(query, &rs, out, &err);
+    err = NULL;
+    int rc = render_search_results(query, &rs, 0, out, &err);
     if (rc != 0)
         *out = err ? err : strdup("ERROR: web_search: cannot format results.");
     web_results_free(&rs);

@@ -1,5 +1,7 @@
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
+#include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,29 @@ static void check(int cond, const char *what) {
 
 static int has(const char *s, const char *sub) {
     return s && strstr(s, sub) != NULL;
+}
+
+static void remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+                    continue;
+                char child[PATH_MAX];
+                if (snprintf(child, sizeof child, "%s/%s", path, de->d_name) <
+                    (int)sizeof child)
+                    remove_tree(child);
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
 }
 
 int main(void) {
@@ -840,9 +865,10 @@ int main(void) {
     // ---- web tools with a fake curl helper -------------------------------
     char wtmp[] = "/tmp/kepler-web-test-XXXXXX";
     if (mkdtemp(wtmp)) {
-        char wbin[512], wempty[512], wlog[512], wcurl[512];
+        char wbin[512], wempty[512], wlog[512], wcurl[512], wcachedir[512];
         snprintf(wbin, sizeof wbin, "%s/bin", wtmp);
         snprintf(wempty, sizeof wempty, "%s/empty", wtmp);
+        snprintf(wcachedir, sizeof wcachedir, "%s/cache", wtmp);
         mkdir(wbin, 0755);
         mkdir(wempty, 0755);
         snprintf(wlog, sizeof wlog, "%s/log", wtmp);
@@ -853,7 +879,26 @@ int main(void) {
         char *saved_wlog = old_wlog ? strdup(old_wlog) : NULL;
         const char *old_wsearch = getenv("KEPLER_WEB_SEARCH_URL");
         char *saved_wsearch = old_wsearch ? strdup(old_wsearch) : NULL;
+        const char *old_wxdg = getenv("XDG_CACHE_HOME");
+        char *saved_wxdg = old_wxdg ? strdup(old_wxdg) : NULL;
+        const char *old_wdisable = getenv("KEPLER_WEB_CACHE");
+        char *saved_wdisable = old_wdisable ? strdup(old_wdisable) : NULL;
         setenv("KEPLER_WEB_LOG", wlog, 1);
+        setenv("XDG_CACHE_HOME", wcachedir, 1);
+        unsetenv("KEPLER_WEB_CACHE");
+        setenv("PATH", wbin, 1);
+
+        setenv("PATH", wempty, 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"nothing\",\"offline\":true}", &res) == 0 &&
+              res && !strcmp(res, "search: 0 cached results for \"nothing\""),
+              "web: offline search without cache returns zero");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/page\",\"offline\":true}", &res) == -1 &&
+              has(res, "no cached copy"),
+              "web: offline fetch without cache reports a miss");
+        free(res); res = NULL;
         setenv("PATH", wbin, 1);
 
         const char *fake_curl =
@@ -889,6 +934,10 @@ int main(void) {
             "<tr><td><a rel=\"nofollow\" href=\"https://example.com/third\" class=\"result-link\">Third Result</a></td></tr>"
             "<tr><td class=\"result-snippet\">Third snippet.</td></tr>"
             "</table></body></html>' > \"$out\"\n"
+            "    printf '200\\ttext/html; charset=utf-8\\t\\n'\n"
+            "    ;;\n"
+            "  */cyr)\n"
+            "    printf '%s' '<html><head><title>Привет</title></head><body>Мир и тест.</body></html>' > \"$out\"\n"
             "    printf '200\\ttext/html; charset=utf-8\\t\\n'\n"
             "    ;;\n"
             "  */page)\n"
@@ -981,6 +1030,12 @@ int main(void) {
               has(res, "content-type: text/plain") &&
               has(res, "plain text line\nsecond <line> &amp;"),
               "web: fetch_url returns plain text verbatim");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/cyr\"}", &res) == 0 &&
+              has(res, "title: Привет") && has(res, "Мир и тест."),
+              "web: fetch_url handles and caches Cyrillic HTML");
         free(res); res = NULL;
 
         check(agent_tool_run("fetch_url",
@@ -1191,15 +1246,118 @@ int main(void) {
               "web: web_search reports a missing curl helper");
         free(res); res = NULL;
 
+        // PATH is empty (no curl) from here on: every success must come from
+        // the local disk cache in $XDG_CACHE_HOME/kepler/web.
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\" HTTP://93.184.216.34:80/page#frag\",\"offline\":true}",
+                             &res) == 0 &&
+              has(res, "cache: hit (fetched ") &&
+              has(res, "title: Fake & Title") &&
+              has(res, "url: http://93.184.216.34/page") &&
+              has(res, "content-type: text/html") &&
+              has(res, "Hello \xC2\xABworld\xC2\xBB") &&
+              !has(res, "[truncated]"),
+              "web: offline fetch_url reads a cached canonical page");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/page\",\"max_chars\":8,\"offline\":true}",
+                             &res) == 0 &&
+              has(res, "cache: hit (fetched ") && has(res, "[truncated]") &&
+              !has(res, "second"),
+              "web: offline fetch_url honors max_chars");
+        free(res); res = NULL;
+
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/cyr\",\"offline\":true}",
+                             &res) == 0 &&
+              has(res, "title: Привет") && has(res, "Мир и тест."),
+              "web: offline fetch_url returns a cached Cyrillic page");
+        free(res); res = NULL;
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"FAKE hello\",\"offline\":true}", &res) == 0 &&
+              has(res, "search: 1 cached result for \"FAKE hello\"") &&
+              has(res, "[1] Fake & Title") &&
+              has(res, "    http://93.184.216.34/page") &&
+              has(res, "Hello"),
+              "web: offline web_search matches cached pages case-insensitively");
+        free(res); res = NULL;
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"привет\",\"offline\":true}", &res) == 0 &&
+              has(res, "search: 1 cached result") &&
+              has(res, "[1] Привет"),
+              "web: offline web_search folds Cyrillic case");
+        free(res); res = NULL;
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"93.184.216.34\",\"limit\":2,\"offline\":true}",
+                             &res) == 0 &&
+              has(res, "search: 2 cached results for \"93.184.216.34\"") &&
+              has(res, "[1] ") && has(res, "[2] ") && !has(res, "[3]"),
+              "web: offline web_search sorts and limits cached hits");
+        free(res); res = NULL;
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"absentword\",\"offline\":true}", &res) == 0 &&
+              res && !strcmp(res, "search: 0 cached results for \"absentword\""),
+              "web: offline web_search reports zero cache hits");
+        free(res); res = NULL;
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"a b c d e f g h i j k l m n o p q\",\"offline\":true}",
+                             &res) == -1 && has(res, "too many terms"),
+              "web: offline web_search caps query terms");
+        free(res); res = NULL;
+
+        {
+            char cdir[600], junk[640];
+            snprintf(cdir, sizeof cdir, "%s/kepler/web", wcachedir);
+            snprintf(junk, sizeof junk, "%s/junk.page", cdir);
+            f = fopen(junk, "wb");
+            if (f) { fputs("not a cache file\n", f); fclose(f); }
+            check(agent_tool_run("web_search",
+                                 "{\"query\":\"junk\",\"offline\":true}", &res) == 0 &&
+                  res && !strcmp(res, "search: 0 cached results for \"junk\""),
+                  "web: offline search ignores invalid cache files");
+            free(res); res = NULL;
+        }
+
+        setenv("KEPLER_WEB_CACHE", "0", 1);
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/page\",\"offline\":true}",
+                             &res) == -1 && has(res, "offline cache is disabled"),
+              "web: offline fetch_url reports a disabled cache");
+        free(res); res = NULL;
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"fake\",\"offline\":true}", &res) == -1 &&
+              has(res, "offline cache is disabled"),
+              "web: offline web_search reports a disabled cache");
+        free(res); res = NULL;
+        check(agent_tool_run("fetch_url",
+                             "{\"url\":\"http://93.184.216.34/page\"}", &res) == -1 &&
+              has(res, "requires curl"),
+              "web: disabled cache is not used by online fetch");
+        free(res); res = NULL;
+        unsetenv("KEPLER_WEB_CACHE");
+
         if (saved_wpath) setenv("PATH", saved_wpath, 1); else unsetenv("PATH");
         if (saved_wlog) setenv("KEPLER_WEB_LOG", saved_wlog, 1);
         else unsetenv("KEPLER_WEB_LOG");
         if (saved_wsearch) setenv("KEPLER_WEB_SEARCH_URL", saved_wsearch, 1);
         else unsetenv("KEPLER_WEB_SEARCH_URL");
+        if (saved_wxdg) setenv("XDG_CACHE_HOME", saved_wxdg, 1);
+        else unsetenv("XDG_CACHE_HOME");
+        if (saved_wdisable) setenv("KEPLER_WEB_CACHE", saved_wdisable, 1);
+        else unsetenv("KEPLER_WEB_CACHE");
         free(saved_wpath);
         free(saved_wlog);
         free(saved_wsearch);
+        free(saved_wxdg);
+        free(saved_wdisable);
         unlink(wlog); unlink(wcurl);
+        remove_tree(wcachedir);
         rmdir(wbin); rmdir(wempty); rmdir(wtmp);
     }
 

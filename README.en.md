@@ -332,7 +332,11 @@ credentials, local and private addresses (`localhost`, `*.local`, `127/8`,
 `fe80::/10`, etc.) — including every DNS answer and every redirect (up to 5,
 each hop pinned through `curl --resolve`) — as well as binary bodies, pages
 over 2 MiB and types such as `application/pdf`. Its policy resource is the URL
-(`policy fetch_url ... allow|ask|deny`). `web_search` (read-only) queries the
+(`policy fetch_url ... allow|ask|deny`). Successfully extracted pages are
+cached under `$XDG_CACHE_HOME/kepler/web` (default `~/.cache/kepler/web`;
+directory `0700`, files `0600`, atomic writes, at most 200 pages and 32 MiB,
+`KEPLER_WEB_CACHE=0` disables caching); `offline=true` reads only that cache
+without network access or `curl`. `web_search` (read-only) queries the
 `KEPLER_WEB_SEARCH_URL` template through `curl` (default
 `https://lite.duckduckgo.com/lite/?q={query}`; `{query}` is replaced by the
 percent-encoded query, and a template without the placeholder gets
@@ -344,7 +348,13 @@ snippet for citations. It understands DuckDuckGo HTML results
 bytes (whitespace is collapsed), `limit` defaults to 5 and maxes out at 10;
 local and private URLs are filtered out of results. The endpoint gets the same
 SSRF checks, limits and redirect handling as `fetch_url`; its policy resource
-is the canonical query (`policy web_search ... allow|ask|deny`). `open` launches
+is the canonical query (`policy web_search ... allow|ask|deny`). With
+`offline=true` it searches cached pages locally without the network: the
+query is split into up to 16 terms, each of which must match
+case-insensitively (ASCII and Cyrillic) in the title, URL or text; results
+are ranked (title, URL, text; fresher first) and returned as
+`search: N cached results ...` with snippets around the match, while an
+empty cache yields `0 cached results`. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -743,6 +753,7 @@ the split path.
 | `KEPLER_CLOUD_URL=URL` | base URL of an OpenAI-compatible cloud gateway (default OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | cloud gateway key (defaults to OFM `forwardKey`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
+| `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | ASR and vision backend (CPU/GPU) |

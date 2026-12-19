@@ -325,7 +325,11 @@ shell) и возвращает `title`, `url`, `content-type` и читаемы�
 `169.254/16`, `::1`, `fc00::/7`, `fe80::/10` и т.п.) — включая каждый
 DNS-ответ и каждый редирект (до 5, адрес закрепляется через `curl --resolve`),
 а также бинарные тела, страницы больше 2 МиБ и типы вроде `application/pdf`.
-Ресурс политики — URL (`policy fetch_url ... allow|ask|deny`).
+Ресурс политики — URL (`policy fetch_url ... allow|ask|deny`). Успешно
+извлечённые страницы кэшируются в `$XDG_CACHE_HOME/kepler/web` (по
+умолчанию `~/.cache/kepler/web`; каталог `0700`, файлы `0600`, атомарная
+запись, до 200 страниц и 32 МиБ, `KEPLER_WEB_CACHE=0` отключает кэш);
+`offline=true` читает только этот кэш без сети и без `curl`.
 `web_search` (только чтение) ищет через `curl` по шаблону
 `KEPLER_WEB_SEARCH_URL` (по умолчанию
 `https://lite.duckduckgo.com/lite/?q={query}`, `{query}` заменяется
@@ -338,7 +342,12 @@ percent-кодировкой запроса; без плейсхолдера д�
 `limit` — по умолчанию 5, максимум 10; локальные и приватные URL в
 результатах отфильтровываются. К эндпоинту применяются те же SSRF-проверки,
 лимиты и редиректы, что у `fetch_url`; ресурс политики — канонизированный
-запрос (`policy web_search ... allow|ask|deny`). `open`
+запрос (`policy web_search ... allow|ask|deny`). С `offline=true` поиск
+идёт локально по кэшированным страницам без сети: запрос делится на слова
+(до 16), каждое слово без учёта регистра (ASCII и кириллица) должно
+встречаться в заголовке, URL или тексте, результаты ранжируются (заголовок,
+URL, текст; свежие выше) и выводятся как `search: N cached results ...` со
+сниппетами вокруг совпадения; пустой кэш даёт `0 cached results`. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -747,6 +756,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_CLOUD_URL=URL` | базовый URL OpenAI-совместимого облачного шлюза (по умолчанию OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | ключ облачного шлюза (по умолчанию `forwardKey` из OFM) |
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
+| `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | бэкенд ASR и vision (CPU/GPU) |

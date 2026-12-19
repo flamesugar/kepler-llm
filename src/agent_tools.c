@@ -177,18 +177,22 @@ static const ChatTool g_agent[] = {
     { "fetch_url",
       "Fetch an http:// or https:// page and return its readable text. HTML is "
       "reduced to the title and main text; private/local addresses and "
-      "non-HTTP schemes are blocked. Read-only.",
+      "non-HTTP schemes are blocked. Successful pages are cached locally "
+      "($XDG_CACHE_HOME/kepler/web); offline=true reads only that cache. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
       "\"url\":{\"type\":\"string\",\"description\":\"http:// or https:// URL to fetch.\"},"
-      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum extracted text characters to return (default 8000, max 48000).\"}},"
+      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum extracted text characters to return (default 8000, max 48000).\"},"
+      "\"offline\":{\"type\":\"boolean\",\"description\":\"Read only from the local page cache, without network access (default false).\"}},"
       "\"required\":[\"url\"]}" },
     { "web_search",
       "Search the web and return numbered results with title, URL and snippet "
       "for citation. Uses DuckDuckGo HTML by default; KEPLER_WEB_SEARCH_URL "
-      "selects another endpoint or a SearXNG/JSON search backend. Read-only.",
+      "selects another endpoint or a SearXNG/JSON search backend. "
+      "offline=true searches cached pages locally without network. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
       "\"query\":{\"type\":\"string\",\"description\":\"Search query text.\"},"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results to return (default 5, max 10).\"}},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results to return (default 5, max 10).\"},"
+      "\"offline\":{\"type\":\"boolean\",\"description\":\"Search only the local page cache, without network access (default false).\"}},"
       "\"required\":[\"query\"]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
@@ -895,6 +899,21 @@ static int tool_search_text(const char *args, char **out) {
     return 0;
 }
 
+// Parse an optional JSON boolean (true/false, 1/0, yes/no, on/off).
+static int tool_arg_bool(const char *args, const char *key, int def) {
+    char *v = agent_arg_dup(args, key);
+    if (!v) return def;
+    int r = def;
+    if (!strcasecmp(v, "true") || !strcmp(v, "1") ||
+        !strcasecmp(v, "yes") || !strcasecmp(v, "on"))
+        r = 1;
+    else if (!strcasecmp(v, "false") || !strcmp(v, "0") ||
+             !strcasecmp(v, "no") || !strcasecmp(v, "off"))
+        r = 0;
+    free(v);
+    return r;
+}
+
 static int tool_fetch_url(const char *args, char **out) {
     char *url = agent_arg_dup(args, "url");
     if (!url || !url[0]) {
@@ -903,7 +922,8 @@ static int tool_fetch_url(const char *args, char **out) {
         return -1;
     }
     int max_chars = agent_arg_int(args, "max_chars", 8000);
-    int rc = agent_web_fetch(url, max_chars, out);
+    int offline = tool_arg_bool(args, "offline", 0);
+    int rc = agent_web_fetch(url, max_chars, offline, out);
     free(url);
     if (rc != 0) {
         if (!*out) *out = strdup("ERROR: fetch_url failed.");
@@ -920,7 +940,8 @@ static int tool_web_search(const char *args, char **out) {
         return -1;
     }
     int limit = agent_arg_int(args, "limit", 5);
-    int rc = agent_web_search(query, limit, out);
+    int offline = tool_arg_bool(args, "offline", 0);
+    int rc = agent_web_search(query, limit, offline, out);
     free(query);
     if (rc != 0) {
         if (!*out) *out = strdup("ERROR: web_search failed.");
