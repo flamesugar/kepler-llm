@@ -53,13 +53,18 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
     const int E = h->n_embd, F = h->n_ff;
 
     if (prof_on) { gpu_stream_sync(); _pt = kllm_now_ms(); }
+    // Each residual add is fused with the following RMS norm (attn -> post_norm
+    // inside a layer, FFN -> next layer's attn_norm or final output_norm) when
+    // the target norm weight is resident, saving one launch per pair.
+    int xn_ready = 0;
     qw_gpu_stream_pass_begin(G);
     for (int il = G->il0; il < G->il1; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *GL = &G->layers[il];
         qw_gpu_stream_layer_begin(G, il);
 
-        gpu_ops_rmsnorm(S->d_x, GL->d_attn_norm, S->d_xn, E, h->eps);
+        if (!xn_ready)
+            gpu_ops_rmsnorm(S->d_x, GL->d_attn_norm, S->d_xn, E, h->eps);
 
         if (L->is_recr) {
             gpu_gemv_dev(&GL->wqkv, S->d_xn, S->d_qkv_raw);
@@ -75,10 +80,14 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
             gpu_gemv_dev(&GL->wo, S->d_out, S->d_attn);
             PMARK(P_GGEMV);
         }
-        gpu_ops_add(S->d_x, S->d_x, S->d_attn, E);
+        if (GL->ffn_ready) {
+            gpu_ops_add_rmsnorm(S->d_x, S->d_attn, GL->d_post_norm, S->d_xn, E, h->eps);
+        } else {
+            gpu_ops_add(S->d_x, S->d_x, S->d_attn, E);
+        }
         PMARK(P_ATTN);
 
-        gpu_ops_rmsnorm(S->d_x, GL->d_post_norm, S->d_xn, E, h->eps);
+        xn_ready = 0;
         if (GL->ffn_ready) {
             gpu_gemv_dev(&GL->w_ffn_gate, S->d_xn, S->d_fg);
             gpu_gemv_dev(&GL->w_ffn_up, S->d_xn, S->d_fu);
@@ -86,7 +95,18 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
             gpu_ops_silu_mul(S->d_fg, S->d_fu, F);
             PMARK(P_GOPS);
             gpu_gemv_dev(&GL->w_ffn_down, S->d_fg, S->d_attn);
-            gpu_ops_add(S->d_x, S->d_x, S->d_attn, E);
+            unsigned long long next_norm = 0;
+            if (il + 1 < G->il1) {
+                if (!G->streamed) next_norm = G->layers[il + 1].d_attn_norm;
+            } else if (with_head && G->has_head) {
+                next_norm = G->d_output_norm;
+            }
+            if (next_norm) {
+                gpu_ops_add_rmsnorm(S->d_x, S->d_attn, next_norm, S->d_xn, E, h->eps);
+                xn_ready = 1;
+            } else {
+                gpu_ops_add(S->d_x, S->d_x, S->d_attn, E);
+            }
         } else {
             gpu_ffn_cpu(m, G, S, il);
         }
@@ -95,7 +115,8 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
     }
 
     if (with_head && G->has_head) {
-        gpu_ops_rmsnorm(S->d_x, G->d_output_norm, S->d_xn, E, h->eps);
+        if (!xn_ready)
+            gpu_ops_rmsnorm(S->d_x, G->d_output_norm, S->d_xn, E, h->eps);
         GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
         gpu_gemv_dev(head, S->d_xn, S->d_logits);
         gpu_ops_argmax(S->d_logits, S->d_arg_val, S->d_arg_idx, h->n_vocab);

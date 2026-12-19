@@ -19,7 +19,7 @@ typedef struct {
     void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
     void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
     void *fn_atile, *fn_apaged, *fn_apaged8, *fn_aprepp, *fn_aprepp8;
-    void *fn_apartmx, *fn_amrgmx;
+    void *fn_apartmx, *fn_amrgmx, *fn_addrms;
     unsigned long long argpart;   // per-CTA (val, idx) partials for split argmax
     int inited;
     unsigned long long d_qkv, d_out, d_decay, d_beta;
@@ -38,13 +38,13 @@ int gpu_ops_init(void) {
         "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
         "attn_paged_f32", "attn_paged_q8",
         "attn_prep_paged_f32", "attn_prep_paged_q8",
-        "argmax_part_f32", "argmax_merge_f32",
+        "argmax_part_f32", "argmax_merge_f32", "add_rmsnorm",
     };
     void *fns[] = {
         &OS->fn_gdn, &OS->fn_l2, &OS->fn_rms, &OS->fn_conv, &OS->fn_prep, &OS->fn_grms, &OS->fn_smul,
         &OS->fn_add, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
         &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged, &OS->fn_apaged8,
-        &OS->fn_aprepp, &OS->fn_aprepp8, &OS->fn_apartmx, &OS->fn_amrgmx,
+        &OS->fn_aprepp, &OS->fn_aprepp8, &OS->fn_apartmx, &OS->fn_amrgmx, &OS->fn_addrms,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
@@ -62,6 +62,12 @@ int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long lo
                     int n, float eps) {
     void *args[] = { &x, &w, &out, &n, &eps };
     return gpu_kernel_launch(OS->fn_rms, 1, 1, 1, 256, 1, 1, 0, args);
+}
+
+int gpu_ops_add_rmsnorm(unsigned long long x, unsigned long long a, unsigned long long w,
+                        unsigned long long out, int n, float eps) {
+    void *args[] = { &x, &a, &w, &out, &n, &eps };
+    return gpu_kernel_launch(OS->fn_addrms, 1, 1, 1, 256, 1, 1, 0, args);
 }
 
 int gpu_ops_conv_silu_n(unsigned long long out, unsigned long long xin,
