@@ -213,15 +213,15 @@ static const ChatTool g_agent[] = {
       "\"required\":[\"path\",\"content\"]}" },
     { "write_doc",
       "Create a document from Markdown-like text. Formats: txt, md, csv, json "
-      "(validated), html (styled standalone page), docx (Word) and xlsx (Excel; "
-      "\"content\" is CSV). The format is taken from the file extension unless "
+      "(validated), html (styled standalone page), docx (Word), xlsx (Excel; "
+      "\"content\" is CSV) and pdf (embedded TrueType font, selectable Unicode "
+      "and Cyrillic). The format is taken from the file extension unless "
       "\"format\" is given. Markdown supports #/##/### headings, paragraphs, "
-      "- bullet and 1. numbered lists, and --- rules. Everything is UTF-8 and "
-      "Cyrillic works without extra fonts.",
+      "- bullet and 1. numbered lists, and --- rules.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"Output path; the extension selects the format. May start with ~ or Desktop/.\"},"
-      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: txt, md, csv, json, html, docx or xlsx.\"},"
-      "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, XLSX sheet name).\"},"
+      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: txt, md, csv, json, html, docx, xlsx or pdf.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, PDF title, XLSX sheet name).\"},"
       "\"content\":{\"type\":\"string\",\"description\":\"Markdown-like body, or CSV rows for xlsx.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
     { "run_command",

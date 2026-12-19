@@ -365,12 +365,17 @@ loopback и тот же порт; недоступный/неверный энд
 `write_doc` создаёт документ из markdown-подобного текста (заголовки `#`,
 абзацы, списки `-`/`1.`, разделитель `---`): форматы `txt`, `md`, `csv`,
 `json` (проверяется на валидность), `html` (самостоятельная страница со
-стилями), `docx` (WordprocessingML) и `xlsx` (CSV в лист Excel). Формат
-берётся из расширения пути или аргумента `format`; `title` задаёт
-заголовок HTML, шапку DOCX и имя листа XLSX. `.docx`/`.xlsx` собираются
-нативным ZIP-писателем (stored-записи, CRC32) без `zip`, office-пакетов и
-шрифтов — UTF-8 и кириллица работают как есть. Требует подтверждения,
-ресурс политики — путь файла. `open`
+стилями), `docx` (WordprocessingML), `xlsx` (CSV в лист Excel) и `pdf`
+(A4, перенос строк по метрикам глифов, много страниц; встраивается
+TrueType-шрифт Type0/Identity-H с картой ToUnicode, поэтому кириллица
+копируется и ищется). Формат берётся из расширения пути или аргумента
+`format`; `title` задаёт заголовок HTML, шапку DOCX, имя листа XLSX и
+заголовок PDF. `.docx`/`.xlsx` собираются нативным ZIP-писателем
+(stored-записи, CRC32) без `zip` и офисных пакетов. Для PDF шрифт берётся
+из `KEPLER_PDF_FONT` или ищется среди DejaVu Sans, Liberation Sans,
+FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; если
+шрифта нет, инструмент возвращает конкретную ошибку. Требует
+подтверждения, ресурс политики — путь файла. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -779,6 +784,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KLLM_ENGINE_PORTS=8080,18081` | порты поиска удалённых серверов llama.cpp |
 | `KEPLER_CLOUD_URL=URL` | базовый URL OpenAI-совместимого облачного шлюза (по умолчанию OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | ключ облачного шлюза (по умолчанию `forwardKey` из OFM) |
+| `KEPLER_PDF_FONT=FILE` | путь к TrueType-шрифту для `write_doc` в PDF (по умолчанию ищется DejaVu Sans и др.) |
 | `KEPLER_CDP_URL=URL` | loopback-эндпоинт CDP для `read_page` (по умолчанию `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |

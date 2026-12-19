@@ -370,12 +370,17 @@ error. Its policy resource is `tab:<N>` (`policy read_page ...
 allow|ask|deny`).
 `write_doc` builds a document from Markdown-like text (`#` headings,
 paragraphs, `-`/`1.` lists, `---` rules): formats `txt`, `md`, `csv`, `json`
-(validated), `html` (standalone styled page), `docx` (WordprocessingML) and
-`xlsx` (CSV into an Excel sheet). The format comes from the path extension or
-the `format` argument; `title` sets the HTML title, DOCX heading and XLSX
-sheet name. `.docx`/`.xlsx` are packed by a built-in ZIP writer (stored
-entries, CRC32) with no `zip`, office suite or fonts — UTF-8 and Cyrillic
-work as-is. It needs approval; its policy resource is the file path. `open` launches
+(validated), `html` (standalone styled page), `docx` (WordprocessingML),
+`xlsx` (CSV into an Excel sheet) and `pdf` (A4, wrapping by real glyph
+advances, multiple pages; embeds a TrueType font as Type0/Identity-H with a
+ToUnicode map, so Cyrillic text can be copied and searched). The format comes
+from the path extension or the `format` argument; `title` sets the HTML
+title, DOCX heading, XLSX sheet name and PDF title. `.docx`/`.xlsx` are
+packed by a built-in ZIP writer (stored entries, CRC32) with no `zip` or
+office suite. For PDF the font is taken from `KEPLER_PDF_FONT` or looked up
+among DejaVu Sans, Liberation Sans, FreeSans, Noto Sans and fonts in
+`~/.local/share/fonts`/`~/.fonts`; when none is found the tool returns a
+concrete error. It needs approval; its policy resource is the file path. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -773,6 +778,7 @@ the split path.
 | `KLLM_ENGINE_PORTS=8080,18081` | ports scanned for remote llama.cpp engines |
 | `KEPLER_CLOUD_URL=URL` | base URL of an OpenAI-compatible cloud gateway (default OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | cloud gateway key (defaults to OFM `forwardKey`) |
+| `KEPLER_PDF_FONT=FILE` | TrueType font path for `write_doc` PDF output (defaults to DejaVu Sans and other system fonts) |
 | `KEPLER_CDP_URL=URL` | loopback CDP endpoint for `read_page` (default `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
 | `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |

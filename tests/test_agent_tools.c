@@ -127,6 +127,124 @@ static int zip_lookup(const unsigned char *z, size_t n, const char *want,
     return found;
 }
 
+static int mem_has(const void *hay, size_t n, const void *needle, size_t m) {
+    if (m == 0) return 1;
+    if (!hay || n < m) return 0;
+    const unsigned char *h = hay, *nd = needle;
+    for (size_t i = 0; i + m <= n; i++)
+        if (h[i] == nd[0] && !memcmp(h + i, nd, m)) return 1;
+    return 0;
+}
+
+static int pdf_has(const unsigned char *z, size_t n, const char *s) {
+    return mem_has(z, n, s, strlen(s));
+}
+
+static int pdf_int_after(const unsigned char *z, size_t n, const char *key) {
+    size_t kl = strlen(key);
+    for (size_t i = 0; i + kl < n; i++) {
+        if (memcmp(z + i, key, kl)) continue;
+        size_t j = i + kl;
+        int v = 0, d = 0;
+        while (j < n && z[j] >= '0' && z[j] <= '9') {
+            v = v * 10 + (z[j] - '0');
+            j++; d++;
+        }
+        if (d) return v;
+    }
+    return -1;
+}
+
+// Validate PDF xref offsets: each in-use entry points at "<obj> 0 obj", object
+// 0 is free, the xref location from startxref matches, and the trailer names
+// the catalog and info objects.
+static int pdf_xref_ok(const unsigned char *p, size_t n) {
+    const char *sx = "startxref\n";
+    size_t sl = strlen(sx), pos = (size_t)-1;
+    for (size_t i = 0; i + sl <= n; i++)
+        if (!memcmp(p + i, sx, sl)) pos = i;
+    if (pos == (size_t)-1) return 0;
+    size_t q = pos + sl, xref = 0;
+    int digits = 0;
+    while (q < n && p[q] >= '0' && p[q] <= '9') {
+        xref = xref * 10 + (size_t)(p[q] - '0');
+        q++; digits++;
+    }
+    if (!digits || xref >= n || p[q] != '\n') return 0;
+    q++;
+    while (q < n && (p[q] == '\n' || p[q] == '\r')) q++;
+    if (q + 5 > n || memcmp(p + q, "%%EOF", 5)) return 0;
+    const char *tag = "xref\n0 ";
+    size_t tl = strlen(tag);
+    if (xref + tl >= n || memcmp(p + xref, tag, tl)) return 0;
+    size_t e = xref + tl;
+    int total = 0; digits = 0;
+    while (e < n && p[e] >= '0' && p[e] <= '9') {
+        total = total * 10 + (p[e] - '0');
+        e++; digits++;
+    }
+    if (!digits || total < 2 || e >= n || p[e] != '\n') return 0;
+    e++;
+    for (int i = 0; i < total; i++) {
+        if (e + 20 > n) return 0;
+        if (p[e + 10] != ' ' || p[e + 16] != ' ' ||
+            p[e + 18] != ' ' || p[e + 19] != '\n')
+            return 0;
+        if (i == 0) {
+            if (p[e + 17] != 'f') return 0;
+        } else {
+            if (p[e + 17] != 'n') return 0;
+            size_t off = 0;
+            for (int k = 0; k < 10; k++) {
+                if (p[e + k] < '0' || p[e + k] > '9') return 0;
+                off = off * 10 + (size_t)(p[e + k] - '0');
+            }
+            char hdr[32];
+            int hl = snprintf(hdr, sizeof hdr, "%d 0 obj", i);
+            if (hl <= 0 || off + (size_t)hl > n || memcmp(p + off, hdr, (size_t)hl))
+                return 0;
+        }
+        e += 20;
+    }
+    const char *tr = "trailer\n<< /Size ";
+    size_t trl = strlen(tr);
+    if (e + trl >= n || memcmp(p + e, tr, trl)) return 0;
+    size_t win = n - e < 256 ? n - e : 256;
+    return mem_has(p + e, win, "/Root 1 0 R", 11) &&
+           mem_has(p + e, win, "/Info 8 0 R", 11);
+}
+
+static int pdf_font_available(void) {
+    const char *env = getenv("KEPLER_PDF_FONT");
+    if (env && *env) return access(env, R_OK) == 0;
+    static const char *cands[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        NULL
+    };
+    for (int i = 0; cands[i]; i++)
+        if (access(cands[i], R_OK) == 0) return 1;
+    const char *home = getenv("HOME");
+    if (!home || !*home) return 0;
+    static const char *rel[] = {
+        "/.local/share/fonts/DejaVuSans.ttf",
+        "/.fonts/DejaVuSans.ttf",
+        "/.local/share/fonts/LiberationSans-Regular.ttf"
+    };
+    for (size_t i = 0; i < sizeof rel / sizeof rel[0]; i++) {
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s%s", home, rel[i]) < (int)sizeof path &&
+            access(path, R_OK) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static int doc_tool(const char *path, const char *format, const char *title,
                     const char *content, char **out) {
     KlBuf b = {0};
@@ -1911,7 +2029,7 @@ int main(void) {
     // ---- write_doc: native documents (text, HTML, DOCX, XLSX) -------------
     {
         char p_txt[512], p_md[512], p_html[512], p_json[512], p_csv[512];
-        char p_docx[512], p_xlsx[512], p_bad[512];
+        char p_docx[512], p_xlsx[512], p_pdf[512], p_pdf2[512], p_bad[512];
         snprintf(p_txt, sizeof p_txt, "%s/out.txt", dir);
         snprintf(p_md, sizeof p_md, "%s/out.md", dir);
         snprintf(p_html, sizeof p_html, "%s/out.html", dir);
@@ -1919,6 +2037,8 @@ int main(void) {
         snprintf(p_csv, sizeof p_csv, "%s/out.csv", dir);
         snprintf(p_docx, sizeof p_docx, "%s/out.docx", dir);
         snprintf(p_xlsx, sizeof p_xlsx, "%s/out.xlsx", dir);
+        snprintf(p_pdf, sizeof p_pdf, "%s/out.pdf", dir);
+        snprintf(p_pdf2, sizeof p_pdf2, "%s/long.pdf", dir);
         snprintf(p_bad, sizeof p_bad, "%s/out.bin", dir);
 
         const char *md =
@@ -2035,9 +2155,78 @@ int main(void) {
               "write_doc: XLSX writes numbers and quoted CSV fields");
         free(z);
 
+        // PDF: embedded TrueType, ToUnicode, xref, title and multi-page flow.
+        const char *old_font = getenv("KEPLER_PDF_FONT");
+        char *saved_font = old_font ? strdup(old_font) : NULL;
+        setenv("KEPLER_PDF_FONT", "/nonexistent/kepler-no-font.ttf", 1);
+        check(doc_tool(p_pdf, NULL, "Отчёт", md, &res2) == -1 &&
+              has(res2, "cannot open font"),
+              "write_doc: PDF reports a missing KEPLER_PDF_FONT");
+        free(res2); res2 = NULL;
+        if (saved_font) setenv("KEPLER_PDF_FONT", saved_font, 1);
+        else unsetenv("KEPLER_PDF_FONT");
+        free(saved_font);
+
+        if (pdf_font_available()) {
+            check(doc_tool(p_pdf, NULL, "Отчёт", md, &res2) == 0 &&
+                  has(res2, "(pdf)"), "write_doc: PDF created");
+            free(res2); res2 = NULL;
+            size_t plen = 0;
+            unsigned char *pdf = (unsigned char *)read_file_all(p_pdf, &plen);
+            check(pdf && plen > 1000 &&
+                  !memcmp(pdf, "%PDF-1.4\n", 9) &&
+                  plen >= 6 && !memcmp(pdf + plen - 6, "%%EOF\n", 6),
+                  "write_doc: PDF header and EOF");
+            check(pdf && pdf_has(pdf, plen, "/Type /Catalog") &&
+                  pdf_has(pdf, plen, "/Type /Pages") &&
+                  pdf_has(pdf, plen, "/Type /Page /Parent 2 0 R") &&
+                  pdf_has(pdf, plen, "/MediaBox [0 0 595 842]") &&
+                  pdf_has(pdf, plen, "/Count 1"),
+                  "write_doc: PDF catalog, A4 page and count");
+            check(pdf && pdf_has(pdf, plen, "/Type /Font /Subtype /Type0") &&
+                  pdf_has(pdf, plen, "/Encoding /Identity-H") &&
+                  pdf_has(pdf, plen, "/CIDFontType2") &&
+                  pdf_has(pdf, plen, "/FontFile2 6 0 R") &&
+                  pdf_has(pdf, plen, "/ToUnicode 7 0 R") &&
+                  pdf_has(pdf, plen, "/Length1 "),
+                  "write_doc: PDF embeds a Type0 TrueType font and ToUnicode");
+            check(pdf && pdf_has(pdf, plen, "/Title <FEFF041E0442044704510442>") &&
+                  pdf_has(pdf, plen, "beginbfchar") &&
+                  pdf_has(pdf, plen, "<041E>") &&
+                  pdf_has(pdf, plen, "<0447>") &&
+                  pdf_has(pdf, plen, "/Producer (Kepler write_doc)"),
+                  "write_doc: PDF title, producer and Cyrillic ToUnicode map");
+            check(pdf && pdf_xref_ok(pdf, plen),
+                  "write_doc: PDF xref offsets point at objects");
+            free(pdf);
+
+            KlBuf longb = {0};
+            for (int i = 0; i < 120; i++)
+                kl_buf_addf(&longb, "Строка номер %d: проверка переноса длинного абзаца.\n\n", i);
+            check(doc_tool(p_pdf2, NULL, NULL, longb.p ? longb.p : "", &res2) == 0,
+                  "write_doc: multi-page PDF created");
+            free(res2); res2 = NULL;
+            kl_buf_free(&longb);
+            pdf = (unsigned char *)read_file_all(p_pdf2, &plen);
+            int pages = pdf ? pdf_int_after(pdf, plen, "/Count ") : -1;
+            check(pdf && pages > 1 && pdf_xref_ok(pdf, plen),
+                  "write_doc: multi-page PDF has pages and valid xref");
+            free(pdf);
+            unlink(p_pdf2);
+        } else {
+            check(doc_tool(p_pdf, NULL, "Отчёт", md, &res2) == -1 &&
+                  has(res2, "no TrueType font found"),
+                  "write_doc: PDF reports missing font on this system");
+            free(res2); res2 = NULL;
+        }
+
         char *sum = agent_tool_summary("write_doc", "{\"path\":\"out.docx\"}");
         check(sum && !strcmp(sum, "write_doc(out.docx)"),
               "write_doc: summary names the file");
+        free(sum);
+        sum = agent_tool_summary("write_doc", "{\"path\":\"out.pdf\"}");
+        check(sum && !strcmp(sum, "write_doc(out.pdf)"),
+              "write_doc: PDF summary names the file");
         free(sum);
         sum = agent_tool_summary("write_doc", "{\"path\":\"out.xlsx\",\"format\":\"xlsx\"}");
         check(sum && !strcmp(sum, "write_doc(out.xlsx, xlsx)"),
@@ -2052,7 +2241,7 @@ int main(void) {
         free(res2);
 
         unlink(p_txt); unlink(p_md); unlink(p_html); unlink(p_csv);
-        unlink(p_docx); unlink(p_xlsx);
+        unlink(p_docx); unlink(p_xlsx); unlink(p_pdf); unlink(p_pdf2);
     }
 
     unlink(report); unlink(cyr);

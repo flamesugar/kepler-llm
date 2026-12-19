@@ -1,12 +1,14 @@
 // agent_docs.c — native document writer for the interactive agent.
 //
 // Turns a small Markdown subset (headings, paragraphs, bullet/numbered lists,
-// rules) into a standalone HTML page or a real WordprocessingML .docx, and a
-// CSV table into an .xlsx sheet. Text formats (txt/md/csv/json) are written
-// as-is, with JSON validated first. OOXML packages are built by a minimal
-// built-in ZIP writer (stored entries, CRC32), so there is no zip/unzip or
-// office-suite dependency. Everything is UTF-8; Cyrillic needs no fonts.
+// rules) into a standalone HTML page, a real WordprocessingML .docx or a PDF
+// with an embedded TrueType font (agent_pdf.c), and a CSV table into an .xlsx
+// sheet. Text formats (txt/md/csv/json) are written as-is, with JSON validated
+// first. OOXML packages are built by a minimal built-in ZIP writer (stored
+// entries, CRC32), so there is no zip/unzip or office-suite dependency.
+// Everything is UTF-8; Cyrillic works everywhere without external tools.
 #include "agent_tools_internal.h"
+#include "agent_docs_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
 
@@ -176,26 +178,14 @@ static void html_escape(KlBuf *b, const char *s) {
 
 // ---- Markdown-lite blocks --------------------------------------------------
 
-enum { BLK_PARA, BLK_HEAD, BLK_BULLET, BLK_NUM, BLK_RULE };
-
-typedef struct {
-    int kind;
-    int level;
-    char *text;
-} DocBlk;
-
-typedef struct {
-    DocBlk *v;
-    int n, cap;
-    KlBuf para;
-} DocBlocks;
-
-static void blocks_free(DocBlocks *bs) {
+static void blocks_push_free(DocBlocks *bs) {
     for (int i = 0; i < bs->n; i++) free(bs->v[i].text);
     free(bs->v);
     kl_buf_free(&bs->para);
     memset(bs, 0, sizeof *bs);
 }
+
+void agent_doc_blocks_free(DocBlocks *bs) { blocks_push_free(bs); }
 
 static int blocks_push(DocBlocks *bs, int kind, int level, const char *text, size_t n) {
     if (bs->n == bs->cap) {
@@ -224,7 +214,7 @@ static int flush_para(DocBlocks *bs) {
     return rc;
 }
 
-static int parse_blocks(const char *content, DocBlocks *bs) {
+int agent_doc_parse_blocks(const char *content, DocBlocks *bs) {
     const char *p = content;
     while (*p) {
         const char *nl = strchr(p, '\n');
@@ -773,21 +763,26 @@ int agent_doc_write(const char *path, const char *format, const char *title,
         if (kl_buf_add(&payload, content, n)) rc = -1;
     } else if (fmt_is(fmt, "html")) {
         DocBlocks bs = {0};
-        if (parse_blocks(content, &bs)) rc = -1;
+        if (agent_doc_parse_blocks(content, &bs)) rc = -1;
         else rc = render_html(title, &bs, &payload);
-        blocks_free(&bs);
+        agent_doc_blocks_free(&bs);
     } else if (fmt_is(fmt, "docx")) {
         DocBlocks bs = {0};
-        if (parse_blocks(content, &bs)) rc = -1;
+        if (agent_doc_parse_blocks(content, &bs)) rc = -1;
         else rc = build_docx(title, &bs, &payload);
-        blocks_free(&bs);
+        agent_doc_blocks_free(&bs);
     } else if (fmt_is(fmt, "xlsx")) {
         rc = build_xlsx(title, content, &payload);
         if (rc && err && !*err) *err = strdup("ERROR: cannot build XLSX (check the CSV content).");
+    } else if (fmt_is(fmt, "pdf")) {
+        DocBlocks bs = {0};
+        if (agent_doc_parse_blocks(content, &bs)) rc = -1;
+        else rc = agent_pdf_build(title, &bs, &payload, err);
+        agent_doc_blocks_free(&bs);
     } else {
         if (err)
             *err = kl_asprintf("ERROR: unsupported document format \"%s\" "
-                               "(use txt, md, csv, json, html, docx or xlsx).", fmt);
+                               "(use txt, md, csv, json, html, docx, xlsx or pdf).", fmt);
         return -1;
     }
 
