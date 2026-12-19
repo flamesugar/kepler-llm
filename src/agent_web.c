@@ -1,11 +1,12 @@
-// agent_web.c — native web page fetching and readable-text extraction.
+// agent_web.c — native web page fetching, search and readable-text extraction.
 //
 // The network transport is delegated to the `curl` command-line helper (the
 // engine links no TLS library), invoked directly with argv and no shell.
 // Everything else is local and native: URL parsing, private/local address
 // blocking (including DNS results and every redirect hop), redirect following,
-// content-type checks and HTML-to-text extraction. The body is capped at
-// 2 MiB and redirects at 5 hops so a page cannot pin memory or loop forever.
+// content-type checks, HTML-to-text extraction, search-result parsing
+// (DuckDuckGo HTML and JSON/SearXNG). Bodies are capped at 2 MiB,
+// redirects at 5 hops and queries at 512 bytes.
 #include "agent_tools_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
@@ -36,6 +37,11 @@
 #define WEB_DEFAULT_CHARS 8000
 #define WEB_MAX_CHARS     48000
 #define WEB_HTML_RAW_MAX  (256 * 1024)
+#define WEB_SEARCH_DEFAULT_LIMIT 5
+#define WEB_SEARCH_MAX_LIMIT     10
+#define WEB_SEARCH_MAX_RESULTS   40
+#define WEB_SEARCH_QUERY_MAX     512
+#define WEB_SEARCH_DEFAULT_URL   "https://lite.duckduckgo.com/lite/?q={query}"
 
 typedef struct {
     char url[4096];
@@ -357,12 +363,25 @@ static int host_literal_ip(const char *host, char *txt, size_t cap, int *out_fam
 // Resolve a URL host and pin a public numeric address for curl. Every address
 // returned by DNS is checked, so a host that includes a private address is
 // rejected rather than raced. Literal IPs are checked directly.
+static int host_is_local_name(const char *h) {
+    return !strcmp(h, "localhost") || ends_with_ci(h, ".localhost") ||
+           ends_with_ci(h, ".local") || ends_with_ci(h, ".internal") ||
+           ends_with_ci(h, ".localdomain") || ends_with_ci(h, ".home.arpa");
+}
+
+// Syntactic check used for URLs extracted from search results: reject local
+// names and literal private/local IPs without performing DNS.
+static int host_is_blocked_syntactic(const char *h) {
+    if (host_is_local_name(h)) return 1;
+    char ip[64];
+    int fam = 0;
+    return host_literal_ip(h, ip, sizeof ip, &fam) == 0;
+}
+
 static int web_resolve_host(WebUrl *u, char **err) {
     if (err) *err = NULL;
     const char *h = u->host;
-    if (!strcmp(h, "localhost") || ends_with_ci(h, ".localhost") ||
-        ends_with_ci(h, ".local") || ends_with_ci(h, ".internal") ||
-        ends_with_ci(h, ".localdomain") || ends_with_ci(h, ".home.arpa")) {
+    if (host_is_local_name(h)) {
         if (err) *err = kl_asprintf("ERROR: fetch_url blocked host \"%s\": local/private addresses are not allowed.", h);
         return -1;
     }
@@ -1135,6 +1154,21 @@ static size_t utf8_cut(const char *s, size_t len, int max_chars) {
     return i;
 }
 
+// Lowercase the media type without parameters ("text/html; charset=...").
+static void web_ctype_base(const char *in, char *ct, size_t cap) {
+    if (!ct || cap == 0) return;
+    ct[0] = 0;
+    if (!in) return;
+    const char *cs = in;
+    while (*cs == ' ' || *cs == '\t') cs++;
+    const char *semi = strchr(cs, ';');
+    size_t cn = semi ? (size_t)(semi - cs) : strlen(cs);
+    while (cn && (cs[cn - 1] == ' ' || cs[cn - 1] == '\t')) cn--;
+    if (cn >= cap) cn = cap - 1;
+    for (size_t i = 0; i < cn; i++) ct[i] = (char)tolower((unsigned char)cs[i]);
+    ct[cn] = 0;
+}
+
 // Turn a fetched response into the final tool output.
 static int render_response(const char *url, const char *ctype_in,
                            const char *body, size_t blen, int max_chars,
@@ -1145,17 +1179,8 @@ static int render_response(const char *url, const char *ctype_in,
         if (err) *err = strdup("ERROR: fetch_url: response looks binary (NUL byte); only HTML/text pages are supported.");
         return -1;
     }
-    char ct[128] = "";
-    if (ctype_in && *ctype_in) {
-        const char *cs = ctype_in;
-        while (*cs == ' ' || *cs == '\t') cs++;
-        const char *semi = strchr(cs, ';');
-        size_t cn = semi ? (size_t)(semi - cs) : strlen(cs);
-        while (cn && (cs[cn - 1] == ' ' || cs[cn - 1] == '\t')) cn--;
-        if (cn >= sizeof ct) cn = sizeof ct - 1;
-        for (size_t i = 0; i < cn; i++) ct[i] = (char)tolower((unsigned char)cs[i]);
-        ct[cn] = 0;
-    }
+    char ct[128];
+    web_ctype_base(ctype_in, ct, sizeof ct);
     int is_html = 0;
     if (ct[0]) {
         if (!strcmp(ct, "text/html") || !strcmp(ct, "application/xhtml+xml")) {
@@ -1248,6 +1273,1082 @@ int agent_web_canonical_url(const char *in, char **out) {
     return *out ? 0 : -1;
 }
 
+static int canonical_query_ex(const char *in, char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!in || !*in) {
+        if (err) *err = strdup("ERROR: web_search needs a non-empty \"query\".");
+        return -1;
+    }
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+                   *p == '\v' || *p == '\f'))
+        p++;
+    const unsigned char *e = p + strlen((const char *)p);
+    while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' ||
+                     e[-1] == '\r' || e[-1] == '\v' || e[-1] == '\f'))
+        e--;
+    if (e == p) {
+        if (err) *err = strdup("ERROR: web_search needs a non-empty \"query\".");
+        return -1;
+    }
+    WBuf b = {0};
+    int pending_space = 0;
+    for (const unsigned char *q = p; q < e; q++) {
+        unsigned char c = *q;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == '\v' || c == '\f') {
+            if (b.n) pending_space = 1;
+            continue;
+        }
+        if (c < 0x20 || c == 0x7f) {
+            wb_free(&b);
+            if (err) *err = strdup("ERROR: web_search: query contains control characters.");
+            return -1;
+        }
+        if (pending_space) {
+            if (b.n >= WEB_SEARCH_QUERY_MAX) {
+                wb_free(&b);
+                if (err) *err = kl_asprintf("ERROR: web_search: query is longer than %d bytes.",
+                                            WEB_SEARCH_QUERY_MAX);
+                return -1;
+            }
+            if (wb_c(&b, ' ') != 0) {
+                wb_free(&b);
+                if (err) *err = strdup("ERROR: out of memory");
+                return -1;
+            }
+            pending_space = 0;
+        }
+        if (b.n >= WEB_SEARCH_QUERY_MAX) {
+            wb_free(&b);
+            if (err) *err = kl_asprintf("ERROR: web_search: query is longer than %d bytes.",
+                                        WEB_SEARCH_QUERY_MAX);
+            return -1;
+        }
+        if (wb_c(&b, (char)c) != 0) {
+            wb_free(&b);
+            if (err) *err = strdup("ERROR: out of memory");
+            return -1;
+        }
+    }
+    if (!b.n) {
+        wb_free(&b);
+        if (err) *err = strdup("ERROR: web_search needs a non-empty \"query\".");
+        return -1;
+    }
+    if (out) *out = wb_take(&b);
+    else wb_free(&b);
+    return 0;
+}
+
+// Collapse whitespace and validate a search query (max 512 bytes). Used for
+// policy resources and tool summaries as well as the search itself.
+int agent_web_canonical_query(const char *in, char **out) {
+    return canonical_query_ex(in, out, NULL);
+}
+
+// ---- shared fetch pipeline -------------------------------------------------
+
+typedef struct {
+    char *url;
+    char *ctype;
+    char *body;
+    size_t blen;
+    int status;
+} WebResponse;
+
+static void web_response_free(WebResponse *r) {
+    if (!r) return;
+    free(r->url);
+    free(r->ctype);
+    free(r->body);
+    memset(r, 0, sizeof *r);
+}
+
+// Fetch a URL, following up to five validated redirects. Every hop goes
+// through URL parsing, DNS checks and the public-IP pin in fetch_once().
+static int fetch_response(const char *raw_url, WebResponse *r, char **errmsg) {
+    memset(r, 0, sizeof *r);
+    if (errmsg) *errmsg = NULL;
+    char tmpl[] = "/tmp/kepler-web-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        if (errmsg) *errmsg = kl_asprintf("ERROR: fetch_url cannot create a temporary file: %s",
+                                          strerror(errno));
+        return -1;
+    }
+    close(fd);
+
+    char *cur = strdup(raw_url);
+    if (!cur) {
+        unlink(tmpl);
+        if (errmsg) *errmsg = strdup("ERROR: out of memory");
+        return -1;
+    }
+    int rc = -1;
+    for (int hop = 0; ; hop++) {
+        WebUrl u;
+        if (web_parse_url(cur, &u, errmsg) != 0) break;
+        if (web_resolve_host(&u, errmsg) != 0) break;
+        int status = 0;
+        char *ctype = NULL, *redir = NULL, *body = NULL;
+        size_t blen = 0;
+        if (fetch_once(&u, tmpl, &status, &ctype, &redir, &body, &blen, errmsg) != 0) {
+            free(ctype); free(redir); free(body);
+            break;
+        }
+        int is_redirect = status >= 300 && status < 400 && status != 304;
+        if (is_redirect && redir && *redir) {
+            if (hop >= WEB_MAX_REDIRECTS) {
+                if (errmsg) *errmsg = strdup("ERROR: fetch_url: too many redirects (max 5).");
+                free(ctype); free(redir); free(body);
+                break;
+            }
+            char *next = web_resolve_redirect(u.url, redir);
+            free(ctype); free(redir); free(body);
+            if (!next || !*next) {
+                free(next);
+                if (errmsg) *errmsg = strdup("ERROR: fetch_url: invalid redirect target.");
+                break;
+            }
+            free(cur);
+            cur = next;
+            continue;
+        }
+        if (status >= 400) {
+            if (errmsg) *errmsg = kl_asprintf("ERROR: fetch_url: HTTP %d for %s", status, u.url);
+            free(ctype); free(redir); free(body);
+            break;
+        }
+        if (status < 200 || status >= 300) {
+            if (errmsg) *errmsg = kl_asprintf("ERROR: fetch_url: HTTP %d with no redirect target for %s",
+                                              status, u.url);
+            free(ctype); free(redir); free(body);
+            break;
+        }
+        r->url = strdup(u.url);
+        if (!r->url) {
+            free(ctype); free(redir); free(body);
+            if (errmsg) *errmsg = strdup("ERROR: out of memory");
+            break;
+        }
+        r->ctype = ctype;
+        r->body = body;
+        r->blen = blen;
+        r->status = status;
+        free(redir);
+        rc = 0;
+        break;
+    }
+    unlink(tmpl);
+    free(cur);
+    if (rc == 0 && errmsg) *errmsg = NULL;
+    return rc;
+}
+
+// Replace a shared fetch-pipeline error prefix for another web tool.
+static char *relabel_fetch_error(char *msg, const char *tool) {
+    if (!msg || !tool) return msg;
+    static const char needle[] = "fetch_url";
+    const size_t nlen = sizeof needle - 1, rlen = strlen(tool);
+    size_t total = 0;
+    for (const char *p = msg; *p; ) {
+        if (!strncmp(p, needle, nlen)) { total += rlen; p += nlen; }
+        else { total++; p++; }
+    }
+    char *res = malloc(total + 1);
+    if (!res) return msg;
+    char *d = res;
+    for (const char *p = msg; *p; ) {
+        if (!strncmp(p, needle, nlen)) { memcpy(d, tool, rlen); d += rlen; p += nlen; }
+        else *d++ = *p++;
+    }
+    *d = 0;
+    free(msg);
+    return res;
+}
+
+// ---- search query encoding -------------------------------------------------
+
+static int is_url_unreserved(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+           c == '_' || c == '~';
+}
+
+static int append_percent_encoded(WBuf *b, const char *s) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (is_url_unreserved(*p)) {
+            if (wb_c(b, (char)*p) != 0) return -1;
+        } else {
+            char t[3] = { '%', hex[*p >> 4], hex[*p & 15] };
+            if (wb_add(b, t, 3) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+// Expand a search URL template. `{query}` is replaced by the percent-encoded
+// query everywhere; a template without the placeholder gets `?q=`/`&q=`.
+static int build_search_url(const char *tmpl, const char *query,
+                            char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!tmpl || !*tmpl) {
+        if (err) *err = strdup("ERROR: web_search: empty search URL template.");
+        return -1;
+    }
+    WBuf enc = {0};
+    if (append_percent_encoded(&enc, query) != 0 || !enc.p) {
+        wb_free(&enc);
+        if (err) *err = strdup("ERROR: out of memory");
+        return -1;
+    }
+    WBuf b = {0};
+    int replaced = 0;
+    const char *end = tmpl + strlen(tmpl);
+    for (const char *q = tmpl; q < end; ) {
+        if (q + 7 <= end && !memcmp(q, "{query}", 7)) {
+            if (wb_add(&b, enc.p, enc.n) != 0) goto oom;
+            replaced = 1;
+            q += 7;
+            continue;
+        }
+        if (wb_c(&b, *q++) != 0) goto oom;
+    }
+    if (!replaced) {
+        char sep = strchr(tmpl, '?') ? '&' : '?';
+        if (wb_c(&b, sep) != 0 || wb_add(&b, "q=", 2) != 0 ||
+            wb_add(&b, enc.p, enc.n) != 0)
+            goto oom;
+    }
+    wb_free(&enc);
+    if (!b.p) {
+        if (err) *err = strdup("ERROR: out of memory");
+        return -1;
+    }
+    if (!out) { wb_free(&b); return 0; }
+    *out = wb_take(&b);
+    return 0;
+oom:
+    wb_free(&b);
+    wb_free(&enc);
+    if (err) *err = strdup("ERROR: out of memory");
+    return -1;
+}
+
+// ---- normalized search results --------------------------------------------
+
+typedef struct {
+    char *title;
+    char *url;
+    char *snippet;
+} WebResult;
+
+typedef struct {
+    WebResult *v;
+    int n, cap;
+} WebResults;
+
+static void web_results_free(WebResults *rs) {
+    if (!rs) return;
+    for (int i = 0; i < rs->n; i++) {
+        free(rs->v[i].title);
+        free(rs->v[i].url);
+        free(rs->v[i].snippet);
+    }
+    free(rs->v);
+    rs->v = NULL;
+    rs->n = rs->cap = 0;
+}
+
+// Takes ownership of title, url and snippet (freed on error or when the
+// internal hard cap is reached).
+static int web_results_push(WebResults *rs, char *title, char *url, char *snippet) {
+    if (rs->n >= WEB_SEARCH_MAX_RESULTS) {
+        free(title); free(url); free(snippet);
+        return 0;
+    }
+    if (rs->n == rs->cap) {
+        int nc = rs->cap ? rs->cap * 2 : 8;
+        if (nc > WEB_SEARCH_MAX_RESULTS) nc = WEB_SEARCH_MAX_RESULTS;
+        WebResult *nv = realloc(rs->v, (size_t)nc * sizeof *nv);
+        if (!nv) { free(title); free(url); free(snippet); return -1; }
+        rs->v = nv;
+        rs->cap = nc;
+    }
+    if (!title) title = strdup("");
+    if (!url) { free(title); free(snippet); return -1; }
+    if (!title) { free(url); free(snippet); return -1; }
+    rs->v[rs->n].title = title;
+    rs->v[rs->n].url = url;
+    rs->v[rs->n].snippet = snippet;
+    rs->n++;
+    return 0;
+}
+
+// Collapse whitespace, drop control characters and cap at max_chars UTF-8
+// characters. Returns an allocated string or NULL on allocation failure.
+static char *normalize_text_cap(const char *s, size_t n, int max_chars) {
+    WBuf b = {0};
+    int space = 0;
+    if (s) {
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)s[i];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                c == '\v' || c == '\f') {
+                if (b.n) space = 1;
+                continue;
+            }
+            if (c < 0x20 || c == 0x7f) continue;
+            if (space) {
+                if (wb_c(&b, ' ') != 0) { wb_free(&b); return NULL; }
+                space = 0;
+            }
+            if (wb_c(&b, (char)c) != 0) { wb_free(&b); return NULL; }
+        }
+    }
+    if (!b.p) return strdup("");
+    size_t cut = utf8_cut(b.p, b.n, max_chars);
+    b.p[cut] = 0;
+    b.n = cut;
+    while (b.n && b.p[b.n - 1] == ' ') b.p[--b.n] = 0;
+    return wb_take(&b);
+}
+
+// ---- HTML search result extraction ----------------------------------------
+
+static int inline_append_byte(WBuf *b, int *space, unsigned char c) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+        c == '\v' || c == '\f') {
+        if (b->n) *space = 1;
+        return 0;
+    }
+    if (c < 0x20 || c == 0x7f) return 0;
+    if (*space) {
+        if (wb_c(b, ' ') != 0) return -1;
+        *space = 0;
+    }
+    return wb_c(b, (char)c);
+}
+
+// Extract visible text from an HTML fragment: strip tags, decode entities,
+// collapse whitespace and cap length.
+static char *html_inline_text(const char *s, size_t n, int max_chars) {
+    WBuf b = {0}, ent = {0};
+    const char *p = s, *end = s + n;
+    int space = 0;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '<') {
+            const char *q = p + 1;
+            int quote = 0;
+            while (q < end) {
+                if (quote) { if (*q == quote) quote = 0; }
+                else if (*q == '"' || *q == '\'') quote = *q;
+                else if (*q == '>') { q++; break; }
+                q++;
+            }
+            p = q;
+            if (b.n) space = 1;
+            continue;
+        }
+        if (c == '&') {
+            ent.n = 0;
+            if (ent.p) ent.p[0] = 0;
+            size_t used = html_entity(p, (size_t)(end - p), &ent);
+            if (used > 1) {
+                for (size_t i = 0; i < ent.n; i++)
+                    if (inline_append_byte(&b, &space, (unsigned char)ent.p[i]) != 0)
+                        goto oom;
+                p += used;
+                continue;
+            }
+        }
+        if (inline_append_byte(&b, &space, c) != 0) goto oom;
+        p++;
+    }
+    wb_free(&ent);
+    if (!b.p) return strdup("");
+    size_t cut = utf8_cut(b.p, b.n, max_chars);
+    b.p[cut] = 0;
+    b.n = cut;
+    while (b.n && b.p[b.n - 1] == ' ') b.p[--b.n] = 0;
+    return wb_take(&b);
+oom:
+    wb_free(&ent);
+    wb_free(&b);
+    return NULL;
+}
+
+static char *html_decode_attr(const char *s, size_t n) {
+    WBuf b = {0}, ent = {0};
+    const char *p = s, *end = s + n;
+    while (p < end) {
+        if (*p == '&') {
+            ent.n = 0;
+            if (ent.p) ent.p[0] = 0;
+            size_t used = html_entity(p, (size_t)(end - p), &ent);
+            if (used > 1) {
+                if (ent.n && wb_add(&b, ent.p, ent.n) != 0) goto oom;
+                p += used;
+                continue;
+            }
+        }
+        if (wb_c(&b, *p) != 0) goto oom;
+        p++;
+    }
+    wb_free(&ent);
+    if (!b.p) return strdup("");
+    return wb_take(&b);
+oom:
+    wb_free(&ent);
+    wb_free(&b);
+    return NULL;
+}
+
+// Read an attribute value from a start tag (`tag` points at '<', `tag_len`
+// spans through '>'). Returns 1 when found (and stores an allocated value in
+// *out when out != NULL), 0 when absent. Handles quoted and unquoted values.
+static int html_attr(const char *tag, size_t tag_len, const char *name, char **out) {
+    if (out) *out = NULL;
+    const char *p = tag, *end = tag + tag_len;
+    if (p >= end || *p != '<') return 0;
+    p++;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '-' ||
+                       *p == ':' || *p == '_'))
+        p++;
+    size_t nlen = strlen(name);
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == '/')) p++;
+        if (p >= end || *p == '>') break;
+        const char *ns = p;
+        while (p < end && !isspace((unsigned char)*p) &&
+               *p != '=' && *p != '>' && *p != '/')
+            p++;
+        size_t al = (size_t)(p - ns);
+        if (al == 0) { p++; continue; }
+        while (p < end && isspace((unsigned char)*p)) p++;
+        const char *vs = NULL;
+        size_t vl = 0;
+        if (p < end && *p == '=') {
+            p++;
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p < end && (*p == '"' || *p == '\'')) {
+                char quote = *p++;
+                vs = p;
+                while (p < end && *p != quote) p++;
+                vl = (size_t)(p - vs);
+                if (p < end) p++;
+            } else {
+                vs = p;
+                while (p < end && !isspace((unsigned char)*p) && *p != '>') p++;
+                vl = (size_t)(p - vs);
+            }
+        }
+        if (al == nlen && !strncasecmp(ns, name, nlen)) {
+            if (!out) return 1;
+            *out = vs ? html_decode_attr(vs, vl) : strdup("");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *scan_tag_end(const char *p, const char *end) {
+    int quote = 0;
+    for (const char *q = p + 1; q < end; q++) {
+        char c = *q;
+        if (quote) { if (c == quote) quote = 0; }
+        else if (c == '"' || c == '\'') quote = c;
+        else if (c == '>') return q + 1;
+    }
+    return end;
+}
+
+// Find the next result link (<a class="result-link"> or "result__a">) and
+// return its raw href, extracted title and positions for snippet pairing.
+// Returns 1 on a result, 0 at the end, -1 on allocation failure.
+static int html_next_result(const char *from, const char *end,
+                            const char **link_start, const char **after_link,
+                            char **href_out, char **title_out) {
+    if (href_out) *href_out = NULL;
+    if (title_out) *title_out = NULL;
+    if (link_start) *link_start = NULL;
+    if (after_link) *after_link = NULL;
+    const char *p = from;
+    while (p < end) {
+        const char *lt = memchr(p, '<', (size_t)(end - p));
+        if (!lt) break;
+        if (lt + 2 < end && (lt[1] == 'a' || lt[1] == 'A') &&
+            (isspace((unsigned char)lt[2]) || lt[2] == '>' || lt[2] == '/')) {
+            const char *tag_end = scan_tag_end(lt, end);
+            size_t tlen = (size_t)(tag_end - lt);
+            char *cls = NULL;
+            if (html_attr(lt, tlen, "class", &cls) == 1 && cls &&
+                (ci_contains(cls, strlen(cls), "result-link") ||
+                 ci_contains(cls, strlen(cls), "result__a"))) {
+                char *href = NULL;
+                if (html_attr(lt, tlen, "href", &href) == 1 && href && *href) {
+                    const char *q = tag_end;
+                    const char *inner_end = end, *after = end;
+                    while (q < end) {
+                        const char *c = memchr(q, '<', (size_t)(end - q));
+                        if (!c) break;
+                        if (c + 2 < end && c[1] == '/' &&
+                            (c[2] == 'a' || c[2] == 'A')) {
+                            const char *af = c + 3;
+                            if (af >= end || isspace((unsigned char)*af) || *af == '>') {
+                                const char *gt = memchr(af, '>', (size_t)(end - af));
+                                inner_end = c;
+                                after = gt ? gt + 1 : end;
+                                break;
+                            }
+                        }
+                        q = c + 1;
+                    }
+                    char *title = html_inline_text(tag_end, (size_t)(inner_end - tag_end), 300);
+                    if (title) {
+                        if (link_start) *link_start = lt;
+                        if (after_link) *after_link = after;
+                        if (href_out) *href_out = href; else free(href);
+                        if (title_out) *title_out = title; else free(title);
+                        free(cls);
+                        return 1;
+                    }
+                    free(href);
+                    free(cls);
+                    return -1;
+                }
+                free(href);
+            }
+            free(cls);
+            p = tag_end > lt ? tag_end : lt + 1;
+            continue;
+        }
+        p = lt + 1;
+    }
+    return 0;
+}
+
+static const char *html_closing_tag(const char *from, const char *end,
+                                    const char *name, size_t nl) {
+    const char *p = from;
+    while (p < end) {
+        const char *lt = memchr(p, '<', (size_t)(end - p));
+        if (!lt) break;
+        if (lt + 2 + nl <= end && lt[1] == '/' &&
+            !strncasecmp(lt + 2, name, nl)) {
+            const char *af = lt + 2 + nl;
+            if (af >= end || isspace((unsigned char)*af) || *af == '>')
+                return lt;
+        }
+        p = lt + 1;
+    }
+    return end;
+}
+
+static char *find_snippet_in_range(const char *from, const char *end) {
+    const char *p = from;
+    while (p < end) {
+        const char *lt = memchr(p, '<', (size_t)(end - p));
+        if (!lt) break;
+        if (lt + 2 < end) {
+            const char *ns = lt + 1;
+            if (*ns != '/') {
+                const char *n = ns;
+                while (n < end && (isalnum((unsigned char)*n) || *n == '-') &&
+                       (size_t)(n - ns) < 12)
+                    n++;
+                size_t nl = (size_t)(n - ns);
+                if (nl > 0 && (n >= end || isspace((unsigned char)*n) ||
+                               *n == '>' || *n == '/')) {
+                    const char *tag_end = scan_tag_end(lt, end);
+                    size_t tlen = (size_t)(tag_end - lt);
+                    char *cls = NULL;
+                    if (html_attr(lt, tlen, "class", &cls) == 1 && cls &&
+                        (ci_contains(cls, strlen(cls), "result-snippet") ||
+                         ci_contains(cls, strlen(cls), "result__snippet"))) {
+                        char lname[16];
+                        if (nl < sizeof lname) {
+                            memcpy(lname, ns, nl);
+                            lname[nl] = 0;
+                            const char *close = html_closing_tag(tag_end, end, lname, nl);
+                            char *txt = html_inline_text(tag_end,
+                                                         (size_t)(close - tag_end), 500);
+                            free(cls);
+                            return txt;
+                        }
+                    }
+                    free(cls);
+                    p = tag_end > lt ? tag_end : lt + 1;
+                    continue;
+                }
+            }
+        }
+        p = lt + 1;
+    }
+    return NULL;
+}
+
+static int hex_digit_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static char *percent_decode(const char *s, size_t n) {
+    WBuf b = {0};
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '+') {
+            if (wb_c(&b, ' ') != 0) goto oom;
+        } else if (c == '%' && i + 2 < n &&
+                   hex_digit_val(s[i + 1]) >= 0 && hex_digit_val(s[i + 2]) >= 0) {
+            unsigned char v = (unsigned char)((hex_digit_val(s[i + 1]) << 4) |
+                                              hex_digit_val(s[i + 2]));
+            if (v && wb_c(&b, (char)v) != 0) goto oom;
+            i += 2;
+        } else if (c && wb_c(&b, (char)c) != 0) {
+            goto oom;
+        }
+    }
+    return b.p ? wb_take(&b) : strdup("");
+oom:
+    wb_free(&b);
+    return NULL;
+}
+
+// DuckDuckGo HTML endpoints wrap result URLs in /l/?uddg=<encoded-url>.
+static char *decode_ddg_redirect(const char *href) {
+    if (!href || !*href) return NULL;
+    const char *path = NULL;
+    if (!strncmp(href, "/l/", 3)) {
+        path = href;
+    } else {
+        const char *auth = NULL;
+        if (!strncasecmp(href, "http://", 7)) auth = href + 7;
+        else if (!strncasecmp(href, "https://", 8)) auth = href + 8;
+        else if (href[0] == '/' && href[1] == '/') auth = href + 2;
+        if (!auth) return NULL;
+        const char *slash = strchr(auth, '/');
+        if (!slash) return NULL;
+        const char *colon = memchr(auth, ':', (size_t)(slash - auth));
+        size_t hn = colon ? (size_t)(colon - auth) : (size_t)(slash - auth);
+        static const char dom[] = "duckduckgo.com";
+        static const char suf[] = ".duckduckgo.com";
+        size_t dl = sizeof dom - 1, sl = sizeof suf - 1;
+        int ok = (hn == dl && !strncasecmp(auth, dom, dl)) ||
+                 (hn > sl && !strncasecmp(auth + hn - sl, suf, sl));
+        if (!ok || strncmp(slash, "/l/", 3) != 0) return NULL;
+        path = slash;
+    }
+    const char *q = strchr(path, '?');
+    if (!q) return NULL;
+    const char *u = q + 1;
+    while (u && *u) {
+        if (!strncmp(u, "uddg=", 5))
+            return percent_decode(u + 5, strcspn(u + 5, "&#"));
+        const char *amp = strchr(u, '&');
+        if (!amp) break;
+        u = amp + 1;
+    }
+    return NULL;
+}
+
+static char *search_result_url(const char *base, const char *href) {
+    if (!href || !*href) return NULL;
+    char *dec = decode_ddg_redirect(href);
+    const char *src = dec ? dec : href;
+    char *abs = web_resolve_redirect(base, src);
+    free(dec);
+    if (!abs || !*abs) { free(abs); return NULL; }
+    WebUrl u;
+    char *err = NULL;
+    if (web_parse_url(abs, &u, &err) != 0) {
+        free(err);
+        free(abs);
+        return NULL;
+    }
+    free(err);
+    free(abs);
+    if (host_is_blocked_syntactic(u.host)) return NULL;
+    return strdup(u.url);
+}
+
+typedef struct {
+    const char *start;
+    const char *after;
+    char *href;
+    char *title;
+} RawLink;
+
+static void raw_links_free(RawLink *links, int n) {
+    if (!links) return;
+    for (int i = 0; i < n; i++) {
+        free(links[i].href);
+        free(links[i].title);
+    }
+    free(links);
+}
+
+static int html_parse_search(const char *base_url, const char *html, size_t len,
+                             int want, WebResults *out, char **err) {
+    if (err) *err = NULL;
+    const char *end = html + len;
+    RawLink *links = calloc(WEB_SEARCH_MAX_RESULTS, sizeof *links);
+    if (!links) {
+        if (err) *err = strdup("ERROR: out of memory");
+        return -1;
+    }
+    int nlinks = 0;
+    const char *p = html;
+    while (nlinks < WEB_SEARCH_MAX_RESULTS && out->n < want && p < end) {
+        const char *start = NULL, *after = NULL;
+        char *href = NULL, *title = NULL;
+        int found = html_next_result(p, end, &start, &after, &href, &title);
+        if (found < 0) {
+            raw_links_free(links, nlinks);
+            if (err) *err = strdup("ERROR: out of memory");
+            return -1;
+        }
+        if (!found) break;
+        links[nlinks].start = start;
+        links[nlinks].after = after;
+        links[nlinks].href = href;
+        links[nlinks].title = title;
+        nlinks++;
+        if (after <= p) break;
+        p = after;
+    }
+    for (int i = 0; i < nlinks && out->n < want; i++) {
+        char *url = search_result_url(base_url, links[i].href);
+        if (!url) continue;
+        const char *range_end = (i + 1 < nlinks) ? links[i + 1].start : end;
+        char *snippet = find_snippet_in_range(links[i].after, range_end);
+        char *title = links[i].title;
+        links[i].title = NULL;
+        if (!title || !*title) {
+            free(title);
+            title = strdup(url);
+        }
+        if (snippet && !*snippet) { free(snippet); snippet = NULL; }
+        if (!title) {
+            free(url);
+            free(snippet);
+            raw_links_free(links, nlinks);
+            if (err) *err = strdup("ERROR: out of memory");
+            return -1;
+        }
+        if (web_results_push(out, title, url, snippet) != 0) {
+            raw_links_free(links, nlinks);
+            if (err) *err = strdup("ERROR: out of memory");
+            return -1;
+        }
+    }
+    raw_links_free(links, nlinks);
+    return 0;
+}
+
+// ---- JSON search result extraction ----------------------------------------
+
+static const char *json_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+        p++;
+    return p;
+}
+
+static int utf8_append_cp(WBuf *b, unsigned cp) {
+    if (cp == 0) return 0;
+    char tmp[4];
+    size_t n = kl_utf8_put(tmp, cp);
+    return wb_add(b, tmp, n);
+}
+
+// Parse a JSON string at p (which points at '"') into out when non-NULL.
+static int json_parse_string(const char *p, const char *end, WBuf *out,
+                             const char **next) {
+    if (p >= end || *p != '"') return -1;
+    p++;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '"') { *next = p; return 0; }
+        if (c < 0x20) return -1;
+        if (c != '\\') {
+            if (out && wb_c(out, (char)c) != 0) return -1;
+            continue;
+        }
+        if (p >= end) return -1;
+        c = (unsigned char)*p++;
+        char esc = 0;
+        switch (c) {
+        case '"': esc = '"'; break;
+        case '\\': esc = '\\'; break;
+        case '/': esc = '/'; break;
+        case 'b': esc = '\b'; break;
+        case 'f': esc = '\f'; break;
+        case 'n': esc = '\n'; break;
+        case 'r': esc = '\r'; break;
+        case 't': esc = '\t'; break;
+        case 'u': {
+            if (p + 4 > end) return -1;
+            unsigned cp = 0;
+            for (int i = 0; i < 4; i++) {
+                int hv = hex_digit_val(p[i]);
+                if (hv < 0) return -1;
+                cp = (cp << 4) | (unsigned)hv;
+            }
+            p += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if (p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                    unsigned lo = 0;
+                    int ok = 1;
+                    for (int i = 0; i < 4; i++) {
+                        int hv = hex_digit_val(p[2 + i]);
+                        if (hv < 0) { ok = 0; break; }
+                        lo = (lo << 4) | (unsigned)hv;
+                    }
+                    if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        p += 6;
+                    } else {
+                        cp = 0xFFFD;
+                    }
+                } else {
+                    cp = 0xFFFD;
+                }
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            if (out && utf8_append_cp(out, cp) != 0) return -1;
+            continue;
+        }
+        default: return -1;
+        }
+        if (out && wb_c(out, esc) != 0) return -1;
+    }
+    return -1;
+}
+
+static int json_skip_value(const char *p, const char *end, const char **next,
+                           int depth) {
+    if (depth > 64) return -1;
+    p = json_skip_ws(p, end);
+    if (p >= end) return -1;
+    if (*p == '"') return json_parse_string(p, end, NULL, next);
+    if (*p == '{' || *p == '[') {
+        char close = (*p == '{') ? '}' : ']';
+        int object = (*p == '{');
+        p = json_skip_ws(p + 1, end);
+        if (p < end && *p == close) { *next = p + 1; return 0; }
+        for (;;) {
+            if (object) {
+                p = json_skip_ws(p, end);
+                if (json_parse_string(p, end, NULL, &p) != 0) return -1;
+                p = json_skip_ws(p, end);
+                if (p >= end || *p != ':') return -1;
+                p++;
+            }
+            if (json_skip_value(p, end, &p, depth + 1) != 0) return -1;
+            p = json_skip_ws(p, end);
+            if (p >= end) return -1;
+            if (*p == ',') { p++; continue; }
+            if (*p == close) { *next = p + 1; return 0; }
+            return -1;
+        }
+    }
+    if (*p == 't' && end - p >= 4 && !memcmp(p, "true", 4)) { *next = p + 4; return 0; }
+    if (*p == 'f' && end - p >= 5 && !memcmp(p, "false", 5)) { *next = p + 5; return 0; }
+    if (*p == 'n' && end - p >= 4 && !memcmp(p, "null", 4)) { *next = p + 4; return 0; }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        int digits = 0;
+        if (*p == '-') p++;
+        while (p < end && *p >= '0' && *p <= '9') { p++; digits++; }
+        if (p < end && *p == '.') {
+            p++;
+            while (p < end && *p >= '0' && *p <= '9') { p++; digits++; }
+        }
+        if (!digits) return -1;
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            p++;
+            if (p < end && (*p == '+' || *p == '-')) p++;
+            int ed = 0;
+            while (p < end && *p >= '0' && *p <= '9') { p++; ed++; }
+            if (!ed) return -1;
+        }
+        *next = p;
+        return 0;
+    }
+    return -1;
+}
+
+static int json_parse_result_object(const char *p, const char *end,
+                                    WebResult *r, const char **next) {
+    memset(r, 0, sizeof *r);
+    if (p >= end || *p != '{') return -1;
+    p = json_skip_ws(p + 1, end);
+    if (p < end && *p == '}') { *next = p + 1; return 0; }
+    for (;;) {
+        p = json_skip_ws(p, end);
+        WBuf key = {0};
+        if (json_parse_string(p, end, &key, &p) != 0) { wb_free(&key); goto fail; }
+        p = json_skip_ws(p, end);
+        if (p >= end || *p != ':') { wb_free(&key); goto fail; }
+        p = json_skip_ws(p + 1, end);
+        if (p >= end) { wb_free(&key); goto fail; }
+        const char *k = key.p ? key.p : "";
+        int known = !strcmp(k, "title") || !strcmp(k, "url") ||
+                    !strcmp(k, "content") || !strcmp(k, "snippet") ||
+                    !strcmp(k, "description");
+        if (known && *p == '"') {
+            WBuf val = {0};
+            if (json_parse_string(p, end, &val, &p) != 0) {
+                wb_free(&val);
+                wb_free(&key);
+                goto fail;
+            }
+            char *s = wb_take(&val);
+            if (!strcmp(k, "title")) { free(r->title); r->title = s; }
+            else if (!strcmp(k, "url")) { free(r->url); r->url = s; }
+            else {
+                if (!r->snippet) r->snippet = s;
+                else free(s);
+            }
+        } else {
+            if (json_skip_value(p, end, &p, 1) != 0) {
+                wb_free(&key);
+                goto fail;
+            }
+        }
+        wb_free(&key);
+        p = json_skip_ws(p, end);
+        if (p >= end) goto fail;
+        if (*p == ',') { p++; continue; }
+        if (*p == '}') { *next = p + 1; return 0; }
+        goto fail;
+    }
+fail:
+    free(r->title); free(r->url); free(r->snippet);
+    memset(r, 0, sizeof *r);
+    return -1;
+}
+
+static int json_parse_results_array(const char *p, const char *end,
+                                    WebResults *out, int want,
+                                    const char **next) {
+    if (p >= end || *p != '[') return -1;
+    p = json_skip_ws(p + 1, end);
+    if (p < end && *p == ']') { *next = p + 1; return 0; }
+    for (;;) {
+        p = json_skip_ws(p, end);
+        if (p >= end) return -1;
+        if (*p == '{') {
+            WebResult r;
+            if (json_parse_result_object(p, end, &r, &p) != 0) return -1;
+            char *raw_url = r.url;
+            r.url = NULL;
+            char *norm = NULL;
+            if (raw_url && *raw_url) {
+                WebUrl u;
+                char *uerr = NULL;
+                if (web_parse_url(raw_url, &u, &uerr) == 0 &&
+                    !host_is_blocked_syntactic(u.host))
+                    norm = strdup(u.url);
+                free(uerr);
+            }
+            free(raw_url);
+            if (norm) {
+                char *title = normalize_text_cap(r.title ? r.title : "",
+                                                 r.title ? strlen(r.title) : 0, 300);
+                char *snippet = NULL;
+                if (r.snippet && *r.snippet)
+                    snippet = normalize_text_cap(r.snippet, strlen(r.snippet), 500);
+                if (!title || !*title) {
+                    free(title);
+                    title = strdup(norm);
+                }
+                if (!snippet && r.snippet && *r.snippet) {
+                    free(norm); free(title); free(r.title); free(r.snippet);
+                    return -1;
+                }
+                if (!title) {
+                    free(norm); free(snippet); free(r.title); free(r.snippet);
+                    return -1;
+                }
+                free(r.title); free(r.snippet);
+                if (web_results_push(out, title, norm, snippet) != 0) return -1;
+            } else {
+                free(r.title); free(r.snippet);
+            }
+            if (out->n >= want) return 0;
+        } else {
+            if (json_skip_value(p, end, &p, 1) != 0) return -1;
+        }
+        p = json_skip_ws(p, end);
+        if (p >= end) return -1;
+        if (*p == ',') { p++; continue; }
+        if (*p == ']') { *next = p + 1; return 0; }
+        return -1;
+    }
+}
+
+static int json_parse_search(const char *body, size_t len, int want,
+                             WebResults *out) {
+    const char *p = body, *end = body + len;
+    p = json_skip_ws(p, end);
+    if (p >= end) return -1;
+    if (*p == '[') return json_parse_results_array(p, end, out, want, &p);
+    if (*p != '{') return -1;
+    p = json_skip_ws(p + 1, end);
+    if (p < end && *p == '}') return 0;
+    for (;;) {
+        p = json_skip_ws(p, end);
+        WBuf key = {0};
+        if (json_parse_string(p, end, &key, &p) != 0) { wb_free(&key); return -1; }
+        const char *k = key.p ? key.p : "";
+        p = json_skip_ws(p, end);
+        if (p >= end || *p != ':') { wb_free(&key); return -1; }
+        p = json_skip_ws(p + 1, end);
+        if (!strcmp(k, "results") && p < end && *p == '[') {
+            int rc = json_parse_results_array(p, end, out, want, &p);
+            wb_free(&key);
+            return rc;
+        }
+        if (json_skip_value(p, end, &p, 1) != 0) { wb_free(&key); return -1; }
+        wb_free(&key);
+        p = json_skip_ws(p, end);
+        if (p >= end) return -1;
+        if (*p == ',') { p++; continue; }
+        if (*p == '}') return 0;
+        return -1;
+    }
+}
+
+// ---- public entry ----------------------------------------------------------
+
+static int render_search_results(const char *query, const WebResults *rs,
+                                 char **out, char **err) {
+    *out = NULL;
+    if (err) *err = NULL;
+    WBuf b = {0};
+    wb_addf(&b, "search: %d result%s for \"%s\"", rs->n,
+            rs->n == 1 ? "" : "s", query);
+    for (int i = 0; i < rs->n; i++) {
+        wb_addf(&b, "\n[%d] %s\n    %s", i + 1, rs->v[i].title, rs->v[i].url);
+        if (rs->v[i].snippet && *rs->v[i].snippet)
+            wb_addf(&b, "\n    %s", rs->v[i].snippet);
+    }
+    if (!b.p) {
+        if (err) *err = strdup("ERROR: out of memory");
+        return -1;
+    }
+    *out = wb_take(&b);
+    return 0;
+}
+
 int agent_web_fetch(const char *raw_url, int max_chars, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
@@ -1258,80 +2359,101 @@ int agent_web_fetch(const char *raw_url, int max_chars, char **out) {
     if (max_chars <= 0) max_chars = WEB_DEFAULT_CHARS;
     if (max_chars > WEB_MAX_CHARS) max_chars = WEB_MAX_CHARS;
 
-    char tmpl[] = "/tmp/kepler-web-XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        *out = kl_asprintf("ERROR: fetch_url cannot create a temporary file: %s",
-                           strerror(errno));
+    WebResponse r;
+    char *err = NULL;
+    if (fetch_response(raw_url, &r, &err) != 0) {
+        *out = err ? err : strdup("ERROR: fetch_url failed.");
         return -1;
     }
-    close(fd);
-
-    char *cur = strdup(raw_url);
-    if (!cur) {
-        unlink(tmpl);
-        *out = strdup("ERROR: out of memory");
-        return -1;
-    }
-    char *errmsg = NULL;
-    int rc = -1;
-    for (int hop = 0; ; hop++) {
-        WebUrl u;
-        if (web_parse_url(cur, &u, &errmsg) != 0) break;
-        if (web_resolve_host(&u, &errmsg) != 0) break;
-        int status = 0;
-        char *ctype = NULL, *redir = NULL, *body = NULL;
-        size_t blen = 0;
-        if (fetch_once(&u, tmpl, &status, &ctype, &redir, &body, &blen, &errmsg) != 0) {
-            free(ctype); free(redir); free(body);
-            break;
-        }
-        int is_redirect = status >= 300 && status < 400 && status != 304;
-        if (is_redirect && redir && *redir) {
-            if (hop >= WEB_MAX_REDIRECTS) {
-                errmsg = strdup("ERROR: fetch_url: too many redirects (max 5).");
-                free(ctype); free(redir); free(body);
-                break;
-            }
-            char *next = web_resolve_redirect(u.url, redir);
-            free(ctype);
-            free(redir);
-            free(body);
-            if (!next || !*next) {
-                free(next);
-                errmsg = strdup("ERROR: fetch_url: invalid redirect target.");
-                break;
-            }
-            free(cur);
-            cur = next;
-            continue;
-        }
-        if (status >= 400) {
-            errmsg = kl_asprintf("ERROR: fetch_url: HTTP %d for %s", status, u.url);
-            free(ctype); free(redir); free(body);
-            break;
-        }
-        if (status < 200 || status >= 300) {
-            errmsg = kl_asprintf("ERROR: fetch_url: HTTP %d with no redirect target for %s",
-                                 status, u.url);
-            free(ctype); free(redir); free(body);
-            break;
-        }
-        char *render_err = NULL;
-        rc = render_response(u.url, ctype, body ? body : "", blen,
+    char *render_err = NULL;
+    int rc = render_response(r.url, r.ctype, r.body ? r.body : "", r.blen,
                              max_chars, out, &render_err);
-        free(ctype);
-        free(redir);
-        free(body);
-        if (rc != 0) errmsg = render_err;
-        break;
-    }
-    unlink(tmpl);
-    free(cur);
+    web_response_free(&r);
     if (rc != 0) {
-        *out = errmsg ? errmsg : strdup("ERROR: fetch_url failed.");
+        *out = render_err ? render_err : strdup("ERROR: fetch_url failed.");
         return -1;
     }
-    free(errmsg);
     return 0;
+}
+
+int agent_web_search(const char *raw_query, int limit, char **out) {
+    if (out) *out = NULL;
+    if (!out) return -1;
+    if (limit <= 0) limit = WEB_SEARCH_DEFAULT_LIMIT;
+    if (limit > WEB_SEARCH_MAX_LIMIT) limit = WEB_SEARCH_MAX_LIMIT;
+
+    char *query = NULL, *qerr = NULL;
+    if (canonical_query_ex(raw_query, &query, &qerr) != 0) {
+        *out = qerr ? qerr : strdup("ERROR: web_search: invalid query.");
+        return -1;
+    }
+    const char *tmpl = getenv("KEPLER_WEB_SEARCH_URL");
+    if (!tmpl || !*tmpl) tmpl = WEB_SEARCH_DEFAULT_URL;
+    char *url = NULL, *err = NULL;
+    if (build_search_url(tmpl, query, &url, &err) != 0) {
+        free(query);
+        *out = err ? err : strdup("ERROR: web_search failed.");
+        return -1;
+    }
+    WebResponse r;
+    if (fetch_response(url, &r, &err) != 0) {
+        free(url);
+        free(query);
+        *out = relabel_fetch_error(err, "web_search");
+        if (!*out) *out = strdup("ERROR: web_search failed.");
+        return -1;
+    }
+    free(url);
+    if (r.blen && memchr(r.body, 0, r.blen)) {
+        web_response_free(&r);
+        free(query);
+        *out = strdup("ERROR: web_search: response looks binary (NUL byte).");
+        return -1;
+    }
+    char ct[128];
+    web_ctype_base(r.ctype, ct, sizeof ct);
+    int is_json = strstr(ct, "json") != NULL;
+    if (ct[0] && !is_json &&
+        strcmp(ct, "text/html") && strcmp(ct, "application/xhtml+xml") &&
+        strncmp(ct, "text/", 5)) {
+        web_response_free(&r);
+        *out = kl_asprintf("ERROR: web_search: unsupported content type \"%s\" "
+                           "(only HTML and JSON search pages are supported).", ct);
+        free(query);
+        return -1;
+    }
+    if (!is_json && r.blen) {
+        const char *s = r.body;
+        size_t n = r.blen;
+        while (n && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) {
+            s++;
+            n--;
+        }
+        if (n && (*s == '{' || *s == '[')) is_json = 1;
+    }
+
+    WebResults rs = {0};
+    char *perr = NULL;
+    int prc;
+    if (is_json) {
+        prc = json_parse_search(r.body ? r.body : "", r.blen, limit, &rs);
+        if (prc != 0) perr = strdup("ERROR: web_search: malformed JSON search response.");
+    } else {
+        prc = html_parse_search(r.url, r.body ? r.body : "", r.blen,
+                                limit, &rs, &perr);
+    }
+    web_response_free(&r);
+    if (prc != 0) {
+        web_results_free(&rs);
+        free(query);
+        *out = perr ? perr : strdup("ERROR: web_search: cannot parse search results.");
+        return -1;
+    }
+    free(perr);
+    int rc = render_search_results(query, &rs, out, &err);
+    if (rc != 0)
+        *out = err ? err : strdup("ERROR: web_search: cannot format results.");
+    web_results_free(&rs);
+    free(query);
+    return rc;
 }

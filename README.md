@@ -296,7 +296,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
-`find_files`, `search_text`, `fetch_url`, `write_file`, `run_command`, при подключённом vision-проекторе
+`find_files`, `search_text`, `fetch_url`, `web_search`, `write_file`, `run_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -325,7 +325,20 @@ shell) и возвращает `title`, `url`, `content-type` и читаемы�
 `169.254/16`, `::1`, `fc00::/7`, `fe80::/10` и т.п.) — включая каждый
 DNS-ответ и каждый редирект (до 5, адрес закрепляется через `curl --resolve`),
 а также бинарные тела, страницы больше 2 МиБ и типы вроде `application/pdf`.
-Ресурс политики — URL (`policy fetch_url ... allow|ask|deny`). `open`
+Ресурс политики — URL (`policy fetch_url ... allow|ask|deny`).
+`web_search` (только чтение) ищет через `curl` по шаблону
+`KEPLER_WEB_SEARCH_URL` (по умолчанию
+`https://lite.duckduckgo.com/lite/?q={query}`, `{query}` заменяется
+percent-кодировкой запроса; без плейсхолдера дописывается `?q=`/`&q=`) и
+возвращает пронумерованные результаты `[N] заголовок`, URL и сниппет — для
+ссылок-цитат. Понимает HTML-выдачу DuckDuckGo (`result-link`/`result__a` и
+`result-snippet`/`result__snippet`, редиректы `uddg`) и JSON
+`{"results":[{"title","url","content"}]}` (SearXNG `format=json` или
+собственный индекс). `query` — до 512 байт (пробелы схлопываются),
+`limit` — по умолчанию 5, максимум 10; локальные и приватные URL в
+результатах отфильтровываются. К эндпоинту применяются те же SSRF-проверки,
+лимиты и редиректы, что у `fetch_url`; ресурс политики — канонизированный
+запрос (`policy web_search ... allow|ask|deny`). `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -350,7 +363,7 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а буфер обмена, ввод, запуск `open`,
 `volume`, `player`, `brightness`, `notify`, `kill_process` и `window`
 требуют подтверждения, как запись и команды. Для действий используются уже
@@ -588,7 +601,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
@@ -733,6 +746,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KLLM_ENGINE_PORTS=8080,18081` | порты поиска удалённых серверов llama.cpp |
 | `KEPLER_CLOUD_URL=URL` | базовый URL OpenAI-совместимого облачного шлюза (по умолчанию OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | ключ облачного шлюза (по умолчанию `forwardKey` из OFM) |
+| `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | бэкенд ASR и vision (CPU/GPU) |

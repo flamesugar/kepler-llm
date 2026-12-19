@@ -304,7 +304,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`search_text`, `fetch_url`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
+`search_text`, `fetch_url`, `web_search`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -332,7 +332,19 @@ credentials, local and private addresses (`localhost`, `*.local`, `127/8`,
 `fe80::/10`, etc.) — including every DNS answer and every redirect (up to 5,
 each hop pinned through `curl --resolve`) — as well as binary bodies, pages
 over 2 MiB and types such as `application/pdf`. Its policy resource is the URL
-(`policy fetch_url ... allow|ask|deny`). `open` launches
+(`policy fetch_url ... allow|ask|deny`). `web_search` (read-only) queries the
+`KEPLER_WEB_SEARCH_URL` template through `curl` (default
+`https://lite.duckduckgo.com/lite/?q={query}`; `{query}` is replaced by the
+percent-encoded query, and a template without the placeholder gets
+`?q=`/`&q=` appended) and returns numbered results `[N] title`, URL and
+snippet for citations. It understands DuckDuckGo HTML results
+(`result-link`/`result__a` and `result-snippet`/`result__snippet`, plus
+`uddg` redirect links) and JSON `{"results":[{"title","url","content"}]}`
+(SearXNG with `format=json` or a custom index). `query` is capped at 512
+bytes (whitespace is collapsed), `limit` defaults to 5 and maxes out at 10;
+local and private URLs are filtered out of results. The endpoint gets the same
+SSRF checks, limits and redirect handling as `fetch_url`; its policy resource
+is the canonical query (`policy web_search ... allow|ask|deny`). `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -357,7 +369,7 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 `cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
-capture is available; `find_files`, `search_text`, `fetch_url`, `active_window`,
+capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `active_window`,
 `list_windows`, `system_info` and `list_processes` are read-only, while
 clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
@@ -585,7 +597,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
@@ -730,6 +742,7 @@ the split path.
 | `KLLM_ENGINE_PORTS=8080,18081` | ports scanned for remote llama.cpp engines |
 | `KEPLER_CLOUD_URL=URL` | base URL of an OpenAI-compatible cloud gateway (default OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | cloud gateway key (defaults to OFM `forwardKey`) |
+| `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | ASR and vision backend (CPU/GPU) |

@@ -182,6 +182,14 @@ static const ChatTool g_agent[] = {
       "\"url\":{\"type\":\"string\",\"description\":\"http:// or https:// URL to fetch.\"},"
       "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum extracted text characters to return (default 8000, max 48000).\"}},"
       "\"required\":[\"url\"]}" },
+    { "web_search",
+      "Search the web and return numbered results with title, URL and snippet "
+      "for citation. Uses DuckDuckGo HTML by default; KEPLER_WEB_SEARCH_URL "
+      "selects another endpoint or a SearXNG/JSON search backend. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"query\":{\"type\":\"string\",\"description\":\"Search query text.\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results to return (default 5, max 10).\"}},"
+      "\"required\":[\"query\"]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -442,6 +450,27 @@ char *agent_tool_summary(const char *name, const char *args) {
         char url[240];
         if (agent_arg_str(args, "url", url, sizeof url) == 0 && url[0])
             return kl_asprintf("fetch_url(%s)", url);
+    } else if (!strcmp(name, "web_search")) {
+        char *query = agent_arg_dup(args, "query");
+        char *canon = NULL;
+        if (query && agent_web_canonical_query(query, &canon) == 0 && canon) {
+            char *r = kl_asprintf("web_search(\"%s\")", canon);
+            free(canon);
+            free(query);
+            return r;
+        }
+        char shown[160] = "";
+        if (query) {
+            size_t n = strlen(query);
+            if (n >= sizeof shown) n = sizeof shown - 1;
+            for (size_t i = 0; i < n; i++)
+                shown[i] = (query[i] == '\n' || query[i] == '\r' ||
+                            query[i] == '\t') ? ' ' : query[i];
+            shown[n] = 0;
+        }
+        free(canon);
+        free(query);
+        return kl_asprintf("web_search(\"%s\")", shown);
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -581,6 +610,16 @@ char *agent_tool_resource(const char *name, const char *args) {
             return norm;
         }
         return url;
+    }
+    if (!strcmp(name, "web_search")) {
+        char *query = agent_arg_dup(args, "query");
+        if (!query) return strdup("");
+        char *norm = NULL;
+        if (agent_web_canonical_query(query, &norm) == 0) {
+            free(query);
+            return norm;
+        }
+        return query;
     }
     if (!strcmp(name, "run_command")) {
         char *cmd = agent_arg_dup(args, "command");
@@ -868,6 +907,23 @@ static int tool_fetch_url(const char *args, char **out) {
     free(url);
     if (rc != 0) {
         if (!*out) *out = strdup("ERROR: fetch_url failed.");
+        return -1;
+    }
+    return 0;
+}
+
+static int tool_web_search(const char *args, char **out) {
+    char *query = agent_arg_dup(args, "query");
+    if (!query || !query[0]) {
+        free(query);
+        *out = strdup("ERROR: web_search needs a non-empty \"query\".");
+        return -1;
+    }
+    int limit = agent_arg_int(args, "limit", 5);
+    int rc = agent_web_search(query, limit, out);
+    free(query);
+    if (rc != 0) {
+        if (!*out) *out = strdup("ERROR: web_search failed.");
         return -1;
     }
     return 0;
@@ -1427,6 +1483,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
+    if (!strcmp(name, "web_search")) return tool_web_search(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
@@ -1447,7 +1504,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, find_files, search_text, fetch_url, write_file, run_command, screenshot, open, "
+                       "view_image, find_files, search_text, fetch_url, web_search, write_file, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

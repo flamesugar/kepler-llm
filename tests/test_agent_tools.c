@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 25 && plan.n == 3, "tools: agent has 25, plan has 3");
+    check(all.n == 26 && plan.n == 3, "tools: agent has 26, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -74,6 +74,7 @@ int main(void) {
           !agent_tool_needs_approval("find_files") &&
           !agent_tool_needs_approval("search_text") &&
           !agent_tool_needs_approval("fetch_url") &&
+          !agent_tool_needs_approval("web_search") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
 
@@ -850,6 +851,8 @@ int main(void) {
         char *saved_wpath = old_wpath ? strdup(old_wpath) : NULL;
         const char *old_wlog = getenv("KEPLER_WEB_LOG");
         char *saved_wlog = old_wlog ? strdup(old_wlog) : NULL;
+        const char *old_wsearch = getenv("KEPLER_WEB_SEARCH_URL");
+        char *saved_wsearch = old_wsearch ? strdup(old_wsearch) : NULL;
         setenv("KEPLER_WEB_LOG", wlog, 1);
         setenv("PATH", wbin, 1);
 
@@ -865,6 +868,29 @@ int main(void) {
             "  esac\n"
             "done\n"
             "case \"$url\" in\n"
+            "  */none?*)\n"
+            "    printf '%s' '<html><body>No results here.</body></html>' > \"$out\"\n"
+            "    printf '200\\ttext/html\\t\\n'\n"
+            "    ;;\n"
+            "  */badjson?*)\n"
+            "    printf '%s' '{\"results\": [' > \"$out\"\n"
+            "    printf '200\\tapplication/json\\t\\n'\n"
+            "    ;;\n"
+            "  */json?*)\n"
+            "    printf '%s' '{\"results\":[{\"title\":\"Json \\\"Title\\\"\",\"url\":\"https://example.net/doc\",\"content\":\"Line1\\nLine2 & more\"},{\"title\":\"Local\",\"url\":\"http://127.0.0.1/secret\",\"content\":\"bad\"},{\"title\":\"Second\",\"url\":\"https://example.net/two\",\"snippet\":\"S2\"}]}' > \"$out\"\n"
+            "    printf '200\\tapplication/json; charset=utf-8\\t\\n'\n"
+            "    ;;\n"
+            "  */search?*)\n"
+            "    printf '%s' '<html><body><table>"
+            "<tr><td><a rel=\"nofollow\" href=\"https://example.com/a\" class=\"result-link\"><b>Alpha</b> &amp; Beta</a></td></tr>"
+            "<tr><td class=\"result-snippet\">First <em>result</em> here.</td></tr>"
+            "<tr><td><a rel=\"nofollow\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fb%3Fx%3D1%26y%3D2&amp;rut=abc\" class=\"result-link\">Second Result</a></td></tr>"
+            "<tr><td class=\"result-snippet\">Second snippet.</td></tr>"
+            "<tr><td><a rel=\"nofollow\" href=\"https://example.com/third\" class=\"result-link\">Third Result</a></td></tr>"
+            "<tr><td class=\"result-snippet\">Third snippet.</td></tr>"
+            "</table></body></html>' > \"$out\"\n"
+            "    printf '200\\ttext/html; charset=utf-8\\t\\n'\n"
+            "    ;;\n"
             "  */page)\n"
             "    printf '%s' '<!doctype html><html><head><title>Fake &amp; Title</title>"
             "<style>body { color: red; }</style><script>alert(\"x\")</script></head>"
@@ -972,7 +998,7 @@ int main(void) {
               "web: fetch_url follows a validated redirect");
         free(res); res = NULL;
         f = fopen(wlog, "rb");
-        char wlg[4096] = "";
+        char wlg[32768] = "";
         if (f) { size_t n = fread(wlg, 1, sizeof wlg - 1, f); wlg[n] = 0; fclose(f); }
         check(has(wlg, "--url http://93.184.216.35/final") &&
               has(wlg, "--proto =http,https") &&
@@ -1054,18 +1080,125 @@ int main(void) {
               has(res, "invalid port"), "web: fetch_url validates the port");
         free(res); res = NULL;
 
+        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search?q={query}", 1);
+        char *s_sum = agent_tool_summary("web_search",
+                                         "{\"query\":\"  kepler   llm  \"}");
+        check(s_sum && !strcmp(s_sum, "web_search(\"kepler llm\")"),
+              "web: web_search summary canonicalizes the query");
+        free(s_sum);
+        char *s_rsc = agent_tool_resource("web_search",
+                                          "{\"query\":\"  kepler   llm  \"}");
+        check(s_rsc && !strcmp(s_rsc, "kepler llm"),
+              "web: web_search policy resource is the query");
+        free(s_rsc);
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"kepler llm\",\"limit\":2}", &res) == 0 &&
+              has(res, "search: 2 results for \"kepler llm\"") &&
+              has(res, "[1] Alpha & Beta") &&
+              has(res, "https://example.com/a") &&
+              has(res, "First result here.") &&
+              has(res, "[2] Second Result") &&
+              has(res, "https://example.org/b?x=1&y=2") &&
+              has(res, "Second snippet.") &&
+              !has(res, "Third Result"),
+              "web: web_search parses DuckDuckGo HTML results");
+        free(res); res = NULL;
+        f = fopen(wlog, "rb");
+        wlg[0] = 0;
+        if (f) { size_t n = fread(wlg, 1, sizeof wlg - 1, f); wlg[n] = 0; fclose(f); }
+        check(has(wlg, "--url http://93.184.216.34/search?q=kepler%20llm"),
+              "web: web_search percent-encodes the query in --url");
+
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"  a+b&c=d/привет  \",\"limit\":1}", &res) == 0 &&
+              has(res, "search: 1 result for \"a+b&c=d/привет\"") &&
+              has(res, "[1] Alpha & Beta") && !has(res, "[2]"),
+              "web: web_search canonicalizes and limits results");
+        free(res); res = NULL;
+        f = fopen(wlog, "rb");
+        wlg[0] = 0;
+        if (f) { size_t n = fread(wlg, 1, sizeof wlg - 1, f); wlg[n] = 0; fclose(f); }
+        check(has(wlg, "search?q=a%2Bb%26c%3Dd%2F%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82"),
+              "web: web_search encodes reserved bytes and UTF-8");
+
+        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/json?q={query}", 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"json test\",\"limit\":5}", &res) == 0 &&
+              has(res, "search: 2 results for \"json test\"") &&
+              has(res, "[1] Json \"Title\"") &&
+              has(res, "https://example.net/doc") &&
+              has(res, "Line1 Line2 & more") &&
+              has(res, "[2] Second") &&
+              has(res, "S2") &&
+              !has(res, "127.0.0.1") &&
+              !has(res, "Local"),
+              "web: web_search parses JSON results and filters local URLs");
+        free(res); res = NULL;
+
+        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/none?q={query}", 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"nothing\",\"limit\":3}", &res) == 0 &&
+              res && !strcmp(res, "search: 0 results for \"nothing\""),
+              "web: web_search reports zero results");
+        free(res); res = NULL;
+
+        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/badjson?q={query}", 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"bad\",\"limit\":3}", &res) == -1 &&
+              has(res, "malformed JSON"),
+              "web: web_search rejects malformed JSON");
+        free(res); res = NULL;
+
+        check(agent_tool_run("web_search", "{}", &res) == -1 &&
+              has(res, "needs a non-empty \"query\""),
+              "web: web_search requires a query");
+        free(res); res = NULL;
+        char longq[600];
+        memset(longq, 'a', sizeof longq - 1);
+        longq[sizeof longq - 1] = 0;
+        snprintf(args, sizeof args, "{\"query\":\"%s\"}", longq);
+        check(agent_tool_run("web_search", args, &res) == -1 &&
+              has(res, "longer than 512"),
+              "web: web_search rejects overly long queries");
+        free(res); res = NULL;
+
+        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search", 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"bare\",\"limit\":1}", &res) == 0 &&
+              has(res, "search: 1 result for \"bare\""),
+              "web: web_search appends q= when the template lacks {query}");
+        free(res); res = NULL;
+
+        setenv("KEPLER_WEB_SEARCH_URL", "http://127.0.0.1/search?q={query}", 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"local\",\"limit\":3}", &res) == -1 &&
+              has(res, "web_search blocked private/local address 127.0.0.1") &&
+              !has(res, "fetch_url"),
+              "web: web_search applies SSRF guards and labels errors");
+        free(res); res = NULL;
+
         setenv("PATH", wempty, 1);
         check(agent_tool_run("fetch_url",
                              "{\"url\":\"http://93.184.216.34/page\"}", &res) == -1 &&
               has(res, "requires curl"),
               "web: fetch_url reports a missing curl helper");
         free(res); res = NULL;
+        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search?q={query}", 1);
+        check(agent_tool_run("web_search",
+                             "{\"query\":\"offline\",\"limit\":1}", &res) == -1 &&
+              has(res, "web_search requires curl"),
+              "web: web_search reports a missing curl helper");
+        free(res); res = NULL;
 
         if (saved_wpath) setenv("PATH", saved_wpath, 1); else unsetenv("PATH");
         if (saved_wlog) setenv("KEPLER_WEB_LOG", saved_wlog, 1);
         else unsetenv("KEPLER_WEB_LOG");
+        if (saved_wsearch) setenv("KEPLER_WEB_SEARCH_URL", saved_wsearch, 1);
+        else unsetenv("KEPLER_WEB_SEARCH_URL");
         free(saved_wpath);
         free(saved_wlog);
+        free(saved_wsearch);
         unlink(wlog); unlink(wcurl);
         rmdir(wbin); rmdir(wempty); rmdir(wtmp);
     }

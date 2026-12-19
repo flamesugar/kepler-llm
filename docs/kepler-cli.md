@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, ищет в сети и локально, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, ищет в сети и локально, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -250,9 +250,10 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `active_window`, `list_windows`, `system_info`,
+  `fetch_url`, `web_search`, `active_window`, `list_windows`, `system_info`,
   `list_processes` и `screenshot` только читают и разрешены без вопроса.
-  Ресурс политики для `fetch_url` — URL.
+  Ресурс политики для `fetch_url` — URL, для `web_search` — канонизированный
+  запрос.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -291,6 +292,23 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   вручную. Бинарные тела (NUL-байт), неподдерживаемые типы
   (`application/pdf` и др.), HTTP 4xx/5xx, таймаут и отсутствие `curl`
   возвращают конкретную ошибку; временный файл тела удаляется.
+- `web_search` (без подтверждения, только чтение) ищет через `curl` по
+  шаблону `KEPLER_WEB_SEARCH_URL` (по умолчанию
+  `https://lite.duckduckgo.com/lite/?q={query}`): все вхождения `{query}`
+  заменяются percent-кодировкой канонизированного запроса (пробелы
+  схлопываются, до 512 байт), а при отсутствии плейсхолдера дописывается
+  `?q=` или `&q=`. `limit` — по умолчанию 5, максимум 10. Результат —
+  `search: N results for "<запрос>"` и блоки `[N] <заголовок>`, URL и
+  сниппет для цитат; HTML-выдача DuckDuckGo (`result-link`/`result__a`,
+  `result-snippet`/`result__snippet`, редиректы `uddg`) разбирается нативно,
+  как и JSON `{"results":[{"title","url","content"}]}` (SearXNG
+  `format=json` или собственный индекс; тело, начинающееся с `{`/`[`,
+  распознаётся как JSON). Локальные и приватные URL в результатах
+  отфильтровываются, а к самому эндпоинту применяются те же проверки схемы,
+  DNS/приватных адресов, лимит тела 2 МиБ и ручные редиректы, что у
+  `fetch_url`; HTTP-ошибки, неверный JSON и отсутствие `curl` возвращают
+  конкретную ошибку. Ресурс политики — канонизированный запрос
+  (`policy web_search ... allow|ask|deny`).
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -336,8 +354,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 - Политики: `policy <инструмент> <шаблон> <allow|ask|deny>` в `chat.conf`,
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; для `fetch_url` шаблон
-  применяется к URL, для `write_file`/`read_file` — к пути, для
-  `run_command` — к командной строке. Побеждает последнее правило.
+  применяется к URL, для `web_search` — к канонизированному запросу,
+  для `write_file`/`read_file` — к пути, для `run_command` — к командной
+  строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с
   предупреждением, а не теряется. `--max-steps N` ограничивает раунды
