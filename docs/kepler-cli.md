@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -245,11 +245,12 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска
-  (`open`, `volume`, `player`, `brightness`, `notify`, `clipboard_read`,
-  `clipboard_write`, `type_text`, `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
+  (`open`, `volume`, `player`, `brightness`, `notify`, `window`,
+  `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
+  спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
-  подтверждает только `ask` (но не `deny`). `active_window` и `screenshot`
-  только читают и разрешены без вопроса.
+  подтверждает только `ask` (но не `deny`). `active_window`,
+  `list_windows` и `screenshot` только читают и разрешены без вопроса.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -267,9 +268,17 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   доступа — подсказка про группу `video`/udev. `notify` показывает
   уведомление рабочего стола (`title` — необязательный, по умолчанию
   `Kepler`; `body` — обязательный) через `notify-send`, текст передаётся
-  после `--` без shell. Рабочий стол обслуживают внешние консольные
-  помощники (`xdg-open`/`gio`, `wpctl`/`pactl`, `playerctl`,
-  `brightnessctl`, `notify-send`, `hyprctl`, `xdotool`,
+  после `--` без shell. `list_windows` (без подтверждения) перечисляет окна
+  строками `- <заголовок> [<класс>] (<id>)`; `window` (с подтверждением,
+  ресурс политики — действие, для `focus`/`close` с `match` —
+  `focus:<match>`/`close:<match>`) умеет `focus` + `match` (подстрока
+  заголовка/класса), `next`, `prev`, `close` (с `match` или активное окно).
+  В Hyprland это `hyprctl clients -j` + `dispatch focuswindow/closewindow`
+  по адресу, `cyclenext` и `killactive`; в X11 — `xdotool`/`xprop`
+  (list/focus/close, а `next`/`prev` возвращают честную ошибку). Рабочий
+  стол обслуживают внешние консольные помощники (`xdg-open`/`gio`,
+  `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
+  `xprop`, `xdotool`,
   `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
   `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`); если нужного
   нет, инструмент возвращает конкретную ошибку.

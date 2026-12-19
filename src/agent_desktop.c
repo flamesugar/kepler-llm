@@ -876,6 +876,408 @@ int agent_desktop_volume(const char *action, int percent, int step,
     return 0;
 }
 
+// ---- window management -----------------------------------------------------
+
+typedef struct {
+    char addr[48];
+    char cls[160];
+    char title[320];
+} WinEntry;
+
+// Parse one JSON string at *p == '"'; *after (optional) receives the pointer
+// just past the closing quote.
+static int json_read_string_at(const char *p, char *out, size_t cap,
+                               const char **after) {
+    if (!p || *p != '"') return 0;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) {
+            char e = *p++;
+            if (e == 'n') c = '\n';
+            else if (e == 't') c = '\t';
+            else if (e == 'r') c = '\r';
+            else c = e;
+        }
+        if (n + 1 < cap) out[n++] = c;
+    }
+    if (*p != '"') return 0;
+    out[n] = 0;
+    if (after) *after = p + 1;
+    return 1;
+}
+
+// Find "key": "string" inside [start, end); strstr may run past end safely
+// because the whole JSON buffer is NUL-terminated.
+static int json_find_string_in(const char *start, const char *end,
+                               const char *key, char *out, size_t cap) {
+    char pat[64];
+    if (snprintf(pat, sizeof pat, "\"%s\":", key) >= (int)sizeof pat) return 0;
+    size_t pl = strlen(pat);
+    const char *p = start;
+    while (p && p < end) {
+        const char *hit = strstr(p, pat);
+        if (!hit || hit >= end) return 0;
+        const char *v = hit + pl;
+        while (v < end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r'))
+            v++;
+        if (v < end && *v == '"' && json_read_string_at(v, out, cap, NULL))
+            return 1;
+        p = hit + pl;
+    }
+    return 0;
+}
+
+static int has_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void win_push(WinEntry **arr, int *count, int *cap, const WinEntry *e) {
+    if (*count >= *cap) {
+        int nc = *cap ? *cap * 2 : 8;
+        WinEntry *na = realloc(*arr, (size_t)nc * sizeof *na);
+        if (!na) return;
+        *arr = na;
+        *cap = nc;
+    }
+    (*arr)[(*count)++] = *e;
+}
+
+static int hypr_windows(WinEntry **out, int *count) {
+    *out = NULL;
+    *count = 0;
+    char *json = NULL;
+    char *av[] = { "hyprctl", "clients", "-j", NULL };
+    if (run_argv(av, NULL, 0, 1500, &json, 256 * 1024) != 0 || !json) {
+        free(json);
+        return -1;
+    }
+    int cap = 0;
+    const char *cur = json;
+    const char *end_all = json + strlen(json);
+    for (;;) {
+        const char *hit = strstr(cur, "\"address\":");
+        if (!hit) break;
+        const char *vp = hit + strlen("\"address\":");
+        while (*vp == ' ' || *vp == '\t' || *vp == '\n' || *vp == '\r') vp++;
+        WinEntry e;
+        memset(&e, 0, sizeof e);
+        const char *after = NULL;
+        if (!json_read_string_at(vp, e.addr, sizeof e.addr, &after)) {
+            cur = hit + 1;
+            continue;
+        }
+        const char *next = strstr(after, "\"address\":");
+        const char *seg_end = next ? next : end_all;
+        if (!json_find_string_in(after, seg_end, "class", e.cls, sizeof e.cls))
+            e.cls[0] = 0;
+        if (!json_find_string_in(after, seg_end, "title", e.title, sizeof e.title))
+            e.title[0] = 0;
+        if (e.addr[0] && (e.cls[0] || e.title[0]))
+            win_push(out, count, &cap, &e);
+        if (!next) break;
+        cur = next;
+    }
+    free(json);
+    return 0;
+}
+
+// Parse WM_CLASS from xprop output: WM_CLASS(STRING) = "instance", "Class".
+static void parse_wm_class(const char *cls, char *out, size_t cap) {
+    out[0] = 0;
+    if (!cls) return;
+    char *q = strrchr(cls, '"');
+    if (q && q > cls) {
+        char *p = q - 1;
+        while (p > cls && *p != '"') p--;
+        if (*p == '"' && q > p + 1) {
+            size_t n = (size_t)(q - p - 1);
+            if (n >= cap) n = cap - 1;
+            memcpy(out, p + 1, n);
+            out[n] = 0;
+        }
+    }
+}
+
+static int x11_windows(WinEntry **out, int *count) {
+    *out = NULL;
+    *count = 0;
+    char *ids = NULL;
+    char *av[] = { "xdotool", "search", "--onlyvisible", "--name", ".*", NULL };
+    if (run_argv(av, NULL, 0, 2000, &ids, 64 * 1024) != 0 || !ids) {
+        free(ids);
+        return 0;
+    }
+    int cap = 0;
+    char *save = ids;
+    while (save && *save) {
+        char *nl = strchr(save, '\n');
+        if (nl) *nl = 0;
+        char *id = save;
+        while (*id == ' ' || *id == '\t' || *id == '\r') id++;
+        size_t idn = strlen(id);
+        while (idn && (id[idn - 1] == ' ' || id[idn - 1] == '\t' ||
+                       id[idn - 1] == '\r'))
+            id[--idn] = 0;
+        int numeric = idn > 0;
+        for (size_t i = 0; i < idn; i++)
+            if (!isdigit((unsigned char)id[i])) { numeric = 0; break; }
+        if (numeric) {
+            WinEntry e;
+            memset(&e, 0, sizeof e);
+            snprintf(e.addr, sizeof e.addr, "%s", id);
+            char *title = NULL;
+            char *avt[] = { "xdotool", "getwindowname", id, NULL };
+            if (run_argv(avt, NULL, 0, 1000, &title, 1024) == 0 && title) {
+                trim_tail(title);
+                snprintf(e.title, sizeof e.title, "%s", title);
+            }
+            free(title);
+            if (have_exe("xprop")) {
+                char *cls = NULL;
+                char *avc[] = { "xprop", "-id", id, "WM_CLASS", NULL };
+                if (run_argv(avc, NULL, 0, 1000, &cls, 1024) == 0 && cls)
+                    parse_wm_class(cls, e.cls, sizeof e.cls);
+                free(cls);
+            }
+            if (e.title[0] || e.cls[0])
+                win_push(out, count, &cap, &e);
+        }
+        if (!nl) break;
+        save = nl + 1;
+    }
+    free(ids);
+    return 0;
+}
+
+static WinEntry *win_find(WinEntry *ws, int n, const char *match) {
+    for (int i = 0; i < n; i++)
+        if (has_ci(ws[i].title, match) || has_ci(ws[i].cls, match))
+            return &ws[i];
+    return NULL;
+}
+
+static void win_name(const WinEntry *w, char *out, size_t cap) {
+    if (w->title[0]) snprintf(out, cap, "%s", w->title);
+    else if (w->cls[0]) snprintf(out, cap, "%s", w->cls);
+    else snprintf(out, cap, "%s", w->addr);
+}
+
+static char *win_list_text(const WinEntry *ws, int n, const char *backend) {
+    (void)backend;
+    if (n <= 0) return strdup("No windows are open.");
+    DBuf b = {0};
+    char line[640];
+    int lim = n > 100 ? 100 : n;
+    for (int i = 0; i < lim; i++) {
+        snprintf(line, sizeof line, "- %s [%s] (%s)\n",
+                 ws[i].title[0] ? ws[i].title : "(untitled)",
+                 ws[i].cls[0] ? ws[i].cls : "?",
+                 ws[i].addr);
+        dbuf_add(&b, line, strlen(line), 64 * 1024);
+    }
+    if (n > lim) {
+        snprintf(line, sizeof line, "... and %d more\n", n - lim);
+        dbuf_add(&b, line, strlen(line), 0);
+    }
+    if (!b.p) return strdup("ERROR: out of memory");
+    trim_tail(b.p);
+    return b.p;
+}
+
+static int hypr_dispatch(const char *dispatcher, const char *arg, char **err) {
+    char *av[5];
+    int n = 0;
+    av[n++] = "hyprctl";
+    av[n++] = "dispatch";
+    av[n++] = (char *)dispatcher;
+    if (arg && *arg) av[n++] = (char *)arg;
+    av[n] = NULL;
+    if (run_simple(av, 2000) != 0) {
+        if (err) *err = kl_asprintf("hyprctl dispatch %s%s%s failed",
+                                    dispatcher, arg && *arg ? " " : "",
+                                    arg && *arg ? arg : "");
+        return -1;
+    }
+    return 0;
+}
+
+// List, focus, cycle or close windows through Hyprland (hyprctl) or X11
+// (xdotool/xprop). Every unsupported combination returns a concrete error.
+int agent_desktop_window(const char *action, const char *match,
+                         char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!action || !*action) action = "list";
+    if (!match) match = "";
+    static const char *const actions[] = {
+        "list", "focus", "next", "prev", "close"
+    };
+    int ok = 0;
+    for (size_t i = 0; i < sizeof actions / sizeof actions[0]; i++)
+        if (!strcmp(action, actions[i])) { ok = 1; break; }
+    if (!ok) {
+        if (err) *err = kl_asprintf("unsupported window action \"%s\" "
+                                    "(use list, focus, next, prev or close)", action);
+        return -1;
+    }
+    if (!strcmp(action, "focus") && !*match) {
+        if (err) *err = strdup("window focus needs a non-empty \"match\"");
+        return -1;
+    }
+    int hypr = has_wayland() && have_exe("hyprctl");
+    const char *disp = getenv("DISPLAY");
+    int have_disp = disp && *disp;
+    int x11 = !hypr && have_exe("xdotool") && have_disp;
+    if (!hypr && !x11) {
+        if (err) {
+            if (!hypr && have_exe("xdotool") && !have_disp)
+                *err = strdup("xdotool is installed but DISPLAY is not set "
+                              "(no X11 session)");
+            else
+                *err = strdup("no window manager backend available "
+                              "(install hyprctl for Hyprland or xdotool for X11)");
+        }
+        return -1;
+    }
+    if (hypr) {
+        if (!strcmp(action, "next") || !strcmp(action, "prev")) {
+            const char *arg = !strcmp(action, "prev") ? "prev" : NULL;
+            char *e = NULL;
+            if (hypr_dispatch("cyclenext", arg, &e) != 0) {
+                if (err) *err = e ? e : strdup("hyprctl dispatch cyclenext failed");
+                else free(e);
+                return -1;
+            }
+            if (out) *out = kl_asprintf("Focused the %s window.",
+                                        !strcmp(action, "prev") ? "previous" : "next");
+            return 0;
+        }
+        if (!strcmp(action, "close") && !*match) {
+            char *e = NULL;
+            if (hypr_dispatch("killactive", NULL, &e) != 0) {
+                if (err) *err = e ? e : strdup("hyprctl dispatch killactive failed");
+                else free(e);
+                return -1;
+            }
+            if (out) *out = strdup("Closed the active window.");
+            return 0;
+        }
+        WinEntry *ws = NULL;
+        int n = 0;
+        if (hypr_windows(&ws, &n) != 0) {
+            if (err) *err = strdup("hyprctl clients failed (is Hyprland running?)");
+            return -1;
+        }
+        if (!strcmp(action, "list")) {
+            if (out) *out = win_list_text(ws, n, "hyprland");
+            free(ws);
+            return 0;
+        }
+        WinEntry *w = win_find(ws, n, match);
+        if (!w) {
+            if (err) *err = kl_asprintf("no window matching \"%s\"", match);
+            free(ws);
+            return -1;
+        }
+        char name[384], arg[64];
+        win_name(w, name, sizeof name);
+        snprintf(arg, sizeof arg, "address:%s", w->addr);
+        char *e = NULL;
+        int is_focus = !strcmp(action, "focus");
+        int rc = hypr_dispatch(is_focus ? "focuswindow" : "closewindow", arg, &e);
+        if (rc != 0 && !is_focus) {
+            // Older Hyprland without closewindow: focus the match, then kill it.
+            free(e);
+            e = NULL;
+            rc = hypr_dispatch("focuswindow", arg, &e);
+            if (rc == 0) rc = hypr_dispatch("killactive", NULL, &e);
+        }
+        free(ws);
+        if (rc != 0) {
+            if (err) *err = e ? e : strdup("hyprctl window action failed");
+            else free(e);
+            return -1;
+        }
+        free(e);
+        if (out)
+            *out = kl_asprintf("%s %s.", is_focus ? "Focused" : "Closed", name);
+        return 0;
+    }
+    // X11 via xdotool.
+    if (!strcmp(action, "next") || !strcmp(action, "prev")) {
+        if (err) *err = strdup("window next/prev is not supported on X11 with "
+                               "xdotool; use focus with a title match");
+        return -1;
+    }
+    if (!strcmp(action, "list")) {
+        WinEntry *ws = NULL;
+        int n = 0;
+        x11_windows(&ws, &n);
+        if (out) *out = win_list_text(ws, n, "x11");
+        free(ws);
+        return 0;
+    }
+    if (!strcmp(action, "close") && !*match) {
+        char *id = NULL;
+        char *av1[] = { "xdotool", "getactivewindow", NULL };
+        if (run_argv(av1, NULL, 0, 1500, &id, 128) != 0 || !id) {
+            free(id);
+            if (err) *err = strdup("xdotool getactivewindow failed");
+            return -1;
+        }
+        trim_tail(id);
+        if (!*id) {
+            free(id);
+            if (err) *err = strdup("no active window to close");
+            return -1;
+        }
+        char *av2[] = { "xdotool", "windowclose", id, NULL };
+        int rc = run_simple(av2, 2000);
+        free(id);
+        if (rc != 0) {
+            if (err) *err = strdup("xdotool windowclose failed");
+            return -1;
+        }
+        if (out) *out = strdup("Closed the active window.");
+        return 0;
+    }
+    WinEntry *ws = NULL;
+    int n = 0;
+    x11_windows(&ws, &n);
+    WinEntry *w = win_find(ws, n, match);
+    if (!w) {
+        if (err) *err = kl_asprintf("no window matching \"%s\"", match);
+        free(ws);
+        return -1;
+    }
+    char name[384], id[48];
+    win_name(w, name, sizeof name);
+    snprintf(id, sizeof id, "%s", w->addr);
+    free(ws);
+    int is_focus = !strcmp(action, "focus");
+    char *av[] = { "xdotool", is_focus ? "windowactivate" : "windowclose",
+                   id, NULL };
+    if (run_simple(av, 2000) != 0) {
+        if (err) *err = kl_asprintf("xdotool %s failed",
+                                    is_focus ? "windowactivate" : "windowclose");
+        return -1;
+    }
+    if (out)
+        *out = kl_asprintf("%s %s.", is_focus ? "Focused" : "Closed", name);
+    return 0;
+}
+
 // ---- notifications ---------------------------------------------------------
 
 // Show a desktop notification through notify-send. The title and body are

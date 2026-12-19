@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 17 && plan.n == 3, "tools: agent has 17, plan has 3");
+    check(all.n == 19 && plan.n == 3, "tools: agent has 19, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -64,6 +64,8 @@ int main(void) {
           agent_tool_needs_approval("player") &&
           agent_tool_needs_approval("brightness") &&
           agent_tool_needs_approval("notify") &&
+          agent_tool_needs_approval("window") &&
+          !agent_tool_needs_approval("list_windows") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("active_window") &&
@@ -263,14 +265,21 @@ int main(void) {
               has(res, "no notification sender"),
               "desktop: notify reports missing backend");
         free(res); res = NULL;
+        check(agent_tool_run("list_windows", "{}", &res) == -1 &&
+              has(res, "no window manager backend"),
+              "desktop: list_windows reports missing backend");
+        free(res); res = NULL;
 
         const char *xdo =
             "#!/bin/sh\n"
             "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
             "case \"$1\" in\n"
             "  getactivewindow) echo 123 ;;\n"
-            "  getwindowname) echo \"Fake Editor\" ;;\n"
+            "  getwindowname) if [ \"$2\" = \"456\" ]; then echo \"Fake Terminal\"; else echo \"Fake Editor\"; fi ;;\n"
             "  getwindowgeometry) printf 'X=10\\nY=20\\nWIDTH=800\\nHEIGHT=600\\n' ;;\n"
+            "  search) printf '123\\n456\\n' ;;\n"
+            "  windowactivate) exit 0 ;;\n"
+            "  windowclose) exit 0 ;;\n"
             "  type) exit 0 ;;\n"
             "  key) exit 0 ;;\n"
             "  mousemove) exit 0 ;;\n"
@@ -347,6 +356,31 @@ int main(void) {
         snprintf(ntp, sizeof ntp, "%s/notify-send", db);
         f = fopen(ntp, "w");
         if (f) { fputs(nt, f); fclose(f); chmod(ntp, 0755); }
+
+        const char *xp =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "if [ \"$2\" = \"123\" ]; then\n"
+            "  echo 'WM_CLASS(STRING) = \"fake-editor\", \"FakeEditor\"'\n"
+            "else\n"
+            "  echo 'WM_CLASS(STRING) = \"terminal\", \"Terminal\"'\n"
+            "fi\n";
+        const char *hp =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$1\" in\n"
+            "  clients) echo '[{\"address\": \"0xabc\", \"class\": \"firefox\", "
+            "\"title\": \"Docs - Firefox\"},{\"address\": \"0xdef\", "
+            "\"class\": \"kitty\", \"title\": \"shell\"}]' ;;\n"
+            "  dispatch) exit 0 ;;\n"
+            "esac\n";
+        char xpp[600], hyp[600];
+        snprintf(xpp, sizeof xpp, "%s/xprop", db);
+        f = fopen(xpp, "w");
+        if (f) { fputs(xp, f); fclose(f); chmod(xpp, 0755); }
+        snprintf(hyp, sizeof hyp, "%s/hyprctl", db);
+        f = fopen(hyp, "w");
+        if (f) { fputs(hp, f); fclose(f); chmod(hyp, 0755); }
 
         setenv("KEPLER_DESK_LOG", logf, 1);
         char clipf[512];
@@ -453,6 +487,51 @@ int main(void) {
               "desktop: notify uses the default title");
         free(res); res = NULL;
 
+        check(agent_tool_run("list_windows", "{}", &res) == 0 &&
+              has(res, "- Fake Editor [FakeEditor] (123)") &&
+              has(res, "- Fake Terminal [Terminal] (456)"),
+              "desktop: list_windows parses xdotool windows");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"focus\",\"match\":\"terminal\"}", &res) == 0 &&
+              has(res, "Focused Fake Terminal."),
+              "desktop: window focus matches the app class");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"close\"}", &res) == 0 &&
+              has(res, "Closed the active window."),
+              "desktop: window close closes the active window");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"close\",\"match\":\"terminal\"}", &res) == 0 &&
+              has(res, "Closed Fake Terminal."),
+              "desktop: window close matches a title");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"focus\",\"match\":\"missing\"}", &res) == -1 &&
+              has(res, "no window matching"),
+              "desktop: window reports a missing match");
+        free(res); res = NULL;
+
+        // Hyprland backend (JSON clients + dispatch) under a Wayland session.
+        setenv("WAYLAND_DISPLAY", "wayland-test", 1);
+        check(agent_tool_run("list_windows", "{}", &res) == 0 &&
+              has(res, "- Docs - Firefox [firefox] (0xabc)") &&
+              has(res, "- shell [kitty] (0xdef)"),
+              "desktop: list_windows parses hyprctl clients");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"focus\",\"match\":\"firefox\"}", &res) == 0 &&
+              has(res, "Focused Docs - Firefox."),
+              "desktop: hyprctl focuswindow by address");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"close\",\"match\":\"kitty\"}", &res) == 0 &&
+              has(res, "Closed shell."),
+              "desktop: hyprctl closewindow by address");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"next\"}", &res) == 0,
+              "desktop: hyprctl cycles to the next window");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"prev\"}", &res) == 0,
+              "desktop: hyprctl cycles to the previous window");
+        free(res); res = NULL;
+        unsetenv("WAYLAND_DISPLAY");
+
         f = fopen(logf, "rb");
         char lg[4096] = "";
         if (f) { size_t n = fread(lg, 1, sizeof lg - 1, f); lg[n] = 0; fclose(f); }
@@ -474,8 +553,16 @@ int main(void) {
               has(lg, "play-pause") && has(lg, "next") &&
               has(lg, "set 70%") && has(lg, "set 10%+") && has(lg, "set 5%-") &&
               has(lg, "--app-name=Kepler -- Build finished") &&
-              has(lg, "--app-name=Kepler -- Kepler ping"),
-              "desktop: input, volume, player, brightness and notify helpers pass arguments");
+              has(lg, "--app-name=Kepler -- Kepler ping") &&
+              has(lg, "windowactivate 456") &&
+              has(lg, "windowclose 123") &&
+              has(lg, "windowclose 456") &&
+              has(lg, "-id 123 WM_CLASS") &&
+              has(lg, "dispatch focuswindow address:0xabc") &&
+              has(lg, "dispatch closewindow address:0xdef") &&
+              has(lg, "dispatch cyclenext") &&
+              has(lg, "dispatch cyclenext prev"),
+              "desktop: input, volume, media, browser, notify and window helpers pass arguments");
 
         check(agent_tool_run("open", "{}", &res) == -1 &&
               has(res, "needs a non-empty"), "desktop: open validates target");
@@ -509,6 +596,18 @@ int main(void) {
         free(res); res = NULL;
         check(agent_tool_run("notify", "{}", &res) == -1 &&
               has(res, "needs a non-empty"), "desktop: notify validates body");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"focus\"}", &res) == -1 &&
+              has(res, "needs a non-empty \"match\""),
+              "desktop: window focus requires match");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"jump\"}", &res) == -1 &&
+              has(res, "unsupported window action"),
+              "desktop: window validates action");
+        free(res); res = NULL;
+        check(agent_tool_run("window", "{\"action\":\"next\"}", &res) == -1 &&
+              has(res, "not supported on X11"),
+              "desktop: window next honestly unsupported on X11");
         free(res); res = NULL;
 
         // PulseAudio/pactl fallback when wpctl is not installed.
@@ -608,6 +707,8 @@ int main(void) {
         unlink(plp);
         unlink(brp);
         unlink(ntp);
+        unlink(xpp);
+        unlink(hyp);
         rmdir(db); rmdir(dtmp);
     }
 

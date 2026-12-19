@@ -33,5 +33,7 @@ int agent_desktop_player(const char *action, char **out, char **err);
 int agent_desktop_brightness(const char *action, int percent, int step,
                              char **out, char **err);
 int agent_desktop_notify(const char *title, const char *body, char **err);
+int agent_desktop_window(const char *action, const char *match,
+                         char **out, char **err);
 
 #endif

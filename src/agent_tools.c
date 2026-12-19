@@ -210,6 +210,17 @@ static const ChatTool g_agent[] = {
       "\"title\":{\"type\":\"string\",\"description\":\"Notification title (default Kepler).\"},"
       "\"body\":{\"type\":\"string\",\"description\":\"Notification text.\"}},"
       "\"required\":[\"body\"]}" },
+    { "list_windows",
+      "List open windows with title, application class and window id. Read-only.",
+      "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
+    { "window",
+      "Focus, cycle or close desktop windows. Actions: list, focus (needs "
+      "match: substring of title or app class), next, prev, close (optional "
+      "match; empty closes the active window).",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"action\":{\"type\":\"string\",\"description\":\"list, focus, next, prev or close.\"},"
+      "\"match\":{\"type\":\"string\",\"description\":\"Substring of the window title or application class.\"}},"
+      "\"required\":[]}" },
     { "active_window",
       "Describe the currently focused window: title, application, id, source and geometry.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -253,7 +264,8 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
                     !strcmp(name, "mouse") || !strcmp(name, "open") ||
                     !strcmp(name, "volume") || !strcmp(name, "player") ||
-                    !strcmp(name, "brightness") || !strcmp(name, "notify"));
+                    !strcmp(name, "brightness") || !strcmp(name, "notify") ||
+                    !strcmp(name, "window"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -420,6 +432,16 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
             snprintf(action, sizeof action, "status");
         return kl_asprintf("player(%s)", action);
+    } else if (!strcmp(name, "window")) {
+        char action[32] = "list", match[128] = "";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "list");
+        agent_arg_str(args, "match", match, sizeof match);
+        for (char *p = match; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+        if (!strcmp(action, "focus") || !strcmp(action, "close")) {
+            if (match[0]) return kl_asprintf("window(%s, %s)", action, match);
+        }
+        return kl_asprintf("window(%s)", action);
     } else if (!strcmp(name, "brightness")) {
         char action[32] = "get";
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
@@ -533,6 +555,21 @@ char *agent_tool_resource(const char *name, const char *args) {
     if (!strcmp(name, "notify")) {
         char *body = agent_arg_dup(args, "body");
         return body ? body : strdup("");
+    }
+    if (!strcmp(name, "window")) {
+        char action[32] = "list";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "list");
+        if (!strcmp(action, "focus") || !strcmp(action, "close")) {
+            char *match = agent_arg_dup(args, "match");
+            if (match && *match) {
+                char *r = kl_asprintf("%s:%s", action, match);
+                free(match);
+                return r;
+            }
+            free(match);
+        }
+        return strdup(action);
     }
     if (!strcmp(name, "active_window")) return strdup("active_window");
     if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
@@ -1161,6 +1198,30 @@ static int tool_notify(const char *args, char **out) {
     return 0;
 }
 
+static int tool_list_windows(char **out) {
+    char *err = NULL;
+    if (agent_desktop_window("list", "", out, &err) != 0) {
+        *out = err ? err : strdup("ERROR: cannot list windows.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_window(const char *args, char **out) {
+    char action[32] = "list", match[256] = "";
+    if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+        snprintf(action, sizeof action, "list");
+    if (agent_arg_str(args, "match", match, sizeof match) != 0) match[0] = 0;
+    char *err = NULL;
+    if (agent_desktop_window(action, match, out, &err) != 0) {
+        *out = err ? err : strdup("ERROR: window action failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 static int tool_mouse(const char *args, char **out) {
     char action[32] = "click", button[32] = "left";
     agent_arg_str(args, "action", action, sizeof action);
@@ -1199,6 +1260,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "player")) return tool_player(args, out);
     if (!strcmp(name, "brightness")) return tool_brightness(args, out);
     if (!strcmp(name, "notify")) return tool_notify(args, out);
+    if (!strcmp(name, "list_windows")) return tool_list_windows(out);
+    if (!strcmp(name, "window")) return tool_window(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
     if (!strcmp(name, "clipboard_read")) return tool_clipboard_read(out);
     if (!strcmp(name, "clipboard_write")) return tool_clipboard_write(args, out);
@@ -1207,7 +1270,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, write_file, run_command, screenshot, open, "
-                       "volume, player, brightness, notify, active_window, "
-                       "clipboard_read, clipboard_write, type_text, press_key, mouse.", name);
+                       "volume, player, brightness, notify, list_windows, "
+                       "window, active_window, clipboard_read, clipboard_write, "
+                       "type_text, press_key, mouse.", name);
     return -1;
 }
