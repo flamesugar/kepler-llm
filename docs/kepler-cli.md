@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -245,8 +245,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска
-  (`open`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`,
-  `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
+  (`open`, `volume`, `clipboard_read`, `clipboard_write`, `type_text`,
+  `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `active_window` и `screenshot`
   только читают и разрешены без вопроса.
@@ -254,8 +254,12 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
   умолчанию без shell (`xdg-open`, иначе `gio open`; пути `~`/`Desktop/`
-  раскрываются, цель с `-` отвергается). Рабочий стол обслуживают внешние
-  консольные помощники (`xdg-open`/`gio`, `hyprctl`, `xdotool`,
+  раскрываются, цель с `-` отвергается). `volume` читает/меняет громкость
+  вывода (`action`: `get`, `set` + `percent` 0–100, `up`/`down` + `step`,
+  `mute`/`unmute`/`toggle`) через `wpctl` (PipeWire, приоритет) или `pactl`
+  (PulseAudio); результат — `Volume: N% (muted|unmuted)`. Рабочий стол
+  обслуживают внешние консольные помощники (`xdg-open`/`gio`,
+  `wpctl`/`pactl`, `hyprctl`, `xdotool`,
   `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
   `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`); если нужного
   нет, инструмент возвращает конкретную ошибку.

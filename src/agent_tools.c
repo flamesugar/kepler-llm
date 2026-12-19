@@ -181,6 +181,15 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{"
       "\"target\":{\"type\":\"string\",\"description\":\"URL or file/directory path to open.\"}},"
       "\"required\":[\"target\"]}" },
+    { "volume",
+      "Read or change the default audio output volume (wpctl on PipeWire, "
+      "pactl on PulseAudio). Actions: get (default), set (percent 0-100), "
+      "up, down (optional step, default 5), mute, unmute or toggle.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"action\":{\"type\":\"string\",\"description\":\"get, set, up, down, mute, unmute or toggle.\"},"
+      "\"percent\":{\"type\":\"integer\",\"description\":\"Target volume 0-100 for action=set.\"},"
+      "\"step\":{\"type\":\"integer\",\"description\":\"Percent step for up/down (default 5).\"}},"
+      "\"required\":[]}" },
     { "active_window",
       "Describe the currently focused window: title, application, id, source and geometry.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -222,7 +231,8 @@ int agent_tool_needs_approval(const char *name) {
     return name && (!strcmp(name, "write_file") || !strcmp(name, "run_command") ||
                     !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
-                    !strcmp(name, "mouse") || !strcmp(name, "open"));
+                    !strcmp(name, "mouse") || !strcmp(name, "open") ||
+                    !strcmp(name, "volume"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -374,6 +384,16 @@ char *agent_tool_summary(const char *name, const char *args) {
             for (char *p = target; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
             return kl_asprintf("open(%s)", target);
         }
+    } else if (!strcmp(name, "volume")) {
+        char action[32] = "get";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "get");
+        if (!strcmp(action, "set"))
+            return kl_asprintf("volume(set %d%%)", agent_arg_int(args, "percent", -1));
+        if (!strcmp(action, "up") || !strcmp(action, "down"))
+            return kl_asprintf("volume(%s %d%%)", action,
+                               agent_arg_int(args, "step", 5));
+        return kl_asprintf("volume(%s)", action);
     } else if (!strcmp(name, "press_key")) {
         char key[96];
         if (agent_arg_str(args, "key", key, sizeof key) == 0)
@@ -447,6 +467,12 @@ char *agent_tool_resource(const char *name, const char *args) {
             return strdup(path);
         }
         return target;
+    }
+    if (!strcmp(name, "volume")) {
+        char action[32] = "get";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "get");
+        return strdup(action);
     }
     if (!strcmp(name, "active_window")) return strdup("active_window");
     if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
@@ -1010,6 +1036,21 @@ static int tool_open(const char *args, char **out) {
     return 0;
 }
 
+static int tool_volume(const char *args, char **out) {
+    char action[32] = "get";
+    if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+        snprintf(action, sizeof action, "get");
+    int percent = agent_arg_int(args, "percent", -1);
+    int step = agent_arg_int(args, "step", 5);
+    char *err = NULL;
+    if (agent_desktop_volume(action, percent, step, out, &err) != 0) {
+        *out = err ? err : strdup("ERROR: volume action failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 static int tool_mouse(const char *args, char **out) {
     char action[32] = "click", button[32] = "left";
     agent_arg_str(args, "action", action, sizeof action);
@@ -1044,6 +1085,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
     if (!strcmp(name, "open")) return tool_open(args, out);
+    if (!strcmp(name, "volume")) return tool_volume(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
     if (!strcmp(name, "clipboard_read")) return tool_clipboard_read(out);
     if (!strcmp(name, "clipboard_write")) return tool_clipboard_write(args, out);
@@ -1052,7 +1094,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, write_file, run_command, screenshot, open, "
-                       "active_window, clipboard_read, clipboard_write, type_text, "
-                       "press_key, mouse.", name);
+                       "volume, active_window, clipboard_read, clipboard_write, "
+                       "type_text, press_key, mouse.", name);
     return -1;
 }

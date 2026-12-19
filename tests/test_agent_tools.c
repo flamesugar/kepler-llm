@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 13 && plan.n == 3, "tools: agent has 13, plan has 3");
+    check(all.n == 14 && plan.n == 3, "tools: agent has 14, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -60,6 +60,7 @@ int main(void) {
           agent_tool_needs_approval("press_key") &&
           agent_tool_needs_approval("mouse") &&
           agent_tool_needs_approval("open") &&
+          agent_tool_needs_approval("volume") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("active_window") &&
@@ -243,6 +244,10 @@ int main(void) {
               has(res, "no desktop opener"),
               "desktop: open reports missing opener");
         free(res); res = NULL;
+        check(agent_tool_run("volume", "{}", &res) == -1 &&
+              has(res, "no volume backend"),
+              "desktop: volume reports missing backend");
+        free(res); res = NULL;
 
         const char *xdo =
             "#!/bin/sh\n"
@@ -290,6 +295,17 @@ int main(void) {
         if (f) { fputs(xopen, f); fclose(f); chmod(pth, 0755); }
         snprintf(pth, sizeof pth, "%s/import", db);   // keep for later unlink
 
+        const char *wp =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$1\" in\n"
+            "  get-volume) echo \"Volume: 0.35 [MUTED]\" ;;\n"
+            "esac\n";
+        char wpp[600], pap[600];
+        snprintf(wpp, sizeof wpp, "%s/wpctl", db);
+        f = fopen(wpp, "w");
+        if (f) { fputs(wp, f); fclose(f); chmod(wpp, 0755); }
+
         setenv("KEPLER_DESK_LOG", logf, 1);
         char clipf[512];
         snprintf(clipf, sizeof clipf, "%s/clip", dtmp);
@@ -333,6 +349,26 @@ int main(void) {
               "desktop: open expands Desktop paths");
         free(res); res = NULL;
 
+        check(agent_tool_run("volume", "{}", &res) == 0 &&
+              has(res, "Volume: 35% (muted)"),
+              "desktop: volume get parses wpctl");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"set\",\"percent\":60}", &res) == 0 &&
+              has(res, "Volume: 35% (muted)"),
+              "desktop: volume set succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"up\",\"step\":7}", &res) == 0,
+              "desktop: volume up succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"down\"}", &res) == 0,
+              "desktop: volume down succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"mute\"}", &res) == 0 &&
+              agent_tool_run("volume", "{\"action\":\"unmute\"}", &res) == 0 &&
+              agent_tool_run("volume", "{\"action\":\"toggle\"}", &res) == 0,
+              "desktop: volume mute/unmute/toggle succeed");
+        free(res); res = NULL;
+
         f = fopen(logf, "rb");
         char lg[4096] = "";
         if (f) { size_t n = fread(lg, 1, sizeof lg - 1, f); lg[n] = 0; fclose(f); }
@@ -342,8 +378,14 @@ int main(void) {
               has(lg, "click --repeat 1 1") &&
               has(lg, "click --repeat 2 5") &&
               has(lg, "https://example.com/a b") &&
-              has(lg, "note.txt"),
-              "desktop: input helpers pass expected arguments");
+              has(lg, "note.txt") &&
+              has(lg, "set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ 60%") &&
+              has(lg, "set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ 7%+") &&
+              has(lg, "set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ 5%-") &&
+              has(lg, "set-mute @DEFAULT_AUDIO_SINK@ 1") &&
+              has(lg, "set-mute @DEFAULT_AUDIO_SINK@ 0") &&
+              has(lg, "set-mute @DEFAULT_AUDIO_SINK@ toggle"),
+              "desktop: input and volume helpers pass expected arguments");
 
         check(agent_tool_run("open", "{}", &res) == -1 &&
               has(res, "needs a non-empty"), "desktop: open validates target");
@@ -351,6 +393,46 @@ int main(void) {
         check(agent_tool_run("open", "{\"target\":\"--bogus\"}", &res) == -1 &&
               has(res, "must not start with"), "desktop: open rejects options");
         free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"set\"}", &res) == -1 &&
+              has(res, "percent 0..100"), "desktop: volume validates percent");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"set\",\"percent\":150}", &res) == -1 &&
+              has(res, "percent 0..100"), "desktop: volume rejects out of range");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"jump\"}", &res) == -1 &&
+              has(res, "unsupported volume action"),
+              "desktop: volume validates action");
+        free(res); res = NULL;
+
+        // PulseAudio/pactl fallback when wpctl is not installed.
+        unlink(wpp);
+        const char *pa =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$1\" in\n"
+            "  get-sink-volume) echo \"Volume: front-left: 27525 /  42% / -1.00 dB, "
+            "front-right: 27525 /  42% / -1.00 dB\" ;;\n"
+            "  get-sink-mute) echo \"Mute: yes\" ;;\n"
+            "esac\n";
+        snprintf(pap, sizeof pap, "%s/pactl", db);
+        f = fopen(pap, "w");
+        if (f) { fputs(pa, f); fclose(f); chmod(pap, 0755); }
+        check(agent_tool_run("volume", "{}", &res) == 0 &&
+              has(res, "Volume: 42% (muted)"),
+              "desktop: volume falls back to pactl");
+        free(res); res = NULL;
+        check(agent_tool_run("volume", "{\"action\":\"set\",\"percent\":50}", &res) == 0 &&
+              agent_tool_run("volume", "{\"action\":\"up\",\"step\":3}", &res) == 0 &&
+              agent_tool_run("volume", "{\"action\":\"mute\"}", &res) == 0,
+              "desktop: pactl volume actions succeed");
+        free(res); res = NULL;
+        f = fopen(logf, "rb");
+        lg[0] = 0;
+        if (f) { size_t n = fread(lg, 1, sizeof lg - 1, f); lg[n] = 0; fclose(f); }
+        check(has(lg, "set-sink-volume @DEFAULT_SINK@ 50%") &&
+              has(lg, "set-sink-volume @DEFAULT_SINK@ +3%") &&
+              has(lg, "set-sink-mute @DEFAULT_SINK@ 1"),
+              "desktop: pactl helpers pass expected arguments");
         check(agent_tool_run("clipboard_write", "{}", &res) == -1 &&
               has(res, "needs a \"text\""), "desktop: clipboard_write validates text");
         free(res); res = NULL;
@@ -408,6 +490,8 @@ int main(void) {
         snprintf(pth, sizeof pth, "%s/import", db); unlink(pth);
         snprintf(pth, sizeof pth, "%s/ffmpeg", db); unlink(pth);
         snprintf(pth, sizeof pth, "%s/xdg-open", db); unlink(pth);
+        unlink(wpp);
+        unlink(pap);
         rmdir(db); rmdir(dtmp);
     }
 

@@ -718,6 +718,164 @@ int agent_desktop_open(const char *target, char **err) {
     return 0;
 }
 
+// ---- volume ----------------------------------------------------------------
+
+static int vol_get_wp(int *pct, int *muted, char **err) {
+    char *r = NULL;
+    char *av[] = { "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", NULL };
+    if (run_argv(av, NULL, 0, 1500, &r, 256) != 0 || !r) {
+        if (err) *err = strdup("wpctl get-volume failed (is PipeWire running?)");
+        free(r);
+        return -1;
+    }
+    float v = -1.0f;
+    if (sscanf(r, "Volume: %f", &v) != 1 || v < 0.0f) {
+        trim_tail(r);
+        if (err) *err = kl_asprintf("unexpected wpctl output: %s", r);
+        free(r);
+        return -1;
+    }
+    int m = strstr(r, "MUTED") != NULL;
+    int p = (int)(v * 100.0f + 0.5f);
+    if (p < 0) p = 0;
+    if (p > 100) p = 100;
+    *pct = p;
+    *muted = m;
+    free(r);
+    return 0;
+}
+
+static int vol_get_pa(int *pct, int *muted, char **err) {
+    char *r = NULL;
+    char *av[] = { "pactl", "get-sink-volume", "@DEFAULT_SINK@", NULL };
+    if (run_argv(av, NULL, 0, 1500, &r, 512) != 0 || !r) {
+        if (err) *err = strdup("pactl get-sink-volume failed (is PulseAudio/PipeWire running?)");
+        free(r);
+        return -1;
+    }
+    int p = -1;
+    for (char *q = strchr(r, '%'); q; q = strchr(q + 1, '%')) {
+        char *b = q;
+        while (b > r && isdigit((unsigned char)b[-1])) b--;
+        if (b < q) { p = (int)strtol(b, NULL, 10); break; }
+    }
+    free(r);
+    if (p < 0) {
+        if (err) *err = strdup("unexpected pactl volume output");
+        return -1;
+    }
+    if (p > 100) p = 100;
+    char *m = NULL;
+    char *avm[] = { "pactl", "get-sink-mute", "@DEFAULT_SINK@", NULL };
+    int mu = 0;
+    if (run_argv(avm, NULL, 0, 1500, &m, 128) == 0 && m)
+        mu = strstr(m, "yes") != NULL;
+    free(m);
+    *pct = p;
+    *muted = mu;
+    return 0;
+}
+
+// Read or change the default audio output volume. Uses wpctl (PipeWire)
+// when present, otherwise pactl (PulseAudio). The result is a short status
+// line in *out; *err carries a concrete reason on failure.
+int agent_desktop_volume(const char *action, int percent, int step,
+                         char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!action || !*action) action = "get";
+    int wp = have_exe("wpctl"), pa = !wp && have_exe("pactl");
+    if (!wp && !pa) {
+        if (err) *err = strdup("no volume backend available (install wpctl "
+                               "from WirePlumber or pactl from PulseAudio)");
+        return -1;
+    }
+    int mode = 0;   // 0 get, 1 set, 2 step, 3 mute family
+    if (!strcmp(action, "get")) {
+        mode = 0;
+    } else if (!strcmp(action, "set")) {
+        if (percent < 0 || percent > 100) {
+            if (err) *err = strdup("volume set needs percent 0..100");
+            return -1;
+        }
+        mode = 1;
+    } else if (!strcmp(action, "up") || !strcmp(action, "down")) {
+        if (step < 1 || step > 100) {
+            if (err) *err = strdup("volume step must be 1..100");
+            return -1;
+        }
+        mode = 2;
+    } else if (!strcmp(action, "mute") || !strcmp(action, "unmute") ||
+               !strcmp(action, "toggle")) {
+        mode = 3;
+    } else {
+        if (err) *err = kl_asprintf("unsupported volume action \"%s\" "
+                                    "(use get, set, up, down, mute, unmute or toggle)",
+                                    action);
+        return -1;
+    }
+    if (mode && wp) {
+        char val[32];
+        int rc;
+        if (mode == 1) {
+            snprintf(val, sizeof val, "%d%%", percent);
+            char *av[] = { "wpctl", "set-volume", "--limit", "1.0",
+                           "@DEFAULT_AUDIO_SINK@", val, NULL };
+            rc = run_simple(av, 2000);
+        } else if (mode == 2) {
+            snprintf(val, sizeof val, "%d%%%s", step, action[0] == 'u' ? "+" : "-");
+            char *av[] = { "wpctl", "set-volume", "--limit", "1.0",
+                           "@DEFAULT_AUDIO_SINK@", val, NULL };
+            rc = run_simple(av, 2000);
+        } else {
+            char *arg = (char *)(!strcmp(action, "mute") ? "1" :
+                                 !strcmp(action, "unmute") ? "0" : "toggle");
+            char *av[] = { "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", arg, NULL };
+            rc = run_simple(av, 2000);
+        }
+        if (rc != 0) {
+            if (err) *err = kl_asprintf("wpctl %s failed", action);
+            return -1;
+        }
+    } else if (mode && pa) {
+        char val[32];
+        int rc;
+        if (mode == 1) {
+            snprintf(val, sizeof val, "%d%%", percent);
+            char *av[] = { "pactl", "set-sink-volume", "@DEFAULT_SINK@", val, NULL };
+            rc = run_simple(av, 2000);
+        } else if (mode == 2) {
+            snprintf(val, sizeof val, "%s%d%%", action[0] == 'u' ? "+" : "-", step);
+            char *av[] = { "pactl", "set-sink-volume", "@DEFAULT_SINK@", val, NULL };
+            rc = run_simple(av, 2000);
+        } else {
+            char *arg = (char *)(!strcmp(action, "mute") ? "1" :
+                                 !strcmp(action, "unmute") ? "0" : "toggle");
+            char *av[] = { "pactl", "set-sink-mute", "@DEFAULT_SINK@", arg, NULL };
+            rc = run_simple(av, 2000);
+        }
+        if (rc != 0) {
+            if (err) *err = kl_asprintf("pactl %s failed", action);
+            return -1;
+        }
+    }
+    int pct = 0, muted = 0;
+    char *gerr = NULL;
+    int gr = wp ? vol_get_wp(&pct, &muted, &gerr) : vol_get_pa(&pct, &muted, &gerr);
+    if (gr != 0) {
+        free(gerr);
+        if (!mode) {
+            if (err) *err = strdup("could not read the current volume");
+            return -1;
+        }
+        if (out) *out = strdup("Volume updated.");
+        return 0;
+    }
+    if (out)
+        *out = kl_asprintf("Volume: %d%%%s", pct, muted ? " (muted)" : " (unmuted)");
+    return 0;
+}
+
 // ---- mouse -----------------------------------------------------------------
 
 int agent_desktop_mouse(const char *action, int x, int y, const char *button,
