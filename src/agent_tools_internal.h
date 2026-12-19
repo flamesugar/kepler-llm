@@ -36,4 +36,7 @@ int agent_desktop_notify(const char *title, const char *body, char **err);
 int agent_desktop_window(const char *action, const char *match,
                          char **out, char **err);
 
+// Read-only native system facts (agent_sysinfo.c).
+int agent_system_info(char **out);
+
 #endif

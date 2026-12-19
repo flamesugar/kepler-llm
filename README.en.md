@@ -306,9 +306,10 @@ kepler chat model.gguf --ctx auto
 give the model local tools: `agent` has `read_file`, `list_dir`, `write_file`
 and `run_command`, plus `view_image` and `screenshot` when a vision projector
 is available, and native desktop tools `open`, `volume`, `player`,
-`brightness`, `notify`, `list_windows`, `window`, `active_window`,
-`clipboard_read`, `clipboard_write`, `type_text`, `press_key` and `mouse`;
-`plan` is read-only (`read_file`, `list_dir`, `view_image`). `open` launches
+`brightness`, `notify`, `system_info`, `list_windows`, `window`,
+`active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`
+and `mouse`; `plan` is read-only (`read_file`, `list_dir`, `view_image`).
+`open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -319,18 +320,22 @@ and reports `Media: <status> - <artist> - <title>`. `brightness` reads or
 changes the screen brightness (`get`, `set N`, `up`/`down`) through
 `brightnessctl` and reports `Brightness: N%`. `notify` shows a desktop
 notification (`title`, `body`) through `notify-send` without a shell.
-`list_windows` only lists open windows (title, class, id), while `window`
+`system_info` reads native host facts (hostname, OS/kernel, uptime, load,
+CPU, memory/swap, free space on `$HOME`, battery and local time) from
+`uname`/`/proc`/sysfs/`statvfs` with no external helpers. `list_windows` only
+lists open windows (title, class, id), while `window`
 controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 `close` (with `match` or the active window). On Hyprland it uses
 `hyprctl clients -j` and `dispatch` (`focuswindow`/`closewindow` by address,
 `cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
-capture is available; `active_window` and `list_windows` are read-only, while
-clipboard, input, `open`, `volume`, `player`, `brightness`, `notify` and
-`window` ask for approval like writes and commands. Desktop actions use the
-existing command-line helpers (`xdg-open`/`gio`, `wpctl`/`pactl`, `playerctl`,
-`brightnessctl`, `notify-send`, `hyprctl`, `xprop`,
+capture is available; `active_window`, `list_windows` and `system_info` are
+read-only, while clipboard, input, `open`, `volume`, `player`, `brightness`,
+`notify` and `window` ask for approval like writes and commands. Desktop
+actions use the existing command-line helpers (`xdg-open`/`gio`,
+`wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
+`xprop`,
 `xdotool`, `grim`/`gnome-screenshot`/
 `spectacle`/`scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`,
 `wtype`, `ydotool`) and return concrete capability errors when none is
@@ -552,8 +557,8 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
-  are available under the permission policy.
+  `system_info`, `list_windows`, `window`, `active_window`, clipboard, typing,
+  keys, mouse) are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, session journal/`/resume`, remote
   llama.cpp engine support, a separate settings file, voice, mouse support

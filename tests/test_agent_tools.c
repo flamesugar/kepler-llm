@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 19 && plan.n == 3, "tools: agent has 19, plan has 3");
+    check(all.n == 20 && plan.n == 3, "tools: agent has 20, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -66,6 +66,7 @@ int main(void) {
           agent_tool_needs_approval("notify") &&
           agent_tool_needs_approval("window") &&
           !agent_tool_needs_approval("list_windows") &&
+          !agent_tool_needs_approval("system_info") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("active_window") &&
@@ -74,6 +75,12 @@ int main(void) {
     char args[1024];
     snprintf(args, sizeof args, "{\"path\":\"%s\"}", file);
     char *res = NULL;
+    check(agent_tool_run("system_info", "{}", &res) == 0 &&
+          has(res, "host: ") && has(res, "os: ") && has(res, "kernel: ") &&
+          has(res, "uptime: ") && has(res, "load: ") && has(res, "memory: ") &&
+          has(res, "disk ") && has(res, "time: "),
+          "tools: system_info reports native host facts");
+    free(res); res = NULL;
     check(agent_tool_run("read_file", args, &res) == 0 && has(res, "     1\talpha") &&
           has(res, "     4\tdelta"), "read_file: numbered lines");
     free(res); res = NULL;

@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -250,7 +250,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `active_window`,
-  `list_windows` и `screenshot` только читают и разрешены без вопроса.
+  `list_windows`, `system_info` и `screenshot` только читают и разрешены без
+  вопроса.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -268,7 +269,11 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   доступа — подсказка про группу `video`/udev. `notify` показывает
   уведомление рабочего стола (`title` — необязательный, по умолчанию
   `Kepler`; `body` — обязательный) через `notify-send`, текст передаётся
-  после `--` без shell. `list_windows` (без подтверждения) перечисляет окна
+  после `--` без shell. `system_info` (без подтверждения, без внешних
+  помощников) читает `uname`, `/proc/uptime`, `/proc/loadavg`, модель CPU из
+  `/proc/cpuinfo`, `/proc/meminfo` (память и swap), `statvfs($HOME)`, батарею
+  из `/sys/class/power_supply` и местное время; недоступные разделы
+  опускаются. `list_windows` (без подтверждения) перечисляет окна
   строками `- <заголовок> [<класс>] (<id>)`; `window` (с подтверждением,
   ресурс политики — действие, для `focus`/`close` с `match` —
   `focus:<match>`/`close:<match>`) умеет `focus` + `match` (подстрока

@@ -210,6 +210,10 @@ static const ChatTool g_agent[] = {
       "\"title\":{\"type\":\"string\",\"description\":\"Notification title (default Kepler).\"},"
       "\"body\":{\"type\":\"string\",\"description\":\"Notification text.\"}},"
       "\"required\":[\"body\"]}" },
+    { "system_info",
+      "Read native host facts: hostname, OS/kernel, uptime, load, CPU model, "
+      "memory/swap, home disk free space, battery and local time. Read-only.",
+      "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
     { "list_windows",
       "List open windows with title, application class and window id. Read-only.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -432,6 +436,8 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
             snprintf(action, sizeof action, "status");
         return kl_asprintf("player(%s)", action);
+    } else if (!strcmp(name, "system_info")) {
+        return strdup("system_info()");
     } else if (!strcmp(name, "window")) {
         char action[32] = "list", match[128] = "";
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
@@ -571,6 +577,7 @@ char *agent_tool_resource(const char *name, const char *args) {
         }
         return strdup(action);
     }
+    if (!strcmp(name, "system_info")) return strdup("system_info");
     if (!strcmp(name, "active_window")) return strdup("active_window");
     if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
     if (!strcmp(name, "clipboard_write") || !strcmp(name, "type_text")) {
@@ -1198,6 +1205,14 @@ static int tool_notify(const char *args, char **out) {
     return 0;
 }
 
+static int tool_system_info(char **out) {
+    if (agent_system_info(out) != 0) {
+        if (!*out) *out = strdup("ERROR: cannot read system information.");
+        return -1;
+    }
+    return 0;
+}
+
 static int tool_list_windows(char **out) {
     char *err = NULL;
     if (agent_desktop_window("list", "", out, &err) != 0) {
@@ -1260,6 +1275,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "player")) return tool_player(args, out);
     if (!strcmp(name, "brightness")) return tool_brightness(args, out);
     if (!strcmp(name, "notify")) return tool_notify(args, out);
+    if (!strcmp(name, "system_info")) return tool_system_info(out);
     if (!strcmp(name, "list_windows")) return tool_list_windows(out);
     if (!strcmp(name, "window")) return tool_window(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
@@ -1270,8 +1286,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, write_file, run_command, screenshot, open, "
-                       "volume, player, brightness, notify, list_windows, "
-                       "window, active_window, clipboard_read, clipboard_write, "
-                       "type_text, press_key, mouse.", name);
+                       "volume, player, brightness, notify, system_info, "
+                       "list_windows, window, active_window, clipboard_read, "
+                       "clipboard_write, type_text, press_key, mouse.", name);
     return -1;
 }
