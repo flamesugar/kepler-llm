@@ -29,5 +29,6 @@ int agent_desktop_mouse(const char *action, int x, int y, const char *button,
 int agent_desktop_open(const char *target, char **err);
 int agent_desktop_volume(const char *action, int percent, int step,
                          char **out, char **err);
+int agent_desktop_player(const char *action, char **out, char **err);
 
 #endif

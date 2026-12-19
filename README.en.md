@@ -305,17 +305,21 @@ kepler chat model.gguf --ctx auto
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `write_file`
 and `run_command`, plus `view_image` and `screenshot` when a vision projector
-is available, and native desktop tools `open`, `volume`, `active_window`,
-`clipboard_read`, `clipboard_write`, `type_text`, `press_key` and `mouse`;
-`plan` is read-only (`read_file`, `list_dir`, `view_image`). `open` launches
-a URL, file or directory with the default application (`xdg-open`/`gio`, no
-shell) and expands `~/...` and `Desktop/...` paths. `volume` reads or changes
-the default output volume (`get`, `set N`, `up`/`down`, `mute`/`unmute`/
-`toggle`) through `wpctl` or `pactl`. `screenshot target=active` captures
-the focused window and says so explicitly if only a full-desktop capture is
-available; `active_window` is read-only, while clipboard, input, `open` and
-`volume` ask for approval like writes and commands. Desktop actions use the
-existing command-line helpers (`xdg-open`/`gio`, `wpctl`/`pactl`, `hyprctl`,
+is available, and native desktop tools `open`, `volume`, `player`,
+`active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`
+and `mouse`; `plan` is read-only (`read_file`, `list_dir`, `view_image`).
+`open` launches a URL, file or directory with the default application
+(`xdg-open`/`gio`, no shell) and expands `~/...` and `Desktop/...` paths.
+`volume` reads or changes the default output volume (`get`, `set N`,
+`up`/`down`, `mute`/`unmute`/`toggle`) through `wpctl` or `pactl`. `player`
+queries or controls the active MPRIS media player (`status`, `play`,
+`pause`, `play-pause`, `next`, `previous`, `stop`) through `playerctl` and
+reports `Media: <status> - <artist> - <title>`. `screenshot target=active`
+captures the focused window and says so explicitly if only a full-desktop
+capture is available; `active_window` is read-only, while clipboard, input,
+`open`, `volume` and `player` ask for approval like writes and commands.
+Desktop actions use the existing command-line helpers
+(`xdg-open`/`gio`, `wpctl`/`pactl`, `playerctl`, `hyprctl`,
 `xdotool`, `grim`/`gnome-screenshot`/
 `spectacle`/`scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`,
 `wtype`, `ydotool`) and return concrete capability errors when none is
@@ -536,8 +540,8 @@ same machine).
   a Gemma 4 mmproj); its embeddings sit between `<|image>` and `<image|>`
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
-  native desktop tools (`open`, `volume`, `active_window`, clipboard, typing,
-  keys, mouse) are available under the permission policy.
+  native desktop tools (`open`, `volume`, `player`, `active_window`,
+  clipboard, typing, keys, mouse) are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
   servers, automatic context compaction, session journal/`/resume`, remote
   llama.cpp engine support, a separate settings file, voice, mouse support

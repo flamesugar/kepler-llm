@@ -876,6 +876,77 @@ int agent_desktop_volume(const char *action, int percent, int step,
     return 0;
 }
 
+// ---- media player ----------------------------------------------------------
+
+static int player_read_status(char **out, char **err) {
+    char *st = NULL;
+    char *av[] = { "playerctl", "status", NULL };
+    if (run_argv(av, NULL, 0, 1500, &st, 128) != 0 || !st) {
+        if (err) *err = strdup("no active media player (playerctl status failed)");
+        free(st);
+        return -1;
+    }
+    trim_tail(st);
+    if (!*st) {
+        if (err) *err = strdup("no active media player");
+        free(st);
+        return -1;
+    }
+    char *md = NULL;
+    char *avm[] = { "playerctl", "metadata", "--format",
+                    "{{artist}} - {{title}}", NULL };
+    int useful = 0;
+    if (run_argv(avm, NULL, 0, 1500, &md, 512) == 0 && md) {
+        trim_tail(md);
+        for (char *p = md; *p; p++)
+            if (isalnum((unsigned char)*p)) { useful = 1; break; }
+    }
+    if (useful) *out = kl_asprintf("Media: %s - %s", st, md);
+    else *out = kl_asprintf("Media: %s", st);
+    free(st);
+    free(md);
+    return 0;
+}
+
+// Query or control the active MPRIS media player through playerctl.
+int agent_desktop_player(const char *action, char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!action || !*action) action = "status";
+    static const char *const actions[] = {
+        "status", "play", "pause", "play-pause", "next", "previous", "stop"
+    };
+    int ok = 0;
+    for (size_t i = 0; i < sizeof actions / sizeof actions[0]; i++)
+        if (!strcmp(action, actions[i])) { ok = 1; break; }
+    if (!ok) {
+        if (err) *err = kl_asprintf("unsupported media action \"%s\" "
+                                    "(use status, play, pause, play-pause, "
+                                    "next, previous or stop)", action);
+        return -1;
+    }
+    if (!have_exe("playerctl")) {
+        if (err) *err = strdup("no media player controller available "
+                               "(install playerctl)");
+        return -1;
+    }
+    if (!strcmp(action, "status")) return player_read_status(out, err);
+    char *av[] = { "playerctl", (char *)action, NULL };
+    if (run_simple(av, 2000) != 0) {
+        if (err) *err = kl_asprintf("playerctl %s failed (is a media player running?)",
+                                    action);
+        return -1;
+    }
+    char *serr = NULL;
+    if (player_read_status(out, &serr) == 0) {
+        free(serr);
+        return 0;
+    }
+    free(serr);
+    if (out) *out = kl_asprintf("Media: %s sent.", action);
+    return 0;
+}
+
 // ---- mouse -----------------------------------------------------------------
 
 int agent_desktop_mouse(const char *action, int x, int y, const char *button,

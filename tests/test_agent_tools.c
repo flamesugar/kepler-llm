@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 14 && plan.n == 3, "tools: agent has 14, plan has 3");
+    check(all.n == 15 && plan.n == 3, "tools: agent has 15, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -61,6 +61,7 @@ int main(void) {
           agent_tool_needs_approval("mouse") &&
           agent_tool_needs_approval("open") &&
           agent_tool_needs_approval("volume") &&
+          agent_tool_needs_approval("player") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("active_window") &&
@@ -248,6 +249,10 @@ int main(void) {
               has(res, "no volume backend"),
               "desktop: volume reports missing backend");
         free(res); res = NULL;
+        check(agent_tool_run("player", "{}", &res) == -1 &&
+              has(res, "no media player controller"),
+              "desktop: player reports missing backend");
+        free(res); res = NULL;
 
         const char *xdo =
             "#!/bin/sh\n"
@@ -301,10 +306,20 @@ int main(void) {
             "case \"$1\" in\n"
             "  get-volume) echo \"Volume: 0.35 [MUTED]\" ;;\n"
             "esac\n";
-        char wpp[600], pap[600];
+        const char *pl =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$1\" in\n"
+            "  status) echo \"Playing\" ;;\n"
+            "  metadata) echo \"Fake Artist - Fake Song\" ;;\n"
+            "esac\n";
+        char wpp[600], pap[600], plp[600];
         snprintf(wpp, sizeof wpp, "%s/wpctl", db);
         f = fopen(wpp, "w");
         if (f) { fputs(wp, f); fclose(f); chmod(wpp, 0755); }
+        snprintf(plp, sizeof plp, "%s/playerctl", db);
+        f = fopen(plp, "w");
+        if (f) { fputs(pl, f); fclose(f); chmod(plp, 0755); }
 
         setenv("KEPLER_DESK_LOG", logf, 1);
         char clipf[512];
@@ -369,6 +384,18 @@ int main(void) {
               "desktop: volume mute/unmute/toggle succeed");
         free(res); res = NULL;
 
+        check(agent_tool_run("player", "{}", &res) == 0 &&
+              has(res, "Media: Playing - Fake Artist - Fake Song"),
+              "desktop: player status includes metadata");
+        free(res); res = NULL;
+        check(agent_tool_run("player", "{\"action\":\"play-pause\"}", &res) == 0 &&
+              has(res, "Media: Playing"),
+              "desktop: player action reports status");
+        free(res); res = NULL;
+        check(agent_tool_run("player", "{\"action\":\"next\"}", &res) == 0,
+              "desktop: player next succeeds");
+        free(res); res = NULL;
+
         f = fopen(logf, "rb");
         char lg[4096] = "";
         if (f) { size_t n = fread(lg, 1, sizeof lg - 1, f); lg[n] = 0; fclose(f); }
@@ -384,8 +411,11 @@ int main(void) {
               has(lg, "set-volume --limit 1.0 @DEFAULT_AUDIO_SINK@ 5%-") &&
               has(lg, "set-mute @DEFAULT_AUDIO_SINK@ 1") &&
               has(lg, "set-mute @DEFAULT_AUDIO_SINK@ 0") &&
-              has(lg, "set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-              "desktop: input and volume helpers pass expected arguments");
+              has(lg, "set-mute @DEFAULT_AUDIO_SINK@ toggle") &&
+              has(lg, "status") &&
+              has(lg, "metadata --format {{artist}} - {{title}}") &&
+              has(lg, "play-pause") && has(lg, "next"),
+              "desktop: input, volume and player helpers pass expected arguments");
 
         check(agent_tool_run("open", "{}", &res) == -1 &&
               has(res, "needs a non-empty"), "desktop: open validates target");
@@ -402,6 +432,10 @@ int main(void) {
         check(agent_tool_run("volume", "{\"action\":\"jump\"}", &res) == -1 &&
               has(res, "unsupported volume action"),
               "desktop: volume validates action");
+        free(res); res = NULL;
+        check(agent_tool_run("player", "{\"action\":\"jump\"}", &res) == -1 &&
+              has(res, "unsupported media action"),
+              "desktop: player validates action");
         free(res); res = NULL;
 
         // PulseAudio/pactl fallback when wpctl is not installed.
@@ -492,6 +526,7 @@ int main(void) {
         snprintf(pth, sizeof pth, "%s/xdg-open", db); unlink(pth);
         unlink(wpp);
         unlink(pap);
+        unlink(plp);
         rmdir(db); rmdir(dtmp);
     }
 

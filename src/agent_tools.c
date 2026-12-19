@@ -190,6 +190,12 @@ static const ChatTool g_agent[] = {
       "\"percent\":{\"type\":\"integer\",\"description\":\"Target volume 0-100 for action=set.\"},"
       "\"step\":{\"type\":\"integer\",\"description\":\"Percent step for up/down (default 5).\"}},"
       "\"required\":[]}" },
+    { "player",
+      "Query or control the active media player (MPRIS via playerctl). "
+      "Actions: status (default), play, pause, play-pause, next, previous or stop.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"action\":{\"type\":\"string\",\"description\":\"status, play, pause, play-pause, next, previous or stop.\"}},"
+      "\"required\":[]}" },
     { "active_window",
       "Describe the currently focused window: title, application, id, source and geometry.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -232,7 +238,7 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
                     !strcmp(name, "mouse") || !strcmp(name, "open") ||
-                    !strcmp(name, "volume"));
+                    !strcmp(name, "volume") || !strcmp(name, "player"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -394,6 +400,11 @@ char *agent_tool_summary(const char *name, const char *args) {
             return kl_asprintf("volume(%s %d%%)", action,
                                agent_arg_int(args, "step", 5));
         return kl_asprintf("volume(%s)", action);
+    } else if (!strcmp(name, "player")) {
+        char action[32] = "status";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "status");
+        return kl_asprintf("player(%s)", action);
     } else if (!strcmp(name, "press_key")) {
         char key[96];
         if (agent_arg_str(args, "key", key, sizeof key) == 0)
@@ -472,6 +483,12 @@ char *agent_tool_resource(const char *name, const char *args) {
         char action[32] = "get";
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
             snprintf(action, sizeof action, "get");
+        return strdup(action);
+    }
+    if (!strcmp(name, "player")) {
+        char action[32] = "status";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "status");
         return strdup(action);
     }
     if (!strcmp(name, "active_window")) return strdup("active_window");
@@ -1051,6 +1068,19 @@ static int tool_volume(const char *args, char **out) {
     return 0;
 }
 
+static int tool_player(const char *args, char **out) {
+    char action[32] = "status";
+    if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+        snprintf(action, sizeof action, "status");
+    char *err = NULL;
+    if (agent_desktop_player(action, out, &err) != 0) {
+        *out = err ? err : strdup("ERROR: media player action failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 static int tool_mouse(const char *args, char **out) {
     char action[32] = "click", button[32] = "left";
     agent_arg_str(args, "action", action, sizeof action);
@@ -1086,6 +1116,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
     if (!strcmp(name, "open")) return tool_open(args, out);
     if (!strcmp(name, "volume")) return tool_volume(args, out);
+    if (!strcmp(name, "player")) return tool_player(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
     if (!strcmp(name, "clipboard_read")) return tool_clipboard_read(out);
     if (!strcmp(name, "clipboard_write")) return tool_clipboard_write(args, out);
@@ -1094,7 +1125,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, write_file, run_command, screenshot, open, "
-                       "volume, active_window, clipboard_read, clipboard_write, "
-                       "type_text, press_key, mouse.", name);
+                       "volume, player, active_window, clipboard_read, "
+                       "clipboard_write, type_text, press_key, mouse.", name);
     return -1;
 }
