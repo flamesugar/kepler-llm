@@ -111,6 +111,23 @@ static void ew_arith_worker(void *arg, int id) {
     }
 }
 
+static inline float un_apply(int kind, float v, float p) {
+    switch (kind) {
+    case UN_SQRT: return sqrtf(v);
+    case UN_RECIP: return 1.0f / v;
+    case UN_SIGMOID: return 1.0f / (1.0f + expf(-v));
+    case UN_TANH: return tanhf(v);
+    case UN_EXP: return expf(v);
+    case UN_NEG: return -v;
+    case UN_CEIL: return ceilf(v);
+    case UN_ERF: return erff(v);
+    case UN_RELU: return v > 0 ? v : 0;
+    case UN_LEAKY: return v > 0 ? v : v * p;
+    case UN_SOFTPLUS: return v > 20 ? v : log1pf(expf(v));
+    default: return 0;
+    }
+}
+
 typedef struct {
     int kind;
     const void *a;
@@ -126,22 +143,11 @@ static void un_worker(void *arg, int id) {
     if (hi > j->n) hi = j->n;
     const float *va = j->a;
     float *vo = j->o;
-    for (size_t i = lo; i < hi; i++) {
-        switch (j->kind) {
-        case UN_SQRT: vo[i] = sqrtf(va[i]); break;
-        case UN_RECIP: vo[i] = 1.0f / va[i]; break;
-        case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
-        case UN_TANH: vo[i] = tanhf(va[i]); break;
-        case UN_EXP: vo[i] = expf(va[i]); break;
-        case UN_NEG: vo[i] = -va[i]; break;
-        case UN_CEIL: vo[i] = ceilf(va[i]); break;
-        case UN_ERF: vo[i] = erff(va[i]); break;
-        case UN_RELU: vo[i] = va[i] > 0 ? va[i] : 0; break;
-        case UN_LEAKY: vo[i] = va[i] > 0 ? va[i] : va[i] * j->p; break;
-        case UN_SOFTPLUS: vo[i] = va[i] > 20 ? va[i] : log1pf(expf(va[i])); break;
-        case UN_ISNAN: ((uint8_t *)j->o)[i] = isnan(va[i]) ? 1 : 0; break;
-        }
+    if (j->kind == UN_ISNAN) {
+        for (size_t i = lo; i < hi; i++) ((uint8_t *)j->o)[i] = isnan(va[i]) ? 1 : 0;
+        return;
     }
+    for (size_t i = lo; i < hi; i++) vo[i] = un_apply(j->kind, va[i], j->p);
 }
 
 // ---- cast / dynamic quantize / transpose workers --------------------------
@@ -392,31 +398,20 @@ int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param,
     int dt = kind == UN_NOT || kind == UN_ISNAN ? ONNX_BOOL : a->dtype;
     OtTensor *o = ox_ot_new(dt, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "out of memory");
-    if (kind != UN_NOT && a->nelem >= 65536 && par_threads() > 1) {
+    if (kind == UN_ISNAN) {
+        const float *va = fp(a);
+        uint8_t *bo = o->data;
+        for (size_t i = 0; i < a->nelem; i++) bo[i] = isnan(va[i]) ? 1 : 0;
+    } else if (kind != UN_NOT && a->nelem >= 65536 && par_threads() > 1) {
         int nt = par_threads();
         size_t chunk = (a->nelem + (size_t)nt - 1) / (size_t)nt;
         UnJob j = { .kind = kind, .a = a->data, .o = o->data,
                     .n = a->nelem, .chunk = chunk, .p = param };
         par_run(nt, un_worker, &j);
-    } else {
+    } else if (kind != UN_NOT) {
         const float *va = fp(a);
         float *vo = fw(o);
-        for (size_t i = 0; i < a->nelem; i++) {
-            switch (kind) {
-            case UN_SQRT: vo[i] = sqrtf(va[i]); break;
-            case UN_RECIP: vo[i] = 1.0f / va[i]; break;
-            case UN_SIGMOID: vo[i] = 1.0f / (1.0f + expf(-va[i])); break;
-            case UN_TANH: vo[i] = tanhf(va[i]); break;
-            case UN_EXP: vo[i] = expf(va[i]); break;
-            case UN_NEG: vo[i] = -va[i]; break;
-            case UN_CEIL: vo[i] = ceilf(va[i]); break;
-            case UN_ERF: vo[i] = erff(va[i]); break;
-            case UN_RELU: vo[i] = va[i] > 0 ? va[i] : 0; break;
-            case UN_LEAKY: vo[i] = va[i] > 0 ? va[i] : va[i] * param; break;
-            case UN_SOFTPLUS: vo[i] = va[i] > 20 ? va[i] : log1pf(expf(va[i])); break;
-            case UN_ISNAN: ((uint8_t *)o->data)[i] = isnan(va[i]) ? 1 : 0; break;
-            }
-        }
+        for (size_t i = 0; i < a->nelem; i++) vo[i] = un_apply(kind, va[i], param);
     }
     if (kind == UN_NOT) {
         const uint8_t *b = a->data;
@@ -1174,6 +1169,50 @@ int32_t ox_zp_at(const OtTensor *t, size_t i) {
 
 // ---- matmul ---------------------------------------------------------------
 
+// Broadcast the batch dimensions of two >=2-D operands into `od` and report
+// the operand batch ranks.
+static int bcast_batch_dims(const OtTensor *a, const OtTensor *b,
+                            int *abd, int *bbd, int *bd_out, int64_t *od,
+                            int max_bd, char *err, size_t cap, const char *op) {
+    int ab = a->ndim - 2, bb = b->ndim - 2;
+    int bd = ab > bb ? ab : bb;
+    *abd = ab; *bbd = bb; *bd_out = bd;
+    if (bd > max_bd) return ox_fail(err, cap, "%s rank too large", op);
+    for (int i = 0; i < bd; i++) {
+        int ia = ab - bd + i, ib = bb - bd + i;
+        int64_t da = ia >= 0 ? a->dim[ia] : 1;
+        int64_t db = ib >= 0 ? b->dim[ib] : 1;
+        if (da != db && da != 1 && db != 1)
+            return ox_fail(err, cap, "%s batch mismatch", op);
+        od[i] = da > db ? da : db;
+    }
+    return 0;
+}
+
+// Map one output batch index onto the corresponding operand batch offsets.
+static void bcast_batch_offsets(size_t bt, int bd, const int64_t *od,
+                                const OtTensor *a, int abd,
+                                const OtTensor *b, int bbd,
+                                size_t *ai, size_t *bi) {
+    *ai = *bi = 0;
+    if (!bd) return;
+    int idx[OX_MAX_DIM] = {0};
+    size_t rem = bt;
+    for (int i = bd - 1; i >= 0; i--) {
+        idx[i] = (int)(rem % (size_t)od[i]);
+        rem /= (size_t)od[i];
+    }
+    size_t astep = 1, bstep = 1;
+    for (int i = abd - 1; i >= 0; i--) {
+        if (a->dim[i] != 1) *ai += (size_t)idx[bd - abd + i] * astep;
+        astep *= (size_t)a->dim[i];
+    }
+    for (int i = bbd - 1; i >= 0; i--) {
+        if (b->dim[i] != 1) *bi += (size_t)idx[bd - bbd + i] * bstep;
+        bstep *= (size_t)b->dim[i];
+    }
+}
+
 int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *b = ox_map_find(x, n->inputs[1])->t;
@@ -1198,19 +1237,11 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (M > INT32_MAX || K > INT32_MAX || N > INT32_MAX)
         return ox_fail(err, cap, "matmul shape exceeds int32");
 
-    int abd = A->ndim - 2, bbd = B->ndim - 2;
-    int bd = abd > bbd ? abd : bbd;
+    int abd, bbd, bd;
     int64_t od[OX_MAX_DIM];
-    int nd = 0;
-    for (int i = 0; i < bd; i++) {
-        int ia = abd - bd + i, ib = bbd - bd + i;
-        int64_t da = ia >= 0 ? A->dim[ia] : 1;
-        int64_t db = ib >= 0 ? B->dim[ib] : 1;
-        if (da != db && da != 1 && db != 1)
-            return ox_fail(err, cap, "matmul batch mismatch");
-        od[nd++] = da > db ? da : db;
-    }
-    if (nd > OX_MAX_DIM) return ox_fail(err, cap, "rank too large");
+    if (bcast_batch_dims(A, B, &abd, &bbd, &bd, od, OX_MAX_DIM, err, cap, "matmul"))
+        return -1;
+    int nd = bd;
     if (!a1) od[nd++] = M;
     if (!b1) od[nd++] = N;
     OtTensor *o = ox_ot_new(a->dtype, nd, od);
@@ -1220,25 +1251,8 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     for (int i = 0; i < bd; i++) batches *= (size_t)od[i];
 
     for (size_t bt = 0; bt < batches; bt++) {
-        // Decompose bt into batch multi-index to map A/B operands.
-        size_t ai = 0, bi = 0;
-        if (bd) {
-            int idx[OX_MAX_DIM] = {0};
-            size_t rem = bt;
-            for (int i = bd - 1; i >= 0; i--) { idx[i] = (int)(rem % (size_t)od[i]); rem /= (size_t)od[i]; }
-            // Map output batch index onto A batch index (broadcast = 0).
-            size_t astep = 1, bstep = 1;
-            for (int i = abd - 1; i >= 0; i--) {
-                int oi = bd - abd + i;
-                if (A->dim[i] != 1) ai += (size_t)idx[oi] * astep;
-                astep *= (size_t)A->dim[i];
-            }
-            for (int i = bbd - 1; i >= 0; i--) {
-                int oi = bd - bbd + i;
-                if (B->dim[i] != 1) bi += (size_t)idx[oi] * bstep;
-                bstep *= (size_t)B->dim[i];
-            }
-        }
+        size_t ai, bi;
+        bcast_batch_offsets(bt, bd, od, A, abd, B, bbd, &ai, &bi);
         const float *Ap = fp(A) + ai * (size_t)M * (size_t)K;
         const float *Bp = fp(B) + bi * (size_t)K * (size_t)N;
         float *Op = fw(o) + bt * (size_t)M * (size_t)N;
@@ -1397,18 +1411,10 @@ int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
     int64_t M = a->dim[a->ndim - 2], K = a->dim[a->ndim - 1];
     int64_t K2 = b->dim[b->ndim - 2], N = b->dim[b->ndim - 1];
     if (K != K2) return ox_fail(err, cap, "MatMulInteger K mismatch");
-    int abd = a->ndim - 2, bbd = b->ndim - 2;
-    int bd = abd > bbd ? abd : bbd;
-    if (bd > 4) return ox_fail(err, cap, "MatMulInteger rank too large");
+    int abd, bbd, bd;
     int64_t od[OX_MAX_DIM];
-    for (int i = 0; i < bd; i++) {
-        int ia = abd - bd + i, ib = bbd - bd + i;
-        int64_t da = ia >= 0 ? a->dim[ia] : 1;
-        int64_t db = ib >= 0 ? b->dim[ib] : 1;
-        if (da != db && da != 1 && db != 1)
-            return ox_fail(err, cap, "MatMulInteger batch mismatch");
-        od[i] = da > db ? da : db;
-    }
+    if (bcast_batch_dims(a, b, &abd, &bbd, &bd, od, 4, err, cap, "MatMulInteger"))
+        return -1;
     od[bd] = M;
     od[bd + 1] = N;
     OtTensor *o = ox_ot_new(ONNX_INT32, bd + 2, od);
@@ -1453,26 +1459,8 @@ int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
         return ox_fail(err, cap, "out of memory");
     }
 
-    for (size_t bt = 0; bt < batches; bt++) {
-        size_t ai = 0, bi = 0;
-        if (bd) {
-            int idx[OX_MAX_DIM] = {0};
-            size_t rem = bt;
-            for (int i = bd - 1; i >= 0; i--) { idx[i] = (int)(rem % (size_t)od[i]); rem /= (size_t)od[i]; }
-            size_t step = 1;
-            for (int i = abd - 1; i >= 0; i--) {
-                if (a->dim[i] != 1) ai += (size_t)idx[bd - abd + i] * step;
-                step *= (size_t)a->dim[i];
-            }
-            step = 1;
-            for (int i = bbd - 1; i >= 0; i--) {
-                if (b->dim[i] != 1) bi += (size_t)idx[bd - bbd + i] * step;
-                step *= (size_t)b->dim[i];
-            }
-        }
-        aoff[bt] = ai;
-        boff[bt] = bi;
-    }
+    for (size_t bt = 0; bt < batches; bt++)
+        bcast_batch_offsets(bt, bd, od, a, abd, b, bbd, &aoff[bt], &boff[bt]);
 
     MiJob job = {
         .M = M, .K = K, .N = N,
@@ -1551,6 +1539,22 @@ int ox_exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 
 // ---- conv -----------------------------------------------------------------
 
+// Shared Conv/ConvTranspose 1-D attributes with their ONNX defaults.
+static void conv_attrs(const OnnxNode *n, int64_t *group, int64_t *stride,
+                       int64_t *dil, int64_t *p0, int64_t *p1) {
+    *group = 1; *stride = 1; *dil = 1; *p0 = 0; *p1 = 0;
+    ox_attr_i(n, "group", group);
+    const OnnxAttr *st = onnx_attr(n, "strides");
+    if (st && st->n_ints) *stride = st->ints[0];
+    const OnnxAttr *dl = onnx_attr(n, "dilations");
+    if (dl && dl->n_ints) *dil = dl->ints[0];
+    const OnnxAttr *pd = onnx_attr(n, "pads");
+    if (pd && pd->n_ints) {
+        *p0 = pd->ints[0];
+        *p1 = pd->n_ints > 1 ? pd->ints[1] : *p0;
+    }
+}
+
 int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *w = ox_map_find(x, n->inputs[1])->t;
@@ -1559,17 +1563,8 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (a->ndim != 3) return ox_fail(err, cap, "conv: only Conv1d (rank 3) is implemented");
     int64_t N = a->dim[0], C = a->dim[1], L = a->dim[2];
     int64_t M = w->dim[0], Cg = w->dim[1], K = w->dim[2];
-    int64_t group = 1, stride = 1, dil = 1, p0 = 0, p1 = 0;
-    ox_attr_i(n, "group", &group);
-    const OnnxAttr *st = onnx_attr(n, "strides");
-    if (st && st->n_ints) stride = st->ints[0];
-    const OnnxAttr *dl = onnx_attr(n, "dilations");
-    if (dl && dl->n_ints) dil = dl->ints[0];
-    const OnnxAttr *pd = onnx_attr(n, "pads");
-    if (pd && pd->n_ints) {
-        p0 = pd->ints[0];
-        p1 = pd->n_ints > 1 ? pd->ints[1] : p0;
-    }
+    int64_t group, stride, dil, p0, p1;
+    conv_attrs(n, &group, &stride, &dil, &p0, &p1);
     if (C != Cg * group) return ox_fail(err, cap, "conv: C=%lld != %lld*%lld",
                                      (long long)C, (long long)Cg, (long long)group);
     int64_t Lout = (L + p0 + p1 - dil * (K - 1) - 1) / stride + 1;
@@ -1924,33 +1919,39 @@ int ox_exec_cumsum(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+static int nonzero_dtype_ok(int dtype) {
+    switch (dtype) {
+    case ONNX_FLOAT: case ONNX_INT64: case ONNX_INT32:
+    case ONNX_UINT8: case ONNX_INT8: case ONNX_BOOL: return 1;
+    default: return 0;
+    }
+}
+
+static int nonzero_at(const OtTensor *a, size_t i) {
+    switch (a->dtype) {
+    case ONNX_FLOAT: return fp(a)[i] != 0;
+    case ONNX_INT64: return ((const int64_t *)a->data)[i] != 0;
+    case ONNX_INT32: return ((const int32_t *)a->data)[i] != 0;
+    case ONNX_UINT8:
+    case ONNX_INT8:
+    case ONNX_BOOL: return ((const uint8_t *)a->data)[i] != 0;
+    default: return 0;
+    }
+}
+
 int ox_exec_nonzero(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    if (!nonzero_dtype_ok(a->dtype))
+        return ox_fail(err, cap, "NonZero: dtype %d", a->dtype);
     size_t count = 0;
-    for (size_t i = 0; i < a->nelem; i++) {
-        int nz;
-        switch (a->dtype) {
-        case ONNX_FLOAT: nz = fp(a)[i] != 0; break;
-        case ONNX_INT64: nz = ((const int64_t *)a->data)[i] != 0; break;
-        case ONNX_INT32: nz = ((const int32_t *)a->data)[i] != 0; break;
-        case ONNX_UINT8: nz = ((const uint8_t *)a->data)[i] != 0; break;
-        case ONNX_INT8: nz = ((const int8_t *)a->data)[i] != 0; break;
-        case ONNX_BOOL: nz = ((const uint8_t *)a->data)[i] != 0; break;
-        default: return ox_fail(err, cap, "NonZero: dtype %d", a->dtype);
-        }
-        count += nz ? 1 : 0;
-    }
+    for (size_t i = 0; i < a->nelem; i++) count += nonzero_at(a, i) ? 1 : 0;
     int64_t od[2] = { a->ndim, (int64_t)count };
     OtTensor *o = ox_ot_new(ONNX_INT64, 2, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t pos = 0;
     int idx[OX_MAX_DIM] = {0};
     for (size_t i = 0; i < a->nelem; i++) {
-        int nz = a->dtype == ONNX_FLOAT ? fp(a)[i] != 0
-               : a->dtype == ONNX_INT64 ? ((const int64_t *)a->data)[i] != 0
-               : a->dtype == ONNX_INT32 ? ((const int32_t *)a->data)[i] != 0
-               : ((const uint8_t *)a->data)[i] != 0;
-        if (nz) {
+        if (nonzero_at(a, i)) {
             for (int d = 0; d < a->ndim; d++)
                 ((int64_t *)o->data)[(size_t)d * count + pos] = idx[d];
             pos++;
@@ -1973,17 +1974,8 @@ int ox_exec_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         return ox_fail(err, cap, "ConvTranspose: only ConvTranspose1d is implemented");
     int64_t N = a->dim[0], Cin = a->dim[1], L = a->dim[2];
     int64_t Cg = w->dim[0], mg = w->dim[1], K = w->dim[2];
-    int64_t group = 1, stride = 1, dil = 1, p0 = 0, p1 = 0, opad = 0;
-    ox_attr_i(n, "group", &group);
-    const OnnxAttr *st = onnx_attr(n, "strides");
-    if (st && st->n_ints) stride = st->ints[0];
-    const OnnxAttr *dl = onnx_attr(n, "dilations");
-    if (dl && dl->n_ints) dil = dl->ints[0];
-    const OnnxAttr *pd = onnx_attr(n, "pads");
-    if (pd && pd->n_ints) {
-        p0 = pd->ints[0];
-        p1 = pd->n_ints > 1 ? pd->ints[1] : p0;
-    }
+    int64_t group, stride, dil, p0, p1, opad = 0;
+    conv_attrs(n, &group, &stride, &dil, &p0, &p1);
     const OnnxAttr *op = onnx_attr(n, "output_padding");
     if (op && op->n_ints) opad = op->ints[0];
     if (Cin != Cg * group) return ox_fail(err, cap, "ConvTranspose: C mismatch");
