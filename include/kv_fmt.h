@@ -7,6 +7,7 @@
 #define KEPLER_KV_FMT_H
 
 #include <stddef.h>
+#include <string.h>
 
 // Storage codes shared by KLLM_KV_K / kv_type and the GPU kernels.
 enum {
@@ -15,6 +16,14 @@ enum {
     KV_Q4  = 2,   // packed 4-bit V, one f32 per 32 values
     KV_Q6  = 3    // packed 6-bit, one f32 per 32 values (K and V independent)
 };
+
+// Config string -> storage code (unknown values fall back to q8).
+static inline int kv_code(const char *s) {
+    if (!strcmp(s, "f16")) return KV_F16;
+    if (!strcmp(s, "q4_0")) return KV_Q4;
+    if (!strcmp(s, "q6_0")) return KV_Q6;
+    return KV_Q8;
+}
 
 // Packed formats index one warp per 32-value block; the kernels are only
 // built for head_dim=256, so anything else falls back to q8 at runtime.
