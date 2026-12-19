@@ -252,7 +252,8 @@ int  feed_text(Chat *c, const char *text, int *ntok, double *ms);
 int  vision_init(Chat *c);
 void hist_drop_prefix(Chat *c, int n);
 
-// Slash commands, mode/config and updates (tools/chat_cmd.c).
+// Slash commands and mode/config (tools/chat_cmd.c); re-exec and self-update
+// live in tools/chat_update.c.
 extern const char *g_exe;
 void cfg_from_chat(Chat *c);
 void chat_apply_cfg(Chat *c);
