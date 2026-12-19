@@ -876,6 +876,127 @@ int agent_desktop_volume(const char *action, int percent, int step,
     return 0;
 }
 
+// ---- notifications ---------------------------------------------------------
+
+// Show a desktop notification through notify-send. The title and body are
+// passed as argv (after --), never through a shell.
+int agent_desktop_notify(const char *title, const char *body, char **err) {
+    if (err) *err = NULL;
+    if (!body || !*body) {
+        if (err) *err = strdup("notify needs a non-empty body");
+        return -1;
+    }
+    if (!title || !*title) title = "Kepler";
+    if (!have_exe("notify-send")) {
+        if (err) *err = strdup("no notification sender available "
+                               "(install libnotify / notify-send)");
+        return -1;
+    }
+    char *av[] = { "notify-send", "--app-name=Kepler", "--",
+                   (char *)title, (char *)body, NULL };
+    if (run_simple(av, 2000) != 0) {
+        if (err) *err = strdup("notify-send failed (is a notification daemon running?)");
+        return -1;
+    }
+    return 0;
+}
+
+// ---- brightness ------------------------------------------------------------
+
+static int bright_get(int *pct, char **err) {
+    char *cur = NULL, *max = NULL;
+    char *av1[] = { "brightnessctl", "get", NULL };
+    if (run_argv(av1, NULL, 0, 1500, &cur, 128) != 0 || !cur) {
+        if (err) *err = strdup("brightnessctl get failed (is a backlight device present?)");
+        free(cur);
+        return -1;
+    }
+    char *av2[] = { "brightnessctl", "max", NULL };
+    if (run_argv(av2, NULL, 0, 1500, &max, 128) != 0 || !max) {
+        if (err) *err = strdup("brightnessctl max failed (is a backlight device present?)");
+        free(cur);
+        free(max);
+        return -1;
+    }
+    trim_tail(cur);
+    trim_tail(max);
+    char *e1 = NULL, *e2 = NULL;
+    long c = strtol(cur, &e1, 10), m = strtol(max, &e2, 10);
+    int ok = e1 != cur && e2 != max && m > 0;
+    if (!ok) {
+        if (err) *err = kl_asprintf("unexpected brightnessctl output: %s / %s", cur, max);
+    } else {
+        long p = (c * 100 + m / 2) / m;
+        if (p < 0) p = 0;
+        if (p > 100) p = 100;
+        *pct = (int)p;
+    }
+    free(cur);
+    free(max);
+    return ok ? 0 : -1;
+}
+
+// Read or change the screen backlight brightness through brightnessctl.
+int agent_desktop_brightness(const char *action, int percent, int step,
+                             char **out, char **err) {
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (!action || !*action) action = "get";
+    int mode = 0;   // 0 get, 1 set, 2 up/down
+    if (!strcmp(action, "get")) {
+        mode = 0;
+    } else if (!strcmp(action, "set")) {
+        if (percent < 0 || percent > 100) {
+            if (err) *err = strdup("brightness set needs percent 0..100");
+            return -1;
+        }
+        mode = 1;
+    } else if (!strcmp(action, "up") || !strcmp(action, "down")) {
+        if (step < 1 || step > 100) {
+            if (err) *err = strdup("brightness step must be 1..100");
+            return -1;
+        }
+        mode = 2;
+    } else {
+        if (err) *err = kl_asprintf("unsupported brightness action \"%s\" "
+                                    "(use get, set, up or down)", action);
+        return -1;
+    }
+    if (!have_exe("brightnessctl")) {
+        if (err) *err = strdup("no brightness backend available "
+                               "(install brightnessctl)");
+        return -1;
+    }
+    if (mode) {
+        char val[32];
+        if (mode == 1) snprintf(val, sizeof val, "%d%%", percent);
+        else snprintf(val, sizeof val, "%d%%%s", step,
+                      action[0] == 'u' ? "+" : "-");
+        char *av[] = { "brightnessctl", "set", val, NULL };
+        if (run_simple(av, 2000) != 0) {
+            if (err) *err = kl_asprintf("brightnessctl set %s failed "
+                                        "(permission denied? check the video "
+                                        "group or udev rules)", val);
+            return -1;
+        }
+    }
+    int pct = 0;
+    char *gerr = NULL;
+    if (bright_get(&pct, &gerr) != 0) {
+        if (mode) {
+            free(gerr);
+            if (out) *out = strdup("Brightness updated.");
+            return 0;
+        }
+        if (err) *err = gerr ? gerr : strdup("could not read the current brightness");
+        else free(gerr);
+        return -1;
+    }
+    free(gerr);
+    if (out) *out = kl_asprintf("Brightness: %d%%", pct);
+    return 0;
+}
+
 // ---- media player ----------------------------------------------------------
 
 static int player_read_status(char **out, char **err) {

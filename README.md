@@ -298,21 +298,25 @@ kepler chat model.gguf --ctx auto
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
 `write_file`, `run_command`, при подключённом vision-проекторе ещё
 `view_image` и `screenshot`, а также нативные инструменты рабочего стола
-`open`, `volume`, `player`, `active_window`, `clipboard_read`,
-`clipboard_write`, `type_text`, `press_key` и `mouse`; в `plan` — только
-чтение (`read_file`, `list_dir`, `view_image`). `open` открывает
-URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без shell;
-пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
+`open`, `volume`, `player`, `brightness`, `notify`, `active_window`,
+`clipboard_read`, `clipboard_write`, `type_text`, `press_key` и `mouse`; в
+`plan` — только чтение (`read_file`, `list_dir`, `view_image`). `open`
+открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
+shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
 через `wpctl` или `pactl`. `player` спрашивает статус и управляет активным
 медиаплеером MPRIS (`status`, `play`, `pause`, `play-pause`, `next`,
 `previous`, `stop`) через `playerctl` и возвращает `Media: <статус> -
-<исполнитель> - <трек>`. `screenshot target=active` снимает активное окно
-и честно сообщает, если доступен только снимок всего экрана;
+<исполнитель> - <трек>`. `brightness` читает и меняет яркость экрана
+(`get`, `set N`, `up`/`down`) через `brightnessctl` и возвращает
+`Brightness: N%`. `notify` показывает уведомление рабочего стола (`title`,
+`body`) через `notify-send` без shell. `screenshot target=active` снимает
+активное окно и честно сообщает, если доступен только снимок всего экрана;
 `active_window` только читает, а буфер обмена, ввод, запуск `open`,
-`volume` и `player` требуют подтверждения, как запись и команды. Для
-действий используются уже установленные консольные помощники
-(`xdg-open`/`gio`, `wpctl`/`pactl`, `playerctl`, `hyprctl`,
+`volume`, `player`, `brightness` и `notify` требуют подтверждения, как
+запись и команды. Для действий используются уже установленные консольные
+помощники (`xdg-open`/`gio`, `wpctl`/`pactl`, `playerctl`,
+`brightnessctl`, `notify-send`, `hyprctl`,
 `xdotool`, `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
 `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`), а при их
 отсутствии возвращается конкретная ошибка. Запись и команды сначала
@@ -544,8 +548,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   выставляется только для Gemma 4 mmproj); эмбеддинги идут между
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
-  рабочего стола (`open`, `volume`, `player`, `active_window`, буфер обмена,
-  ввод текста/клавиш/мыши) под контролем политики доступа.
+  рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
+  `active_window`, буфер обмена, ввод текста/клавиш/мыши) под контролем
+  политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
   инструментами, MCP-серверами, автосжатием контекста, журналом и
   `/resume`, удалённым движком llama.cpp, отдельным файлом настроек, голосом,

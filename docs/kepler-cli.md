@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -245,8 +245,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска
-  (`open`, `volume`, `player`, `clipboard_read`, `clipboard_write`,
-  `type_text`, `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
+  (`open`, `volume`, `player`, `brightness`, `notify`, `clipboard_read`,
+  `clipboard_write`, `type_text`, `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `active_window` и `screenshot`
   только читают и разрешены без вопроса.
@@ -261,9 +261,15 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   управление активным медиаплеером MPRIS через `playerctl`
   (`action`: `status`, `play`, `pause`, `play-pause`, `next`, `previous`,
   `stop`); статус обогащается метаданными
-  (`Media: Playing - <artist> - <title>`). Рабочий стол обслуживают
-  внешние консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
-  `playerctl`, `hyprctl`, `xdotool`,
+  (`Media: Playing - <artist> - <title>`). `brightness` читает/меняет
+  яркость экрана (`action`: `get`, `set` + `percent` 0–100, `up`/`down` +
+  `step`) через `brightnessctl`; результат — `Brightness: N%`, при отказе
+  доступа — подсказка про группу `video`/udev. `notify` показывает
+  уведомление рабочего стола (`title` — необязательный, по умолчанию
+  `Kepler`; `body` — обязательный) через `notify-send`, текст передаётся
+  после `--` без shell. Рабочий стол обслуживают внешние консольные
+  помощники (`xdg-open`/`gio`, `wpctl`/`pactl`, `playerctl`,
+  `brightnessctl`, `notify-send`, `hyprctl`, `xdotool`,
   `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
   `wl-copy`/`wl-paste`, `xclip`/`xsel`, `wtype`, `ydotool`); если нужного
   нет, инструмент возвращает конкретную ошибку.

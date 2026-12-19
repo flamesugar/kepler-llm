@@ -196,6 +196,20 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{"
       "\"action\":{\"type\":\"string\",\"description\":\"status, play, pause, play-pause, next, previous or stop.\"}},"
       "\"required\":[]}" },
+    { "brightness",
+      "Read or change the screen brightness (brightnessctl). Actions: get "
+      "(default), set (percent 0-100), up or down (optional step, default 5).",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"action\":{\"type\":\"string\",\"description\":\"get, set, up or down.\"},"
+      "\"percent\":{\"type\":\"integer\",\"description\":\"Target brightness 0-100 for action=set.\"},"
+      "\"step\":{\"type\":\"integer\",\"description\":\"Percent step for up/down (default 5).\"}},"
+      "\"required\":[]}" },
+    { "notify",
+      "Show a desktop notification (notify-send) with an optional title.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"title\":{\"type\":\"string\",\"description\":\"Notification title (default Kepler).\"},"
+      "\"body\":{\"type\":\"string\",\"description\":\"Notification text.\"}},"
+      "\"required\":[\"body\"]}" },
     { "active_window",
       "Describe the currently focused window: title, application, id, source and geometry.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -238,7 +252,8 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
                     !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
                     !strcmp(name, "mouse") || !strcmp(name, "open") ||
-                    !strcmp(name, "volume") || !strcmp(name, "player"));
+                    !strcmp(name, "volume") || !strcmp(name, "player") ||
+                    !strcmp(name, "brightness") || !strcmp(name, "notify"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -405,6 +420,24 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
             snprintf(action, sizeof action, "status");
         return kl_asprintf("player(%s)", action);
+    } else if (!strcmp(name, "brightness")) {
+        char action[32] = "get";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "get");
+        if (!strcmp(action, "set"))
+            return kl_asprintf("brightness(set %d%%)", agent_arg_int(args, "percent", -1));
+        if (!strcmp(action, "up") || !strcmp(action, "down"))
+            return kl_asprintf("brightness(%s %d%%)", action,
+                               agent_arg_int(args, "step", 5));
+        return kl_asprintf("brightness(%s)", action);
+    } else if (!strcmp(name, "notify")) {
+        char title[96] = "Kepler";
+        if (agent_arg_str(args, "title", title, sizeof title) != 0 || !title[0])
+            snprintf(title, sizeof title, "Kepler");
+        char *body = agent_arg_dup(args, "body");
+        size_t n = body ? strlen(body) : 0;
+        free(body);
+        return kl_asprintf("notify(%s, %zu chars)", title, n);
     } else if (!strcmp(name, "press_key")) {
         char key[96];
         if (agent_arg_str(args, "key", key, sizeof key) == 0)
@@ -490,6 +523,16 @@ char *agent_tool_resource(const char *name, const char *args) {
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
             snprintf(action, sizeof action, "status");
         return strdup(action);
+    }
+    if (!strcmp(name, "brightness")) {
+        char action[32] = "get";
+        if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+            snprintf(action, sizeof action, "get");
+        return strdup(action);
+    }
+    if (!strcmp(name, "notify")) {
+        char *body = agent_arg_dup(args, "body");
+        return body ? body : strdup("");
     }
     if (!strcmp(name, "active_window")) return strdup("active_window");
     if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
@@ -1081,6 +1124,43 @@ static int tool_player(const char *args, char **out) {
     return 0;
 }
 
+static int tool_brightness(const char *args, char **out) {
+    char action[32] = "get";
+    if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
+        snprintf(action, sizeof action, "get");
+    int percent = agent_arg_int(args, "percent", -1);
+    int step = agent_arg_int(args, "step", 5);
+    char *err = NULL;
+    if (agent_desktop_brightness(action, percent, step, out, &err) != 0) {
+        *out = err ? err : strdup("ERROR: brightness action failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_notify(const char *args, char **out) {
+    char title[256] = "Kepler";
+    if (agent_arg_str(args, "title", title, sizeof title) != 0 || !title[0])
+        snprintf(title, sizeof title, "Kepler");
+    char *body = agent_arg_dup(args, "body");
+    if (!body || !*body) {
+        free(body);
+        *out = strdup("ERROR: notify needs a non-empty \"body\" string.");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_desktop_notify(title, body, &err);
+    free(body);
+    if (rc) {
+        *out = err ? err : strdup("ERROR: notification failed.");
+        return -1;
+    }
+    free(err);
+    *out = strdup("Notification sent.");
+    return 0;
+}
+
 static int tool_mouse(const char *args, char **out) {
     char action[32] = "click", button[32] = "left";
     agent_arg_str(args, "action", action, sizeof action);
@@ -1117,6 +1197,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "open")) return tool_open(args, out);
     if (!strcmp(name, "volume")) return tool_volume(args, out);
     if (!strcmp(name, "player")) return tool_player(args, out);
+    if (!strcmp(name, "brightness")) return tool_brightness(args, out);
+    if (!strcmp(name, "notify")) return tool_notify(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
     if (!strcmp(name, "clipboard_read")) return tool_clipboard_read(out);
     if (!strcmp(name, "clipboard_write")) return tool_clipboard_write(args, out);
@@ -1125,7 +1207,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, write_file, run_command, screenshot, open, "
-                       "volume, player, active_window, clipboard_read, "
-                       "clipboard_write, type_text, press_key, mouse.", name);
+                       "volume, player, brightness, notify, active_window, "
+                       "clipboard_read, clipboard_write, type_text, press_key, mouse.", name);
     return -1;
 }

@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 15 && plan.n == 3, "tools: agent has 15, plan has 3");
+    check(all.n == 17 && plan.n == 3, "tools: agent has 17, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -62,6 +62,8 @@ int main(void) {
           agent_tool_needs_approval("open") &&
           agent_tool_needs_approval("volume") &&
           agent_tool_needs_approval("player") &&
+          agent_tool_needs_approval("brightness") &&
+          agent_tool_needs_approval("notify") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("active_window") &&
@@ -253,6 +255,14 @@ int main(void) {
               has(res, "no media player controller"),
               "desktop: player reports missing backend");
         free(res); res = NULL;
+        check(agent_tool_run("brightness", "{}", &res) == -1 &&
+              has(res, "no brightness backend"),
+              "desktop: brightness reports missing backend");
+        free(res); res = NULL;
+        check(agent_tool_run("notify", "{\"body\":\"hi\"}", &res) == -1 &&
+              has(res, "no notification sender"),
+              "desktop: notify reports missing backend");
+        free(res); res = NULL;
 
         const char *xdo =
             "#!/bin/sh\n"
@@ -313,13 +323,30 @@ int main(void) {
             "  status) echo \"Playing\" ;;\n"
             "  metadata) echo \"Fake Artist - Fake Song\" ;;\n"
             "esac\n";
-        char wpp[600], pap[600], plp[600];
+        const char *br =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "case \"$1\" in\n"
+            "  get) echo 120 ;;\n"
+            "  max) echo 240 ;;\n"
+            "esac\n";
+        const char *nt =
+            "#!/bin/sh\n"
+            "echo \"$*\" >> \"$KEPLER_DESK_LOG\"\n"
+            "exit 0\n";
+        char wpp[600], pap[600], plp[600], brp[600], ntp[600];
         snprintf(wpp, sizeof wpp, "%s/wpctl", db);
         f = fopen(wpp, "w");
         if (f) { fputs(wp, f); fclose(f); chmod(wpp, 0755); }
         snprintf(plp, sizeof plp, "%s/playerctl", db);
         f = fopen(plp, "w");
         if (f) { fputs(pl, f); fclose(f); chmod(plp, 0755); }
+        snprintf(brp, sizeof brp, "%s/brightnessctl", db);
+        f = fopen(brp, "w");
+        if (f) { fputs(br, f); fclose(f); chmod(brp, 0755); }
+        snprintf(ntp, sizeof ntp, "%s/notify-send", db);
+        f = fopen(ntp, "w");
+        if (f) { fputs(nt, f); fclose(f); chmod(ntp, 0755); }
 
         setenv("KEPLER_DESK_LOG", logf, 1);
         char clipf[512];
@@ -403,6 +430,29 @@ int main(void) {
               "desktop: player next succeeds");
         free(res); res = NULL;
 
+        check(agent_tool_run("brightness", "{}", &res) == 0 &&
+              has(res, "Brightness: 50%"),
+              "desktop: brightness get parses brightnessctl");
+        free(res); res = NULL;
+        check(agent_tool_run("brightness", "{\"action\":\"set\",\"percent\":70}", &res) == 0 &&
+              has(res, "Brightness: 50%"),
+              "desktop: brightness set succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("brightness", "{\"action\":\"up\",\"step\":10}", &res) == 0,
+              "desktop: brightness up succeeds");
+        free(res); res = NULL;
+        check(agent_tool_run("brightness", "{\"action\":\"down\"}", &res) == 0,
+              "desktop: brightness down succeeds");
+        free(res); res = NULL;
+
+        check(agent_tool_run("notify", "{\"title\":\"Build\",\"body\":\"finished\"}", &res) == 0 &&
+              has(res, "Notification sent."),
+              "desktop: notify sends title and body");
+        free(res); res = NULL;
+        check(agent_tool_run("notify", "{\"body\":\"ping\"}", &res) == 0,
+              "desktop: notify uses the default title");
+        free(res); res = NULL;
+
         f = fopen(logf, "rb");
         char lg[4096] = "";
         if (f) { size_t n = fread(lg, 1, sizeof lg - 1, f); lg[n] = 0; fclose(f); }
@@ -421,8 +471,11 @@ int main(void) {
               has(lg, "set-mute @DEFAULT_AUDIO_SINK@ toggle") &&
               has(lg, "status") &&
               has(lg, "metadata --format {{artist}} - {{title}}") &&
-              has(lg, "play-pause") && has(lg, "next"),
-              "desktop: input, volume and player helpers pass expected arguments");
+              has(lg, "play-pause") && has(lg, "next") &&
+              has(lg, "set 70%") && has(lg, "set 10%+") && has(lg, "set 5%-") &&
+              has(lg, "--app-name=Kepler -- Build finished") &&
+              has(lg, "--app-name=Kepler -- Kepler ping"),
+              "desktop: input, volume, player, brightness and notify helpers pass arguments");
 
         check(agent_tool_run("open", "{}", &res) == -1 &&
               has(res, "needs a non-empty"), "desktop: open validates target");
@@ -443,6 +496,19 @@ int main(void) {
         check(agent_tool_run("player", "{\"action\":\"jump\"}", &res) == -1 &&
               has(res, "unsupported media action"),
               "desktop: player validates action");
+        free(res); res = NULL;
+        check(agent_tool_run("brightness", "{\"action\":\"set\"}", &res) == -1 &&
+              has(res, "percent 0..100"), "desktop: brightness validates percent");
+        free(res); res = NULL;
+        check(agent_tool_run("brightness", "{\"action\":\"set\",\"percent\":150}", &res) == -1 &&
+              has(res, "percent 0..100"), "desktop: brightness rejects out of range");
+        free(res); res = NULL;
+        check(agent_tool_run("brightness", "{\"action\":\"jump\"}", &res) == -1 &&
+              has(res, "unsupported brightness action"),
+              "desktop: brightness validates action");
+        free(res); res = NULL;
+        check(agent_tool_run("notify", "{}", &res) == -1 &&
+              has(res, "needs a non-empty"), "desktop: notify validates body");
         free(res); res = NULL;
 
         // PulseAudio/pactl fallback when wpctl is not installed.
@@ -540,6 +606,8 @@ int main(void) {
         unlink(wpp);
         unlink(pap);
         unlink(plp);
+        unlink(brp);
+        unlink(ntp);
         rmdir(db); rmdir(dtmp);
     }
 
