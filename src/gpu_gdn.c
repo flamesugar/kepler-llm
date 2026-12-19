@@ -15,9 +15,16 @@ void gpu_gdn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
 
     PMARK(P_GGEMV);
-    gpu_ops_conv_silu(S->d_qkv, S->d_qkv_raw, GL->d_conv1d, S->d_conv_state[il], CD);
-    gpu_ops_gdn_prep(GL->d_w_alpha, GL->d_w_beta, S->d_xn, GL->d_dt,
-                     GL->d_ssm_a, S->d_decay, S->d_bt, VH, h->n_embd);
+    // conv_silu and gdn_prep are independent: fuse into one launch on decode.
+    if (VH <= 16) {
+        gpu_ops_conv_prep_dec(S->d_qkv, S->d_qkv_raw, GL->d_conv1d, S->d_conv_state[il], CD,
+                              GL->d_w_alpha, GL->d_w_beta, S->d_xn, GL->d_dt,
+                              GL->d_ssm_a, S->d_decay, S->d_bt, VH, h->n_embd);
+    } else {
+        gpu_ops_conv_silu(S->d_qkv, S->d_qkv_raw, GL->d_conv1d, S->d_conv_state[il], CD);
+        gpu_ops_gdn_prep(GL->d_w_alpha, GL->d_w_beta, S->d_xn, GL->d_dt,
+                         GL->d_ssm_a, S->d_decay, S->d_bt, VH, h->n_embd);
+    }
     // q and k are contiguous (k = q + KEYD floats); the kernel offsets each
     // grid.y row by `stride` bytes, so one launch normalises both.
     gpu_ops_l2norm_n(S->d_qkv, KD, h->ssm_n_group, h->eps, 2, (unsigned long long)KEYD * 4);

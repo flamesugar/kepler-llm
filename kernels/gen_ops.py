@@ -19,6 +19,7 @@ Layouts follow ggml / the CPU reference in src/forward_cpu.c.
 """
 import hashlib
 import os
+import re
 import sys
 from arch import ptx_version
 
@@ -634,6 +635,73 @@ e("GPE:")
 e("    ret;")
 e("}")
 e("")
+
+
+# ------------------------------------------------- gdn_conv_prep (decode) ---
+# conv_silu and gdn_prep in one launch. They are independent (conv reads the
+# qkv projection, prep reads the normed input), so the fused kernel runs
+# gdn_prep in warps whose head index (8*ctaid.x + warp) < m, then runs
+# conv_silu across all 256 threads per CTA. Each warp executes gdn_prep's
+# 32-lane arithmetic unchanged, so both outputs are bit-identical to running
+# the two kernels separately.
+def _entry_body(name):
+    i = L.index(f".visible .entry {name}(")
+    j = L.index("{", i)
+    k = L.index("}", j)
+    return L[j + 1:k]
+
+def _fuse_rename(line):
+    line = re.sub(r"%rd(\d+)", lambda m: "%rd" + str(int(m.group(1)) + 32), line)
+    line = re.sub(r"%r(\d+)", lambda m: "%r" + str(int(m.group(1)) + 32), line)
+    line = re.sub(r"%f(\d+)", lambda m: "%f" + str(int(m.group(1)) + 16), line)
+    line = re.sub(r"%p(\d+)", lambda m: "%p" + str(int(m.group(1)) + 4), line)
+    line = re.sub(r"\bxstride\b", "pxstride", line)
+    line = re.sub(r"\bGP([LDSE])\b", r"PP\1", line)
+    return line
+
+_conv_body = [l for l in _entry_body("conv_silu") if not l.strip().startswith(".reg")]
+_prep_raw = _entry_body("gdn_prep")
+_prep_body = []
+for l in _prep_raw:
+    if l.strip().startswith(".reg") or l.strip() == "ret;":
+        continue
+    if l.strip() in ("mov.u32 %r1, %tid.x;", "mov.u32 %r2, %ctaid.x;"):
+        continue
+    _prep_body.append(_fuse_rename(l))
+# The GPE label (lane-0 skip target and end of the prep section) becomes PGE.
+_prep_body = [l.replace("PPE:", "PGE:").replace("bra PPE;", "bra PGE;") for l in _prep_body]
+_head = [
+    "    mov.u32 %r79, %tid.x;",
+    "    shr.u32 %r78, %r79, 5;",
+    "    and.b32 %r33, %r79, 31;",            # lane (was %r1 in gdn_prep)
+    "    mov.u32 %r34, %ctaid.x;",
+    "    shl.b32 %r34, %r34, 3;",
+    "    add.u32 %r34, %r34, %r78;",          # head = 8*ctaid.x + warp (was %r2)
+    "    ld.param.u32 %r77, [m];",
+    "    setp.ge.u32 %p15, %r34, %r77;",
+    "    @%p15 bra PGE;",
+]
+_fused = [".visible .entry gdn_conv_prep("]
+for p in [".param .u64 o_ptr,", ".param .u64 x_ptr,", ".param .u64 w_ptr,", ".param .u64 h_ptr,",
+          ".param .u32 cd,", ".param .u32 ntok,", ".param .u64 xstride,", ".param .u64 ostride,",
+          ".param .u64 wa,", ".param .u64 wb,", ".param .u64 x,", ".param .u64 dt,",
+          ".param .u64 sa,", ".param .u64 decay,", ".param .u64 bt,", ".param .u32 m,",
+          ".param .u32 k,", ".param .u64 pxstride,", ".param .u64 dstride"]:
+    _fused.append("    " + p)
+_fused[-1] = _fused[-1].rstrip(",")
+_fused.extend([
+    ")",
+    "{",
+    "    .reg .u32 %r<80>;",
+    "    .reg .u64 %rd<64>;",
+    "    .reg .f32 %f<64>;",
+    "    .reg .pred %p<16>;",
+])
+_fused += _head
+_fused += _prep_body
+_fused += _conv_body
+_fused.extend(["}", ""])
+L.extend(_fused)
 
 
 # --------------------------------------------------------- gated_rmsnorm ----

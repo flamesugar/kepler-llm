@@ -22,6 +22,12 @@ int gpu_ops_conv_silu(unsigned long long out, unsigned long long xin,
 int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long long x,
                      unsigned long long dt, unsigned long long sa,
                      unsigned long long decay, unsigned long long bt, int m, int k);
+// Decode only: conv_silu + gdn_prep in one launch (bit-identical to the two).
+int gpu_ops_conv_prep_dec(unsigned long long out, unsigned long long xin,
+                          unsigned long long w, unsigned long long hist, int cd,
+                          unsigned long long wa, unsigned long long wb, unsigned long long x,
+                          unsigned long long dt, unsigned long long sa, unsigned long long decay,
+                          unsigned long long bt, int m, int k);
 int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps);
 int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
                     unsigned long long v, unsigned long long decay, unsigned long long bt,
