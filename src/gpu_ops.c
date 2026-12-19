@@ -13,10 +13,14 @@
 
 // Kernel handles are tied to the CUDA context that loaded them. Each device
 // slot keeps its own module handles (plus the small legacy staging buffers).
+#define ARGMAX_PARTS 64
+
 typedef struct {
     void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
     void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
     void *fn_atile, *fn_apaged, *fn_apaged8, *fn_aprepp, *fn_aprepp8;
+    void *fn_apartmx, *fn_amrgmx;
+    unsigned long long argpart;   // per-CTA (val, idx) partials for split argmax
     int inited;
     unsigned long long d_qkv, d_out, d_decay, d_beta;
     size_t cap_qkv, cap_out, cap_heads;
@@ -34,16 +38,18 @@ int gpu_ops_init(void) {
         "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
         "attn_paged_f32", "attn_paged_q8",
         "attn_prep_paged_f32", "attn_prep_paged_q8",
+        "argmax_part_f32", "argmax_merge_f32",
     };
     void *fns[] = {
         &OS->fn_gdn, &OS->fn_l2, &OS->fn_rms, &OS->fn_conv, &OS->fn_prep, &OS->fn_grms, &OS->fn_smul,
         &OS->fn_add, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
         &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged, &OS->fn_apaged8,
-        &OS->fn_aprepp, &OS->fn_aprepp8,
+        &OS->fn_aprepp, &OS->fn_aprepp8, &OS->fn_apartmx, &OS->fn_amrgmx,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
     if (gpu_load_module_multi(path, names, fns, (int)(sizeof names / sizeof names[0]))) return -1;
+    if (!OS->argpart && gpu_ops_alloc((size_t)ARGMAX_PARTS * 8, &OS->argpart)) return -1;
     if (getenv("KLLM_DBG_FN")) fprintf(stderr, "[ops slot=%d] aprep8=%p adec8=%p\n", gpu_slot_current(), OS->fn_aprep8, OS->fn_adec8);
     OS->inited = 1;
     return 0;
@@ -139,10 +145,21 @@ int gpu_ops_add(unsigned long long dst, unsigned long long a, unsigned long long
     return gpu_kernel_launch(OS->fn_add, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
+// Two-stage argmax for large vocabularies: ARGMAX_PARTS CTAs x 256 threads
+// reduce strided slices to per-CTA partials, then one warp merges them.
+// Every level preserves smallest-index tie breaking, so output is bit-exact.
 int gpu_ops_argmax(unsigned long long x, unsigned long long val_out,
                    unsigned long long idx_out, int n) {
-    void *args[] = { &x, &val_out, &idx_out, &n };
-    return gpu_kernel_launch(OS->fn_argmax, 1, 1, 1, 32, 1, 1, 0, args);
+    if (n <= 4096 || !OS->argpart) {
+        void *args[] = { &x, &val_out, &idx_out, &n };
+        return gpu_kernel_launch(OS->fn_argmax, 1, 1, 1, 32, 1, 1, 0, args);
+    }
+    unsigned np = ARGMAX_PARTS;
+    void *a1[] = { &x, &OS->argpart, &n };
+    int rc = gpu_kernel_launch(OS->fn_apartmx, np, 1, 1, 256, 1, 1, 0, a1);
+    if (rc) return rc;
+    void *a2[] = { &OS->argpart, &val_out, &idx_out, &np };
+    return gpu_kernel_launch(OS->fn_amrgmx, 1, 1, 1, 32, 1, 1, 0, a2);
 }
 
 int gpu_ops_attn_prep_mrope(unsigned long long q, unsigned long long k, unsigned long long v,
