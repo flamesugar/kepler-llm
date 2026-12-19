@@ -161,6 +161,7 @@ void  ctx_clear(Chat *c);
 // Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
 void history_open(Chat *c);
 void history_close(Chat *c);
+void history_render(Chat *c);
 // Swap the model/runtime underneath a live REPL: the frontend, transcript
 // and journal stay, the engine is recreated and the history is re-prefilled.
 // Returns 0 on success, 1 when the caller should re-exec (remote/unsupported),
