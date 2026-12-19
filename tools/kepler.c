@@ -9,6 +9,8 @@
 //   kepler config [init|set k v|path]
 //   kepler sessions [list|export|delete]   saved chat journals
 //   kepler memory [list|search|set|forget|export|import|path]  local memory
+//   kepler schedule [list|add|cancel|run|log|next|path]  local reminders
+//   kepler daemon               foreground reminder delivery loop
 //
 // Instances are tracked in ~/.local/share/kepler/runs/<name>.json and logs
 // live next to them.
@@ -19,6 +21,7 @@
 #include "slots.h"
 #include "sessions_cli.h"
 #include "memory_cli.h"
+#include "schedule_cli.h"
 #include "debug_cli.h"
 #include "kepler_pull.h"
 #include "kepler_internal.h"
@@ -66,6 +69,8 @@ static void help(FILE *f) {
 "  start  [options]         start the resident engine (loads models on demand)\n"
 "  sessions [list|export|delete]  saved chat journals (newest first)\n"
 "  memory list|search|set|forget|export|import|path  local agent memory\n"
+"  schedule list|add|cancel|run|log|next|path  local reminders\n"
+"  daemon [--interval SEC]  serve scheduled reminders in the foreground\n"
 "  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
@@ -513,6 +518,10 @@ int main(int argc, char **argv) {
         return sessions_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "memory") || !strcmp(cmd, "mem"))
         return memory_cmd(argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "schedule") || !strcmp(cmd, "sched"))
+        return schedule_cmd(argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "daemon"))
+        return schedule_daemon_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "ps")) return kepler_cmd_ps();
     if (!strcmp(cmd, "start")) return kepler_cmd_start(&c, argc - 2, argv + 2);
     if (!strcmp(cmd, "stop")) return kepler_cmd_stop(argc > 2 ? argv[2] : NULL);

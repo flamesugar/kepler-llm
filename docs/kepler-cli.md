@@ -39,6 +39,8 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler models [--json]      # арх., ctx, слои, vision
 ./tools/kepler sessions list|export|delete
 ./tools/kepler memory list|search|set|forget|export|import|path
+./tools/kepler schedule list|add|cancel|run|log|next|path
+./tools/kepler daemon [--interval DURATION]
 ./tools/kepler debug paths|config|agents [--json]
 ```
 
@@ -233,7 +235,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `write_file`, `write_doc`, `write_report`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -246,19 +248,23 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`write_doc`/`write_report`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
-  а также `read_page` и `memory_save`/`memory_forget` (`open`, `volume`,
+  а также `read_page`, `memory_save`/`memory_forget` и
+  `schedule_add`/`schedule_cancel` (`open`, `volume`,
   `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `web_search`, `memory_recall`, `active_window`,
-  `list_windows`, `system_info`, `list_processes` и `screenshot` только
-  читают и разрешены без вопроса. Ресурс политики для `fetch_url` — URL, для
+  `fetch_url`, `web_search`, `memory_recall`, `schedule_list`,
+  `active_window`, `list_windows`, `system_info`, `list_processes` и
+  `screenshot` только читают и разрешены без вопроса. Ресурс политики для
+  `fetch_url` — URL, для
   `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`, для
   `memory_save`/`memory_forget` — `<scope>/<key>` (для `all=true` —
   `scope:<scope>` или `*`), для `memory_recall` — запрос, иначе
-  `scope:<scope>`/`*`.
+  `scope:<scope>`/`*`; для `schedule_add` — заголовок напоминания
+  (по умолчанию `Reminder`), для `schedule_list` — `schedule`, для
+  `schedule_cancel` — `id:<N>`.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -606,6 +612,69 @@ stdin), `forget` удаляет ключ, область (`--all --scope S`) и�
 размера дают конкретную ошибку и не меняют хранилище. `--replace --yes`
 заменяет всё хранилище непустыми и неистёкшими записями снимка (атомарная
 запись).
+
+
+### Напоминания и демон
+
+```sh
+kepler schedule list [--limit N] [--history] [--json]
+kepler schedule add MESSAGE|--message TEXT (--in DURATION | --at UNIX_TIME) \
+    [--title TITLE] [--every DURATION] [--json]
+kepler schedule cancel ID [--json]
+kepler schedule run [--json]                 # разово обработать созревшие
+kepler schedule log [--limit N] [--json]     # журнал срабатываний
+kepler schedule next [--json]                # ближайший due (0 — пусто)
+kepler schedule path [--json]                # путь к schedule.jsonl
+kepler daemon [--interval DURATION] [--json] # foreground-цикл доставки
+```
+
+`add` принимает сообщение позиционно или через `--message`, время — ровно
+одно из `--in` (задержка от текущего момента, `0` — сразу) или `--at`
+(положительный Unix timestamp). `DURATION` — секунды или число с суффиксом
+`s`/`m`/`h`/`d`/`w` (`30m`, `2h`, `1d`); `--every` задаёт повтор, `0` или
+отсутствие — одноразовое напоминание. Заголовок необязателен (по умолчанию
+`Reminder`), сообщение до 4096 байт (переводы строк и табуляция разрешены),
+заголовок до 128 байт, повтор до 10 лет, `due` не дальше 10 лет от текущего
+времени; лимит — 500 напоминаний. Хранилище:
+`$KEPLER_SCHEDULE_DIR/schedule.jsonl`, иначе абсолютный
+`$XDG_DATA_HOME/kepler/schedule/schedule.jsonl`, иначе
+`~/.local/share/kepler/schedule/schedule.jsonl` (каталог `0700`, файлы
+`0600`, атомарная запись temp+rename, блокировка мутаций
+`schedule.lock`); рядом `history.jsonl` (до 500 событий, 2 МиБ) и
+`daemon.lock`.
+
+`run` и `daemon` выбирают все `due <= now`, сортируют по времени и
+отправляют уведомление через `notify-send --app-name=Kepler -- <title>
+<message>` (argv, без shell, таймаут 2 с). Отсутствие `notify-send` или его
+ненулевой выход не фатальны: напоминание считается сработавшим и пишется в
+историю со статусом `unavailable`/`failed` и причиной. У повторяющегося
+напоминания пропущенные за время сна/простоя срабатывания сворачиваются в
+одно: в историю попадает `missed`, а `due` сдвигается на целое число
+интервалов вперёд за `now`; одноразовое удаляется после срабатывания.
+`daemon` — foreground-цикл с интервалом 30 с по умолчанию (`--interval`
+от 1 с до 24 ч), эксклюзивный `daemon.lock` (второй экземпляр получает
+ошибку), остановка по `Ctrl-C`/`SIGTERM`. `daemon` в human-режиме печатает
+строку запуска и вывод `run` только при срабатываниях; `run` без
+срабатываний печатает `(no reminders due)`, а с `--json` всегда отдаёт
+сводку.
+
+JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
+"job":{id,title,message,due,every,created,updated,last_fired,fired}}`;
+`cancel` — `action:"cancel"` с `id` и `title`; `list` — `jobs` (и
+`history` при `--history`); `log` — `{"format":"kepler-schedule-log",
+"version":1,"history":[...]}`; `run` — `{"format":"kepler-schedule-run",
+"version":1,"fired":N,"notified":N,"notify_failed":N,"missed":M,
+"next_due":T}`; `next` — `{"next_due":T}`; `path` — `{"path":"..."}`;
+`daemon --json` печатает событие `{"format":"kepler-schedule-daemon",
+"version":1,"event":"started","interval":...,"pid":...,"path":"..."}`,
+затем JSON-сводки `run` при срабатываниях.
+
+Инструменты агента: `schedule_add` (требует подтверждения; `message`
+обязателен, `title`, `in` или `at`, `every`; сообщение — как в CLI),
+`schedule_list` (только чтение; `limit` 1..100, по умолчанию 20,
+`history=true` добавляет историю) и `schedule_cancel` (требует
+подтверждения; `id`). `plan` по-прежнему содержит только три read-only
+инструмента и планировщик туда не входит.
 
 ### MCP-серверы
 

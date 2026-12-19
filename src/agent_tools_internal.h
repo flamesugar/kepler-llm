@@ -108,6 +108,36 @@ int agent_memory_export(const char *query, const char *scope, const char *tag,
 int agent_memory_import(const char *json, size_t len, int replace,
                         AgentMemoryImportStats *stats, char **out, char **err);
 
+// Built-in local schedule/reminders (agent_schedule.c): persistent reminders
+// with an optional repeat interval, catch-up collapsing and a bounded audit
+// log of fired notifications.
+#define AGENT_SCHEDULE_MAX_JOBS 500
+#define AGENT_SCHEDULE_MAX_TITLE 128
+#define AGENT_SCHEDULE_MAX_MESSAGE 4096
+#define AGENT_SCHEDULE_MAX_EVERY (10LL * 365 * 24 * 3600)
+
+typedef struct {
+    int fired;          // reminders delivered (or logged) this run
+    int notified;       // notify-send completed successfully
+    int notify_failed;  // notify-send missing or failed; reminder still logged
+    long long missed;   // missed repeat occurrences collapsed into one firing
+    long long next_due; // earliest remaining due time after the run (0 = none)
+} AgentScheduleRunStats;
+
+int agent_schedule_add(const char *title, const char *message, long long due,
+                       long long every, long long now, long long *id_out,
+                       int json, char **out, char **err);
+int agent_schedule_list(long long now, int limit, int history, int json,
+                        char **out, char **err);
+int agent_schedule_cancel(long long id, int json, char **out, char **err);
+int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
+                       char **out, char **err);
+int agent_schedule_next(long long *due_out, char **err);
+int agent_schedule_log(int limit, int json, char **out, char **err);
+int agent_schedule_path(char **out, char **err);
+// Exclusive non-blocking daemon lock; returns the held fd (>= 0) or -1.
+int agent_schedule_daemon_lock(char **err);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -818,7 +819,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 32 && plan.n == 3, "tools: agent has 32, plan has 3");
+    check(all.n == 35 && plan.n == 3, "tools: agent has 35, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -841,7 +842,10 @@ int main(void) {
           agent_tool_needs_approval("read_page") &&
           agent_tool_needs_approval("memory_save") &&
           agent_tool_needs_approval("memory_forget") &&
+          agent_tool_needs_approval("schedule_add") &&
+          agent_tool_needs_approval("schedule_cancel") &&
           !agent_tool_needs_approval("memory_recall") &&
+          !agent_tool_needs_approval("schedule_list") &&
           !agent_tool_needs_approval("list_windows") &&
           !agent_tool_needs_approval("list_processes") &&
           !agent_tool_needs_approval("system_info") &&
@@ -3218,6 +3222,202 @@ int main(void) {
         else unsetenv("KEPLER_MEMORY_DIR");
         free(saved_copy);
         remove_tree(memdir);
+    }
+
+
+    // ---- scheduled local reminders ----------------------------------------
+    {
+        char scheddir[512], schedfile[600];
+        snprintf(scheddir, sizeof scheddir, "%s/schedule", dir);
+        snprintf(schedfile, sizeof schedfile, "%s/schedule.jsonl", scheddir);
+        char *saved_sch = getenv("KEPLER_SCHEDULE_DIR");
+        char *saved_sch_copy = saved_sch ? strdup(saved_sch) : NULL;
+        setenv("KEPLER_SCHEDULE_DIR", scheddir, 1);
+        char *sres = NULL;
+        char sargs[512];
+
+        check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+              has(sres, "(no scheduled reminders)"),
+              "schedule: empty list is explicit");
+        free(sres); sres = NULL;
+
+        check(agent_tool_run("schedule_add", "{\"in\":60}", &sres) == -1 &&
+              has(sres, "needs a non-empty \"message\""),
+              "schedule: add requires a non-empty message");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"title\":\"T\"}", &sres) == -1 &&
+              has(sres, "needs \"in\" (seconds from now) or \"at\""),
+              "schedule: add requires in or at");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"in\":5,\"at\":1800000000}", &sres) == -1 &&
+              has(sres, "needs either \"in\" or \"at\", not both"),
+              "schedule: add rejects both in and at");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"in\":\"soon\"}", &sres) == -1 &&
+              has(sres, "must be integers"),
+              "schedule: add rejects non-integer time fields");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"in\":-1}", &sres) == -1 &&
+              has(sres, "\"in\" must be non-negative"),
+              "schedule: add rejects negative in");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"at\":0}", &sres) == -1 &&
+              has(sres, "\"at\" must be a positive Unix timestamp"),
+              "schedule: add rejects non-positive at");
+        free(sres); sres = NULL;
+
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"drink water\",\"title\":\" Water \","
+              "\"in\":60,\"every\":3600}", &sres) == 0 &&
+              has(sres, "scheduled reminder #1 \"Water\"") &&
+              has(sres, "repeats every 1h"),
+              "schedule: add stores a repeating reminder");
+        free(sres); sres = NULL;
+
+        long long at = (long long)time(NULL) + 7200;
+        snprintf(sargs, sizeof sargs,
+                 "{\"message\":\"call home\",\"at\":%lld}", at);
+        check(agent_tool_run("schedule_add", sargs, &sres) == 0 &&
+              has(sres, "scheduled reminder #2 \"Reminder\""),
+              "schedule: add with at defaults the title");
+        free(sres); sres = NULL;
+
+        check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+              has(sres, "[Water]") && has(sres, "[Reminder]") &&
+              has(sres, "every 1h") && has(sres, "drink water") &&
+              has(sres, "call home"),
+              "schedule: list shows both reminders");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_list", "{\"limit\":1}", &sres) == 0 &&
+              has(sres, "(1 of 2 reminders shown; raise limit)"),
+              "schedule: list limit reports the remainder");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_list", "{\"history\":true}", &sres) == 0 &&
+              has(sres, "reminder history:") &&
+              has(sres, "(no reminder history)"),
+              "schedule: list history=true includes the empty history");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_list", "{\"limit\":0}", &sres) == -1 &&
+              has(sres, "limit must be an integer between 1 and 100"),
+              "schedule: list rejects limit 0");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_list", "{\"limit\":101}", &sres) == -1 &&
+              has(sres, "between 1 and 100"),
+              "schedule: list rejects limit 101");
+        free(sres); sres = NULL;
+
+        check(agent_tool_run("schedule_cancel", "{}", &sres) == -1 &&
+              has(sres, "needs an \"id\""),
+              "schedule: cancel requires an id");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_cancel", "{\"id\":\"x\"}", &sres) == -1 &&
+              has(sres, "must be an integer"),
+              "schedule: cancel rejects a non-integer id");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_cancel", "{\"id\":99}", &sres) == -1 &&
+              has(sres, "no reminder #99"),
+              "schedule: cancel reports a missing reminder");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_cancel", "{\"id\":1}", &sres) == 0 &&
+              has(sres, "cancelled reminder #1 \"Water\""),
+              "schedule: cancel removes the reminder");
+        free(sres); sres = NULL;
+
+        struct stat sst;
+        check(stat(scheddir, &sst) == 0 && S_ISDIR(sst.st_mode) &&
+              (sst.st_mode & 0777) == 0700 &&
+              stat(schedfile, &sst) == 0 && S_ISREG(sst.st_mode) &&
+              (sst.st_mode & 0777) == 0600,
+              "schedule: store is 0600 inside a 0700 directory");
+
+        check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+              has(sres, "[Reminder]") && !has(sres, "[Water]"),
+              "schedule: cancelled reminder disappears from list");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_cancel", "{\"id\":2}", &sres) == 0,
+              "schedule: cancel the second reminder");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+              has(sres, "(no scheduled reminders)"),
+              "schedule: empty list after cancelling all");
+        free(sres); sres = NULL;
+
+        {
+            FILE *sf = fopen(schedfile, "wb");
+            check(sf != NULL, "schedule: open store for malformed fixture");
+            if (sf) {
+                fputs("{bad json\n", sf);
+                fclose(sf);
+            }
+            check(agent_tool_run("schedule_list", "{}", &sres) == -1 &&
+                  has(sres, "schedule store is malformed on line 1"),
+                  "schedule: malformed store reports a concrete error");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"in\":5}", &sres) == -1 &&
+                  has(sres, "schedule store is malformed on line 1"),
+                  "schedule: add refuses a malformed store");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_cancel", "{\"id\":1}", &sres) == -1 &&
+                  has(sres, "schedule store is malformed on line 1"),
+                  "schedule: cancel refuses a malformed store");
+            free(sres); sres = NULL;
+            unlink(schedfile);
+        }
+
+        char *ssum = agent_tool_summary("schedule_add",
+            "{\"title\":\"Tea\\nTime\",\"message\":\"x\",\"in\":5,"
+            "\"every\":10}");
+        check(ssum && !strcmp(ssum, "schedule_add(Tea Time, in 5s, every 10s)"),
+              "schedule: add summary names title, time and repeat");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"message\":\"x\",\"at\":1800000000}");
+        check(ssum && !strcmp(ssum, "schedule_add(Reminder, at 1800000000)"),
+              "schedule: add summary defaults the title");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_list",
+            "{\"limit\":5,\"history\":true}");
+        check(ssum && !strcmp(ssum, "schedule_list(limit 5, history)"),
+              "schedule: list summary includes limit and history");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_list", "{}");
+        check(ssum && !strcmp(ssum, "schedule_list()"),
+              "schedule: list summary with defaults");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_cancel", "{\"id\":7}");
+        check(ssum && !strcmp(ssum, "schedule_cancel(#7)"),
+              "schedule: cancel summary names the id");
+        free(ssum);
+
+        char *sr = agent_tool_resource("schedule_add",
+            "{\"title\":\" Tea \",\"message\":\"x\",\"in\":5}");
+        check(sr && !strcmp(sr, "Tea"),
+              "schedule: add policy resource is the title");
+        free(sr);
+        sr = agent_tool_resource("schedule_add",
+            "{\"message\":\"x\",\"in\":5}");
+        check(sr && !strcmp(sr, "Reminder"),
+              "schedule: add default policy resource is Reminder");
+        free(sr);
+        sr = agent_tool_resource("schedule_list", "{}");
+        check(sr && !strcmp(sr, "schedule"),
+              "schedule: list policy resource is schedule");
+        free(sr);
+        sr = agent_tool_resource("schedule_cancel", "{\"id\":7}");
+        check(sr && !strcmp(sr, "id:7"),
+              "schedule: cancel policy resource is id:N");
+        free(sr);
+
+        if (saved_sch_copy) setenv("KEPLER_SCHEDULE_DIR", saved_sch_copy, 1);
+        else unsetenv("KEPLER_SCHEDULE_DIR");
+        free(saved_sch_copy);
+        remove_tree(scheddir);
     }
 
     unlink(report); unlink(cyr);

@@ -1,0 +1,1031 @@
+// test_schedule_cli.c — local reminders: store, catch-up, CLI, daemon lock.
+#define _POSIX_C_SOURCE 200809L
+#include "../tools/schedule_cli.h"
+#include "../src/agent_tools_internal.h"
+#include "kl_util.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int fails;
+static void ok(int cond, const char *what) {
+    printf("%-68s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) fails++;
+}
+
+static int has(const char *s, const char *sub) {
+    return s && strstr(s, sub) != NULL;
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+static int read_fd_all(int fd, char **out) {
+    *out = NULL;
+    if (lseek(fd, 0, SEEK_SET) < 0) return -1;
+    KlBuf b = {0};
+    char chunk[4096];
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            kl_buf_free(&b);
+            return -1;
+        }
+        if (n == 0) break;
+        if (kl_buf_add(&b, chunk, (size_t)n) != 0) {
+            kl_buf_free(&b);
+            return -1;
+        }
+    }
+    if (!b.p) {
+        b.p = strdup("");
+        if (!b.p) return -1;
+    }
+    *out = b.p;
+    return 0;
+}
+
+typedef int (*CliFn)(int argc, char **argv, int json);
+
+static int run_fn(CliFn fn, int argc, char **argv, int json,
+                  char **out, char **errout, int *rc_out) {
+    *out = NULL;
+    *errout = NULL;
+    *rc_out = 1;
+    char to[] = "/tmp/ksched-out-XXXXXX";
+    char te[] = "/tmp/ksched-err-XXXXXX";
+    char ti[] = "/tmp/ksched-in-XXXXXX";
+    int fo = mkstemp(to), fe = mkstemp(te), fi = mkstemp(ti);
+    if (fo < 0 || fe < 0 || fi < 0) {
+        if (fo >= 0) { close(fo); unlink(to); }
+        if (fe >= 0) { close(fe); unlink(te); }
+        if (fi >= 0) { close(fi); unlink(ti); }
+        return -1;
+    }
+    int si = dup(STDIN_FILENO), so = dup(STDOUT_FILENO),
+        se = dup(STDERR_FILENO);
+    if (si < 0 || so < 0 || se < 0) {
+        if (si >= 0) close(si);
+        if (so >= 0) close(so);
+        if (se >= 0) close(se);
+        close(fo); close(fe); close(fi);
+        unlink(to); unlink(te); unlink(ti);
+        return -1;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    int redirected = dup2(fi, STDIN_FILENO) >= 0 &&
+                     dup2(fo, STDOUT_FILENO) >= 0 &&
+                     dup2(fe, STDERR_FILENO) >= 0;
+    int rc = 1;
+    if (redirected) {
+        clearerr(stdin);
+        clearerr(stdout);
+        clearerr(stderr);
+        rc = fn(argc, argv, json);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    if (dup2(si, STDIN_FILENO) < 0 || dup2(so, STDOUT_FILENO) < 0 ||
+        dup2(se, STDERR_FILENO) < 0)
+        redirected = 0;
+    close(si); close(so); close(se); close(fi);
+    int got = read_fd_all(fo, out) == 0 && read_fd_all(fe, errout) == 0;
+    close(fo); close(fe);
+    unlink(to); unlink(te); unlink(ti);
+    if (!redirected || !got) {
+        free(*out); free(*errout);
+        *out = *errout = NULL;
+        return -1;
+    }
+    *rc_out = rc;
+    return 0;
+}
+
+static int run_cmd(int argc, char **argv, int json,
+                   char **out, char **errout, int *rc_out) {
+    return run_fn(schedule_cmd, argc, argv, json, out, errout, rc_out);
+}
+
+static int put_text(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    int rc = kl_write_all(fd, text, strlen(text));
+    if (close(fd) != 0) rc = -1;
+    return rc;
+}
+
+static char *read_file_all(const char *path, size_t *len_out) {
+    if (len_out) *len_out = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) { free(buf); return NULL; }
+    buf[got] = 0;
+    if (len_out) *len_out = got;
+    return buf;
+}
+
+static void remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        struct dirent *de;
+        while (d && (de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+                continue;
+            char child[PATH_MAX];
+            if (snprintf(child, sizeof child, "%s/%s", path, de->d_name) <
+                (int)sizeof child)
+                remove_tree(child);
+        }
+        if (d) closedir(d);
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+static int make_script(const char *path, const char *body) {
+    if (put_text(path, body) != 0) return -1;
+    return chmod(path, 0755);
+}
+
+#define RUN(args, json, rc, out, err) \
+    run_cmd((int)(sizeof(args) / sizeof((args)[0])), (args), (json), \
+            &(out), &(err), &(rc))
+
+int main(void) {
+    char tmpl[] = "/tmp/kepler-schedule-cli-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    if (!dir) { perror("mkdtemp"); return 1; }
+    char coredir[PATH_MAX], clidir[PATH_MAX], daemondir[PATH_MAX];
+    char rundir[PATH_MAX], rundir2[PATH_MAX], rundir3[PATH_MAX];
+    char daemon2[PATH_MAX], db[PATH_MAX], faildb[PATH_MAX], emptybin[PATH_MAX];
+    char corefile[PATH_MAX], logfile[PATH_MAX];
+    snprintf(coredir, sizeof coredir, "%s/core", dir);
+    snprintf(clidir, sizeof clidir, "%s/cli", dir);
+    snprintf(daemondir, sizeof daemondir, "%s/daemon", dir);
+    snprintf(rundir, sizeof rundir, "%s/run1", dir);
+    snprintf(rundir2, sizeof rundir2, "%s/run2", dir);
+    snprintf(rundir3, sizeof rundir3, "%s/run3", dir);
+    snprintf(daemon2, sizeof daemon2, "%s/daemon2", dir);
+    snprintf(db, sizeof db, "%s/bin", dir);
+    snprintf(faildb, sizeof faildb, "%s/failbin", dir);
+    snprintf(emptybin, sizeof emptybin, "%s/emptybin", dir);
+    snprintf(corefile, sizeof corefile, "%s/schedule.jsonl", coredir);
+    snprintf(logfile, sizeof logfile, "%s/notify.log", dir);
+    mkdir(db, 0755);
+    mkdir(faildb, 0755);
+    mkdir(emptybin, 0755);
+
+    char *old_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+    char *old_dir = getenv("KEPLER_SCHEDULE_DIR")
+                        ? strdup(getenv("KEPLER_SCHEDULE_DIR")) : NULL;
+    char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+    char *old_xdg = getenv("XDG_DATA_HOME")
+                        ? strdup(getenv("XDG_DATA_HOME")) : NULL;
+    unsetenv("NOTIFY_LOG");
+
+    char nspath[PATH_MAX], failpath[PATH_MAX];
+    snprintf(nspath, sizeof nspath, "%s/notify-send", db);
+    snprintf(failpath, sizeof failpath, "%s/notify-send", faildb);
+    ok(make_script(nspath,
+           "#!/bin/sh\n"
+           "{ printf '%s\\n' \"$@\"; printf 'END\\n'; } >> \"$NOTIFY_LOG\"\n"
+           "exit 0\n") == 0, "fixture: fake notify-send installed");
+    ok(make_script(failpath,
+           "#!/bin/sh\nexit 2\n") == 0, "fixture: failing notify-send installed");
+
+    setenv("KEPLER_SCHEDULE_DIR", coredir, 1);
+    const long long now = 1800000000LL;
+    char *out = NULL, *err = NULL;
+    int rc = 1;
+    long long id = 0;
+
+    {   // paths, empty store, validation
+        char *path = NULL;
+        ok(agent_schedule_path(&path, &err) == 0 && path &&
+           has(path, "schedule.jsonl") && has(path, coredir),
+           "core: path reports schedule.jsonl under the configured directory");
+        free(path); free(err); err = NULL;
+
+        char homedir[PATH_MAX], xdgdir[PATH_MAX];
+        snprintf(homedir, sizeof homedir, "%s/home", dir);
+        snprintf(xdgdir, sizeof xdgdir, "%s/xdg", dir);
+        unsetenv("KEPLER_SCHEDULE_DIR");
+        setenv("HOME", homedir, 1);
+        setenv("XDG_DATA_HOME", xdgdir, 1);
+        ok(agent_schedule_path(&path, &err) == 0 && path && has(path, xdgdir) &&
+           has(path, "kepler/schedule/schedule.jsonl"),
+           "core: path uses an absolute XDG_DATA_HOME");
+        free(path); free(err); path = NULL; err = NULL;
+        setenv("XDG_DATA_HOME", "relative-data", 1);
+        ok(agent_schedule_path(&path, &err) == 0 && path && has(path, homedir) &&
+           has(path, ".local/share/kepler/schedule/schedule.jsonl"),
+           "core: relative XDG_DATA_HOME falls back to HOME");
+        free(path); free(err); path = NULL; err = NULL;
+        setenv("KEPLER_SCHEDULE_DIR", coredir, 1);
+
+        ok(agent_schedule_list(now, 0, 0, 0, &out, &err) == 0 && out &&
+           !strcmp(out, "(no scheduled reminders)\n"),
+           "core: empty list reports no scheduled reminders");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 0, 0, 1, &out, &err) == 0 && out &&
+           !strcmp(out, "{\"format\":\"kepler-schedule\",\"version\":1,"
+                        "\"now\":1800000000,\"jobs\":[]}\n"),
+           "core: empty JSON list is canonical");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 0, 1, 0, &out, &err) == 0 && out &&
+           has(out, "reminder history:\n  (no reminder history)\n"),
+           "core: list --history with no events is explicit");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 0, 1, 1, &out, &err) == 0 && out &&
+           has(out, "\"history\":[]}\n"),
+           "core: JSON list with history includes an empty array");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           !strcmp(out, "(no reminder history)\n"),
+           "core: empty log is explicit");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_log(0, 1, &out, &err) == 0 && out &&
+           !strcmp(out, "{\"format\":\"kepler-schedule-log\",\"version\":1,"
+                        "\"history\":[]}\n"),
+           "core: empty JSON log includes an empty history array");
+        free(out); free(err); out = err = NULL;
+
+        long long next = -1;
+        ok(agent_schedule_next(&next, &err) == 0 && next == 0,
+           "core: next due is 0 when nothing is scheduled");
+        free(err); err = NULL;
+
+        ok(agent_schedule_list(now, -1, 0, 0, &out, &err) == -1 &&
+           err && has(err, "list limit must be non-negative"),
+           "core: negative list limit is rejected");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_log(-1, 0, &out, &err) == -1 &&
+           err && has(err, "log limit must be non-negative"),
+           "core: negative log limit is rejected");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add("T", "", now + 5, 0, now, &id, 0, &out, &err) == -1 &&
+           err && has(err, "schedule_add needs a non-empty \"message\""),
+           "core: add rejects an empty message");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("T", " \n\t", now + 5, 0, now, &id, 0, &out,
+                              &err) == -1 &&
+           err && has(err, "needs a non-empty \"message\""),
+           "core: add rejects a whitespace-only message");
+        free(out); free(err); out = err = NULL;
+
+        char longtitle[200];
+        memset(longtitle, 'a', 129);
+        longtitle[129] = 0;
+        ok(agent_schedule_add(longtitle, "msg", now + 5, 0, now, &id, 0, &out,
+                              &err) == -1 &&
+           err && has(err, "title is empty, too long (limit 128 bytes)"),
+           "core: add rejects an overlong title");
+        free(out); free(err); out = err = NULL;
+
+        char *longmsg = malloc(4098);
+        if (longmsg) {
+            memset(longmsg, 'b', 4097);
+            longmsg[4097] = 0;
+            ok(agent_schedule_add("T", longmsg, now + 5, 0, now, &id, 0, &out,
+                                  &err) == -1 &&
+               err && has(err, "message is too long (limit 4096 bytes)"),
+               "core: add rejects an overlong message");
+            free(out); free(err); out = err = NULL;
+            free(longmsg);
+        } else {
+            ok(0, "core: add rejects an overlong message");
+        }
+
+        ok(agent_schedule_add("T", "msg", now + 5, -1, now, &id, 0, &out,
+                              &err) == -1 &&
+           err && has(err, "repeat interval is out of range"),
+           "core: add rejects a negative repeat interval");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("T", "msg", now + 5, AGENT_SCHEDULE_MAX_EVERY + 1,
+                              now, &id, 0, &out, &err) == -1 &&
+           err && has(err, "repeat interval is out of range"),
+           "core: add rejects a repeat interval above the 10-year cap");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("T", "msg", 0, 0, now, &id, 0, &out, &err) == -1 &&
+           err && has(err, "positive Unix timestamp"),
+           "core: add rejects a non-positive due time");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("T", "msg", now + AGENT_SCHEDULE_MAX_EVERY + 1, 0,
+                              now, &id, 0, &out, &err) == -1 &&
+           err && has(err, "too far in the future (limit 10 years)"),
+           "core: add rejects a due time over 10 years away");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("T", "msg", now + 5, 0, 0, &id, 0, &out, &err) == -1 &&
+           err && has(err, "invalid current time"),
+           "core: add rejects a non-positive current time");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // add/list ordering, limits, JSON and file permissions
+        ok(agent_schedule_add("Tea", "drink tea\nwith milk", now + 60, 0, now,
+                              &id, 0, &out, &err) == 0 && out &&
+           has(out, "scheduled reminder #1 \"Tea\"") && has(out, "(1m)") &&
+           id == 1,
+           "core: one-shot add prints title and relative time");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add(NULL, "wash cat", now + 120, 60, now, &id, 0,
+                              &out, &err) == 0 && out &&
+           has(out, "scheduled reminder #2 \"Reminder\"") &&
+           has(out, "(2m; repeats every 1m)") && id == 2,
+           "core: repeat add defaults the title and formats the interval");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add("Earlier", "json job", now + 30, 0, now, &id, 1,
+                              &out, &err) == 0 && out &&
+           has(out, "{\"format\":\"kepler-schedule\",\"version\":1,"
+                    "\"action\":\"add\",\"job\":{") &&
+           has(out, "\"id\":3,\"title\":\"Earlier\",\"message\":\"json job\"") &&
+           has(out, "\"due\":1800000030,\"every\":0") && id == 3,
+           "core: JSON add returns the stored job object");
+        free(out); free(err); out = err = NULL;
+
+        struct stat st;
+        ok(stat(coredir, &st) == 0 && S_ISDIR(st.st_mode) &&
+           (st.st_mode & 0777) == 0700, "core: schedule directory is 0700");
+        ok(stat(corefile, &st) == 0 && S_ISREG(st.st_mode) &&
+           (st.st_mode & 0777) == 0600, "core: schedule store is 0600");
+        char *data = read_file_all(corefile, NULL);
+        ok(data && has(data, "\"title\":\"Tea\"") &&
+           has(data, "\"message\":\"drink tea\\nwith milk\"") &&
+           has(data, "\"every\":60"), "core: JSONL stores escaped text and repeat");
+        free(data);
+
+        ok(agent_schedule_list(now, 0, 0, 0, &out, &err) == 0 && out,
+           "core: list three jobs");
+        char *p3 = out ? strstr(out, "#3 ") : NULL;
+        char *p1 = out ? strstr(out, "#1 ") : NULL;
+        char *p2 = out ? strstr(out, "#2 ") : NULL;
+        ok(p3 && p1 && p2 && p3 < p1 && p1 < p2 &&
+           has(out, "[Earlier]") && has(out, "[Tea]") &&
+           has(out, "  drink tea\n  with milk\n") &&
+           has(out, ", every 1m) [Reminder]"),
+           "core: list sorts by due time and indents multi-line messages");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 1, 0, 0, &out, &err) == 0 && out &&
+           has(out, "#3 ") && !has(out, "#1 ") &&
+           has(out, "(1 of 3 reminders shown; raise limit)"),
+           "core: list limit truncates and reports how many remain");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 1, 0, 1, &out, &err) == 0 && out &&
+           has(out, "\"jobs\":[{\"id\":3") && !has(out, "\"id\":1") &&
+           !has(out, "\"id\":2"),
+           "core: JSON list limit includes only the first job");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 0, 1, 0, &out, &err) == 0 && out &&
+           has(out, "\nreminder history:\n  (no reminder history)\n") &&
+           has(out, "[Earlier]"),
+           "core: list --history appends the empty history section");
+        free(out); free(err); out = err = NULL;
+
+        long long next = -1;
+        ok(agent_schedule_next(&next, &err) == 0 && next == now + 30,
+           "core: next due returns the earliest reminder");
+        free(err); err = NULL;
+
+        ok(agent_schedule_cancel(0, 0, &out, &err) == -1 &&
+           err && has(err, "reminder id must be a positive integer"),
+           "core: cancel rejects id 0");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_cancel(99, 0, &out, &err) == -1 &&
+           err && has(err, "no reminder #99"),
+           "core: cancel reports a missing reminder");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_cancel(2, 1, &out, &err) == 0 && out &&
+           has(out, "\"format\":\"kepler-schedule\"") &&
+           has(out, "\"action\":\"cancel\",\"id\":2,\"title\":\"Reminder\"}"),
+           "core: JSON cancel reports the removed id and title");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_cancel(3, 0, &out, &err) == 0 && out &&
+           !strcmp(out, "cancelled reminder #3 \"Earlier\"\n"),
+           "core: human cancel names the removed reminder");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now, 0, 0, 1, &out, &err) == 0 && out &&
+           has(out, "\"jobs\":[{\"id\":1") && !has(out, "\"id\":2") &&
+           !has(out, "\"id\":3"),
+           "core: cancelled reminders disappear from JSON list");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // malformed store / history fixtures
+        size_t olen = 0;
+        char *orig = read_file_all(corefile, &olen);
+        ok(orig && olen > 0, "fixture: read schedule store");
+        ok(put_text(corefile, "{bad json\n") == 0, "fixture: malformed store");
+        ok(agent_schedule_list(now, 0, 0, 0, &out, &err) == -1 &&
+           err && has(err, "schedule store is malformed on line 1"),
+           "core: malformed store is reported on list");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("X", "y", now + 5, 0, now, &id, 0, &out, &err) == -1 &&
+           err && has(err, "schedule store is malformed on line 1"),
+           "core: malformed store is reported on add");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_cancel(1, 0, &out, &err) == -1 &&
+           err && has(err, "schedule store is malformed on line 1"),
+           "core: malformed store is reported on cancel");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run(now, NULL, 0, &out, &err) == -1 &&
+           err && has(err, "schedule store is malformed on line 1"),
+           "core: malformed store is reported on run");
+        free(out); free(err); out = err = NULL;
+
+        if (orig && olen > 0) {
+            char *dup = kl_asprintf("%s%s", orig, orig);
+            if (dup && put_text(corefile, dup) == 0) {
+                ok(agent_schedule_list(now, 0, 0, 0, &out, &err) == -1 && err &&
+                   has(err, "duplicate reminder #1"),
+                   "core: duplicate reminder id in store is rejected");
+                free(out); free(err); out = err = NULL;
+            } else {
+                ok(0, "core: duplicate reminder id in store is rejected");
+            }
+            free(dup);
+            ok(put_text(corefile, orig) == 0, "fixture: restore schedule store");
+        }
+        free(orig);
+
+        char histpath[PATH_MAX];
+        snprintf(histpath, sizeof histpath, "%s/history.jsonl", coredir);
+        ok(put_text(histpath, "{bad history\n") == 0,
+           "fixture: malformed history");
+        ok(agent_schedule_log(0, 0, &out, &err) == -1 && err &&
+           has(err, "reminder history is malformed on line 1"),
+           "core: malformed history is reported on log");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_list(now, 0, 1, 0, &out, &err) == -1 && err &&
+           has(err, "reminder history is malformed on line 1"),
+           "core: malformed history is reported on list --history");
+        free(out); free(err); out = err = NULL;
+        unlink(histpath);
+    }
+
+    {   // run: notify, repeat catch-up collapsing and history log
+        setenv("KEPLER_SCHEDULE_DIR", rundir, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+        if (logfile[0]) unlink(logfile);
+
+        ok(agent_schedule_add("Tea", "drink tea", now + 10, 0, now, &id, 0,
+                              &out, &err) == 0 && id == 1,
+           "run: schedule one-shot reminder");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add("Hourly", "stretch", now + 100, 60, now, &id, 0,
+                              &out, &err) == 0 && id == 2,
+           "run: schedule repeating reminder");
+        free(out); free(err); out = err = NULL;
+
+        AgentScheduleRunStats st;
+        ok(agent_schedule_run(now + 10, &st, 0, &out, &err) == 0 && out,
+           "run: first due reminder fires");
+        ok(st.fired == 1 && st.notified == 1 && st.notify_failed == 0 &&
+           st.missed == 0 && st.next_due == now + 100,
+           "run: stats count one notified reminder and the next due");
+        ok(has(out, "reminder #1 \"Tea\": drink tea (notified)"),
+           "run: human output names the fired reminder");
+        free(out); free(err); out = err = NULL;
+
+        char *nlog = read_file_all(logfile, NULL);
+        ok(nlog && has(nlog, "Tea") && has(nlog, "drink tea") &&
+           has(nlog, "END\n"),
+           "run: notify-send receives title and message as arguments");
+        free(nlog);
+
+        ok(agent_schedule_list(now + 10, 0, 0, 0, &out, &err) == 0 && out &&
+           has(out, "#2 ") && !has(out, "#1 "),
+           "run: one-shot reminder is removed after firing");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_run(now + 400, &st, 1, &out, &err) == 0 && out &&
+           !strcmp(out, "{\"format\":\"kepler-schedule-run\",\"version\":1,"
+                        "\"fired\":1,\"notified\":1,\"notify_failed\":0,"
+                        "\"missed\":5,\"next_due\":1800000460}\n"),
+           "run: JSON summary collapses 5 missed repeats");
+        ok(st.fired == 1 && st.notified == 1 && st.missed == 5 &&
+           st.next_due == now + 460,
+           "run: repeat catch-up stats match the JSON summary");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_run(now + 400, &st, 1, &out, &err) == 0 && out &&
+           has(out, "\"fired\":0,\"notified\":0,\"notify_failed\":0,"
+                    "\"missed\":0,\"next_due\":1800000460"),
+           "run: repeated tick with nothing due reports zero fired");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now + 400, 0, 0, 0, &out, &err) == 0 && out &&
+           has(out, "#2 ") && has(out, "(1m, every 1m) [Hourly]"),
+           "run: repeating reminder advances by whole intervals");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_log(1, 0, &out, &err) == 0 && out &&
+           has(out, "#2 Hourly (notified; 5 missed collapsed; next ") &&
+           !has(out, "#1 Tea"),
+           "run: log --limit 1 shows only the newest event");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           has(out, "#1 Tea (notified)") &&
+           has(out, "#2 Hourly (notified; 5 missed collapsed") &&
+           has(out, "5 missed collapsed"),
+           "run: log shows both events and the collapsed count");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_log(1, 1, &out, &err) == 0 && out &&
+           has(out, "{\"format\":\"kepler-schedule-log\",\"version\":1,"
+                    "\"history\":[{") &&
+           has(out, "\"id\":2,\"title\":\"Hourly\"") &&
+           has(out, "\"notify\":\"sent\"") && !has(out, "\"id\":1"),
+           "run: JSON log carries event details");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_list(now + 400, 0, 1, 1, &out, &err) == 0 && out &&
+           has(out, "\"history\":[") && has(out, "\"notify\":\"sent\""),
+           "run: JSON list --history includes fired events");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_cancel(2, 0, &out, &err) == 0 && out &&
+           has(out, "cancelled reminder #2"),
+           "run: cancel the repeating reminder");
+        free(out); free(err); out = err = NULL;
+        long long next = -1;
+        ok(agent_schedule_next(&next, &err) == 0 && next == 0,
+           "run: no pending reminder remains after cancelling");
+        free(err); err = NULL;
+        ok(agent_schedule_run(now + 500, &st, 0, &out, &err) == 0 && out &&
+           !strcmp(out, "") && st.fired == 0,
+           "run: human run with nothing due returns an empty line set");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // extreme timestamps saturate rather than overflow
+        char edgedir[PATH_MAX];
+        snprintf(edgedir, sizeof edgedir, "%s/edge", dir);
+        setenv("KEPLER_SCHEDULE_DIR", edgedir, 1);
+        ok(agent_schedule_add("Far", "future edge", LLONG_MAX, 1, LLONG_MAX,
+                              &id, 0, &out, &err) == 0 && id == 1,
+           "edge: add accepts a reminder at LLONG_MAX");
+        free(out); free(err); out = err = NULL;
+        AgentScheduleRunStats est;
+        ok(agent_schedule_run(LLONG_MAX, &est, 0, &out, &err) == 0 &&
+           est.fired == 1 && est.notified == est.fired &&
+           est.next_due == LLONG_MAX,
+           "edge: repeat catch-up saturates next due at LLONG_MAX");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // notify unavailable and notify failure still log the reminder
+        setenv("KEPLER_SCHEDULE_DIR", rundir2, 1);
+        setenv("PATH", emptybin, 1);
+        ok(agent_schedule_add("Offline", "no notifier", now + 5, 0, now, &id,
+                              0, &out, &err) == 0 && id == 1,
+           "notify: schedule reminder with no notify-send");
+        free(out); free(err); out = err = NULL;
+        AgentScheduleRunStats st;
+        ok(agent_schedule_run(now + 5, &st, 0, &out, &err) == 0 && out &&
+           st.fired == 1 && st.notified == 0 && st.notify_failed == 1 &&
+           st.next_due == 0,
+           "notify: missing notify-send is counted as a failed delivery");
+        ok(has(out, "reminder #1 \"Offline\": no notifier "
+                    "(notify unavailable:") &&
+           has(out, "notify-send is not installed or not on PATH"),
+           "notify: unavailable output explains the missing backend");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_log(0, 1, &out, &err) == 0 && out &&
+           has(out, "\"notify\":\"unavailable\"") &&
+           has(out, "\"error\":\"notify-send is not installed or not on PATH\""),
+           "notify: history records the unavailable backend");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           has(out, "(notify unavailable: notify-send is not installed"),
+           "notify: human history shows the unavailable reason");
+        free(out); free(err); out = err = NULL;
+
+        setenv("KEPLER_SCHEDULE_DIR", rundir3, 1);
+        setenv("PATH", faildb, 1);
+        ok(agent_schedule_add("Broken", "notifier exits 2", now + 5, 0, now,
+                              &id, 0, &out, &err) == 0 && id == 1,
+           "notify: schedule reminder with failing notify-send");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run(now + 5, &st, 0, &out, &err) == 0 && out &&
+           st.fired == 1 && st.notify_failed == 1,
+           "notify: non-zero notify-send exit is a failed delivery");
+        ok(has(out, "(notify failed: notify-send exited with status 2)"),
+           "notify: failed output reports the exit status");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_log(0, 1, &out, &err) == 0 && out &&
+           has(out, "\"notify\":\"failed\"") &&
+           has(out, "notify-send exited with status 2"),
+           "notify: history records the failed exit status");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // CLI commands and human/JSON output
+        setenv("KEPLER_SCHEDULE_DIR", clidir, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+
+        char *a[] = { "list" };
+        ok(RUN(a, 0, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "(no scheduled reminders)\n"),
+           "cli: list on an empty store is explicit");
+        free(out); free(err); out = err = NULL;
+
+        char *help[] = { "help" };
+        ok(RUN(help, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "usage: kepler schedule") &&
+           has(out, "--interval DURATION"),
+           "cli: help prints usage including the daemon");
+        free(out); free(err); out = err = NULL;
+
+        long long realnow = (long long)time(NULL);
+        char attime[32];
+        snprintf(attime, sizeof attime, "%lld", realnow + 3600);
+        char *ad1[] = { "add", "Drink water", "--in", "2m", "--title",
+                        "Water", "--every", "1h", "--json" };
+        ok(RUN(ad1, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"format\":\"kepler-schedule\",\"version\":1,"
+                    "\"action\":\"add\",\"job\":{") &&
+           has(out, "\"title\":\"Water\",\"message\":\"Drink water\"") &&
+           has(out, "\"every\":3600"),
+           "cli: add parses duration, repeat and --json");
+        free(out); free(err); out = err = NULL;
+
+        char *ad2[] = { "add", "--message", "Call mom", "--at", attime,
+                        "--title", "Family" };
+        ok(RUN(ad2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "scheduled reminder #2 \"Family\"") &&
+           has(out, " for 20"), "cli: add --at --message prints a human line");
+        free(out); free(err); out = err = NULL;
+
+        char *bad1[] = { "add", "x" };
+        ok(RUN(bad1, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add needs --in SECONDS or --at TIMESTAMP"),
+           "cli: add without a time is rejected");
+        free(out); free(err); out = err = NULL;
+        char *bad2[] = { "add", "--in", "1m" };
+        ok(RUN(bad2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add needs a MESSAGE"),
+           "cli: add without a message is rejected");
+        free(out); free(err); out = err = NULL;
+        char *bad3[] = { "add", "x", "--in", "1m", "--at", attime };
+        ok(RUN(bad3, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --in or --at"),
+           "cli: add with both --in and --at is rejected");
+        free(out); free(err); out = err = NULL;
+        char *bad4[] = { "add", "x", "--in", "soon" };
+        ok(RUN(bad4, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "invalid --in duration: soon"),
+           "cli: add rejects an invalid duration");
+        free(out); free(err); out = err = NULL;
+        char *bad5[] = { "add", "x", "--at", "0" };
+        ok(RUN(bad5, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "--at must be a positive Unix timestamp"),
+           "cli: add rejects a non-positive --at");
+        free(out); free(err); out = err = NULL;
+        char *bad6[] = { "add", "x", "--message", "y", "--in", "1m" };
+        ok(RUN(bad6, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "either the message positionally or with --message"),
+           "cli: add rejects both positional and --message text");
+        free(out); free(err); out = err = NULL;
+        char *bad7[] = { "add", "x", "--in", "1m", "--nope" };
+        ok(RUN(bad7, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: unknown option: --nope"),
+           "cli: add rejects unknown options");
+        free(out); free(err); out = err = NULL;
+        char *bad8[] = { "add", "x", "--at" };
+        ok(RUN(bad8, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --at needs a value"),
+           "cli: add rejects a missing option value");
+        free(out); free(err); out = err = NULL;
+        char *bad9[] = { "add", "x", "--in", "1m", "--every", "soon" };
+        ok(RUN(bad9, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "invalid --every duration: soon"),
+           "cli: add rejects an invalid repeat duration");
+        free(out); free(err); out = err = NULL;
+
+        char *ls[] = { "list" };
+        ok(RUN(ls, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "[Water]") && has(out, "[Family]") &&
+           has(out, ", every 1h) [Water]"),
+           "cli: list prints both reminders with repeat info");
+        free(out); free(err); out = err = NULL;
+
+        char *lsj[] = { "list", "--json" };
+        ok(RUN(lsj, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "{\"format\":\"kepler-schedule\",\"version\":1,") &&
+           has(out, "\"jobs\":[") && has(out, "\"title\":\"Water\"") &&
+           has(out, "\"title\":\"Family\""),
+           "cli: list --json returns the snapshot");
+        free(out); free(err); out = err = NULL;
+
+        char *lsl[] = { "list", "--limit", "1" };
+        ok(RUN(lsl, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "(1 of 2 reminders shown; raise limit)"),
+           "cli: list --limit reports the remainder");
+        free(out); free(err); out = err = NULL;
+
+        char *lslj[] = { "list", "--json", "--limit", "1" };
+        int idcount = 0;
+        if (RUN(lslj, 0, rc, out, err) == 0 && rc == 0 && out)
+            for (const char *p = out; (p = strstr(p, "\"id\":")); p++)
+                idcount++;
+        ok(idcount == 1, "cli: list --json --limit returns one job");
+        free(out); free(err); out = err = NULL;
+
+        char *lsbad[] = { "list", "--limit", "0" };
+        ok(RUN(lsbad, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "between 1 and 500"), "cli: list rejects limit 0");
+        free(out); free(err); out = err = NULL;
+        char *lsbad2[] = { "list", "--limit", "x" };
+        ok(RUN(lsbad2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "between 1 and 500"), "cli: list rejects non-numeric limit");
+        free(out); free(err); out = err = NULL;
+
+        char *path[] = { "path", "--json" };
+        ok(RUN(path, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"path\":") && has(out, "schedule.jsonl") &&
+           has(out, clidir), "cli: path --json reports the store file");
+        free(out); free(err); out = err = NULL;
+
+        char *nextj[] = { "next", "--json" };
+        ok(RUN(nextj, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "{\"next_due\":") && !has(out, "\"next_due\":0"),
+           "cli: next --json reports the earliest due time");
+        free(out); free(err); out = err = NULL;
+
+        char *lasth[] = { "log" };
+        ok(RUN(lasth, 0, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "(no reminder history)\n"),
+           "cli: log before any firing is explicit");
+        free(out); free(err); out = err = NULL;
+
+        char *runj0[] = { "run", "--json" };
+        ok(RUN(runj0, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"fired\":0,\"notified\":0,\"notify_failed\":0,"
+                    "\"missed\":0,\"next_due\":"),
+           "cli: run --json with nothing due reports zero fired");
+        free(out); free(err); out = err = NULL;
+
+        char *runh0[] = { "run" };
+        ok(RUN(runh0, 0, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "(no reminders due)\n"),
+           "cli: run with nothing due prints an explicit human line");
+        free(out); free(err); out = err = NULL;
+
+        char *adnow[] = { "add", "Now", "--in", "0", "--title", "Immediate" };
+        ok(RUN(adnow, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "scheduled reminder #3 \"Immediate\""),
+           "cli: add --in 0 schedules an immediate reminder");
+        free(out); free(err); out = err = NULL;
+
+        char *runh[] = { "run" };
+        ok(RUN(runh, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "reminder #3 \"Immediate\": Now (notified)"),
+           "cli: run fires a due reminder in human mode");
+        free(out); free(err); out = err = NULL;
+
+        char *logh[] = { "log" };
+        ok(RUN(logh, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "#3 Immediate (notified)") && has(out, "  Now\n"),
+           "cli: log shows the fired reminder and its message");
+        free(out); free(err); out = err = NULL;
+
+        char *logj[] = { "log", "--json" };
+        ok(RUN(logj, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"notify\":\"sent\"") && has(out, "\"id\":3"),
+           "cli: log --json includes event details");
+        free(out); free(err); out = err = NULL;
+
+        char *adnow2[] = { "add", "Second now", "--in", "0" };
+        ok(RUN(adnow2, 0, rc, out, err) == 0 && rc == 0,
+           "cli: schedule a second immediate reminder");
+        free(out); free(err); out = err = NULL;
+        char *runj[] = { "run", "--json" };
+        ok(RUN(runj, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"fired\":1,\"notified\":1,\"notify_failed\":0,"
+                    "\"missed\":0"),
+           "cli: run --json reports the fired reminder");
+        free(out); free(err); out = err = NULL;
+
+        char *canj[] = { "cancel", "1", "--json" };
+        ok(RUN(canj, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"action\":\"cancel\",\"id\":1,\"title\":\"Water\""),
+           "cli: cancel --json reports the removed reminder");
+        free(out); free(err); out = err = NULL;
+        char *canh[] = { "cancel", "2" };
+        ok(RUN(canh, 0, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "cancelled reminder #2 \"Family\"\n"),
+           "cli: cancel prints a human confirmation");
+        free(out); free(err); out = err = NULL;
+        char *canbad[] = { "cancel" };
+        ok(RUN(canbad, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cancel needs a reminder ID"),
+           "cli: cancel without an id is rejected");
+        free(out); free(err); out = err = NULL;
+        char *canbad2[] = { "cancel", "0" };
+        ok(RUN(canbad2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "reminder id must be a positive integer"),
+           "cli: cancel rejects id 0");
+        free(out); free(err); out = err = NULL;
+        char *canbad3[] = { "cancel", "99" };
+        ok(RUN(canbad3, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "no reminder #99"),
+           "cli: cancel reports an unknown id");
+        free(out); free(err); out = err = NULL;
+        char *canbad4[] = { "cancel", "1", "extra" };
+        ok(RUN(canbad4, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cancel: unexpected argument: extra"),
+           "cli: cancel rejects extra arguments");
+        free(out); free(err); out = err = NULL;
+        char *canbad5[] = { "cancel", "--nope" };
+        ok(RUN(canbad5, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cancel: unknown option: --nope"),
+           "cli: cancel rejects unknown options");
+        free(out); free(err); out = err = NULL;
+
+        char *unk[] = { "wat" };
+        ok(RUN(unk, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "unknown command: wat") && has(err, "usage:"),
+           "cli: unknown command prints usage on stderr");
+        free(out); free(err); out = err = NULL;
+
+        char *def[] = { "--json" };
+        ok(RUN(def, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "{\"format\":\"kepler-schedule\""),
+           "cli: leading --json applies to the default list");
+        free(out); free(err); out = err = NULL;
+
+        char *dhelp[] = { "daemon", "--help" };
+        ok(RUN(dhelp, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "usage: kepler daemon"),
+           "cli: schedule daemon --help is available");
+        free(out); free(err); out = err = NULL;
+        char *dhelp2[] = { "--help" };
+        ok(run_fn(schedule_daemon_cmd, 1, dhelp2, 0, &out, &err, &rc) == 0 &&
+           rc == 0 && has(out, "usage: kepler daemon"),
+           "cli: daemon --help is available directly");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // daemon lock and foreground loop
+        setenv("KEPLER_SCHEDULE_DIR", daemondir, 1);
+        char *lerr = NULL;
+        int fd1 = agent_schedule_daemon_lock(&lerr);
+        ok(fd1 >= 0 && !lerr, "daemon: first lock acquisition succeeds");
+        free(lerr); lerr = NULL;
+        int fd2 = agent_schedule_daemon_lock(&lerr);
+        ok(fd2 < 0 && lerr && has(lerr, "another kepler schedule daemon"),
+           "daemon: second lock reports an already-running daemon");
+        free(lerr); lerr = NULL;
+        if (fd1 >= 0) close(fd1);
+        int fd3 = agent_schedule_daemon_lock(&lerr);
+        ok(fd3 >= 0, "daemon: lock can be re-acquired after release");
+        if (fd3 >= 0) close(fd3);
+        free(lerr); lerr = NULL;
+
+        char *badloop[] = { "--interval", "0s" };
+        ok(run_fn(schedule_daemon_cmd, 2, badloop, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "--interval must be between 1s and 24h"),
+           "daemon: rejects a zero interval");
+        free(out); free(err); out = err = NULL;
+
+        fd1 = agent_schedule_daemon_lock(&lerr);
+        char *locked[] = { "--interval", "1" };
+        int r = run_fn(schedule_daemon_cmd, 2, locked, 0, &out, &err, &rc);
+        ok(r == 0 && rc == 1 && err &&
+           has(err, "another kepler schedule daemon is already running"),
+           "daemon: CLI refuses to start while the lock is held");
+        free(out); free(err); out = err = NULL;
+        if (fd1 >= 0) close(fd1);
+        free(lerr); lerr = NULL;
+
+        setenv("KEPLER_SCHEDULE_DIR", daemon2, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+        long long realnow = (long long)time(NULL);
+        ok(agent_schedule_add("Daemon", "wake up", realnow, 0, realnow, &id, 0,
+                              &out, &err) == 0 && id == 1,
+           "daemon: schedule an immediate reminder for the child loop");
+        free(out); free(err); out = err = NULL;
+
+        char dout[] = "/tmp/ksched-daemon-XXXXXX";
+        int dofd = mkstemp(dout);
+        ok(dofd >= 0, "daemon: create capture file for child stdout");
+        if (dofd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                dup2(dofd, STDOUT_FILENO);
+                dup2(dofd, STDERR_FILENO);
+                close(dofd);
+                char *args[] = { "--interval", "1", "--json" };
+                int crc = schedule_daemon_cmd(3, args, 0);
+                _exit(crc);
+            }
+            close(dofd);
+            char hist[PATH_MAX];
+            snprintf(hist, sizeof hist, "%s/history.jsonl", daemon2);
+            int fired = 0;
+            for (int i = 0; i < 500 && pid > 0; i++) {
+                char *h = read_file_all(hist, NULL);
+                if (h && has(h, "\"title\":\"Daemon\"")) fired = 1;
+                free(h);
+                if (fired) break;
+                sleep_ms(20);
+            }
+            ok(pid > 0 && fired, "daemon: child loop fires the due reminder");
+            int held = 0;
+            if (fired) {
+                char *derr = NULL;
+                held = agent_schedule_daemon_lock(&derr) < 0 && derr &&
+                       has(derr, "already running");
+                free(derr);
+            }
+            ok(held, "daemon: running child holds the daemon lock");
+            if (pid > 0) {
+                kill(pid, SIGTERM);
+                int status = 0;
+                int waited = 0;
+                for (int i = 0; i < 250; i++) {
+                    pid_t w = waitpid(pid, &status, WNOHANG);
+                    if (w == pid) { waited = 1; break; }
+                    sleep_ms(20);
+                }
+                if (!waited) {
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &status, 0);
+                }
+                ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                   "daemon: SIGTERM stops the loop with exit code 0");
+            }
+            char *cout = NULL;
+            int cfd = open(dout, O_RDONLY);
+            if (cfd >= 0) {
+                read_fd_all(cfd, &cout);
+                close(cfd);
+            }
+            ok(cout && has(cout, "\"format\":\"kepler-schedule-daemon\"") &&
+               has(cout, "\"event\":\"started\"") && has(cout, "\"interval\":1") &&
+               has(cout, "\"format\":\"kepler-schedule-run\"") &&
+               has(cout, "\"fired\":1,\"notified\":1"),
+               "daemon: JSON startup banner and fired summary reach stdout");
+            free(cout);
+            unlink(dout);
+        }
+    }
+
+    if (old_path) { setenv("PATH", old_path, 1); free(old_path); }
+    else unsetenv("PATH");
+    if (old_dir) { setenv("KEPLER_SCHEDULE_DIR", old_dir, 1); free(old_dir); }
+    else unsetenv("KEPLER_SCHEDULE_DIR");
+    if (old_home) { setenv("HOME", old_home, 1); free(old_home); }
+    else unsetenv("HOME");
+    if (old_xdg) { setenv("XDG_DATA_HOME", old_xdg, 1); free(old_xdg); }
+    else unsetenv("XDG_DATA_HOME");
+    unsetenv("NOTIFY_LOG");
+    remove_tree(dir);
+    printf("\nschedule cli: %s (%d failures)\n",
+           fails ? "FAILED" : "all checks passed", fails);
+    return fails ? 1 : 0;
+}

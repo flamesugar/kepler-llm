@@ -297,7 +297,8 @@ kepler chat model.gguf --ctx auto
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
 `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`,
-`memory_save`, `memory_recall`, `memory_forget`, `write_file`, `write_doc`, `write_report`, `run_command`, при подключённом vision-проекторе
+`memory_save`, `memory_recall`, `memory_forget`, `schedule_add`,
+`schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -430,7 +431,27 @@ FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; ес
 (импорт по умолчанию сливает записи, `--replace --yes` заменяет хранилище;
 экспорт/импорт используют канонический JSON-снимок `kepler-memory` v1, см.
 `docs/kepler-cli.md`). Гибридный поиск по эмбеддингам, SQLite/плагины и
-автоизвлечение фактов из диалога пока не реализованы. `open`
+автоизвлечение фактов из диалога пока не реализованы.
+`schedule_add`/`schedule_list`/`schedule_cancel` дают локальные напоминания:
+JSONL-хранилище `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (по умолчанию
+`$XDG_DATA_HOME/kepler/schedule` или `~/.local/share/kepler/schedule`;
+каталог `0700`, файлы `0600`, атомарная запись, до 500 напоминаний) и
+журнал срабатываний `history.jsonl`. Напоминание хранит id, заголовок (до
+128 байт, по умолчанию `Reminder`), сообщение (до 4096 байт, переводы строк
+и табуляция разрешены), время `due`, необязательный интервал повтора
+`every` (до 10 лет) и счётчики; `schedule_add` принимает `message`,
+`title` и ровно одно из `in` (секунды от текущего момента) или `at` (Unix
+timestamp), `schedule_list` только читает (`limit` до 100,
+`history=true`), `schedule_cancel` отменяет по `id`. `kepler schedule run`
+или foreground-демон `kepler daemon [--interval DURATION]` доставляют
+созревшие напоминания через `notify-send` (argv после `--`, без shell;
+отсутствие или ошибка уведомителя не фатальны и попадают в историю
+статусами `unavailable`/`failed`), а пропущенные повторы сворачивают в одно
+срабатывание с подсчётом `missed` и сдвигом `due` вперёд. `schedule_add` и
+`schedule_cancel` требуют подтверждения (ресурс политики — заголовок и
+`id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
+`kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.
+`docs/kepler-cli.md`. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -455,9 +476,10 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `write_report`,
-`run_command`, `read_page`, `memory_save`, `memory_forget`, буфер обмена, ввод, запуск
+`run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`,
+`schedule_cancel`, буфер обмена, ввод, запуск
 `open`, `volume`, `player`, `brightness`, `notify`, `kill_process` и
 `window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
@@ -697,7 +719,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
@@ -727,8 +749,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 - `serve` как OpenAI/Ollama-совместимый endpoint для скриптов и приложений;
 - `kepler chat`: режимы chat/agent/plan, выбор модели, история, настройки,
   MCP-инструменты, автосжатие контекста, журнал/`/resume` и удалённый
-  llama.cpp; сохранённые сессии доступны из CLI (`kepler sessions
-  list|export|delete`, `--json`), а одноразовый запрос — в JSON
+  llama.cpp; сохранённые сессии и локальные напоминания доступны из CLI
+  (`kepler sessions list|export|delete`, `kepler schedule ...`,
+  `kepler daemon`, `--json`), а одноразовый запрос — в JSON
   (`kepler chat -p ... --format json --file ...`);
 - нативные TTS/ASR (озвучка ответов и диктовка `Ctrl+G` потоком) и
   preview-зрение Qwen3.5-VL и Gemma 4 через `--image`;

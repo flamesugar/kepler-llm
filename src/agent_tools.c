@@ -241,6 +241,34 @@ static const ChatTool g_agent[] = {
       "\"scope\":{\"type\":\"string\",\"description\":\"Scope/namespace (default 'global' for a single key; with all=true limits deletion to this scope).\"},"
       "\"all\":{\"type\":\"boolean\",\"description\":\"Delete all memories in scope, or every memory when scope is omitted (default false).\"}},"
       "\"required\":[]}" },
+    { "schedule_add",
+      "Schedule a local desktop reminder for a future time, optionally "
+      "repeating. The reminder is stored in the local schedule store and "
+      "delivered through desktop notifications when `kepler daemon` or "
+      "`kepler schedule run` processes it. Give either in (seconds from now) "
+      "or at (Unix timestamp); every > 0 repeats the reminder and collapses "
+      "missed repetitions into one firing. Needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"message\":{\"type\":\"string\",\"description\":\"Reminder text shown in the notification.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Optional short reminder title (default Reminder).\"},"
+      "\"in\":{\"type\":\"integer\",\"description\":\"Delay in seconds from now (non-negative).\"},"
+      "\"at\":{\"type\":\"integer\",\"description\":\"Absolute Unix timestamp in seconds.\"},"
+      "\"every\":{\"type\":\"integer\",\"description\":\"Optional repeat interval in seconds (0 or omitted means one-shot).\"}},"
+      "\"required\":[\"message\"]}" },
+    { "schedule_list",
+      "List scheduled local reminders sorted by due time with id, title "
+      "and repeat interval; history=true also includes fired "
+      "reminders. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum reminders to show (default 20, max 100).\"},"
+      "\"history\":{\"type\":\"boolean\",\"description\":\"Also show the fired-reminder history (default false).\"}},"
+      "\"required\":[]}" },
+    { "schedule_cancel",
+      "Cancel one scheduled local reminder by its numeric id (see "
+      "schedule_list). Needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"id\":{\"type\":\"integer\",\"description\":\"Reminder id to cancel.\"}},"
+      "\"required\":[\"id\"]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -411,7 +439,9 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "window") || !strcmp(name, "kill_process") ||
                     !strcmp(name, "read_page") ||
                     !strcmp(name, "memory_save") ||
-                    !strcmp(name, "memory_forget"));
+                    !strcmp(name, "memory_forget") ||
+                    !strcmp(name, "schedule_add") ||
+                    !strcmp(name, "schedule_cancel"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -537,6 +567,20 @@ static char *tool_arg_trimmed_dup(const char *args, const char *key) {
     return s;
 }
 
+// Optional integer as long long: 0 parsed, 1 missing, -1 malformed/out of range.
+static int tool_arg_ll(const char *args, const char *key, long long *out) {
+    char *s = agent_arg_dup(args, key);
+    if (!s) return 1;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    int ok = end != s && *end == 0 && errno != ERANGE;
+    free(s);
+    if (!ok) return -1;
+    *out = v;
+    return 0;
+}
+
 static char *tool_mem_ident(const char *args) {
     char *key = tool_arg_trimmed_dup(args, "key");
     char *scope = tool_arg_trimmed_dup(args, "scope");
@@ -636,6 +680,47 @@ char *agent_tool_summary(const char *name, const char *args) {
         char *r = kl_asprintf("memory_forget(%s)", ident ? ident : "*");
         free(ident);
         return r;
+    } else if (!strcmp(name, "schedule_add")) {
+        char *title = tool_arg_trimmed_dup(args, "title");
+        if (!title || !*title) {
+            free(title);
+            title = strdup("Reminder");
+        }
+        if (title)
+            for (char *p = title; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        long long in = 0, at = 0, every = 0;
+        int hin = tool_arg_ll(args, "in", &in);
+        int hat = tool_arg_ll(args, "at", &at);
+        int hev = tool_arg_ll(args, "every", &every);
+        char when[64] = "?";
+        if (hin == 0)
+            snprintf(when, sizeof when, "in %llds", in);
+        else if (hat == 0)
+            snprintf(when, sizeof when, "at %lld", at);
+        char *r;
+        if (hev == 0 && every > 0)
+            r = kl_asprintf("schedule_add(%s, %s, every %llds)",
+                            title ? title : "", when, every);
+        else
+            r = kl_asprintf("schedule_add(%s, %s)", title ? title : "", when);
+        free(title);
+        return r;
+    } else if (!strcmp(name, "schedule_list")) {
+        long long limit = 0;
+        int hl = tool_arg_ll(args, "limit", &limit);
+        int hist = tool_arg_bool(args, "history", 0);
+        if (hl == 0 && limit > 0 && hist)
+            return kl_asprintf("schedule_list(limit %lld, history)", limit);
+        if (hl == 0 && limit > 0)
+            return kl_asprintf("schedule_list(limit %lld)", limit);
+        if (hist) return strdup("schedule_list(history)");
+        return strdup("schedule_list()");
+    } else if (!strcmp(name, "schedule_cancel")) {
+        long long id = 0;
+        if (tool_arg_ll(args, "id", &id) == 0)
+            return kl_asprintf("schedule_cancel(#%lld)", id);
+        return strdup("schedule_cancel(?)");
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -781,6 +866,24 @@ char *agent_tool_resource(const char *name, const char *args) {
             return strdup("*");
         }
         return tool_mem_ident(args);
+    }
+    if (!strcmp(name, "schedule_add")) {
+        char *title = tool_arg_trimmed_dup(args, "title");
+        if (!title || !*title) {
+            free(title);
+            title = strdup("Reminder");
+        }
+        if (title)
+            for (char *p = title; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        return title ? title : strdup("");
+    }
+    if (!strcmp(name, "schedule_list")) return strdup("schedule");
+    if (!strcmp(name, "schedule_cancel")) {
+        long long id = 0;
+        if (tool_arg_ll(args, "id", &id) == 0)
+            return kl_asprintf("id:%lld", id);
+        return strdup("");
     }
     char raw[1024];
     if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
@@ -1467,6 +1570,118 @@ static int tool_memory_forget(const char *args, char **out) {
     return 0;
 }
 
+static int tool_schedule_add(const char *args, char **out) {
+    char *message = agent_arg_dup(args, "message");
+    char *title = agent_arg_dup(args, "title");
+    if (!message || !*message) {
+        free(message);
+        free(title);
+        *out = strdup("ERROR: schedule_add needs a non-empty \"message\".");
+        return -1;
+    }
+    long long in = 0, at = 0, every = 0;
+    int hin = tool_arg_ll(args, "in", &in);
+    int hat = tool_arg_ll(args, "at", &at);
+    int hev = tool_arg_ll(args, "every", &every);
+    if (hin < 0 || hat < 0 || hev < 0) {
+        free(message);
+        free(title);
+        *out = strdup("ERROR: schedule_add \"in\", \"at\" and \"every\" "
+                      "must be integers.");
+        return -1;
+    }
+    if (hin == 1 && hat == 1) {
+        free(message);
+        free(title);
+        *out = strdup("ERROR: schedule_add needs \"in\" (seconds from now) "
+                      "or \"at\" (Unix timestamp).");
+        return -1;
+    }
+    if (hin == 0 && hat == 0) {
+        free(message);
+        free(title);
+        *out = strdup("ERROR: schedule_add needs either \"in\" or \"at\", "
+                      "not both.");
+        return -1;
+    }
+    if (hin == 0 && in < 0) {
+        free(message);
+        free(title);
+        *out = strdup("ERROR: schedule_add \"in\" must be non-negative.");
+        return -1;
+    }
+    if (hat == 0 && at <= 0) {
+        free(message);
+        free(title);
+        *out = strdup("ERROR: schedule_add \"at\" must be a positive Unix "
+                      "timestamp.");
+        return -1;
+    }
+    if (hev == 1) every = 0;
+    long long now = (long long)time(NULL);
+    long long due = at;
+    if (hin == 0) {
+        if (in > LLONG_MAX - now) {
+            free(message);
+            free(title);
+            *out = strdup("ERROR: schedule_add \"in\" is too large.");
+            return -1;
+        }
+        due = now + in;
+    }
+    char *err = NULL;
+    int rc = agent_schedule_add(title, message, due, every, now, NULL, 0,
+                                out, &err);
+    free(message);
+    free(title);
+    if (rc != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: schedule_add failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_schedule_list(const char *args, char **out) {
+    long long limit = 0;
+    int hl = tool_arg_ll(args, "limit", &limit);
+    int hist = tool_arg_bool(args, "history", 0);
+    if (hl == -1 || (hl == 0 && (limit < 1 || limit > 100))) {
+        *out = strdup("ERROR: schedule_list limit must be an integer between "
+                      "1 and 100.");
+        return -1;
+    }
+    int n = hl == 1 ? 20 : (int)limit;
+    char *err = NULL;
+    if (agent_schedule_list((long long)time(NULL), n, hist, 0, out, &err) != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: schedule_list failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_schedule_cancel(const char *args, char **out) {
+    long long id = 0;
+    int hid = tool_arg_ll(args, "id", &id);
+    if (hid != 0) {
+        *out = strdup(hid == 1 ? "ERROR: schedule_cancel needs an \"id\"."
+                               : "ERROR: schedule_cancel \"id\" must be an "
+                                 "integer.");
+        return -1;
+    }
+    char *err = NULL;
+    if (agent_schedule_cancel(id, 0, out, &err) != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: schedule_cancel failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 // ---- run_command -----------------------------------------------------------
 
 static volatile sig_atomic_t *g_intr_flag;
@@ -1979,6 +2194,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "memory_save")) return tool_memory_save(args, out);
     if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
     if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
+    if (!strcmp(name, "schedule_add")) return tool_schedule_add(args, out);
+    if (!strcmp(name, "schedule_list")) return tool_schedule_list(args, out);
+    if (!strcmp(name, "schedule_cancel")) return tool_schedule_cancel(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "write_report")) return tool_write_report(args, out);
@@ -2003,6 +2221,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_forget, "
+                       "schedule_add, schedule_list, schedule_cancel, "
                        "write_file, write_doc, write_report, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "

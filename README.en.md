@@ -305,7 +305,8 @@ kepler chat model.gguf --ctx auto
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
 `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
-`memory_recall`, `memory_forget`, `write_file`, `write_doc`, `write_report` and `run_command`, plus `view_image` and `screenshot` when a
+`memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`,
+`schedule_cancel`, `write_file`, `write_doc`, `write_report` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -435,7 +436,27 @@ is read-only. Memory is local and editable: plain JSONL plus
 default, `--replace --yes` replaces the store; export/import use the
 canonical `kepler-memory` v1 JSON snapshot, see `docs/kepler-cli.md`).
 Hybrid embedding search, SQLite/plugins and automatic fact extraction from a
-dialogue are not implemented yet. `open` launches
+dialogue are not implemented yet.
+`schedule_add`/`schedule_list`/`schedule_cancel` provide local reminders: a
+JSONL store at `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (default
+`$XDG_DATA_HOME/kepler/schedule` or `~/.local/share/kepler/schedule`;
+directory `0700`, files `0600`, atomic writes, up to 500 reminders) and a
+fired-event log `history.jsonl`. A reminder stores an id, title (up to 128
+bytes, default `Reminder`), message (up to 4096 bytes; newlines and tabs are
+allowed), `due` time, optional repeat interval `every` (up to 10 years) and
+counters; `schedule_add` takes `message`, `title` and exactly one of `in`
+(seconds from now) or `at` (Unix timestamp), `schedule_list` is read-only
+(`limit` up to 100, `history=true`), and `schedule_cancel` removes by `id`.
+`kepler schedule run` or the foreground daemon
+`kepler daemon [--interval DURATION]` delivers due reminders through
+`notify-send` (argv after `--`, no shell; a missing or failing notifier is
+not fatal and is recorded in history as `unavailable`/`failed`); missed
+repeat occurrences collapse into one firing with a `missed` count and the
+`due` time advanced beyond now. `schedule_add` and `schedule_cancel` need
+approval (policy resources are the title and `id:<N>`), while
+`schedule_list` is read-only. Manage and inspect reminders from the CLI with
+`kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
+`docs/kepler-cli.md`. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -461,8 +482,8 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
 capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`,
-`list_windows`, `system_info` and `list_processes` are read-only, while
-`write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
+`list_windows`, `system_info`, `schedule_list` and `list_processes` are read-only, while
+`write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,
 `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
@@ -691,7 +712,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
@@ -721,8 +742,9 @@ What works today:
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
 - `kepler chat` with chat/agent/plan modes, model picker, history, settings,
   MCP tools, automatic context compaction, session journal/`/resume` and a
-  remote llama.cpp engine; saved sessions are also available from the CLI
-  (`kepler sessions list|export|delete`, `--json`) and one-shot prompts can
+  remote llama.cpp engine; saved sessions and local reminders are also
+  available from the CLI (`kepler sessions list|export|delete`,
+  `kepler schedule ...`, `kepler daemon`, `--json`) and one-shot prompts can
   return a single JSON document (`kepler chat -p ... --format json --file ...`);
 - native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
   Qwen3.5-VL / Gemma 4 vision preview via `--image`;
