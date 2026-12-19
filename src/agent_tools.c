@@ -214,6 +214,19 @@ static const ChatTool g_agent[] = {
       "Read native host facts: hostname, OS/kernel, uptime, load, CPU model, "
       "memory/swap, home disk free space, battery and local time. Read-only.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
+    { "list_processes",
+      "List running processes with the largest resident memory: PID, MiB and "
+      "name. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"How many processes to show (default 10, max 100).\"}},"
+      "\"required\":[]}" },
+    { "kill_process",
+      "Send SIGTERM (default) or SIGKILL (signal: \"kill\") to a process by "
+      "PID. Refuses PID 1 and the assistant's own process.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"pid\":{\"type\":\"integer\",\"description\":\"Process id to signal.\"},"
+      "\"signal\":{\"type\":\"string\",\"description\":\"term (default) for SIGTERM or kill for SIGKILL.\"}},"
+      "\"required\":[\"pid\"]}" },
     { "list_windows",
       "List open windows with title, application class and window id. Read-only.",
       "{\"type\":\"object\",\"properties\":{},\"required\":[]}" },
@@ -269,7 +282,7 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "mouse") || !strcmp(name, "open") ||
                     !strcmp(name, "volume") || !strcmp(name, "player") ||
                     !strcmp(name, "brightness") || !strcmp(name, "notify") ||
-                    !strcmp(name, "window"));
+                    !strcmp(name, "window") || !strcmp(name, "kill_process"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -438,6 +451,17 @@ char *agent_tool_summary(const char *name, const char *args) {
         return kl_asprintf("player(%s)", action);
     } else if (!strcmp(name, "system_info")) {
         return strdup("system_info()");
+    } else if (!strcmp(name, "list_processes")) {
+        int limit = agent_arg_int(args, "limit", 10);
+        if (limit <= 0) limit = 10;
+        if (limit > 100) limit = 100;
+        return kl_asprintf("list_processes(%d)", limit);
+    } else if (!strcmp(name, "kill_process")) {
+        int pid = agent_arg_int(args, "pid", -1);
+        char sig[16] = "term";
+        if (agent_arg_str(args, "signal", sig, sizeof sig) != 0 || !sig[0])
+            snprintf(sig, sizeof sig, "term");
+        return kl_asprintf("kill_process(%d, %s)", pid, sig);
     } else if (!strcmp(name, "window")) {
         char action[32] = "list", match[128] = "";
         if (agent_arg_str(args, "action", action, sizeof action) != 0 || !action[0])
@@ -578,6 +602,11 @@ char *agent_tool_resource(const char *name, const char *args) {
         return strdup(action);
     }
     if (!strcmp(name, "system_info")) return strdup("system_info");
+    if (!strcmp(name, "list_processes")) return strdup("processes");
+    if (!strcmp(name, "kill_process")) {
+        int pid = agent_arg_int(args, "pid", -1);
+        return kl_asprintf("%d", pid);
+    }
     if (!strcmp(name, "active_window")) return strdup("active_window");
     if (!strcmp(name, "clipboard_read")) return strdup("clipboard");
     if (!strcmp(name, "clipboard_write") || !strcmp(name, "type_text")) {
@@ -1213,6 +1242,29 @@ static int tool_system_info(char **out) {
     return 0;
 }
 
+static int tool_list_processes(const char *args, char **out) {
+    int limit = agent_arg_int(args, "limit", 10);
+    if (agent_list_processes(limit, out) != 0) {
+        if (!*out) *out = strdup("ERROR: cannot list processes.");
+        return -1;
+    }
+    return 0;
+}
+
+static int tool_kill_process(const char *args, char **out) {
+    int pid = agent_arg_int(args, "pid", -1);
+    char sig[16] = "term";
+    if (agent_arg_str(args, "signal", sig, sizeof sig) != 0 || !sig[0])
+        snprintf(sig, sizeof sig, "term");
+    char *err = NULL;
+    if (agent_kill_process((long)pid, sig, out, &err) != 0) {
+        *out = err ? err : strdup("ERROR: kill_process failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 static int tool_list_windows(char **out) {
     char *err = NULL;
     if (agent_desktop_window("list", "", out, &err) != 0) {
@@ -1276,6 +1328,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "brightness")) return tool_brightness(args, out);
     if (!strcmp(name, "notify")) return tool_notify(args, out);
     if (!strcmp(name, "system_info")) return tool_system_info(out);
+    if (!strcmp(name, "list_processes")) return tool_list_processes(args, out);
+    if (!strcmp(name, "kill_process")) return tool_kill_process(args, out);
     if (!strcmp(name, "list_windows")) return tool_list_windows(out);
     if (!strcmp(name, "window")) return tool_window(args, out);
     if (!strcmp(name, "active_window")) return tool_active_window(out);
@@ -1287,7 +1341,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, write_file, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
-                       "list_windows, window, active_window, clipboard_read, "
-                       "clipboard_write, type_text, press_key, mouse.", name);
+                       "list_processes, kill_process, list_windows, window, "
+                       "active_window, clipboard_read, clipboard_write, "
+                       "type_text, press_key, mouse.", name);
     return -1;
 }

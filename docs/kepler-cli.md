@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -245,13 +245,13 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска
-  (`open`, `volume`, `player`, `brightness`, `notify`, `window`,
+  (`open`, `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `active_window`,
-  `list_windows`, `system_info` и `screenshot` только читают и разрешены без
-  вопроса.
+  `list_windows`, `system_info`, `list_processes` и `screenshot` только читают
+  и разрешены без вопроса.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -273,7 +273,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   помощников) читает `uname`, `/proc/uptime`, `/proc/loadavg`, модель CPU из
   `/proc/cpuinfo`, `/proc/meminfo` (память и swap), `statvfs($HOME)`, батарею
   из `/sys/class/power_supply` и местное время; недоступные разделы
-  опускаются. `list_windows` (без подтверждения) перечисляет окна
+  опускаются. `list_processes` (без подтверждения, только `/proc`) выводит
+  `processes: N total, top K by memory` и строки `<pid> <MiB> MiB <имя>`
+  крупнейших по RSS процессов (`limit` — по умолчанию 10, максимум 100).
+  `kill_process` (с подтверждением, ресурс политики — `pid`) шлёт `SIGTERM`
+  (`signal: term`, по умолчанию) или `SIGKILL` (`signal: kill`) через
+  `kill(2)`; `pid` ≤ 1 и собственный процесс ассистента отвергаются,
+  отсутствующий процесс и `EPERM` возвращают конкретную ошибку. `list_windows`
+  (без подтверждения) перечисляет окна
   строками `- <заголовок> [<класс>] (<id>)`; `window` (с подтверждением,
   ресурс политики — действие, для `focus`/`close` с `match` —
   `focus:<match>`/`close:<match>`) умеет `focus` + `match` (подстрока

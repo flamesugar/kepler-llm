@@ -39,4 +39,8 @@ int agent_desktop_window(const char *action, const char *match,
 // Read-only native system facts (agent_sysinfo.c).
 int agent_system_info(char **out);
 
+// Native process table and signalling (agent_processes.c).
+int agent_list_processes(int limit, char **out);
+int agent_kill_process(long pid, const char *signal_name, char **out, char **err);
+
 #endif

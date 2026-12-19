@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 20 && plan.n == 3, "tools: agent has 20, plan has 3");
+    check(all.n == 22 && plan.n == 3, "tools: agent has 22, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -65,7 +65,9 @@ int main(void) {
           agent_tool_needs_approval("brightness") &&
           agent_tool_needs_approval("notify") &&
           agent_tool_needs_approval("window") &&
+          agent_tool_needs_approval("kill_process") &&
           !agent_tool_needs_approval("list_windows") &&
+          !agent_tool_needs_approval("list_processes") &&
           !agent_tool_needs_approval("system_info") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
@@ -80,6 +82,11 @@ int main(void) {
           has(res, "uptime: ") && has(res, "load: ") && has(res, "memory: ") &&
           has(res, "disk ") && has(res, "time: "),
           "tools: system_info reports native host facts");
+    free(res); res = NULL;
+    check(agent_tool_run("list_processes", "{\"limit\":1}", &res) == 0 &&
+          has(res, "processes: ") && has(res, "top 1 by memory") &&
+          has(res, "MiB"),
+          "tools: list_processes reports top processes natively");
     free(res); res = NULL;
     check(agent_tool_run("read_file", args, &res) == 0 && has(res, "     1\talpha") &&
           has(res, "     4\tdelta"), "read_file: numbered lines");
@@ -615,6 +622,27 @@ int main(void) {
         check(agent_tool_run("window", "{\"action\":\"next\"}", &res) == -1 &&
               has(res, "not supported on X11"),
               "desktop: window next honestly unsupported on X11");
+        free(res); res = NULL;
+        check(agent_tool_run("kill_process", "{\"pid\":1}", &res) == -1 &&
+              has(res, "pid greater than 1"),
+              "processes: kill_process refuses PID 1");
+        free(res); res = NULL;
+        check(agent_tool_run("kill_process", "{}", &res) == -1 &&
+              has(res, "pid greater than 1"),
+              "processes: kill_process requires a pid");
+        free(res); res = NULL;
+        check(agent_tool_run("kill_process", "{\"pid\":2147483647,\"signal\":\"bogus\"}", &res) == -1 &&
+              has(res, "unsupported signal"),
+              "processes: kill_process validates the signal");
+        free(res); res = NULL;
+        check(agent_tool_run("kill_process", "{\"pid\":2147483647}", &res) == -1 &&
+              has(res, "no such process"),
+              "processes: kill_process reports a missing pid");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"pid\":%d,\"signal\":\"term\"}", (int)getpid());
+        check(agent_tool_run("kill_process", args, &res) == -1 &&
+              has(res, "refusing to kill"),
+              "processes: kill_process refuses the assistant itself");
         free(res); res = NULL;
 
         // PulseAudio/pactl fallback when wpctl is not installed.

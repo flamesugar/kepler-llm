@@ -299,8 +299,9 @@ kepler chat model.gguf --ctx auto
 `write_file`, `run_command`, при подключённом vision-проекторе ещё
 `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
-`list_windows`, `window`, `active_window`, `clipboard_read`,
-`clipboard_write`, `type_text`, `press_key` и `mouse`; в `plan` — только
+`list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
+`clipboard_read`, `clipboard_write`, `type_text`, `press_key` и `mouse`; в
+`plan` — только
 чтение (`read_file`, `list_dir`, `view_image`). `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
@@ -314,7 +315,11 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `body`) через `notify-send` без shell. `system_info` только читает нативные
 факты хоста (имя, ОС/ядро, uptime, load, CPU, память/swap, свободное место в
 `$HOME`, батарея, местное время) из `uname`/`/proc`/sysfs/`statvfs` без
-внешних помощников. `list_windows` только перечисляет
+внешних помощников. `list_processes` только читает `/proc` и показывает
+процессы с наибольшей резидентной памятью (`limit`, по умолчанию 10, максимум
+100). `kill_process` посылает `SIGTERM` (`term`, по умолчанию) или `SIGKILL`
+(`kill`) процессу по `pid` через `kill(2)`, отказывая PID 1 и собственному
+процессу ассистента. `list_windows` только перечисляет
 окна (заголовок, класс, id), а `window` управляет ими: `focus` + `match`
 (подстрока заголовка или класса), `next`/`prev`, `close` (с `match` или
 активное окно). В Hyprland это `hyprctl clients -j` и `dispatch`
@@ -322,9 +327,9 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `active_window`,
-`list_windows` и `system_info` только читают, а буфер обмена, ввод, запуск `open`,
-`volume`, `player`, `brightness`, `notify` и `window` требуют
-подтверждения, как запись и команды. Для действий используются уже
+`list_windows`, `system_info` и `list_processes` только читают, а буфер
+обмена, ввод, запуск `open`, `volume`, `player`, `brightness`, `notify`,
+`kill_process` и `window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
 `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`, `xprop`,
 `xdotool`, `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
@@ -559,8 +564,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `system_info`, `list_windows`, `window`, `active_window`, буфер обмена,
-  ввод текста/клавиш/мыши) под контролем политики доступа.
+  `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`,
+  `active_window`, буфер обмена, ввод текста/клавиш/мыши) под контролем
+  политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
   инструментами, MCP-серверами, автосжатием контекста, журналом и
   `/resume`, удалённым движком llama.cpp, отдельным файлом настроек, голосом,
