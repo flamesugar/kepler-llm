@@ -983,6 +983,164 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
     return 0;
 }
 
+// Shared stop-string parser: accepts a bare string or an array of strings.
+static char **parse_stop_value(const J *v, int *nout) {
+    *nout = 0;
+    char **stop = NULL;
+    int n = 0;
+    J probe = *v;
+    if (j_peek(&probe) == '[') {
+        J a = probe;
+        while (1) {
+            char *s2 = j_arr_str_next(&a);
+            if (!s2) break;
+            char **tmp = realloc(stop, sizeof(char *) * (size_t)(n + 1));
+            if (!tmp) { free(s2); break; }
+            stop = tmp; stop[n++] = s2;
+        }
+    } else {
+        char *s2 = j_str(&probe);
+        if (s2) { stop = malloc(sizeof(char *)); if (stop) stop[n++] = s2; else free(s2); }
+    }
+    *nout = n;
+    return stop;
+}
+
+static char **parse_stop(const J *j, const char *key, int *nout) {
+    *nout = 0;
+    J v;
+    if (j_find_key(j, key, &v)) return NULL;
+    return parse_stop_value(&v, nout);
+}
+
+// Top-level `stop` wins; `options.stop` is the Ollama fallback.
+static char **parse_stop_top_opt(const J *j, const J *opt, int *nout) {
+    J v;
+    if (!j_find_key(j, "stop", &v)) return parse_stop_value(&v, nout);
+    if (!j_find_key(opt, "stop", &v)) return parse_stop_value(&v, nout);
+    *nout = 0;
+    return NULL;
+}
+
+static void free_stop(char **stop, int n) {
+    for (int i = 0; i < n; i++) free(stop[i]);
+    free(stop);
+}
+
+// Ollama sampling options (top-level /api/generate and /api/chat).
+static void parse_ollama_sampling(const J *j, const J *opt, SampleParams *sp,
+                                  int *bias_ids, float *bias_vals, int *npred) {
+    sp_defaults(sp);
+    sp->temp = (float)j_get_num(opt, "temperature", sp->temp);
+    sp->top_k = (int)j_get_num(opt, "top_k", sp->top_k);
+    sp->top_p = (float)j_get_num(opt, "top_p", sp->top_p);
+    sp->min_p = (float)j_get_num(opt, "min_p", sp->min_p);
+    sp->repeat_penalty = (float)j_get_num(opt, "repeat_penalty", sp->repeat_penalty);
+    sp->repeat_last = (int)j_get_num(opt, "repeat_last_n", sp->repeat_last);
+    sp->seed = (uint64_t)j_get_num(opt, "seed", sp->seed);
+    sp->n_bias = j_get_logit_bias(opt, bias_ids, bias_vals, SP_MAX_BIAS);
+    if (!sp->n_bias) sp->n_bias = j_get_logit_bias(j, bias_ids, bias_vals, SP_MAX_BIAS);
+    if (sp->n_bias) { sp->bias_ids = bias_ids; sp->bias_vals = bias_vals; }
+    *npred = (int)j_get_num(opt, "num_predict", -1);
+}
+
+static void free_chat_msgs(ChatMsg *msgs, int nm) {
+    if (!msgs) return;
+    for (int i = 0; i < nm; i++) {
+        free((void *)msgs[i].role);
+        free((void *)msgs[i].content);
+    }
+    free(msgs);
+}
+
+// An assistant turn that asked for tools keeps them in `tool_calls`, and its
+// content is usually null. Put the calls back into the content in the prompt
+// template's own form so the next turn continues the exchange.
+static void append_tool_replay(J *m, char **contentp) {
+    J tcs;
+    if (j_find_key(m, "tool_calls", &tcs)) return;
+    SB cb = {0};
+    J e;
+    while (!j_arr_next(&tcs, &e)) {
+        J fn;
+        if (j_find_key(&e, "function", &fn)) continue;
+        char *n = NULL, *a = NULL;
+        j_get_str(&fn, "name", &n);
+        j_get_str(&fn, "arguments", &a);
+        if (!n) { free(a); continue; }
+        if (kl_buf_s(&cb, "<tool_call>\n<function=") || kl_buf_s(&cb, n) || kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
+        free(n);
+        // `arguments` is a JSON object string: replay its members as the
+        // template's <parameter=name>value</parameter> pairs, values as
+        // written (numbers, strings, nested objects unchanged).
+        J aj; aj.s = a; aj.end = a + strlen(a);
+        if (a && j_peek(&aj) == '{') {
+            aj.s++;
+            for (;;) {
+                char *k = j_str(&aj);        // decodes escapes, steps past the key
+                if (!k || j_peek(&aj) != ':') { free(k); break; }
+                aj.s++;
+                const char *val = aj.s;
+                size_t vl = (size_t)(aj.end - aj.s);
+                // Values go back decoded, the way a model writes them:
+                // scalars as text, objects and arrays as JSON text.
+                J vs; vs.s = val; vs.end = val + vl;
+                char *sv = j_peek(&vs) == '"' ? j_str(&vs) : j_span_dup(val, vl);
+                int ok = sv && !kl_buf_s(&cb, "<parameter=") && !kl_buf_s(&cb, k) && !kl_buf_s(&cb, ">\n") &&
+                         !kl_buf_s(&cb, sv) && !kl_buf_s(&cb, "\n</parameter>\n");
+                free(sv);
+                free(k);
+                if (!ok) break;
+                j_skip(&aj);            // past the value
+            }
+        }
+        free(a);
+        if (kl_buf_s(&cb, "</function>\n</tool_call>\n")) break;
+    }
+    if (!cb.p) return;
+    char *content = *contentp;
+    size_t ln = content ? strlen(content) : 0, cn = cb.n;
+    char *merged = malloc(ln + cn + 2);
+    if (merged) {
+        if (ln) memcpy(merged, content, ln);
+        if (ln && cn) merged[ln++] = '\n';
+        memcpy(merged + ln, cb.p, cn);
+        merged[ln + cn] = 0;
+        free(content);
+        *contentp = merged;
+    }
+    free(cb.p);
+}
+
+// Parse `messages` into owned ChatMsg entries. Returns 0 on success, -1 when
+// the array is missing and -2 on allocation failure.
+static int parse_chat_messages(const J *j, ImgTemps *temps, ChatMsg **out, int *nm_out) {
+    J msgarr;
+    if (j_find_key(j, "messages", &msgarr)) return -1;
+    ChatMsg *msgs = calloc(64, sizeof(ChatMsg));
+    if (!msgs) return -2;
+    int nm = 0, capm = 64;
+    J m;
+    while (!j_arr_next(&msgarr, &m)) {
+        if (nm == capm) {
+            capm *= 2;
+            ChatMsg *tmp = realloc(msgs, sizeof(ChatMsg) * (size_t)capm);
+            if (!tmp) break;
+            msgs = tmp;
+        }
+        char *role = NULL;
+        j_get_str(&m, "role", &role);
+        char *content = msg_content(&m, temps);
+        append_tool_replay(&m, &content);
+        msgs[nm].role = role ? role : strdup("user");
+        msgs[nm].content = content ? content : strdup("");
+        nm++;
+    }
+    *out = msgs;
+    *nm_out = nm;
+    return 0;
+}
+
 static int handle_generate(int fd, const char *body, size_t blen) {
     ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
@@ -1017,33 +1175,10 @@ static int handle_generate(int fd, const char *body, size_t blen) {
             "{\"error\":\"format must be \\\"json\\\"; JSON schema objects are not supported\"}\n");
     }
     J opt; j_find_key(&j, "options", &opt);
-    SampleParams sp; sp_defaults(&sp);
-    sp.temp = (float)j_get_num(&opt, "temperature", sp.temp);
-    sp.top_k = (int)j_get_num(&opt, "top_k", sp.top_k);
-    sp.top_p = (float)j_get_num(&opt, "top_p", sp.top_p);
-    sp.min_p = (float)j_get_num(&opt, "min_p", sp.min_p);
-    sp.repeat_penalty = (float)j_get_num(&opt, "repeat_penalty", sp.repeat_penalty);
-    sp.repeat_last = (int)j_get_num(&opt, "repeat_last_n", sp.repeat_last);
-    sp.seed = (uint64_t)j_get_num(&opt, "seed", sp.seed);
-    int bias_ids[SP_MAX_BIAS]; float bias_vals[SP_MAX_BIAS];
-    sp.n_bias = j_get_logit_bias(&opt, bias_ids, bias_vals, SP_MAX_BIAS);
-    if (!sp.n_bias) sp.n_bias = j_get_logit_bias(&j, bias_ids, bias_vals, SP_MAX_BIAS);
-    if (sp.n_bias) { sp.bias_ids = bias_ids; sp.bias_vals = bias_vals; }
-    int npred = (int)j_get_num(&opt, "num_predict", -1);
-    // stop strings
-    char **stop = NULL; int nstop = 0;
-    J st; if (!j_find_key(&j, "stop", &st) || !j_find_key(&opt, "stop", &st)) {
-        if (j_peek(&st) == '[') {
-            J a = st;
-            while (1) {
-                char *s = j_arr_str_next(&a);
-                if (!s) break;
-                char **tmp = realloc(stop, sizeof(char *) * (size_t)(nstop + 1));
-                if (!tmp) { free(s); break; }
-                stop = tmp; stop[nstop++] = s;
-            }
-        }
-    }
+    SampleParams sp; int bias_ids[SP_MAX_BIAS]; float bias_vals[SP_MAX_BIAS]; int npred;
+    parse_ollama_sampling(&j, &opt, &sp, bias_ids, bias_vals, &npred);
+    int nstop = 0;
+    char **stop = parse_stop_top_opt(&j, &opt, &nstop);
     // think can live at top level too
     if (j_get_bool(&j, "think", -1) >= 0) think = j_get_bool(&j, "think", think);
 
@@ -1060,24 +1195,23 @@ static int handle_generate(int fd, const char *body, size_t blen) {
             int plen = rt_chat_prompt(g_rt, msgs, nm, text, cap, think);
             if (plen < 0) {
                 free(text);
-                for (int i = 0; i < nstop; i++) free(stop[i]);
-                free(stop); free(prompt); free(system); free(model);
+                free_stop(stop, nstop);
+                free(prompt); free(system); free(model);
                 imgtemps_clear(&temps);
                 return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n");
             }
         }
     }
     if (!text) {
-        for (int i = 0; i < nstop; i++) free(stop[i]);
-        free(stop); free(prompt); free(system); free(model);
+        free_stop(stop, nstop);
+        free(prompt); free(system); free(model);
         imgtemps_clear(&temps);
         return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
 
     int rc = run_generation(fd, 0, model ? model : g_model_name, g_rt, text, raw, stream, think,
                             json_fmt, &sp, npred, stop, nstop, NULL);
-    for (int i = 0; i < nstop; i++) free(stop[i]);
-    free(stop);
+    free_stop(stop, nstop);
     free(text);
     free(prompt); free(system); free(model);
     imgtemps_clear(&temps);
@@ -1287,162 +1421,50 @@ static int handle_chat(int fd, const char *body, size_t blen) {
     J ctk;
     if (!j_find_key(&j, "chat_template_kwargs", &ctk) && j_get_bool(&ctk, "enable_thinking", 1) == 0)
         think = 0;
-    SampleParams sp; sp_defaults(&sp);
-    sp.temp = (float)j_get_num(&opt, "temperature", sp.temp);
-    sp.top_k = (int)j_get_num(&opt, "top_k", sp.top_k);
-    sp.top_p = (float)j_get_num(&opt, "top_p", sp.top_p);
-    sp.min_p = (float)j_get_num(&opt, "min_p", sp.min_p);
-    sp.repeat_penalty = (float)j_get_num(&opt, "repeat_penalty", sp.repeat_penalty);
-    sp.repeat_last = (int)j_get_num(&opt, "repeat_last_n", sp.repeat_last);
-    sp.seed = (uint64_t)j_get_num(&opt, "seed", sp.seed);
-    int bias_ids[SP_MAX_BIAS]; float bias_vals[SP_MAX_BIAS];
-    sp.n_bias = j_get_logit_bias(&opt, bias_ids, bias_vals, SP_MAX_BIAS);
-    if (!sp.n_bias) sp.n_bias = j_get_logit_bias(&j, bias_ids, bias_vals, SP_MAX_BIAS);
-    if (sp.n_bias) { sp.bias_ids = bias_ids; sp.bias_vals = bias_vals; }
-    int npred = (int)j_get_num(&opt, "num_predict", -1);
-    char **stop = NULL; int nstop = 0;
-    J st; if (!j_find_key(&j, "stop", &st) || !j_find_key(&opt, "stop", &st)) {
-        if (j_peek(&st) == '[') {
-            J a = st;
-            while (1) {
-                char *s = j_arr_str_next(&a);
-                if (!s) break;
-                char **tmp = realloc(stop, sizeof(char *) * (size_t)(nstop + 1));
-                if (!tmp) { free(s); break; }
-                stop = tmp; stop[nstop++] = s;
-            }
-        }
-    }
+    SampleParams sp; int bias_ids[SP_MAX_BIAS]; float bias_vals[SP_MAX_BIAS]; int npred;
+    parse_ollama_sampling(&j, &opt, &sp, bias_ids, bias_vals, &npred);
+    int nstop = 0;
+    char **stop = parse_stop_top_opt(&j, &opt, &nstop);
 
-    J msgarr;
-    if (j_find_key(&j, "messages", &msgarr)) {
-        return http_reply(fd, 400, "Bad Request", "{\"error\":\"messages required\"}\n");
-    }
-    ChatMsg *msgs = calloc(64, sizeof(ChatMsg));
-    int nm = 0, capm = 64;
-    J m;
-    while (!j_arr_next(&msgarr, &m)) {
-        if (nm == capm) {
-            capm *= 2;
-            ChatMsg *tmp = realloc(msgs, sizeof(ChatMsg) * (size_t)capm);
-            if (!tmp) break;
-            msgs = tmp;
-        }
-        char *role = NULL, *content = NULL;
-        j_get_str(&m, "role", &role);
-        content = msg_content(&m, &temps);
-        // An assistant turn that asked for tools keeps them in `tool_calls`, and
-        // its content is usually null. Put the call back into the content in
-        // the checkpoint's own form so the next prompt continues the exchange
-        // instead of showing an empty assistant turn.
-        J tcs;
-        if (!j_find_key(&m, "tool_calls", &tcs)) {
-            SB cb = {0};
-            J e;
-            while (!j_arr_next(&tcs, &e)) {
-                J fn;
-                if (j_find_key(&e, "function", &fn)) continue;
-                char *n = NULL, *a = NULL;
-                j_get_str(&fn, "name", &n);
-                j_get_str(&fn, "arguments", &a);
-                if (!n) { free(a); continue; }
-                if (kl_buf_s(&cb, "<tool_call>\n<function=") || kl_buf_s(&cb, n) || kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
-                free(n);
-                // arguments is a JSON object string: replay it as the
-                // template's <parameter=name>value</parameter> pairs, values
-                // as written (numbers, strings, nested objects unchanged).
-                J aj; aj.s = a; aj.end = a + strlen(a);
-                if (a && j_peek(&aj) == '{') {
-                    aj.s++;
-                    for (;;) {
-                        char *k = j_str(&aj);        // decodes escapes, steps past the key
-                        if (!k || j_peek(&aj) != ':') { free(k); break; }
-                        aj.s++;
-                        const char *val = aj.s;
-                        size_t vl = (size_t)(aj.end - aj.s);
-                        // Values go back decoded, the way a model writes them:
-                        // scalars as text, objects and arrays as JSON text.
-                        J vs; vs.s = val; vs.end = val + vl;
-                        char *sv = j_peek(&vs) == '"' ? j_str(&vs) : j_span_dup(val, vl);
-                        int ok = sv && !kl_buf_s(&cb, "<parameter=") && !kl_buf_s(&cb, k) && !kl_buf_s(&cb, ">\n") &&
-                                 !kl_buf_s(&cb, sv) && !kl_buf_s(&cb, "\n</parameter>\n");
-                        free(sv);
-                        free(k);
-                        if (!ok) break;
-                        j_skip(&aj);            // past the value
-                    }
-                }
-                free(a);
-                if (kl_buf_s(&cb, "</function>\n</tool_call>\n")) break;
-            }
-            if (cb.p) {
-                size_t ln = content ? strlen(content) : 0, cn = cb.n;
-                char *merged = malloc(ln + cn + 2);
-                if (merged) {
-                    if (ln) memcpy(merged, content, ln);
-                    if (ln && cn) merged[ln++] = '\n';
-                    memcpy(merged + ln, cb.p, cn);
-                    merged[ln + cn] = 0;
-                    free(content);
-                    content = merged;
-                }
-                free(cb.p);
-            }
-        }
-        msgs[nm].role = role ? role : strdup("user");
-        msgs[nm].content = content ? content : strdup("");
-        nm++;
+    ChatMsg *msgs = NULL;
+    int nm = 0, mrc = parse_chat_messages(&j, &temps, &msgs, &nm);
+    if (mrc) {
+        free_stop(stop, nstop);
+        free(model);
+        imgtemps_clear(&temps);
+        if (mrc == -1)
+            return http_reply(fd, 400, "Bad Request", "{\"error\":\"messages required\"}\n");
+        return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
 
     size_t tcap = 4096;
     for (int i = 0; i < nm; i++) { tcap += strlen(msgs[i].role) + strlen(msgs[i].content); }
     char *text = malloc(tcap);
     if (!text) {
-        for (int i = 0; i < nm; i++) { free((void*)msgs[i].role); free((void*)msgs[i].content); }
-        free(msgs);
-        for (int i = 0; i < nstop; i++) free(stop[i]);
-        free(stop); free(model);
+        free_chat_msgs(msgs, nm);
+        free_stop(stop, nstop);
+        free(model);
         imgtemps_clear(&temps);
         return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
     int plen = rt_chat_prompt(g_rt, msgs, nm, text, tcap, think);
     if (plen >= 0) dbg_prompt("api", text);
-    for (int i = 0; i < nm; i++) { free((void*)msgs[i].role); free((void*)msgs[i].content); }
-    free(msgs);
-    if (plen < 0) { free(text); imgtemps_clear(&temps); return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n"); }
+    free_chat_msgs(msgs, nm);
+    if (plen < 0) {
+        free(text);
+        free_stop(stop, nstop);
+        free(model);
+        imgtemps_clear(&temps);
+        return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n");
+    }
 
     int rc = run_generation(fd, 1, model ? model : g_model_name, g_rt, text, 0, stream, think,
                             json_fmt, &sp, npred, stop, nstop, NULL);
-    for (int i = 0; i < nstop; i++) free(stop[i]);
-    free(stop);
+    free_stop(stop, nstop);
     free(text);
     free(model);
     imgtemps_clear(&temps);
     return rc;
-}
-
-// Shared stop-string parser: accepts a bare string or an array of strings.
-static char **parse_stop(const J *j, const char *key, int *nout) {
-    *nout = 0;
-    J v;
-    if (j_find_key(j, key, &v)) return NULL;
-    char **stop = NULL;
-    int n = 0;
-    if (j_peek(&v) == '[') {
-        J a = v;
-        while (1) {
-            char *s2 = j_arr_str_next(&a);
-            if (!s2) break;
-            char **tmp = realloc(stop, sizeof(char *) * (size_t)(n + 1));
-            if (!tmp) { free(s2); break; }
-            stop = tmp; stop[n++] = s2;
-        }
-    } else {
-        char *s2 = j_str(&v);
-        if (s2) { stop = malloc(sizeof(char *)); if (stop) stop[n++] = s2; else free(s2); }
-    }
-    *nout = n;
-    return stop;
 }
 
 static int handle_openai_chat(int fd, const char *body, size_t blen) {
@@ -1476,88 +1498,16 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
     int tools_off = tf && (!strcmp(tf, "none") || !strcmp(tf, "off"));
     free(tf);
 
-    J msgarr;
-    if (j_find_key(&j, "messages", &msgarr)) {
+    ChatMsg *msgs = NULL;
+    int nm = 0, mrc = parse_chat_messages(&j, &temps, &msgs, &nm);
+    if (mrc) {
         free(model);
         chat_tools_free(tools, ntools);
-        for (int i = 0; i < nstop; i++) free(stop[i]);
-        free(stop);
-        return http_reply(fd, 400, "Bad Request", "{\"error\":{\"message\":\"messages required\"}}\n");
-    }
-    ChatMsg *msgs = calloc(64, sizeof(ChatMsg));
-    int nm = 0, capm = 64;
-    J m;
-    while (!j_arr_next(&msgarr, &m)) {
-        if (nm == capm) {
-            capm *= 2;
-            ChatMsg *tmp = realloc(msgs, sizeof(ChatMsg) * (size_t)capm);
-            if (!tmp) break;
-            msgs = tmp;
-        }
-        char *role = NULL, *content = NULL;
-        j_get_str(&m, "role", &role);
-        content = msg_content(&m, &temps);
-        // An assistant turn that asked for tools keeps them in `tool_calls`, and
-        // its content is usually null. Put the call back into the content in
-        // the checkpoint's own form: the next prompt then continues the
-        // exchange instead of showing an empty assistant turn.
-        J tcs;
-        if (!j_find_key(&m, "tool_calls", &tcs)) {
-            SB cb = {0};
-            J e;
-            while (!j_arr_next(&tcs, &e)) {
-                J fn;
-                if (j_find_key(&e, "function", &fn)) continue;
-                char *n = NULL, *a = NULL;
-                j_get_str(&fn, "name", &n);
-                j_get_str(&fn, "arguments", &a);
-                if (!n) { free(a); continue; }
-                if (kl_buf_s(&cb, "<tool_call>\n<function=") || kl_buf_s(&cb, n) || kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
-                free(n);
-                // `arguments` is a JSON object string. Replay its members as the
-                // template's <parameter=name>value</parameter> pairs, values
-                // verbatim so numbers and nested objects stay as they were.
-                J aj; aj.s = a; aj.end = a + strlen(a);
-                if (a && j_peek(&aj) == '{') {
-                    aj.s++;
-                    for (;;) {
-                        char *k = j_str(&aj);        // decodes escapes, steps past the key
-                        if (!k || j_peek(&aj) != ':') { free(k); break; }
-                        aj.s++;
-                        const char *val = aj.s;
-                        size_t vl = (size_t)(aj.end - aj.s);
-                        // Values go back decoded, the way a model writes them:
-                        // scalars as text, objects and arrays as JSON text.
-                        J vs; vs.s = val; vs.end = val + vl;
-                        char *sv = j_peek(&vs) == '"' ? j_str(&vs) : j_span_dup(val, vl);
-                        int ok = sv && !kl_buf_s(&cb, "<parameter=") && !kl_buf_s(&cb, k) && !kl_buf_s(&cb, ">\n") &&
-                                 !kl_buf_s(&cb, sv) && !kl_buf_s(&cb, "\n</parameter>\n");
-                        free(sv);
-                        free(k);
-                        if (!ok) break;
-                        j_skip(&aj);            // past the value
-                    }
-                }
-                free(a);
-                if (kl_buf_s(&cb, "</function>\n</tool_call>\n")) break;
-            }
-            if (cb.p) {
-                size_t ln = content ? strlen(content) : 0, cn = cb.n;
-                char *merged = malloc(ln + cn + 2);
-                if (merged) {
-                    if (ln) memcpy(merged, content, ln);
-                    if (ln && cn) merged[ln++] = '\n';
-                    memcpy(merged + ln, cb.p, cn);
-                    merged[ln + cn] = 0;
-                    free(content);
-                    content = merged;
-                }
-                free(cb.p);
-            }
-        }
-        msgs[nm].role = role ? role : strdup("user");
-        msgs[nm].content = content ? content : strdup("");
-        nm++;
+        free_stop(stop, nstop);
+        imgtemps_clear(&temps);
+        if (mrc == -1)
+            return http_reply(fd, 400, "Bad Request", "{\"error\":{\"message\":\"messages required\"}}\n");
+        return http_reply(fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"out of memory\"}}\n");
     }
     size_t tcap = 4096;
     for (int i = 0; i < nm; i++) tcap += strlen(msgs[i].role) + strlen(msgs[i].content);
@@ -1579,8 +1529,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
             else free(again);
         }
     }
-    for (int i = 0; i < nm; i++) { free((void*)msgs[i].role); free((void*)msgs[i].content); }
-    free(msgs);
+    free_chat_msgs(msgs, nm);
     if (plen < 0) {
         // Only out-of-memory gets here: the retry grew the buffer until the
         // render passed, so this is a genuine failure, not a size problem.
@@ -1589,8 +1538,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
             "{\"error\":{\"message\":\"cannot render a %ld-byte prompt\"}}\n", (long)tcap);
         free(text); free(model);
         chat_tools_free(tools, ntools);
-        for (int i = 0; i < nstop; i++) free(stop[i]);
-        free(stop);
+        free_stop(stop, nstop);
         imgtemps_clear(&temps);
         return http_reply(fd, 413, "Payload Too Large", b);
     }
@@ -1605,8 +1553,7 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
                             json_fmt, &sp, npred, stop, nstop, NULL);
     }
     chat_tools_free(tools, ntools);
-    for (int i = 0; i < nstop; i++) free(stop[i]);
-    free(stop);
+    free_stop(stop, nstop);
     free(text);
     free(model);
     imgtemps_clear(&temps);
