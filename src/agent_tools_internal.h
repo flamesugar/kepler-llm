@@ -64,6 +64,16 @@ int agent_doc_write(const char *path, const char *format, const char *title,
 int agent_pdf_extract(const unsigned char *data, size_t n, char **out,
                       char **err);
 
+// Built-in local long-term memory (agent_memory.c): durable facts and
+// preferences with versions, scopes, tags, TTL and local lexical search.
+int agent_memory_save(const char *key, const char *content, const char *scope,
+                      const char *tags, long long ttl, char **out,
+                      char **err);
+int agent_memory_recall(const char *query, const char *scope, const char *tag,
+                        int limit, int history, char **out, char **err);
+int agent_memory_forget(const char *key, const char *scope, int all,
+                        char **out, char **err);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `write_doc`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `write_file`, `write_doc`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -245,15 +245,19 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`write_doc`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
-  а также `read_page` (`open`, `volume`, `player`, `brightness`, `notify`,
-  `kill_process`, `window`, `clipboard_read`, `clipboard_write`, `type_text`,
-  `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз,
-  `т`/`n` — отказ, `ф`/`a` — always в сессии). `--allow-tools` отключает
-  вопросы, `--auto` подтверждает только `ask` (но не `deny`). `find_files`,
-  `search_text`, `fetch_url`, `web_search`, `active_window`, `list_windows`,
-  `system_info`, `list_processes` и `screenshot` только читают и разрешены
-  без вопроса. Ресурс политики для `fetch_url` — URL, для `web_search` —
-  канонизированный запрос, для `read_page` — `tab:<N>`.
+  а также `read_page` и `memory_save`/`memory_forget` (`open`, `volume`,
+  `player`, `brightness`, `notify`, `kill_process`, `window`,
+  `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
+  спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
+  `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
+  подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
+  `fetch_url`, `web_search`, `memory_recall`, `active_window`,
+  `list_windows`, `system_info`, `list_processes` и `screenshot` только
+  читают и разрешены без вопроса. Ресурс политики для `fetch_url` — URL, для
+  `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`, для
+  `memory_save`/`memory_forget` — `<scope>/<key>` (для `all=true` —
+  `scope:<scope>` или `*`), для `memory_recall` — запрос, иначе
+  `scope:<scope>`/`*`.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -378,6 +382,39 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   без `zip` и офисных пакетов; XML экранируется, кириллица UTF-8 без
   шрифтов. Лимиты: 1 МиБ входа, 16 МиБ выхода; запись атомарная (temp +
   `rename`).
+- `memory_save`/`memory_recall`/`memory_forget` (встроенная локальная
+  долговременная память фактов и предпочтений) хранят записи в JSONL
+  `$KEPLER_MEMORY_DIR/memory.jsonl` (иначе
+  `$XDG_DATA_HOME/kepler/memory/memory.jsonl` или
+  `~/.local/share/kepler/memory/memory.jsonl`): каталог `0700`, файл `0600`,
+  атомарная запись temp+rename, до 500 записей и 2 МиБ. Поля записи:
+  `scope` (пространство имён, по умолчанию `global`), `key` (уникален в
+  рамках scope), `content` (до 4096 байт, переводы строк и кавычки
+  экранируются JSON), `tags` (необязательные теги через запятую),
+  `created`/`updated`, `version`, `expires` (TTL в секундах: `ttl` при
+  сохранении, 0 — бессрочно) и `prev`/`prev_updated` (предыдущее значение).
+  Повторный `memory_save` с тем же `scope`+`key` обновляет запись, поднимает
+  версию и сохраняет прежний текст как `old` (вытесняя ещё более старый);
+  вывод — `saved memory "<scope>/<key>" (v1)` или `updated memory
+  "<scope>/<key>" (vN; previous value kept as old)`. `memory_recall` ищет
+  лексически без учёта регистра (ASCII и кириллица): запрос режется на слова,
+  все слова обязаны встречаться в key/tags/scope/content, совпадения key
+  (и точный key) и tags ранжируются выше content; фильтры `scope` и `tag`
+  (точный тег через запятую), `limit` — 10 по умолчанию, максимум 50;
+  `history=true` добавляет строку `old (vN-1, updated ...):` с прежним
+  значением. Формат вывода — `[<scope>] <key> (vN, updated <UTC>; tags:
+  ...; expires <UTC>)`, затем текст; при обрезке —
+  `(K of M matching memories shown; raise limit)`, пустая память —
+  `(memory is empty)`, отсутствие совпадений — `(no matching memories)`.
+  Просроченные по TTL записи не выдаются и вычищаются при следующей записи.
+  `memory_forget` (с подтверждением) удаляет запись по `key`+`scope`
+  (`forgot memory "<scope>/<key>" (vN)`), область при `all=true`+`scope` или
+  всю память при `all=true` (`forgot N memory/memories ...`); отсутствующая
+  запись — конкретная ошибка. Лимиты валидируются (key/scope ≤64 байт,
+  content ≤4096, tags ≤256, ttl 0..10 лет; управляющие символы в
+  key/scope/tags запрещены). Пока нет гибридного поиска по эмбеддингам,
+  SQLite/плагинов, экспорта/импорта и автоизвлечения фактов из диалога с
+  показом пользователю — хранилище локальное и редактируемое вручную.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -424,7 +461,10 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; для `fetch_url` шаблон
   применяется к URL, для `web_search` — к канонизированному запросу,
-  для `read_page` — к `tab:<N>`, для `write_file`/`write_doc`/`read_file` — к пути,
+  для `read_page` — к `tab:<N>`, для `memory_save`/`memory_forget` — к
+  `<scope>/<key>` (или `scope:<scope>`/`*` при `all=true`), для
+  `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
+  `write_file`/`write_doc`/`read_file` — к пути,
   для `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с

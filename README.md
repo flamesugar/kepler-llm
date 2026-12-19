@@ -296,7 +296,8 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
-`find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `write_doc`, `run_command`, при подключённом vision-проекторе
+`find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`,
+`memory_save`, `memory_recall`, `memory_forget`, `write_file`, `write_doc`, `run_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -389,7 +390,29 @@ TrueType-шрифт Type0/Identity-H с картой ToUnicode, поэтому �
 из `KEPLER_PDF_FONT` или ищется среди DejaVu Sans, Liberation Sans,
 FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; если
 шрифта нет, инструмент возвращает конкретную ошибку. Требует
-подтверждения, ресурс политики — путь файла. `open`
+подтверждения, ресурс политики — путь файла.
+`memory_save`/`memory_recall`/`memory_forget` дают встроенную локальную
+долговременную память для фактов и предпочтений: JSONL-файл
+`$KEPLER_MEMORY_DIR/memory.jsonl` (по умолчанию
+`$XDG_DATA_HOME/kepler/memory`, иначе `~/.local/share/kepler/memory`);
+каталог `0700`, файл `0600`, атомарная запись temp+rename, до 500 записей и
+2 МиБ. Запись идентифицируется `scope` (по умолчанию `global`) и `key`;
+`content` — до 4096 байт, `tags` — необязательные теги через запятую,
+`ttl` — срок жизни в секундах (0 — бессрочно; просроченные записи
+скрываются и вытесняются при следующей записи). Повторное сохранение того
+же `scope`+`key` поднимает версию и хранит предыдущее значение как `old`
+(`memory_recall` с `history=true` показывает его); вывод — `[scope] key
+(vN, updated ...; tags: ...)` и текст. `memory_recall` ищет лексически без
+учёта регистра (ASCII и кириллица) по key/tags/scope/content: все слова
+запроса обязательны, совпадения key/tags ранжируются выше; есть фильтры
+`scope`, `tag` и `limit` (10 по умолчанию, максимум 50). `memory_forget`
+удаляет одну запись по `key`+`scope`, все записи области (`all=true` +
+`scope`) или всю память (`all=true`). `memory_save` и `memory_forget`
+требуют подтверждения (ресурс политики — `<scope>/<key>`, для `all=true` —
+`scope:<scope>` или `*`), `memory_recall` только читает. Память локальная и
+редактируемая (обычный JSONL); гибридный поиск по эмбеддингам,
+SQLite/плагины, экспорт и автоизвлечение фактов из диалога пока не
+реализованы. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -414,9 +437,9 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `run_command`,
-`read_page`, буфер обмена, ввод, запуск
+`read_page`, `memory_save`, `memory_forget`, буфер обмена, ввод, запуск
 `open`, `volume`, `player`, `brightness`, `notify`, `kill_process` и
 `window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
@@ -656,7 +679,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_doc`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `write_doc`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
@@ -805,6 +828,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_CDP_URL=URL` | loopback-эндпоинт CDP для `read_page` (по умолчанию `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |
+| `KEPLER_MEMORY_DIR=DIR` | каталог встроенной памяти (по умолчанию `$XDG_DATA_HOME/kepler/memory` или `~/.local/share/kepler/memory`) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | бэкенд ASR и vision (CPU/GPU) |

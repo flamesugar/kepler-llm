@@ -818,7 +818,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 28 && plan.n == 3, "tools: agent has 28, plan has 3");
+    check(all.n == 31 && plan.n == 3, "tools: agent has 31, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -838,6 +838,9 @@ int main(void) {
           agent_tool_needs_approval("window") &&
           agent_tool_needs_approval("kill_process") &&
           agent_tool_needs_approval("read_page") &&
+          agent_tool_needs_approval("memory_save") &&
+          agent_tool_needs_approval("memory_forget") &&
+          !agent_tool_needs_approval("memory_recall") &&
           !agent_tool_needs_approval("list_windows") &&
           !agent_tool_needs_approval("list_processes") &&
           !agent_tool_needs_approval("system_info") &&
@@ -2620,6 +2623,271 @@ int main(void) {
         unlink(p_pptx); unlink(p_pptx2);
         unlink(p_win); unlink(p_cyr); unlink(p_dyn);
         unlink(p_enc); unlink(p_malf); unlink(p_scan);
+    }
+
+    // ---- built-in local long-term memory ----------------------------------
+    {
+        char memdir[512], memfile[600], memargs[2048];
+        snprintf(memdir, sizeof memdir, "%s/memory", dir);
+        snprintf(memfile, sizeof memfile, "%s/memory.jsonl", memdir);
+        char *saved_mem = getenv("KEPLER_MEMORY_DIR");
+        char *saved_copy = saved_mem ? strdup(saved_mem) : NULL;
+        setenv("KEPLER_MEMORY_DIR", memdir, 1);
+        char *mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{}", &mres) == 0 &&
+              has(mres, "(memory is empty)"),
+              "memory: empty store recalls empty");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_save", "{\"key\":\"x\"}", &mres) == -1 &&
+              has(mres, "needs a non-empty \"content\""),
+              "memory: save requires non-empty content");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_save", "{\"content\":\"x\"}", &mres) == -1 &&
+              has(mres, "needs a non-empty \"key\""),
+              "memory: save requires a non-empty key");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"k\",\"content\":\"v\",\"ttl\":-5}", &mres) == -1 &&
+              has(mres, "ttl must be between 0 and"),
+              "memory: negative ttl is rejected");
+        free(mres); mres = NULL;
+        {
+            char longkey[128];
+            memset(longkey, 'k', 80);
+            longkey[80] = 0;
+            snprintf(memargs, sizeof memargs,
+                     "{\"key\":\"%s\",\"content\":\"v\"}", longkey);
+            check(agent_tool_run("memory_save", memargs, &mres) == -1 &&
+                  has(mres, "key is too long (limit 64 bytes)"),
+                  "memory: overlong key is rejected");
+            free(mres); mres = NULL;
+            char *big = malloc(4300);
+            if (big) {
+                memset(big, 'a', 4200);
+                big[4200] = 0;
+                char *jargs = kl_asprintf(
+                    "{\"key\":\"big\",\"content\":\"%s\"}", big);
+                free(big);
+                check(jargs && agent_tool_run("memory_save", jargs, &mres) == -1 &&
+                      has(mres, "content is too long (limit 4096 bytes)"),
+                      "memory: overlong content is rejected");
+                free(jargs); free(mres); mres = NULL;
+            } else {
+                check(0, "memory: overlong content is rejected");
+            }
+        }
+
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"city\",\"content\":\"Москва\"}", &mres) == 0 &&
+              has(mres, "saved memory \"global/city\" (v1)"),
+              "memory: save stores a first version");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"query\":\"моск\"}", &mres) == 0 &&
+              has(mres, "[global] city (v1, updated ") &&
+              has(mres, "Москва"),
+              "memory: lexical recall matches Cyrillic case-insensitively");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"city\",\"content\":\"Казань\",\"tags\":\"travel, user\"}",
+              &mres) == 0 &&
+              has(mres, "updated memory \"global/city\" (v2"),
+              "memory: same scope+key updates and versions the entry");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"query\":\"city\"}", &mres) == 0 &&
+              has(mres, "Казань") && !has(mres, "Москва") &&
+              has(mres, "tags: travel, user") && !has(mres, "old (v1"),
+              "memory: recall returns current value without old by default");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall",
+              "{\"query\":\"city\",\"history\":true}", &mres) == 0 &&
+              has(mres, "Казань") && has(mres, "old (v1, updated ") &&
+              has(mres, "Москва"),
+              "memory: history=true shows the previous value");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"city\",\"scope\":\"project/a\",\"content\":\"Сочи\","
+              "\"tags\":\"travel\"}", &mres) == 0,
+              "memory: save in another scope");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"style\",\"content\":\"short answers\\nwith \\\"quotes\\\" and \\\\\"}",
+              &mres) == 0,
+              "memory: save content with quotes and newlines");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"query\":\"сочи\"}", &mres) == 0 &&
+              has(mres, "[project/a] city") && has(mres, "Сочи"),
+              "memory: scopes isolate entries and search crosses scopes");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"scope\":\"project/a\"}", &mres) == 0 &&
+              has(mres, "Сочи") && !has(mres, "Казань") && !has(mres, "style"),
+              "memory: scope filter lists only that scope");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"tag\":\"user\"}", &mres) == 0 &&
+              has(mres, "Казань") && !has(mres, "Сочи"),
+              "memory: tag filter matches comma-separated tags");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"query\":\"city\",\"limit\":1}",
+              &mres) == 0 &&
+              has(mres, "1 of 2 matching memories shown"),
+              "memory: limit caps results and reports the remainder");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall",
+              "{\"query\":\"quotes\\\" and\"}", &mres) == 0 &&
+              has(mres, "short answers") &&
+              has(mres, "with \"quotes\" and \\"),
+              "memory: stored JSON round-trips quotes, newlines and backslash");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_recall", "{\"query\":\"missingterm\"}", &mres) == 0 &&
+              has(mres, "(no matching memories)"),
+              "memory: unmatched query reports no matching memories");
+        free(mres); mres = NULL;
+
+        struct stat mst;
+        check(stat(memfile, &mst) == 0 && S_ISREG(mst.st_mode) &&
+              (mst.st_mode & 0777) == 0600 &&
+              stat(memdir, &mst) == 0 && S_ISDIR(mst.st_mode) &&
+              (mst.st_mode & 0777) == 0700,
+              "memory: file is 0600 in a 0700 directory");
+        size_t mlen = 0;
+        char *mdata = read_file_all(memfile, &mlen);
+        int mlines = 0;
+        if (mdata)
+            for (size_t i = 0; i < mlen; i++)
+                if (mdata[i] == '\n') mlines++;
+        check(mdata && mlines == 3 && has(mdata, "\"version\":2") &&
+              has(mdata, "\"prev\":\"Москва\"") &&
+              has(mdata, "\\nwith \\\"quotes\\\"") &&
+              has(mdata, "\"scope\":\"project/a\""),
+              "memory: JSONL keeps one line per entry with old value");
+        free(mdata);
+
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"weather\",\"content\":\"sunny\",\"ttl\":1}", &mres) == 0 &&
+              has(mres, "(v1)"), "memory: save with ttl");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_recall", "{\"query\":\"weather\"}", &mres) == 0 &&
+              has(mres, "expires ") && has(mres, "sunny"),
+              "memory: ttl entry is visible before expiry");
+        free(mres); mres = NULL;
+        sleep(2);
+        check(agent_tool_run("memory_recall", "{\"query\":\"weather\"}", &mres) == 0 &&
+              !has(mres, "sunny") && has(mres, "(no matching memories)"),
+              "memory: ttl entry expires and is hidden");
+        free(mres); mres = NULL;
+
+        check(agent_tool_run("memory_forget", "{\"key\":\"nope\"}", &mres) == -1 &&
+              has(mres, "memory \"global/nope\" not found"),
+              "memory: forgetting a missing entry errors");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_forget", "{\"key\":\"style\"}", &mres) == 0 &&
+              has(mres, "forgot memory \"global/style\" (v1)"),
+              "memory: forget deletes by scope+key");
+        free(mres); mres = NULL;
+        {
+            size_t elen = 0;
+            char *edata = read_file_all(memfile, &elen);
+            int elines = 0;
+            if (edata)
+                for (size_t i = 0; i < elen; i++)
+                    if (edata[i] == '\n') elines++;
+            check(edata && elines == 2 && !has(edata, "\"key\":\"weather\"") &&
+                  !has(edata, "\"key\":\"style\""),
+                  "memory: next write evicts expired entries from disk");
+            free(edata);
+        }
+        check(agent_tool_run("memory_recall", "{\"query\":\"style\"}", &mres) == 0 &&
+              has(mres, "(no matching memories)"),
+              "memory: forgotten entry is gone");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_forget",
+              "{\"all\":true,\"scope\":\"project/a\"}", &mres) == 0 &&
+              has(mres, "forgot 1 memory in scope \"project/a\""),
+              "memory: forget all in one scope");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_recall", "{\"scope\":\"global\"}", &mres) == 0 &&
+              has(mres, "Казань") && !has(mres, "Сочи"),
+              "memory: scope-wide forget leaves other scopes");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_forget", "{\"all\":true}", &mres) == 0 &&
+              has(mres, "forgot 1 memory"),
+              "memory: forget all clears the store (and expired entries)");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_recall", "{}", &mres) == 0 &&
+              has(mres, "(memory is empty)"),
+              "memory: store is empty after forget all");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_forget", "{}", &mres) == -1 &&
+              has(mres, "needs a non-empty \"key\" (or all=true)"),
+              "memory: forget without key or all is rejected");
+        free(mres); mres = NULL;
+
+        {
+            FILE *mf = fopen(memfile, "wb");
+            check(mf != NULL, "memory: open store for malformed fixture");
+            if (mf) {
+                fputs("{bad json\n", mf);
+                fclose(mf);
+            }
+            check(agent_tool_run("memory_recall", "{}", &mres) == -1 &&
+                  has(mres, "memory file is malformed on line 1"),
+                  "memory: malformed store reports a concrete error");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"k\",\"content\":\"v\"}", &mres) == -1 &&
+                  has(mres, "memory file is malformed on line 1"),
+                  "memory: save refuses a malformed store");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_forget", "{\"key\":\"k\"}", &mres) == -1 &&
+                  has(mres, "memory file is malformed on line 1"),
+                  "memory: forget refuses a malformed store");
+            free(mres); mres = NULL;
+            unlink(memfile);
+        }
+
+        char *msum = agent_tool_summary("memory_save",
+            "{\"scope\":\"project/a\",\"key\":\"city\",\"content\":\"x\"}");
+        check(msum && !strcmp(msum, "memory_save(project/a/city)"),
+              "memory: summary names scope and key");
+        free(msum);
+        msum = agent_tool_summary("memory_recall", "{\"query\":\" city \"}");
+        check(msum && !strcmp(msum, "memory_recall(\"city\")"),
+              "memory: recall summary names the query");
+        free(msum);
+        msum = agent_tool_summary("memory_forget", "{\"all\":true}");
+        check(msum && !strcmp(msum, "memory_forget(all)"),
+              "memory: forget summary handles all");
+        free(msum);
+        char *mr = agent_tool_resource("memory_save",
+            "{\"scope\":\"project/a\",\"key\":\"city\",\"content\":\"x\"}");
+        check(mr && !strcmp(mr, "project/a/city"),
+              "memory: policy resource is scope/key");
+        free(mr);
+        mr = agent_tool_resource("memory_recall", "{\"query\":\" city \"}");
+        check(mr && !strcmp(mr, "city"),
+              "memory: recall policy resource is the trimmed query");
+        free(mr);
+        mr = agent_tool_resource("memory_forget", "{\"all\":true}");
+        check(mr && !strcmp(mr, "*"),
+              "memory: forget-all policy resource is wildcard");
+        free(mr);
+
+        if (saved_copy) setenv("KEPLER_MEMORY_DIR", saved_copy, 1);
+        else unsetenv("KEPLER_MEMORY_DIR");
+        free(saved_copy);
+        remove_tree(memdir);
     }
 
     unlink(report); unlink(cyr);

@@ -205,6 +205,41 @@ static const ChatTool g_agent[] = {
       "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum page text characters to return (default 8000, max 48000).\"},"
       "\"max_links\":{\"type\":\"integer\",\"description\":\"Maximum links to list (default 20, max 100, 0 hides links).\"}},"
       "\"required\":[]}" },
+    { "memory_save",
+      "Save a durable local fact, decision or user preference to long-term "
+      "memory. The same scope+key updates the entry (a new version; the "
+      "previous value is kept as old history). Optional ttl is seconds until "
+      "expiry (0 or omitted means never). Stored only on this machine; needs "
+      "approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"key\":{\"type\":\"string\",\"description\":\"Short unique topic/key within the scope, e.g. 'city' or 'report-style'.\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Fact or preference text to remember.\"},"
+      "\"scope\":{\"type\":\"string\",\"description\":\"Optional namespace (default 'global'; e.g. a project name).\"},"
+      "\"tags\":{\"type\":\"string\",\"description\":\"Optional comma-separated tags for filtering.\"},"
+      "\"ttl\":{\"type\":\"integer\",\"description\":\"Optional time-to-live in seconds (default 0 = never expires).\"}},"
+      "\"required\":[\"key\",\"content\"]}" },
+    { "memory_recall",
+      "Search durable local long-term memory with case-insensitive lexical "
+      "terms (ASCII/Cyrillic). Returns matching entries with scope, key, "
+      "version, updated time and tags; history=true also shows the previous "
+      "version. Omit query to list memories; use scope/tag filters and limit "
+      "(default 10, max 50). Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"query\":{\"type\":\"string\",\"description\":\"Search terms; all terms must match key, tags, scope or content. Omit to list.\"},"
+      "\"scope\":{\"type\":\"string\",\"description\":\"Only return memories in this scope.\"},"
+      "\"tag\":{\"type\":\"string\",\"description\":\"Only return memories with this tag.\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to show (default 10, max 50).\"},"
+      "\"history\":{\"type\":\"boolean\",\"description\":\"Show the previous (old) value for updated memories (default false).\"}},"
+      "\"required\":[]}" },
+    { "memory_forget",
+      "Delete a durable local memory by scope+key, or all memories in a scope "
+      "with all=true and scope, or every memory with all=true and no scope. "
+      "Needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"key\":{\"type\":\"string\",\"description\":\"Key of the memory to delete (default scope 'global').\"},"
+      "\"scope\":{\"type\":\"string\",\"description\":\"Scope/namespace (default 'global' for a single key; with all=true limits deletion to this scope).\"},"
+      "\"all\":{\"type\":\"boolean\",\"description\":\"Delete all memories in scope, or every memory when scope is omitted (default false).\"}},"
+      "\"required\":[]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -348,7 +383,9 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "volume") || !strcmp(name, "player") ||
                     !strcmp(name, "brightness") || !strcmp(name, "notify") ||
                     !strcmp(name, "window") || !strcmp(name, "kill_process") ||
-                    !strcmp(name, "read_page"));
+                    !strcmp(name, "read_page") ||
+                    !strcmp(name, "memory_save") ||
+                    !strcmp(name, "memory_forget"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -460,6 +497,37 @@ int agent_arg_int(const char *json, const char *key, int def) {
 
 // ---- output helpers --------------------------------------------------------
 
+static int tool_arg_bool(const char *args, const char *key, int def);
+
+static char *tool_arg_trimmed_dup(const char *args, const char *key) {
+    char *s = agent_arg_dup(args, key);
+    if (!s) return NULL;
+    char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    char *e = p + strlen(p);
+    while (e > p && isspace((unsigned char)e[-1])) e--;
+    *e = 0;
+    if (p != s) memmove(s, p, (size_t)(e - p) + 1);
+    return s;
+}
+
+static char *tool_mem_ident(const char *args) {
+    char *key = tool_arg_trimmed_dup(args, "key");
+    char *scope = tool_arg_trimmed_dup(args, "scope");
+    if (!scope || !*scope) {
+        free(scope);
+        scope = strdup("global");
+    }
+    char *r;
+    if (key && *key)
+        r = kl_asprintf("%s/%s", scope ? scope : "global", key);
+    else
+        r = strdup("*");
+    free(key);
+    free(scope);
+    return r;
+}
+
 char *agent_tool_summary(const char *name, const char *args) {
     if (!name) return strdup("(unnamed tool)");
     if (!strcmp(name, "read_file")) {
@@ -506,6 +574,42 @@ char *agent_tool_summary(const char *name, const char *args) {
         int tab = agent_arg_int(args, "tab", 0);
         if (tab < 1) tab = 1;
         return kl_asprintf("read_page(tab %d)", tab);
+    } else if (!strcmp(name, "memory_save")) {
+        char *ident = tool_mem_ident(args);
+        char *r = kl_asprintf("memory_save(%s)", ident ? ident : "*");
+        free(ident);
+        return r;
+    } else if (!strcmp(name, "memory_recall")) {
+        char *query = tool_arg_trimmed_dup(args, "query");
+        if (query && *query) {
+            for (char *p = query; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            char *r = kl_asprintf("memory_recall(\"%s\")", query);
+            free(query);
+            return r;
+        }
+        free(query);
+        char *scope = tool_arg_trimmed_dup(args, "scope");
+        char *r;
+        if (scope && *scope) r = kl_asprintf("memory_recall(scope %s)", scope);
+        else r = strdup("memory_recall(all)");
+        free(scope);
+        return r;
+    } else if (!strcmp(name, "memory_forget")) {
+        if (tool_arg_bool(args, "all", 0)) {
+            char *scope = tool_arg_trimmed_dup(args, "scope");
+            char *r;
+            if (scope && *scope)
+                r = kl_asprintf("memory_forget(scope %s, all)", scope);
+            else
+                r = strdup("memory_forget(all)");
+            free(scope);
+            return r;
+        }
+        char *ident = tool_mem_ident(args);
+        char *r = kl_asprintf("memory_forget(%s)", ident ? ident : "*");
+        free(ident);
+        return r;
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -619,6 +723,33 @@ char *agent_tool_summary(const char *name, const char *args) {
 // for screenshot. Caller frees.
 char *agent_tool_resource(const char *name, const char *args) {
     if (!name) return strdup("");
+    if (!strcmp(name, "memory_save")) return tool_mem_ident(args);
+    if (!strcmp(name, "memory_recall")) {
+        char *query = tool_arg_trimmed_dup(args, "query");
+        if (query && *query) return query;
+        free(query);
+        char *scope = tool_arg_trimmed_dup(args, "scope");
+        if (scope && *scope) {
+            char *r = kl_asprintf("scope:%s", scope);
+            free(scope);
+            return r;
+        }
+        free(scope);
+        return strdup("*");
+    }
+    if (!strcmp(name, "memory_forget")) {
+        if (tool_arg_bool(args, "all", 0)) {
+            char *scope = tool_arg_trimmed_dup(args, "scope");
+            if (scope && *scope) {
+                char *r = kl_asprintf("scope:%s", scope);
+                free(scope);
+                return r;
+            }
+            free(scope);
+            return strdup("*");
+        }
+        return tool_mem_ident(args);
+    }
     char raw[1024];
     if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
         !strcmp(name, "write_doc") || !strcmp(name, "view_image")) {
@@ -1173,6 +1304,64 @@ static int tool_write_doc(const char *args, char **out) {
     return 0;
 }
 
+static int tool_memory_save(const char *args, char **out) {
+    char *key = agent_arg_dup(args, "key");
+    char *content = agent_arg_dup(args, "content");
+    char *scope = agent_arg_dup(args, "scope");
+    char *tags = agent_arg_dup(args, "tags");
+    int ttl = agent_arg_int(args, "ttl", 0);
+    char *err = NULL;
+    int rc = agent_memory_save(key, content, scope, tags, ttl, out, &err);
+    free(key);
+    free(content);
+    free(scope);
+    free(tags);
+    if (rc != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: memory_save failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_memory_recall(const char *args, char **out) {
+    char *query = agent_arg_dup(args, "query");
+    char *scope = agent_arg_dup(args, "scope");
+    char *tag = agent_arg_dup(args, "tag");
+    int limit = agent_arg_int(args, "limit", 10);
+    int history = tool_arg_bool(args, "history", 0);
+    char *err = NULL;
+    int rc = agent_memory_recall(query, scope, tag, limit, history, out, &err);
+    free(query);
+    free(scope);
+    free(tag);
+    if (rc != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: memory_recall failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_memory_forget(const char *args, char **out) {
+    char *key = agent_arg_dup(args, "key");
+    char *scope = agent_arg_dup(args, "scope");
+    int all = tool_arg_bool(args, "all", 0);
+    char *err = NULL;
+    int rc = agent_memory_forget(key, scope, all, out, &err);
+    free(key);
+    free(scope);
+    if (rc != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: memory_forget failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 // ---- run_command -----------------------------------------------------------
 
 static volatile sig_atomic_t *g_intr_flag;
@@ -1682,6 +1871,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
     if (!strcmp(name, "web_search")) return tool_web_search(args, out);
     if (!strcmp(name, "read_page")) return tool_read_page(args, out);
+    if (!strcmp(name, "memory_save")) return tool_memory_save(args, out);
+    if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
+    if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
@@ -1703,7 +1895,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, find_files, search_text, fetch_url, web_search, read_page, write_file, write_doc, run_command, screenshot, open, "
+                       "view_image, find_files, search_text, fetch_url, web_search, read_page, "
+                       "memory_save, memory_recall, memory_forget, "
+                       "write_file, write_doc, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

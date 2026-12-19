@@ -304,7 +304,8 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `write_doc` and `run_command`, plus `view_image` and `screenshot` when a
+`search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
+`memory_recall`, `memory_forget`, `write_file`, `write_doc` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -393,7 +394,28 @@ title, DOCX heading, XLSX sheet name, PDF title and PPTX title.
 CRC32) with no `zip` or office suite. For PDF the font is taken from `KEPLER_PDF_FONT` or looked up
 among DejaVu Sans, Liberation Sans, FreeSans, Noto Sans and fonts in
 `~/.local/share/fonts`/`~/.fonts`; when none is found the tool returns a
-concrete error. It needs approval; its policy resource is the file path. `open` launches
+concrete error. It needs approval; its policy resource is the file path.
+`memory_save`/`memory_recall`/`memory_forget` provide built-in local
+long-term memory for facts and preferences: a JSONL file at
+`$KEPLER_MEMORY_DIR/memory.jsonl` (default
+`$XDG_DATA_HOME/kepler/memory`, else `~/.local/share/kepler/memory`);
+directory `0700`, file `0600`, atomic temp+rename writes, at most 500 entries
+and 2 MiB. An entry is identified by `scope` (default `global`) and `key`;
+`content` is up to 4096 bytes, `tags` are optional comma-separated tags and
+`ttl` is a lifetime in seconds (0 means never; expired entries are hidden and
+evicted on the next write). Saving the same `scope`+`key` bumps its version
+and keeps the previous value as `old` (shown by `memory_recall` with
+`history=true`); the output lists `[scope] key (vN, updated ...; tags: ...)`
+and the text. `memory_recall` searches lexically, case-insensitively (ASCII
+and Cyrillic), across key/tags/scope/content: every query term must match and
+key/tag matches rank higher; it supports `scope`, `tag` and `limit` (default
+10, max 50) filters. `memory_forget` deletes one entry by `key`+`scope`, all
+entries in a scope (`all=true` + `scope`) or everything (`all=true`).
+`memory_save` and `memory_forget` need approval (policy resource
+`<scope>/<key>`, or `scope:<scope>` / `*` for `all=true`); `memory_recall`
+is read-only. Memory is local and editable (plain JSONL); hybrid embedding
+search, SQLite/plugins, export and automatic fact extraction from a dialogue
+are not implemented yet. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -418,9 +440,9 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 `cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
-capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `active_window`,
+capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`,
 `list_windows`, `system_info` and `list_processes` are read-only, while
-`write_file`, `write_doc`, `run_command`, `read_page`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
+`write_file`, `write_doc`, `run_command`, `read_page`, `memory_save`, `memory_forget`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,
 `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
@@ -649,7 +671,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_doc`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `write_doc`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
@@ -798,6 +820,7 @@ the split path.
 | `KEPLER_CDP_URL=URL` | loopback CDP endpoint for `read_page` (default `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
 | `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |
+| `KEPLER_MEMORY_DIR=DIR` | built-in memory directory (default `$XDG_DATA_HOME/kepler/memory` or `~/.local/share/kepler/memory`) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | ASR and vision backend (CPU/GPU) |
