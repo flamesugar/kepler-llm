@@ -727,6 +727,10 @@ static void model_vision_env(Chat *c, const char *model) {
         unsetenv("KLLM_CPU");
         c->cpu_auto_vision = 0;
     }
+    if (c->gpu_reserve_auto) {
+        unsetenv("KLLM_GPU_RESERVE_MB");
+        c->gpu_reserve_auto = 0;
+    }
     c->mmproj[0] = 0;
     const char *menv = getenv("KEPLER_VISION_MMPROJ");
     const char *explicit = c->mmproj_arg[0] ? c->mmproj_arg
@@ -744,6 +748,10 @@ static void model_vision_env(Chat *c, const char *model) {
         va == VISION_ARCH_GEMMA4V) {
         if (!getenv("KLLM_CPU")) c->cpu_auto_vision = 1;
         setenv("KLLM_CPU", "1", 1);
+    }
+    if (c->mmproj[0] && vision_on && !getenv("KLLM_GPU_RESERVE_MB")) {
+        setenv("KLLM_GPU_RESERVE_MB", "96", 1);
+        c->gpu_reserve_auto = 1;
     }
 }
 

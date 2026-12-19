@@ -53,13 +53,18 @@ static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
     int rc = 0;
     if (rt_feed_prefill(rt, tok_start)) rc = -1;
     const int p0 = rt->pos;
-    for (int j = 0; j < nt && !rc; j++) {
-        // Gemma 4 has no image-pad token: its image embeddings sit directly
-        // between <|image> and <image|>, so record token 0 in the history.
-        int hist_tok = rt_is_g4(rt) ? 0 : tok_pad;
-        int mp[3] = { p0, p0 + j / gw, p0 + j % gw };
-        if (rt_feed_prefill_embd(rt, hist_tok, emb + (size_t)j * E, mp)) rc = -1;
+    int *mp = malloc((size_t)nt * 3 * sizeof *mp);
+    if (!mp) { free(emb); rt_set_error("out of memory"); return -1; }
+    for (int j = 0; j < nt; j++) {
+        mp[(size_t)j * 3 + 0] = p0;
+        mp[(size_t)j * 3 + 1] = p0 + j / gw;
+        mp[(size_t)j * 3 + 2] = p0 + j % gw;
     }
+    // Gemma 4 has no image-pad token: its image embeddings sit directly
+    // between <|image> and <image|>, so record token 0 in the history.
+    int hist_tok = rt_is_g4(rt) ? 0 : tok_pad;
+    if (!rc && rt_feed_prefill_embd_batch(rt, hist_tok, emb, mp, nt)) rc = -1;
+    free(mp);
     free(emb);
     if (!rc) rc = rt_feed_trailer(rt, tok_end, with_head);
     return rc;

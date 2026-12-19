@@ -41,6 +41,15 @@ void     qw_forward_gpu_suffix_mrope_prefill(QwModel *m, QwGpu *g, QwGpuState *s
 // are uploaded together and the resident GPU suffix runs them B at a time.
 void     qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *g, QwGpuState *s,
                                              const float *hx, int pos0, int n);
+// Same batched suffix handoff for supplied image embeddings carrying per-token
+// (t,h,w) mrope positions (mpos is n rows of 3 ints; NULL uses text positions).
+void     qw_forward_gpu_suffix_mrope_prefill_batch(QwModel *m, QwGpu *g,
+                                                   QwGpuState *s, const float *hx,
+                                                   const int *mpos, int pos0, int n);
+// Batched full-GPU prefill of supplied embedding rows with mrope positions.
+void     qw_forward_gpu_embd_prefill_batch(QwModel *m, QwGpu *g, QwGpuState *s,
+                                           const float *embd, const int *mpos,
+                                           int pos0, int n);
 // Embedding helpers: run the whole stack and copy the unnormalised last hidden
 // state of every token to hout (n rows of n_embd). Return 0 on success.
 int      qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *g, QwGpuState *s,
@@ -67,6 +76,12 @@ void     qw_forward_cpu_part_embd(QwModel *m, QwState *st, const float *embd,
 // written to out_x (B rows). Projections share one weight pass.
 void     qw_forward_cpu_part_batch(QwModel *m, QwState *st, const int *tokens,
                                    int B, int pos0, float *out_x, int il_end);
+// Same batched CPU prefix for supplied embedding rows with per-token (t,h,w)
+// mrope positions (mpos may be NULL for plain positions).
+void     qw_forward_cpu_part_batch_embd(QwModel *m, QwState *st,
+                                        const float *embd, const int *mpos,
+                                        int B, int pos0, float *out_x,
+                                        int il_end);
 // Result of qw_forward_cpu_part2: the merged hidden state (the row copied to
 // out_x) and the attention/GDN branch output added into it.
 typedef struct { float *x, *attn; } QwPart2Out;

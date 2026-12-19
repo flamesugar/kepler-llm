@@ -225,7 +225,9 @@ kepler pull --list            # the built-in list
 checks the GGUF signature, and saves into `[model].dir` (default `~/models`).
 It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
 `https://` URL. The built-in list is `qwen3.5-0.8b`, `qwen3.5-2b` and
-`qwen3.5-4b` (4B expects a bigger card or GPU+CPU offload).
+`qwen3.5-4b` (4B expects a bigger card or GPU+CPU offload). Each built-in
+Qwen3.5 entry also downloads the matching vision projector
+`mmproj-Qwen3.5-<size>-F16.gguf`, so images work out of the box.
 
 See what is already in the model directory with `kepler list` and
 `kepler models` (the latter reads the GGUF header and adds architecture,
@@ -499,7 +501,10 @@ same machine).
   `KEPLER_VISION_GPU=1/0` forces the choice); patch embeddings replace
   `<|image_pad|>` with mrope row/column positions, and interleaved mrope
   (`rope_sections`) runs on both CPU and GPU, so a Qwen3.5 text model with
-  images uses the selected backend. The Gemma 4 encoder can use the GPU too
+  images uses the selected backend. Large photos are downscaled to 131,072
+  pixels, about 352×352 (override with `KEPLER_VISION_MAX_PIXELS`), and
+  encoder attention runs in query blocks on GPU and CPU without a quadratic
+  score buffer. The Gemma 4 encoder can use the GPU too
   (auto from 256 patch tokens, same `KEPLER_VISION_GPU`), while its text
   model still runs on the CPU path for images (`KLLM_CPU=1` is set only for
   a Gemma 4 mmproj); its embeddings sit between `<|image>` and `<image|>`
@@ -651,6 +656,7 @@ the split path.
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | ASR and vision backend (CPU/GPU) |
 | `KEPLER_VISION_MMPROJ=PATH` | default vision projector |
+| `KEPLER_VISION_MAX_PIXELS=N` | pixel cap for Qwen3.5-VL photos before encoding (default 131072) |
 | `AUDIO_OUT_CMD=CMD` | PCM playback command (tests or a custom player) |
 
 The full list of variables, `kepler.conf`/`chat.conf` keys and model paths is

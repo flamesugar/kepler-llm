@@ -24,6 +24,8 @@ fi
 test ! -e "$tmp/bad/bad.gguf"
 
 "$kepler" pull qwen3.5-0.8b --dry-run | grep -q 'Qwen3.5-0.8B-Q4_K_M.gguf'
+"$kepler" pull qwen3.5-0.8b --dry-run | grep -q 'mmproj-Qwen3.5-0.8B-F16.gguf'
+"$kepler" pull qwen3.5-4b --dry-run | grep -q 'mmproj-Qwen3.5-4B-F16.gguf'
 "$kepler" pull hf:owner/repo/sub/file.gguf --dry-run | grep -q 'huggingface.co/owner/repo/resolve/main/sub/file.gguf'
 
 echo "test_pull: all checks passed"

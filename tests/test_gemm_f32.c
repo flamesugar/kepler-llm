@@ -75,6 +75,18 @@ int main(void) {
     gemm_f32_nt(A, M, K, Bt, N, Ct, bias_nt);
     check(close_enough(Ct, want, N * M), "nt matches the reference and bias");
 
+    // Blocked nn used by the vision attention P*V product, including the
+    // partial 4x16 tiles at the edges.
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            double s = 0;
+            for (int k = 0; k < K; k++) s += (double)A[(size_t)m * K + k] * B[(size_t)k * N + n];
+            C[(size_t)m * N + n] = -1.0f;
+            want[(size_t)m * N + n] = (float)s;
+        }
+    gemm_f32_nn_fast(A, M, K, B, N, C);
+    check(close_enough(C, want, M * N), "nn_fast matches the reference");
+
     free(A); free(B); free(C); free(Bt); free(Ct); free(want); free(bias); free(bias_nt);
     printf(fails ? "test_gemm_f32: %d failure(s)\n"
                  : "test_gemm_f32: all checks passed\n", fails);

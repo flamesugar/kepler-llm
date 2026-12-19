@@ -16,15 +16,22 @@
 typedef struct {
     const char *name, *repo, *file, *note;
     unsigned long long bytes;
+    // Qwen3.5 models are natively multimodal: the same HF repo ships the
+    // matching vision projector as a separate F16 mmproj.
+    const char *mmproj_file, *mmproj_name;
+    unsigned long long mmproj_bytes;
 } PullModel;
 
 static const PullModel g_pull_models[] = {
     {"qwen3.5-0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf",
-     "fits a 2 GB card; recommended", 532517120ULL},
+     "fits a 2 GB card; recommended (with vision mmproj)", 532517120ULL,
+     "mmproj-F16.gguf", "mmproj-Qwen3.5-0.8B-F16.gguf", 204987232ULL},
     {"qwen3.5-2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf",
-     "fits a 2 GB card with a small context", 1280835840ULL},
+     "fits a 2 GB card with a small context (with vision mmproj)", 1280835840ULL,
+     "mmproj-F16.gguf", "mmproj-Qwen3.5-2B-F16.gguf", 668227264ULL},
     {"qwen3.5-4b", "unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf",
-     "needs a bigger card or GPU+CPU offload", 2740937888ULL},
+     "needs a bigger card or GPU+CPU offload (with vision mmproj)", 2740937888ULL,
+     "mmproj-F16.gguf", "mmproj-Qwen3.5-4B-F16.gguf", 672423616ULL},
 };
 #define N_PULL ((int)(sizeof g_pull_models / sizeof g_pull_models[0]))
 
@@ -206,14 +213,36 @@ int kepler_cmd_pull(const KeplerConfig *c, int argc, char **argv,
         snprintf(dest, sizeof dest, "%s/%s", d, fname);
     }
 
+    // Companion vision projector for built-in Qwen3.5 models. It goes next
+    // to the model (or next to --out) so auto-discovery finds it.
+    char mp_url[4096] = "", mp_dest[2100] = "", mp_dir[2048] = "";
+    unsigned long long mp_expected = 0;
+    if (m && m->mmproj_file) {
+        snprintf(mp_url, sizeof mp_url,
+                 "https://huggingface.co/%s/resolve/main/%s?download=true",
+                 m->repo, m->mmproj_file);
+        if (out) {
+            const char *slash = strrchr(dest, '/');
+            if (slash) {
+                size_t n = (size_t)(slash - dest);
+                if (n == 0) n = 1;
+                if (n >= sizeof mp_dir) n = sizeof mp_dir - 1;
+                memcpy(mp_dir, dest, n);
+                mp_dir[n] = 0;
+            } else snprintf(mp_dir, sizeof mp_dir, "%s", d);
+        } else snprintf(mp_dir, sizeof mp_dir, "%s", d);
+        snprintf(mp_dest, sizeof mp_dest, "%s/%s", mp_dir, m->mmproj_name);
+        mp_expected = m->mmproj_bytes;
+    }
+
     struct stat st;
+    int need_model = 1;
     if (stat(dest, &st) == 0 && S_ISREG(st.st_mode)) {
         if (!force && (!expected || (unsigned long long)st.st_size == expected)) {
             printf("%s already exists (%llu bytes); use --force to download again\n",
                    dest, (unsigned long long)st.st_size);
-            return 0;
-        }
-        if (!force) {
+            need_model = 0;
+        } else if (!force) {
             fprintf(stderr, "kepler: %s has %llu bytes, expected %llu; use --force\n",
                     dest, (unsigned long long)st.st_size, expected);
             return 1;
@@ -224,55 +253,138 @@ int kepler_cmd_pull(const KeplerConfig *c, int argc, char **argv,
         printf("url:  %s\n", url);
         printf("dest: %s\n", dest);
         if (expected) printf("size: %llu bytes\n", expected);
+        if (mp_dest[0]) {
+            printf("mmproj url:  %s\n", mp_url);
+            printf("mmproj dest: %s\n", mp_dest);
+            printf("mmproj size: %llu bytes\n", mp_expected);
+        }
         return 0;
     }
 
-    kl_mkdir_p(d);
-    if (access(d, W_OK) != 0) {
-        fprintf(stderr, "kepler: cannot write to %s: %s\n", d, strerror(errno));
-        return 1;
+    if (need_model) {
+        kl_mkdir_p(d);
+        if (access(d, W_OK) != 0) {
+            fprintf(stderr, "kepler: cannot write to %s: %s\n", d, strerror(errno));
+            return 1;
+        }
+        char part[2100];
+        snprintf(part, sizeof part, "%s.part", dest);
+        if (force) unlink(part);
+
+        if (m) {
+            char sz[32];
+            pull_size(expected, sz, sizeof sz);
+            printf("pulling %s (%s) into %s\n", m->name, sz, d);
+        } else {
+            printf("pulling %s into %s\n", url, d);
+        }
+
+        int rc = pull_fetch(url, part);
+        if (rc == 127) {
+            fprintf(stderr, "kepler: curl or wget is required to download\n");
+            return 1;
+        }
+        if (rc) {
+            fprintf(stderr, "kepler: download failed (exit %d); %.100s kept for resume\n",
+                    rc, part);
+            return 1;
+        }
+        if (!pull_is_gguf(part)) {
+            fprintf(stderr, "kepler: downloaded file is not a GGUF model; removed\n");
+            unlink(part);
+            return 1;
+        }
+        if (expected && stat(part, &st) == 0 && (unsigned long long)st.st_size != expected) {
+            fprintf(stderr, "kepler: warning: got %llu bytes, the manifest lists %llu\n",
+                    (unsigned long long)st.st_size, expected);
+        }
+        if (rename(part, dest) != 0) {
+            fprintf(stderr, "kepler: cannot move %s to %s: %s\n", part, dest, strerror(errno));
+            return 1;
+        }
+        unsigned long long got = stat(dest, &st) == 0 ? (unsigned long long)st.st_size : 0;
+        if (!json) printf("saved %s (%llu bytes)\n", dest, got);
     }
 
-    char part[2100];
-    snprintf(part, sizeof part, "%s.part", dest);
-    if (force) unlink(part);
-
-    if (m) {
-        char sz[32];
-        pull_size(expected, sz, sizeof sz);
-        printf("pulling %s (%s) into %s\n", m->name, sz, d);
-    } else {
-        printf("pulling %s into %s\n", url, d);
+    if (mp_dest[0]) {
+        int need_mp = 1;
+        if (stat(mp_dest, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (!force && (!mp_expected ||
+                           (unsigned long long)st.st_size == mp_expected)) {
+                if (!json)
+                    printf("%s already exists (%llu bytes); use --force to download again\n",
+                           mp_dest, (unsigned long long)st.st_size);
+                need_mp = 0;
+            } else if (!force) {
+                fprintf(stderr, "kepler: %s has %llu bytes, expected %llu; use --force\n",
+                        mp_dest, (unsigned long long)st.st_size, mp_expected);
+                return 1;
+            }
+        }
+        if (need_mp) {
+            kl_mkdir_p(mp_dir);
+            if (access(mp_dir, W_OK) != 0) {
+                fprintf(stderr, "kepler: cannot write to %s: %s\n",
+                        mp_dir, strerror(errno));
+                return 1;
+            }
+            char mpart[2100];
+            snprintf(mpart, sizeof mpart, "%s.part", mp_dest);
+            if (force) unlink(mpart);
+            if (!json) {
+                char sz[32];
+                pull_size(mp_expected, sz, sizeof sz);
+                printf("pulling %s vision projector (%s) into %s\n",
+                       m->name, sz, mp_dir);
+            }
+            int rc = pull_fetch(mp_url, mpart);
+            if (rc == 127) {
+                fprintf(stderr, "kepler: curl or wget is required to download\n");
+                return 1;
+            }
+            if (rc) {
+                fprintf(stderr, "kepler: download failed (exit %d); %.100s kept for resume\n",
+                        rc, mpart);
+                return 1;
+            }
+            if (!pull_is_gguf(mpart)) {
+                fprintf(stderr, "kepler: downloaded projector is not a GGUF file; removed\n");
+                unlink(mpart);
+                return 1;
+            }
+            if (mp_expected && stat(mpart, &st) == 0 &&
+                (unsigned long long)st.st_size != mp_expected) {
+                fprintf(stderr, "kepler: warning: got %llu bytes, the manifest lists %llu\n",
+                        (unsigned long long)st.st_size, mp_expected);
+            }
+            if (rename(mpart, mp_dest) != 0) {
+                fprintf(stderr, "kepler: cannot move %s to %s: %s\n",
+                        mpart, mp_dest, strerror(errno));
+                return 1;
+            }
+            if (!json) {
+                unsigned long long mg = stat(mp_dest, &st) == 0
+                                            ? (unsigned long long)st.st_size : 0;
+                printf("saved %s (%llu bytes)\n", mp_dest, mg);
+            }
+        }
     }
 
-    int rc = pull_fetch(url, part);
-    if (rc == 127) {
-        fprintf(stderr, "kepler: curl or wget is required to download\n");
-        return 1;
-    }
-    if (rc) {
-        fprintf(stderr, "kepler: download failed (exit %d); %.100s kept for resume\n",
-                rc, part);
-        return 1;
-    }
-    if (!pull_is_gguf(part)) {
-        fprintf(stderr, "kepler: downloaded file is not a GGUF model; removed\n");
-        unlink(part);
-        return 1;
-    }
-    if (expected && stat(part, &st) == 0 && (unsigned long long)st.st_size != expected) {
-        fprintf(stderr, "kepler: warning: got %llu bytes, the manifest lists %llu\n",
-                (unsigned long long)st.st_size, expected);
-    }
-    if (rename(part, dest) != 0) {
-        fprintf(stderr, "kepler: cannot move %s to %s: %s\n", part, dest, strerror(errno));
-        return 1;
-    }
     unsigned long long got = stat(dest, &st) == 0 ? (unsigned long long)st.st_size : 0;
     if (json) {
-        printf("{\"path\":\"%s\",\"bytes\":%llu,\"url\":\"%s\"}\n", dest, got, url);
+        if (mp_dest[0]) {
+            unsigned long long mg = stat(mp_dest, &st) == 0
+                                        ? (unsigned long long)st.st_size : 0;
+            printf("{\"path\":\"%s\",\"bytes\":%llu,\"url\":\"%s\","
+                   "\"mmproj\":\"%s\",\"mmproj_bytes\":%llu,"
+                   "\"mmproj_url\":\"%s\"}\n",
+                   dest, got, url, mp_dest, mg, mp_url);
+        } else {
+            printf("{\"path\":\"%s\",\"bytes\":%llu,\"url\":\"%s\"}\n",
+                   dest, got, url);
+        }
     } else {
-        printf("saved %s (%llu bytes)\n", dest, got);
+        if (mp_dest[0]) printf("vision: %s\n", mp_dest);
         printf("next: kepler chat %s\n", dest);
     }
     return 0;

@@ -131,7 +131,8 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
 // causal prefix (pos0 + row), and the score stage of the batched kernel is
 // strided by token, which is why the q8 path no longer launches per token.
 // The f16 KV path keeps the per-token loop; it is opt-in.
-void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, int pos0) {
+void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb,
+                           int pos0, const int *mpos) {
     const QwHparams *h = &m->hp;
     const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
     QwGpuLayer *GL = &G->layers[il];
@@ -146,7 +147,13 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, 
     for (int j = 0; j < nb; j++) {
         int p = pos0 + j;
         pos_h[j] = p;
-        mpos_h[j][0] = mpos_h[j][1] = mpos_h[j][2] = p;
+        if (mpos) {
+            mpos_h[j][0] = mpos[(size_t)j * 3 + 0];
+            mpos_h[j][1] = mpos[(size_t)j * 3 + 1];
+            mpos_h[j][2] = mpos[(size_t)j * 3 + 2];
+        } else {
+            mpos_h[j][0] = mpos_h[j][1] = mpos_h[j][2] = p;
+        }
     }
     if (S->paged) {
         for (int j = 0; j < nb; j++) {

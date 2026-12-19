@@ -11,6 +11,7 @@
 #include "qfmt.h"
 #include "par.h"
 #include "backend_ops.h"
+#include "gemm_f32.h"
 #include "manifest.h"
 #include "families.h"
 #include "model_dir.h"
@@ -273,9 +274,22 @@ VisionEngine *vision_load(const char *mmproj_path) {
     if (!kv || kv->type != 9 || !kv->arr_f32 || kv->arr_n < 3) { set_err("missing metadata", "image_std"); goto fail; }
     for (int i = 0; i < 3; i++) v->std[i] = kv->arr_f32[i];
 
-    // Defaults match llama.cpp's qwen3-vl preprocessor (image_min/max_pixels).
+    // Defaults: cap a photo at 131072 px (~352x352, 121 merged vision
+    // tokens). The ViT attention is quadratic in patches and each image pad
+    // costs a full text prefill pass, so 1 MPix was unusable on the 4B partial
+    // offload; 256x256 misread small text, while 352x352 read the test images
+    // exactly for ~1/2 the latency of 512x512. KEPLER_VISION_MAX_PIXELS
+    // raises or lowers it.
     v->min_pixels = 8192;
-    v->max_pixels = 4194304;
+    v->max_pixels = 131072;
+    {
+        const char *mp = getenv("KEPLER_VISION_MAX_PIXELS");
+        if (mp && *mp) {
+            long long px = atoll(mp);
+            if (px >= v->min_pixels && px <= 67108864LL)
+                v->max_pixels = (int)px;
+        }
+    }
 
     GgufTensor *pt = gguf_find(&g, "v.position_embd.weight");
     if (!pt) { set_err("missing tensor", "v.position_embd.weight"); goto fail; }
@@ -378,46 +392,75 @@ typedef struct {
     const BackendOps *ops;
 } AttnJob;
 
-#define ATTN_QB 64
+typedef struct {
+    const BackendOps *ops;
+    float *scores;
+    int rows, cols, tasks;
+} SoftmaxJob;
 
-static void attn_worker(void *arg, int h) {
-    AttnJob *a = arg;
-    const int n = a->n, D = a->D;
-    const int C = a->H * D;
-    float *scores = malloc((size_t)ATTN_QB * n * sizeof *scores);
-    float *acc = malloc((size_t)ATTN_QB * D * sizeof *acc);
-    if (!scores || !acc) { free(scores); free(acc); return; }
-    const float scale = 1.0f / sqrtf((float)D);
-    const float *qbase = a->qkv + (size_t)h * D;
-    for (int q0 = 0; q0 < n; q0 += ATTN_QB) {
-        int qb = n - q0 < ATTN_QB ? n - q0 : ATTN_QB;
-        for (int r = 0; r < qb; r++) {
-            const float *q = qbase + (size_t)(q0 + r) * (3 * C);
-            for (int k = 0; k < n; k++) {
-                const float *kk = qbase + (size_t)k * (3 * C) + C;
-                float s = 0.0f;
-                for (int d = 0; d < D; d++) s += q[d] * kk[d];
-                scores[(size_t)r * n + k] = s * scale;
-            }
-        }
-        for (int r = 0; r < qb; r++) {
-            float *s = scores + (size_t)r * n;
-            a->ops->softmax_f32(s, s, 1, n);
-            float *o = acc + (size_t)r * D;
-            memset(o, 0, (size_t)D * sizeof *o);
-            for (int k = 0; k < n; k++) {
-                const float *vv = qbase + (size_t)k * (3 * C) + 2 * C;
-                float p = s[k];
-                for (int d = 0; d < D; d++) o[d] += p * vv[d];
-            }
-        }
-        for (int r = 0; r < qb; r++) {
-            memcpy(a->out + (size_t)(q0 + r) * C + (size_t)h * D,
-                   acc + (size_t)r * D, (size_t)D * sizeof(float));
-        }
+static void softmax_worker(void *arg, int id) {
+    SoftmaxJob *j = arg;
+    int r0 = id * j->rows / j->tasks;
+    int r1 = (id + 1) * j->rows / j->tasks;
+    if (r1 > r0)
+        j->ops->softmax_f32(j->scores + (size_t)r0 * j->cols,
+                            j->scores + (size_t)r0 * j->cols,
+                            r1 - r0, j->cols);
+}
+
+// One attention head through the shared f32 GEMMs. Q/K/V are gathered into
+// contiguous [n, D] rows once, then query blocks are scored with nt (keys x
+// queries -> [qb, n]), softmaxed and multiplied by V with nn. The old scalar
+// triple loop took minutes for a 1 MPix photo on four cores; this keeps the
+// same math (up to the dot-product accumulation order) and stays within a
+// block-sized score buffer instead of allocating qb * n for every query row.
+static int attn_head(const AttnJob *a, int h) {
+    const int n = a->n, D = a->D, C = a->H * D;
+    const int qb = 64;
+    const size_t nd = (size_t)n * D;
+    float *qh = malloc(nd * sizeof *qh);
+    float *kh = malloc(nd * sizeof *kh);
+    float *vh = malloc(nd * sizeof *vh);
+    float *scores = malloc((size_t)qb * n * sizeof *scores);
+    float *out = malloc((size_t)qb * D * sizeof *out);
+    if (!qh || !kh || !vh || !scores || !out) {
+        free(qh); free(kh); free(vh); free(scores); free(out);
+        return -1;
     }
-    free(scores);
-    free(acc);
+    for (int t = 0; t < n; t++) {
+        const float *src = a->qkv + (size_t)t * 3 * C;
+        memcpy(qh + (size_t)t * D, src + (size_t)h * D, (size_t)D * sizeof *src);
+        memcpy(kh + (size_t)t * D, src + (size_t)C + (size_t)h * D, (size_t)D * sizeof *src);
+        memcpy(vh + (size_t)t * D, src + (size_t)2 * C + (size_t)h * D, (size_t)D * sizeof *src);
+    }
+    const float scale = 1.0f / sqrtf((float)D);
+    int rc = 0;
+    for (int q0 = 0; q0 < n && !rc; q0 += qb) {
+        int qn = n - q0 < qb ? n - q0 : qb;
+        // Kh: [n, D], Qblock: [qn, D] -> scores [qn, n] (query row, key col).
+        if (a->ops->matmul_nt(kh, n, D, qh + (size_t)q0 * D, qn,
+                              scores, NULL))
+            rc = -1;
+        for (size_t i = 0; i < (size_t)qn * n && !rc; i++)
+            scores[i] *= scale;
+        if (!rc) {
+            // expf over every (head, row, key) dominates large images; split
+            // the query block rows across the CPU pool.
+            int ntasks = par_threads() * 2;
+            if (ntasks > qn) ntasks = qn;
+            SoftmaxJob sj = { a->ops, scores, qn, n, ntasks };
+            if (ntasks > 1) par_run(ntasks, softmax_worker, &sj);
+            else if (a->ops->softmax_f32(scores, scores, qn, n)) rc = -1;
+        }
+        // P [qn, n] * V [n, D] -> out: blocked so V is read once per tile
+        // instead of once per query row.
+        if (!rc) gemm_f32_nn_fast(scores, qn, n, vh, D, out);
+        for (int r = 0; r < qn && !rc; r++)
+            memcpy(a->out + (size_t)(q0 + r) * C + (size_t)h * D,
+                   out + (size_t)r * D, (size_t)D * sizeof *out);
+    }
+    free(qh); free(kh); free(vh); free(scores); free(out);
+    return rc;
 }
 
 static void apply_vision_rope(float *qkv, int n, int H, int D, const int *rows, const int *cols) {
@@ -431,15 +474,21 @@ static void apply_vision_rope(float *qkv, int n, int H, int D, const int *rows, 
     const float theta_scale = powf(10000.0f, -2.0f / (float)rot);
     for (int i = 0; i < rot; i++) freq[i] = powf(theta_scale, (float)(i % half));
     for (int t = 0; t < n; t++) {
+        // The same 32 cos/sin pairs apply to every head and to q and k.
+        float cbuf[64], sbuf[64];
+        for (int i = 0; i < rot; i++) {
+            float pos = i < half ? (float)rows[t] : (float)cols[t];
+            float angle = pos * freq[i];
+            cbuf[i] = cosf(angle);
+            sbuf[i] = sinf(angle);
+        }
         float *tok = qkv + (size_t)t * 3 * C;
         for (int part = 0; part < 2; part++) {
             float *base = tok + (size_t)part * C;
             for (int h = 0; h < H; h++) {
                 float *x = base + (size_t)h * D;
                 for (int i = 0; i < rot; i++) {
-                    float pos = i < half ? (float)rows[t] : (float)cols[t];
-                    float angle = pos * freq[i];
-                    float c = cosf(angle), s = sinf(angle);
+                    float c = cbuf[i], s = sbuf[i];
                     float x0 = x[i], x1 = x[i + rot];
                     x[i]       = x0 * c - x1 * s;
                     x[i + rot] = x0 * s + x1 * c;
@@ -447,6 +496,33 @@ static void apply_vision_rope(float *qkv, int n, int H, int D, const int *rows, 
             }
         }
     }
+}
+
+// 2x2 merge (tokens are already in block-grouped order) and the two-layer
+// projector on the CPU. Shared by the CPU tower and the GPU tower, which
+// returns its post-LayerNorm hidden states here: the projector is only ~14
+// GFLOP and its 64 MB mm.0 weight cannot sit beside a partial LLM offload.
+static int vision_project(const VisionEngine *v, const float *x, int n,
+                          float **out, int *n_tokens) {
+    const BackendOps *bo = backend_ops_find("cpu");
+    if (!bo) { set_err("backend ops unavailable", "cpu"); return -1; }
+    const int nt = n / 4, pin = v->proj_in;
+    float *merged = malloc((size_t)n * v->C * sizeof *merged);
+    float *proj = malloc((size_t)nt * pin * sizeof *proj);
+    float *res = malloc((size_t)nt * v->proj * sizeof *res);
+    if (!merged || !proj || !res) {
+        free(merged); free(proj); free(res);
+        set_err("out of memory", NULL);
+        return -1;
+    }
+    memcpy(merged, x, (size_t)n * v->C * sizeof *merged);  // block-grouped already
+    bo->matmul_nt(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
+    bo->gelu(proj, proj, (size_t)nt * pin);
+    bo->matmul_nt(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
+    free(merged); free(proj);
+    *out = res;
+    if (n_tokens) *n_tokens = nt;
+    return 0;
 }
 
 int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
@@ -463,7 +539,6 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         return -1;
     }
     const int n = Wp * Hp;
-    const int nt = (Wp / 2) * (Hp / 2);
     const size_t plane = (size_t)tw * th;
 
     float *x   = malloc((size_t)n * C * sizeof *x);
@@ -566,9 +641,9 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
         if (vision_encode_gpu(v, x, n, rows, cols, &gres, &gnt) == 0 && gres) {
             free(rows); free(cols);
             free(x); free(qkv); free(att); free(ff);
-            *out = gres;
-            if (n_tokens) *n_tokens = gnt;
-            return 0;
+            int rc = vision_project(v, gres, gnt, out, n_tokens);
+            free(gres);
+            return rc;
         }
         static int warned;
         if (!warned) {
@@ -599,7 +674,13 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
             }
         }
         AttnJob aj = { n, H, D, qkv, att, bo };
-        par_run(H, attn_worker, &aj);
+        int ar = 0;
+        for (int h = 0; h < H && !ar; h++) ar = attn_head(&aj, h);
+        if (ar) {
+            free(rows); free(cols); free(x); free(qkv); free(att); free(ff);
+            set_err("out of memory", NULL);
+            return -1;
+        }
         // attention output projection
         bo->matmul_nt(l->out_w, C, C, att, n, qkv, l->out_b);
         if (il == 0) dump_stage("attn_out-0", qkv, n, C);
@@ -625,28 +706,9 @@ int vision_encode(const VisionEngine *v, const float *pix, int tw, int th,
     // post layernorm
     bo->layernorm_f32(x, x, v->post_w, v->post_b, n, C, v->eps);
 
-    // merge 2x2 blocks into 4*C vectors and project
-    const int pin = v->proj_in;
-    float *merged = malloc((size_t)nt * pin * sizeof *merged);
-    float *proj = malloc((size_t)nt * pin * sizeof *proj);
-    float *res = malloc((size_t)nt * v->proj * sizeof *res);
-    if (!merged || !proj || !res) {
-        free(merged); free(proj); free(res);
-        free(rows); free(cols); free(x); free(qkv); free(att); free(ff);
-        set_err("out of memory", NULL);
-        return -1;
-    }
-    memcpy(merged, x, (size_t)n * C * sizeof *merged);   // block-grouped already
-    bo->matmul_nt(v->mm0_w, pin, pin, merged, nt, proj, v->mm0_b);
-    bo->gelu(proj, proj, (size_t)nt * pin);
-    bo->matmul_nt(v->mm2_w, v->proj, pin, proj, nt, res, v->mm2_b);
-    dump_stage("node_387", res, nt, v->proj);
-
-    free(merged); free(proj);
+    int rc = vision_project(v, x, n, out, n_tokens);
     free(rows); free(cols); free(x); free(qkv); free(att); free(ff);
-    *out = res;
-    if (n_tokens) *n_tokens = nt;
-    return 0;
+    return rc;
 }
 
 int vision_encode_file(const VisionEngine *v, const char *path,

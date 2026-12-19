@@ -378,6 +378,9 @@ int main(int argc, char **argv) {
         if (g_mmproj[0] && vision_peek_arch(g_mmproj, &va, NULL, 0) == 0 &&
             va == VISION_ARCH_GEMMA4V)
             setenv("KLLM_CPU", "1", 1);
+        // Keep room for the vision tower buffers beside a partial LLM offload.
+        if (g_mmproj[0] && !getenv("KLLM_GPU_RESERVE_MB"))
+            setenv("KLLM_GPU_RESERVE_MB", "96", 1);
     }
     pool_init();
     g_rt = rt_new(model, ctx);

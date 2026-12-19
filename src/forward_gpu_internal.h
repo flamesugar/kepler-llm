@@ -52,7 +52,8 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb);
 // Full-attention branch (gpu_attn.c). The q/k/v projections are launched by the
 // caller; these run prep (norm+rope+KV append) and the decode attention.
 void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il);
-void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb, int pos0);
+void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb,
+                           int pos0, const int *mpos);
 
 // Prefill GEMV dispatch (gpu_prefill.c): a tiled format runs one 64-row block,
 // the rest fall back to the shared-memory width.

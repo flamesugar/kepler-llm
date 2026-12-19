@@ -155,7 +155,8 @@ int gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, i
 // Run layers [il_start, n_layer) over `nb` rows already staged in gpu_bb.x.
 // This is the single batched body shared by full-GPU prefill (il_start=0) and
 // hybrid prefill (il_start=g->il0, rows uploaded from the CPU hidden state).
-static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start, int nb, int pos0) {
+static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start,
+                               int nb, int pos0, const int *mpos) {
     const QwHparams *h = &m->hp;
     const int E = h->n_embd, F = h->n_ff;
     BatchBuf *B = &gpu_bb;
@@ -180,7 +181,7 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
             gpu_prefill_gemv(&GL->wk, B->xn, B->k, nb);
             gpu_prefill_gemv(&GL->wv, B->xn, B->v, nb);
             PMARK(P_GGEMV);
-            gpu_attn_prefill_rows(m, G, S, il, nb, pos0);
+            gpu_attn_prefill_rows(m, G, S, il, nb, pos0, mpos);
             gpu_prefill_gemv(&GL->wo, B->out, B->attn, nb);
             PMARK(P_GGEMV);
         }
@@ -268,7 +269,37 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G, QwGpuState 
             qw_embed_row(m, tokens[done + j], xh);
             gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4, xh, (size_t)E * 4);
         }
-        prefill_batch_rows(m, G, S, 0, nb, pos0 + done);
+        prefill_batch_rows(m, G, S, 0, nb, pos0 + done, NULL);
+        done += nb;
+    }
+}
+
+// Full-GPU prefill of supplied embedding rows with per-token mrope triples
+// (vision pads). Batch width and fallback match the token prefill above.
+void qw_forward_gpu_embd_prefill_batch(QwModel *m, QwGpu *G, QwGpuState *S,
+                                       const float *embd, const int *mpos,
+                                       int pos0, int n) {
+    if (!m || !embd || n <= 0) return;
+    if (G && S && qw_gpu_select(G)) return;
+    const int E = m->hp.n_embd;
+    if (!G || !S || !G->full_ready) return;
+    if (getenv("KLLM_PREFILL_NOBATCH") || !G->ffn_all || bb_ensure(&m->hp)) {
+        for (int i = 0; i < n; i++)
+            qw_forward_gpu_embd_prefill(m, G, S, embd + (size_t)i * E,
+                                        pos0 + i,
+                                        mpos ? mpos + (size_t)i * 3 : NULL);
+        return;
+    }
+    BatchBuf *B = &gpu_bb;
+    int done = 0;
+    while (done < n) {
+        int nb = n - done; if (nb > bb_cap()) nb = bb_cap();
+        if (nb == 3) nb = 2;
+        for (int j = 0; j < nb; j++)
+            gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4,
+                              embd + (size_t)(done + j) * E, (size_t)E * 4);
+        prefill_batch_rows(m, G, S, 0, nb, pos0 + done,
+                           mpos ? mpos + (size_t)done * 3 : NULL);
         done += nb;
     }
 }
@@ -294,7 +325,36 @@ void qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *G, QwGpuState *S,
         for (int j = 0; j < nb; j++)
             gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4,
                               hx + (size_t)(done + j) * E, (size_t)E * 4);
-        prefill_batch_rows(m, G, S, G->il0, nb, pos0 + done);
+        prefill_batch_rows(m, G, S, G->il0, nb, pos0 + done, NULL);
+        done += nb;
+    }
+}
+
+// Hybrid suffix prefill for supplied embedding rows with per-token (t,h,w)
+// mrope positions: hx carries the CPU-prefix hidden states for n rows.
+void qw_forward_gpu_suffix_mrope_prefill_batch(QwModel *m, QwGpu *G,
+                                               QwGpuState *S, const float *hx,
+                                               const int *mpos, int pos0, int n) {
+    if (G && S && qw_gpu_select(G)) return;
+    const int E = m->hp.n_embd;
+    if (!G || !S || !G->full_ready || n <= 0) return;
+    if (getenv("KLLM_PREFILL_NOBATCH") || !G->ffn_all || bb_ensure(&m->hp)) {
+        for (int i = 0; i < n; i++)
+            qw_forward_gpu_suffix_mrope_prefill(m, G, S, hx + (size_t)i * E,
+                                                pos0 + i,
+                                                mpos ? mpos + (size_t)i * 3 : NULL);
+        return;
+    }
+    BatchBuf *B = &gpu_bb;
+    int done = 0;
+    while (done < n) {
+        int nb = n - done; if (nb > bb_cap()) nb = bb_cap();
+        if (nb == 3) nb = 2;
+        for (int j = 0; j < nb; j++)
+            gpu_mem_h2d_async(B->x + (size_t)j * B->dx * 4,
+                              hx + (size_t)(done + j) * E, (size_t)E * 4);
+        prefill_batch_rows(m, G, S, G->il0, nb, pos0 + done,
+                           mpos ? mpos + (size_t)done * 3 : NULL);
         done += nb;
     }
 }
@@ -322,7 +382,7 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, QwGpuState *S, int il_start,
                                   hx + (size_t)(done + j) * E, (size_t)E * 4);
             }
         }
-        prefill_batch_rows(m, G, S, il_start, nb, pos0 + done);
+        prefill_batch_rows(m, G, S, il_start, nb, pos0 + done, NULL);
         if (gpu_mem_d2h(hout + (size_t)done * E, B->x, (size_t)nb * B->dx * 4))
             return;
         done += nb;

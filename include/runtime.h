@@ -92,6 +92,10 @@ int      rt_feed_prefill(Runtime *rt, int token);  // same, without the LM head
 // position triple; NULL means (pos, pos, pos). CPU path only.
 int      rt_feed_embd(Runtime *rt, int token, const float *embd, const int mpos[3]);
 int      rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mpos[3]);
+// Prefill n embedding rows with per-token (t,h,w) mrope positions (mpos is
+// n*3 ints, or NULL for plain positions) in one batched call.
+int      rt_feed_prefill_embd_batch(Runtime *rt, int token, const float *embd,
+                                    const int *mpos, int n);
 // Feed a prompt chunk; the last token goes through the LM head, the rest use
 // the batched prefill path.
 int      rt_prefill(Runtime *rt, const int *ids, int n);

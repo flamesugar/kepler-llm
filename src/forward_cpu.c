@@ -1266,6 +1266,7 @@ static void gemv_b(const QTensor *w, const float *x, int B, float *y) {
 }
 
 static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
+                                    const float *embd, const int *mpos,
                                     int B, int pos0, float *out_x, int il_end,
                                     QwPart2Out *o2) {
     const QwHparams *h = &m->hp;
@@ -1290,9 +1291,16 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
     if (!x || !xn || !attn || !inp || !res) goto done;
 
     for (int j = 0; j < B; j++) {
-        qw_embed_row(m, tokens[j], x + (size_t)j * E);
+        if (embd) memcpy(x + (size_t)j * E, embd + (size_t)j * E, (size_t)E * 4);
+        else      qw_embed_row(m, tokens[j], x + (size_t)j * E);
         int *p3 = st->mpos + (size_t)(pos0 + j) * 3;
-        p3[0] = p3[1] = p3[2] = pos0 + j;
+        if (mpos) {
+            p3[0] = mpos[(size_t)j * 3 + 0];
+            p3[1] = mpos[(size_t)j * 3 + 1];
+            p3[2] = mpos[(size_t)j * 3 + 2];
+        } else {
+            p3[0] = p3[1] = p3[2] = pos0 + j;
+        }
     }
 
     for (int il = 0; il < il_end; il++) {
@@ -1448,7 +1456,8 @@ done:
 // per projection; groups stay in token order so the recurrent state carries
 // across them exactly as in the chunk kernel.
 static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
-                              int B, int pos0, float *out_x, int il_end,
+                              const float *embd, const int *mpos, int B,
+                              int pos0, float *out_x, int il_end,
                               QwPart2Out *o2) {
     const int E = m->hp.n_embd;
     // The layer chunk is QF_PREFILL_CHUNK wide; gemv_b splits the projection
@@ -1458,8 +1467,10 @@ static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
         int nb = rem >= QF_PREFILL_CHUNK ? QF_PREFILL_CHUNK : rem;
         float *dst = out_x ? out_x + (size_t)off * E : NULL;
         QwPart2Out *last = (off + nb == B) ? o2 : NULL;
-        forward_cpu_batch_chunk(m, st, tokens + off, nb, pos0 + off,
-                                dst, il_end, last);
+        forward_cpu_batch_chunk(m, st, tokens ? tokens + off : NULL,
+                                embd ? embd + (size_t)off * E : NULL,
+                                mpos ? mpos + (size_t)off * 3 : NULL,
+                                nb, pos0 + off, dst, il_end, last);
         off += nb;
     }
     if (getenv("KLLM_PROF") && prof_b_tokens > 0) {
@@ -1504,10 +1515,32 @@ void qw_forward_cpu_part_batch2(QwModel *m, QwState *st, const int *tokens,
     // stays bit-identical. KLLM_CPU_BATCH=0 restores the token-by-token loop.
     const char *eb = getenv("KLLM_CPU_BATCH");
     if (B > 1 && !(eb && *eb == '0')) {
-        forward_cpu_batch(m, st, tokens, B, pos0, hx, il_end, o2);
+        forward_cpu_batch(m, st, tokens, NULL, NULL, B, pos0, hx, il_end, o2);
         return;
     }
     for (int j = 0; j < B; j++)
         qw_forward_cpu_part2(m, st, tokens[j], pos0 + j, hx + (size_t)j * E,
                              il_end, j + 1 == B ? o2 : NULL);
+}
+
+// Batched CPU prefill for supplied embedding rows with explicit (t, h, w)
+// mrope positions (vision pads). Same chunking and arithmetic as the token
+// batch; the only differences are the row source and the per-token mpos.
+void qw_forward_cpu_part_batch_embd(QwModel *m, QwState *st, const float *embd,
+                                    const int *mpos, int B, int pos0,
+                                    float *hx, int il_end) {
+    if (!m || !st || !embd || B <= 0) return;
+    const int E = m->hp.n_embd;
+    if (il_end < 0) il_end = 0;
+    if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
+    const char *eb = getenv("KLLM_CPU_BATCH");
+    if (B > 1 && !(eb && *eb == '0')) {
+        forward_cpu_batch(m, st, NULL, embd, mpos, B, pos0, hx, il_end, NULL);
+        return;
+    }
+    for (int j = 0; j < B; j++)
+        qw_forward_cpu_part_embd(m, st, embd + (size_t)j * E,
+                                 mpos ? mpos + (size_t)j * 3 : NULL,
+                                 pos0 + j, hx ? hx + (size_t)j * E : NULL,
+                                 il_end);
 }

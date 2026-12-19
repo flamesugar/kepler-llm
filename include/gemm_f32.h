@@ -20,4 +20,12 @@ void gemm_f32_nn(const float *A, int M, int K,
 void gemm_f32_nt(const float *A, int M, int K,
                  const float *B, int N, float *C, const float *bias);
 
+// Blocked variant for the vision tower's row-by-row attention P*V product.
+// Same layout as gemm_f32_nn (C[m][n] = sum_k A[m][k] * B[k][n]), no bias;
+// a 4x16 register tile cuts the repeated B reads by sixteen and uses AVX/
+// AVX2 when available. The k order per output cell is still ascending, so the
+// result does not depend on the thread count.
+void gemm_f32_nn_fast(const float *A, int M, int K,
+                      const float *B, int N, float *C);
+
 #endif

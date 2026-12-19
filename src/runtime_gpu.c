@@ -40,6 +40,15 @@ int rt_pick_il0(RtModel *r, const char *path, int ctx, int *out,
     // 48 MB -> 20 layers at 6.9 tok/s).
     unsigned long long reserve = pl.reserve_bytes;
     if (reserve > (48ULL << 20)) reserve = 48ULL << 20;
+    // A session that has a vision projector needs device room for the vision
+    // tower's one-shot buffers (~40 MB). Left to itself the suffix planner
+    // fills VRAM to the last few MB, the tower then falls back to a much
+    // slower CPU encode, so tools with vision set KLLM_GPU_RESERVE_MB.
+    const char *rv = getenv("KLLM_GPU_RESERVE_MB");
+    if (rv && *rv) {
+        long long mb = atoll(rv);
+        if (mb > 0 && mb <= 4096) reserve = (unsigned long long)mb << 20;
+    }
     int n = r->m.hp.n_layer;
     // Plan from the bytes the upload really allocates, layer by layer. The
     // GGUF average is ~20% low here: Q6_K is expanded to one byte per weight

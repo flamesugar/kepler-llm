@@ -35,6 +35,8 @@ struct KlBackend {
     void (*prefill)(Runtime *rt, const int *ids, int n);
     int  (*feed_embd)(Runtime *rt, int token, const float *embd,
                       const int mpos[3], int with_head);
+    int  (*prefill_embd)(Runtime *rt, const float *embd, const int *mpos,
+                         int n);
 };
 
 // Last load/session failure, for callers that do not read stderr (libkepler).
@@ -667,11 +669,37 @@ static void hybrid_prefill(Runtime *rt, const int *ids, int n) {
     }
 }
 
+// Batched embedding prefill: image pads carry per-token (t,h,w) mrope
+// positions, so feeding them through the one-row hooks paid the full
+// projection pass per patch. Each backend feeds a chunk in one go; runtimes
+// without a batch hook (layer split, Gemma 4) keep the per-row fallback.
+static int cpu_prefill_embd(Runtime *rt, const float *embd, const int *mpos,
+                            int n) {
+    const int E = rt_m_embd(rt->mdl);
+    for (int done = 0; done < n; ) {
+        int nb = n - done; if (nb > QF_PREFILL_CHUNK) nb = QF_PREFILL_CHUNK;
+        qw_forward_cpu_part_batch_embd(&rt->mdl->m, rt->st,
+                                       embd + (size_t)done * E,
+                                       mpos ? mpos + (size_t)done * 3 : NULL,
+                                       nb, rt->pos + done, rt->hx,
+                                       rt->mdl->m.hp.n_layer);
+        done += nb;
+    }
+    return 0;
+}
+
+static int gpu_prefill_embd(Runtime *rt, const float *embd, const int *mpos,
+                            int n) {
+    qw_forward_gpu_embd_prefill_batch(&rt->mdl->m, rt->mdl->g, rt->gs, embd,
+                                      mpos, rt->pos, n);
+    return 0;
+}
+
 static const KlBackend g_be_cpu = {
-    "cpu", cpu_feed, cpu_prefill, cpu_feed_embd
+    "cpu", cpu_feed, cpu_prefill, cpu_feed_embd, cpu_prefill_embd
 };
 static const KlBackend g_be_cuda = {
-    "cuda", gpu_feed, gpu_prefill, gpu_feed_embd
+    "cuda", gpu_feed, gpu_prefill, gpu_feed_embd, gpu_prefill_embd
 };
 static int hybrid_feed_embd(Runtime *rt, int token, const float *embd,
                             const int mpos[3], int with_head) {
@@ -687,8 +715,26 @@ static int hybrid_feed_embd(Runtime *rt, int token, const float *embd,
     return 0;
 }
 
+static int hybrid_prefill_embd(Runtime *rt, const float *embd, const int *mpos,
+                               int n) {
+    const int E = rt_m_embd(rt->mdl);
+    int pb = prefill_chunk(8);
+    for (int done = 0; done < n; ) {
+        int nb = n - done; if (nb > pb) nb = pb;
+        const int *mp = mpos ? mpos + (size_t)done * 3 : NULL;
+        qw_forward_cpu_part_batch_embd(&rt->mdl->m, rt->st,
+                                       embd + (size_t)done * E, mp, nb,
+                                       rt->pos + done, rt->hx, rt->il0);
+        qw_forward_gpu_suffix_mrope_prefill_batch(&rt->mdl->m, rt->mdl->g,
+                                                  rt->gs, rt->hx, mp,
+                                                  rt->pos + done, nb);
+        done += nb;
+    }
+    return 0;
+}
+
 static const KlBackend g_be_hybrid = {
-    "hybrid", hybrid_feed, hybrid_prefill, hybrid_feed_embd
+    "hybrid", hybrid_feed, hybrid_prefill, hybrid_feed_embd, hybrid_prefill_embd
 };
 
 static void split_feed(Runtime *rt, int token, int with_head) {
@@ -712,7 +758,7 @@ static int split_feed_embd(Runtime *rt, int token, const float *embd,
 }
 
 static const KlBackend g_be_split = {
-    "split", split_feed, split_prefill, split_feed_embd
+    "split", split_feed, split_prefill, split_feed_embd, NULL
 };
 
 const KlBackend *kl_backend_for(int has_gpu, int il0) {
@@ -763,6 +809,29 @@ int rt_feed_embd(Runtime *rt, int token, const float *embd, const int mpos[3]) {
 
 int rt_feed_prefill_embd(Runtime *rt, int token, const float *embd, const int mpos[3]) {
     return rt_feed_embd_impl(rt, token, embd, mpos, 0);
+}
+
+// Prefill n supplied embedding rows (image pads) in one batched call with
+// their per-token (t,h,w) mrope positions; hist records `token` for each.
+int rt_feed_prefill_embd_batch(Runtime *rt, int token, const float *embd,
+                               const int *mpos, int n) {
+    if (!rt || !embd || n <= 0) return -1;
+    if (rt_spec_settle(rt)) return -1;
+    if (token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
+    if (rt->pos < 0 || rt->pos + n > rt->n_ctx) return -1;
+    const int E = rt_m_embd(rt->mdl);
+    if (rt_is_g4(rt) || !rt->be->prefill_embd) {
+        for (int j = 0; j < n; j++)
+            if (rt_feed_prefill_embd(rt, token, embd + (size_t)j * E,
+                                     mpos ? mpos + (size_t)j * 3 : NULL))
+                return -1;
+        return 0;
+    }
+    if (rt->be->prefill_embd(rt, embd, mpos, n)) return -1;
+    for (int j = 0; j < n; j++) rt->hist[rt->n_hist++] = token;
+    rt->pos += n;
+    rt->spec_ready = 0;
+    return 0;
 }
 
 int rt_feed(Runtime *rt, int token) {

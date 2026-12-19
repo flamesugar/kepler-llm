@@ -70,10 +70,11 @@ struct VisionEngine {
 // Build the fused patch kernel. Returns 0 on success.
 int vision_patch_fuse(struct VisionEngine *v);
 
-// Run blocks + projector on the card, starting from the patch-embedded
-// activations x [n, C] and the per-token 2D positions. On success returns 0
-// and a malloc'd [nt, proj] host buffer (nt = n / 4); returns 1 when the card
-// is unavailable or a launch fails, leaving the caller on the CPU path.
+// Run the blocks and post-LayerNorm on the card, starting from the
+// patch-embedded activations x [n, C] and the per-token 2D positions. On
+// success returns 0 and a malloc'd [n, C] host buffer (the caller runs the
+// merge + projector); returns 1 when the card is unavailable or a launch
+// fails, leaving the caller on the CPU path.
 int vision_encode_gpu(const struct VisionEngine *v, const float *x, int n,
                       const int *rows, const int *cols,
                       float **out, int *n_tokens);

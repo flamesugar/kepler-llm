@@ -377,6 +377,13 @@ int main(int argc, char **argv) {
                 if (!getenv("KLLM_CPU")) c.cpu_auto_vision = 1;
                 setenv("KLLM_CPU", "1", 1);
             }
+            // Qwen3.5-VL encodes on the card when VRAM allows; keep enough
+            // for the ~40 MB tower buffers instead of filling every MB with
+            // LLM layers.
+            if (!getenv("KLLM_GPU_RESERVE_MB")) {
+                setenv("KLLM_GPU_RESERVE_MB", "96", 1);
+                c.gpu_reserve_auto = 1;
+            }
         }
     }
     if (image_path) {

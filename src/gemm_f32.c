@@ -197,3 +197,167 @@ void gemm_f32_nt(const float *A, int M, int K,
 #endif
     par_run(rows * bts, nt_worker, &j);
 }
+
+// ---- blocked nn for vision attention --------------------------------------
+
+typedef struct {
+    const float *A, *B;
+    float *C;
+    int M, K, N;
+    int rowtiles, coltiles;
+} NnFastJob;
+
+#define NN_FAST_MR 4
+#define NN_FAST_NR 16
+
+static void nn_fast_tile(int task, int *rt, int *ct, const NnFastJob *j) {
+    *ct = task / j->rowtiles;
+    *rt = task % j->rowtiles;
+}
+
+#if defined(NT_HAVE_AVX2)
+__attribute__((target("avx")))
+static void nn_fast_worker_avx(void *arg, int task) {
+    const NnFastJob *j = arg;
+    int rt, ct;
+    nn_fast_tile(task, &rt, &ct, j);
+    int r0 = rt * NN_FAST_MR, c0 = ct * NN_FAST_NR;
+    int mr = j->M - r0 < NN_FAST_MR ? j->M - r0 : NN_FAST_MR;
+    int nc = j->N - c0 < NN_FAST_NR ? j->N - c0 : NN_FAST_NR;
+    if (mr == NN_FAST_MR && nc == NN_FAST_NR) {
+        __m256 acc[NN_FAST_MR][2];
+        for (int r = 0; r < NN_FAST_MR; r++) {
+            acc[r][0] = _mm256_setzero_ps();
+            acc[r][1] = _mm256_setzero_ps();
+        }
+        const float *a0 = j->A + (size_t)r0 * j->K;
+        const float *a1 = a0 + j->K, *a2 = a1 + j->K, *a3 = a2 + j->K;
+        for (int k = 0; k < j->K; k++) {
+            const float *b = j->B + (size_t)k * j->N + c0;
+            __m256 b0 = _mm256_loadu_ps(b);
+            __m256 b1 = _mm256_loadu_ps(b + 8);
+            __m256 x0 = _mm256_set1_ps(a0[k]);
+            __m256 x1 = _mm256_set1_ps(a1[k]);
+            __m256 x2 = _mm256_set1_ps(a2[k]);
+            __m256 x3 = _mm256_set1_ps(a3[k]);
+            acc[0][0] = _mm256_add_ps(acc[0][0], _mm256_mul_ps(x0, b0));
+            acc[0][1] = _mm256_add_ps(acc[0][1], _mm256_mul_ps(x0, b1));
+            acc[1][0] = _mm256_add_ps(acc[1][0], _mm256_mul_ps(x1, b0));
+            acc[1][1] = _mm256_add_ps(acc[1][1], _mm256_mul_ps(x1, b1));
+            acc[2][0] = _mm256_add_ps(acc[2][0], _mm256_mul_ps(x2, b0));
+            acc[2][1] = _mm256_add_ps(acc[2][1], _mm256_mul_ps(x2, b1));
+            acc[3][0] = _mm256_add_ps(acc[3][0], _mm256_mul_ps(x3, b0));
+            acc[3][1] = _mm256_add_ps(acc[3][1], _mm256_mul_ps(x3, b1));
+        }
+        for (int r = 0; r < NN_FAST_MR; r++) {
+            _mm256_storeu_ps(j->C + (size_t)(r0 + r) * j->N + c0, acc[r][0]);
+            _mm256_storeu_ps(j->C + (size_t)(r0 + r) * j->N + c0 + 8, acc[r][1]);
+        }
+        return;
+    }
+    for (int r = 0; r < mr; r++) {
+        const float *a = j->A + (size_t)(r0 + r) * j->K;
+        float *c = j->C + (size_t)(r0 + r) * j->N + c0;
+        for (int n = 0; n < nc; n++) {
+            float s = 0.0f;
+            for (int k = 0; k < j->K; k++)
+                s += a[k] * j->B[(size_t)k * j->N + c0 + n];
+            c[n] = s;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void nn_fast_worker_avx2(void *arg, int task) {
+    const NnFastJob *j = arg;
+    int rt, ct;
+    nn_fast_tile(task, &rt, &ct, j);
+    int r0 = rt * NN_FAST_MR, c0 = ct * NN_FAST_NR;
+    int mr = j->M - r0 < NN_FAST_MR ? j->M - r0 : NN_FAST_MR;
+    int nc = j->N - c0 < NN_FAST_NR ? j->N - c0 : NN_FAST_NR;
+    if (mr == NN_FAST_MR && nc == NN_FAST_NR) {
+        __m256 acc[NN_FAST_MR][2];
+        for (int r = 0; r < NN_FAST_MR; r++) {
+            acc[r][0] = _mm256_setzero_ps();
+            acc[r][1] = _mm256_setzero_ps();
+        }
+        const float *a0 = j->A + (size_t)r0 * j->K;
+        const float *a1 = a0 + j->K, *a2 = a1 + j->K, *a3 = a2 + j->K;
+        for (int k = 0; k < j->K; k++) {
+            const float *b = j->B + (size_t)k * j->N + c0;
+            __m256 b0 = _mm256_loadu_ps(b);
+            __m256 b1 = _mm256_loadu_ps(b + 8);
+            __m256 x0 = _mm256_set1_ps(a0[k]);
+            __m256 x1 = _mm256_set1_ps(a1[k]);
+            __m256 x2 = _mm256_set1_ps(a2[k]);
+            __m256 x3 = _mm256_set1_ps(a3[k]);
+            acc[0][0] = _mm256_fmadd_ps(x0, b0, acc[0][0]);
+            acc[0][1] = _mm256_fmadd_ps(x0, b1, acc[0][1]);
+            acc[1][0] = _mm256_fmadd_ps(x1, b0, acc[1][0]);
+            acc[1][1] = _mm256_fmadd_ps(x1, b1, acc[1][1]);
+            acc[2][0] = _mm256_fmadd_ps(x2, b0, acc[2][0]);
+            acc[2][1] = _mm256_fmadd_ps(x2, b1, acc[2][1]);
+            acc[3][0] = _mm256_fmadd_ps(x3, b0, acc[3][0]);
+            acc[3][1] = _mm256_fmadd_ps(x3, b1, acc[3][1]);
+        }
+        for (int r = 0; r < NN_FAST_MR; r++) {
+            _mm256_storeu_ps(j->C + (size_t)(r0 + r) * j->N + c0, acc[r][0]);
+            _mm256_storeu_ps(j->C + (size_t)(r0 + r) * j->N + c0 + 8, acc[r][1]);
+        }
+        return;
+    }
+    for (int r = 0; r < mr; r++) {
+        const float *a = j->A + (size_t)(r0 + r) * j->K;
+        float *c = j->C + (size_t)(r0 + r) * j->N + c0;
+        for (int n = 0; n < nc; n++) {
+            float s = 0.0f;
+            for (int k = 0; k < j->K; k++)
+                s += a[k] * j->B[(size_t)k * j->N + c0 + n];
+            c[n] = s;
+        }
+    }
+}
+#endif
+
+static void nn_fast_worker_scalar(void *arg, int task) {
+    const NnFastJob *j = arg;
+    int rt, ct;
+    nn_fast_tile(task, &rt, &ct, j);
+    int r0 = rt * NN_FAST_MR, c0 = ct * NN_FAST_NR;
+    int mr = j->M - r0 < NN_FAST_MR ? j->M - r0 : NN_FAST_MR;
+    int nc = j->N - c0 < NN_FAST_NR ? j->N - c0 : NN_FAST_NR;
+    for (int r = 0; r < mr; r++) {
+        const float *a = j->A + (size_t)(r0 + r) * j->K;
+        float *c = j->C + (size_t)(r0 + r) * j->N + c0;
+        for (int n = 0; n < nc; n++) {
+            float s = 0.0f;
+            for (int k = 0; k < j->K; k++)
+                s += a[k] * j->B[(size_t)k * j->N + c0 + n];
+            c[n] = s;
+        }
+    }
+}
+
+void gemm_f32_nn_fast(const float *A, int M, int K,
+                      const float *B, int N, float *C) {
+    if (M <= 0 || N <= 0) return;
+    if (K <= 0) {
+        for (int i = 0; i < M * N; i++) C[i] = 0.0f;
+        return;
+    }
+    NnFastJob j;
+    j.A = A; j.B = B; j.C = C; j.M = M; j.K = K; j.N = N;
+    j.rowtiles = (M + NN_FAST_MR - 1) / NN_FAST_MR;
+    j.coltiles = (N + NN_FAST_NR - 1) / NN_FAST_NR;
+#ifdef NT_HAVE_AVX2
+    if (qf_isa_at_least(QF_ISA_AVX2)) {
+        par_run(j.rowtiles * j.coltiles, nn_fast_worker_avx2, &j);
+        return;
+    }
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        par_run(j.rowtiles * j.coltiles, nn_fast_worker_avx, &j);
+        return;
+    }
+#endif
+    par_run(j.rowtiles * j.coltiles, nn_fast_worker_scalar, &j);
+}
