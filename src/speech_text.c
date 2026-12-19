@@ -413,6 +413,110 @@ void speech_free(char **v, int n) {
     free(v);
 }
 
+static size_t utf8_count_n(const char *s, size_t n) {
+    size_t c = 0;
+    for (size_t i = 0; i < n; i++)
+        if (((unsigned char)s[i] & 0xc0) != 0x80) c++;
+    return c;
+}
+
+// Lowercase letter at s[i] (a dot was an abbreviation, not a sentence end).
+// Same UTF-8 ranges as lower_at(), but bounded by `len`.
+static int lower_at_n(const char *s, size_t len, size_t i) {
+    if (i >= len) return 0;
+    unsigned char c = (unsigned char)s[i];
+    if (c >= 'a' && c <= 'z') return 1;
+    if (i + 1 >= len) return 0;
+    unsigned char d = (unsigned char)s[i + 1];
+    if (c == 0xd0) return (d >= 0xb0 && d <= 0xbf) || d == 0x91;
+    if (c == 0xd1) return (d >= 0x80 && d <= 0x8f) || d == 0x91;
+    return 0;
+}
+
+size_t speech_stream_cut(const char *buf, size_t len, int finish) {
+    if (!buf || len == 0) return 0;
+    if (finish) return len;
+    const size_t MIN_CHARS = 16;
+    size_t pos = 0;
+    int in_fence = 0;
+    while (pos < len) {
+        size_t line_end = pos;
+        while (line_end < len && buf[line_end] != '\n') line_end++;
+        int has_nl = line_end < len;
+        size_t t = pos;
+        while (t < line_end && (buf[t] == ' ' || buf[t] == '\t')) t++;
+        size_t ticks = 0;
+        while (t + ticks < line_end && buf[t + ticks] == '`') ticks++;
+        int fence_line = 0;
+        if (ticks >= 3) {
+            // A fence marker split across chunks must not be misread as an
+            // inline run of backticks: wait until the line is complete.
+            if (!has_nl) return 0;
+            fence_line = 1;
+            in_fence = !in_fence;
+        }
+        if (!in_fence && !fence_line) {
+            for (size_t i = pos; i < line_end; ) {
+                unsigned char c = (unsigned char)buf[i];
+                size_t plen = 1;
+                int punct = 0;
+                if (c == '.' || c == '!' || c == '?') punct = 1;
+                else if (c == 0xe2 && i + 2 < line_end &&
+                         (unsigned char)buf[i + 1] == 0x80 &&
+                         (unsigned char)buf[i + 2] == 0xa6) {   // …
+                    punct = 1;
+                    plen = 3;
+                }
+                if (punct) {
+                    size_t j = i + plen;
+                    while (j < line_end && closing_char((unsigned char)buf[j])) j++;
+                    size_t k = j;
+                    while (k < line_end && (buf[k] == ' ' || buf[k] == '\t')) k++;
+                    int brk = 1;
+                    if (c == '.') {
+                        int prev_digit = i > 0 && buf[i - 1] >= '0' && buf[i - 1] <= '9';
+                        int next_digit = k < line_end && buf[k] >= '0' && buf[k] <= '9';
+                        if (prev_digit && next_digit) brk = 0;       // 3.14
+                        else if (j < line_end && is_alpha((unsigned char)buf[j]))
+                            brk = 0;                                  // e.g.
+                        else if (k < line_end && lower_at_n(buf, len, k))
+                            brk = 0;                                  // abbreviation
+                        else if (k >= line_end && !has_nl) {
+                            // The next chunk decides what follows the dot.
+                            return 0;
+                        }
+                    }
+                    if (brk && utf8_count_n(buf, j) >= MIN_CHARS) return j;
+                    i = j > i ? j : i + plen;
+                    continue;
+                }
+                if (c == ' ' && i - pos >= 360 &&
+                    utf8_count_n(buf, i + 1) >= MIN_CHARS)
+                    return i + 1;                                  // run-on line
+                if (i - pos >= 400 &&
+                    (i + 1 >= len ||
+                     ((unsigned char)buf[i + 1] & 0xc0) != 0x80) &&
+                    utf8_count_n(buf, i + 1) >= MIN_CHARS)
+                    return i + 1;
+                i += plen;
+            }
+        }
+        if (has_nl) {
+            size_t next = line_end + 1;
+            if (!in_fence && !fence_line &&
+                utf8_count_n(buf, line_end) >= MIN_CHARS)
+                return next;
+            if (!in_fence && fence_line &&
+                utf8_count_n(buf, next) >= MIN_CHARS)
+                return next;
+            pos = next;
+        } else {
+            pos = len;
+        }
+    }
+    return 0;
+}
+
 // ---- hands-free voice ------------------------------------------------------
 
 // ASCII and Russian lowercase. U+0410..U+041F (D0 90..9F) map to

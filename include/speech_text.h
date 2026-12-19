@@ -7,6 +7,8 @@
 #ifndef KEPLER_SPEECH_TEXT_H
 #define KEPLER_SPEECH_TEXT_H
 
+#include <stddef.h>
+
 // Flatten markdown into speakable plain text; returns a malloc'd string.
 char *speech_prepare(const char *markdown, const char *lang);
 
@@ -18,6 +20,13 @@ char **speech_sentences(const char *markdown, const char *lang, int *n);
 char **speech_split(const char *plain, int *n);
 
 void speech_free(char **v, int n);
+
+// Length of the prefix of raw streamed markdown that is ready to speak.
+// Returns 0 while the caller should wait for more text; with finish != 0 the
+// whole buffer is returned. Cuts at sentence or line boundaries outside
+// fenced code blocks and keeps very short fragments together so the voice
+// does not silence them. Pure text: no synthesis or playback.
+size_t speech_stream_cut(const char *buf, size_t len, int finish);
 
 // ---- hands-free voice ------------------------------------------------------
 

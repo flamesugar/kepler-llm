@@ -179,6 +179,9 @@ static int trivial_file_cmd(const char *cmd) {
 
 // One user turn. In chat mode output streams as before; agent and plan buffer
 // the reply so a tool call can be rendered as a card instead of raw markup.
+// With speak_auto the visible reply streams into TTS sentence by sentence,
+// overlapping synthesis/playback with generation; hands-free waits for the
+// queue to drain before listening again.
 void run_turn(Chat *c, const char *line) {
     // A new question interrupts the previous answer's voice: the card is
     // needed for generation, and hearing the old reply over the new one is
@@ -214,6 +217,15 @@ void run_turn(Chat *c, const char *line) {
     hist_push(c, "user", line);
     ui_user_message(line);
 
+    // Speak sentences while the model is still generating instead of waiting
+    // for the whole reply. Agent turns stay in the same stream across tool
+    // rounds; tool-call markup is already held back from the visible text.
+    int voice_on = c->cfg.speak && c->cfg.speak_auto && !c->raw && !g_intr;
+    if (voice_on && chat_speak_stream_start(&c->cfg) == 0)
+        c->voice_stream = 1;
+    else
+        voice_on = 0;
+
     int total_pt = 0, total_gt = 0, ttfb = -1, rounds = 0, final_step = 0;
     double total_pms = 0, total_gms = 0;
 
@@ -242,6 +254,10 @@ void run_turn(Chat *c, const char *line) {
             else
                 chat_log("[error: generation failed]\n");
             free(asst); free(pre);
+            if (voice_on) {
+                c->voice_stream = 0;
+                chat_speak_stream_end();
+            }
             if (ui_on()) cui_break(g_cui);
             print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
             return;
@@ -423,9 +439,13 @@ void run_turn(Chat *c, const char *line) {
         if (g_intr) break;
     }
 
+    if (voice_on) {
+        c->voice_stream = 0;
+        chat_speak_stream_end();
+    }
     if (ui_on()) cui_break(g_cui);
     print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
-    if (c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw) {
+    if (c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw && !voice_on) {
         const char *answer = last_answer(c);
         if (answer) chat_speak_play(&c->cfg, answer);
     }
@@ -551,7 +571,7 @@ static const char *marker_find(const char *s) {
 // and transcript behave the same on both engines.
 typedef struct {
     Chat *c;
-    int stream, hold_markup, stream_done, in_think;
+    int stream, hold_markup, stream_done, in_think, voice;
     int first_piece;
     char *as; size_t an, ac;
     size_t out_n;
@@ -593,7 +613,10 @@ static void out_piece(Out *o, const char *piece, int pn) {
         const char *mk = marker_find(o->as + o->out_n);
         if (mk) {
             if ((size_t)(mk - o->as) > o->out_n) {
-                ui_write_out(o->as + o->out_n, (size_t)(mk - o->as) - o->out_n);
+                const char *vis = o->as + o->out_n;
+                size_t vn = (size_t)(mk - o->as) - o->out_n;
+                ui_write_out(vis, vn);
+                if (o->voice) chat_speak_stream_feed(vis, vn);
                 o->out_n = (size_t)(mk - o->as);
             }
             o->hold_markup = 0;
@@ -601,12 +624,16 @@ static void out_piece(Out *o, const char *piece, int pn) {
         } else {
             size_t safe = o->an - marker_suffix_len(o->as, o->an);
             if (safe > o->out_n) {
-                ui_write_out(o->as + o->out_n, safe - o->out_n);
+                const char *vis = o->as + o->out_n;
+                size_t vn = safe - o->out_n;
+                ui_write_out(vis, vn);
+                if (o->voice) chat_speak_stream_feed(vis, vn);
                 o->out_n = safe;
             }
         }
     } else if (o->stream && !o->stream_done) {
         ui_write_out(piece, (size_t)pn);
+        if (o->voice) chat_speak_stream_feed(piece, (size_t)pn);
         o->out_n = o->an;
     }
 }
@@ -615,7 +642,10 @@ static void out_piece(Out *o, const char *piece, int pn) {
 static char *out_finish(Out *o, size_t *shown) {
     if (o->stream && o->hold_markup && !o->stream_done &&
         o->as && o->an > o->out_n) {
-        ui_write_out(o->as + o->out_n, o->an - o->out_n);
+        const char *vis = o->as + o->out_n;
+        size_t vn = o->an - o->out_n;
+        ui_write_out(vis, vn);
+        if (o->voice) chat_speak_stream_feed(vis, vn);
         o->out_n = o->an;
     }
     *shown = o->out_n;
@@ -635,7 +665,8 @@ int generate(Chat *c, const char *pre, int close_msg, int stream,
     c->last_err[0] = 0;
     if (feed_text(c, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
-    Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    Out o = { c, stream, hold_markup, 0, c->think, c->voice_stream, 0,
+              NULL, 0, 0, 0 };
     if (!c->gen_flags) {
         c->gen_cap = rt_n_ctx(c->rt);
         if (c->gen_cap > 0) c->gen_flags = calloc((size_t)c->gen_cap, 1);
@@ -702,7 +733,8 @@ int generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
     double t0 = now_ms();
     size_t out_n = 0;
     *shown = 0;
-    Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    Out o = { c, stream, hold_markup, 0, c->think, c->voice_stream, 0,
+              NULL, 0, 0, 0 };
     char err[256] = "";
     char *raw = NULL;
     int pt = 0, gt = 0;

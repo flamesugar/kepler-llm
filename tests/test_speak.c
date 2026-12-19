@@ -222,12 +222,70 @@ static void test_hands_free_text(void) {
           "voice command: ordinary requests and NULL are not commands");
 }
 
+static void test_stream_cut(void) {
+    // Wait for the dot lookahead, then cut at a full sentence boundary.
+    const char *a = "Привет, это тест. Второе предложение.";
+    size_t n = strlen(a);
+    size_t cut = speech_stream_cut(a, n, 0);
+    check(cut > 0 && cut < n && !memcmp(a, "Привет, это тест.", cut) &&
+          a[cut] == ' ', "stream cut: complete sentence flushes early");
+    check(speech_stream_cut(a + cut, n - cut, 0) == 0,
+          "stream cut: trailing incomplete sentence waits");
+    check(speech_stream_cut(a + cut, n - cut, 1) == n - cut,
+          "stream cut: finish flushes the tail");
+
+    // Short fragments ("Да. Вот ответ.") are kept until enough words accumulate.
+    const char *b = "Да. Вот ответ. Продолжаем разговор спокойно. Дальше.";
+    cut = speech_stream_cut(b, strlen(b), 0);
+    check(cut == (size_t)(strstr(b, "спокойно.") + strlen("спокойно.") - b),
+          "stream cut: short sentences are merged before speaking");
+
+    // Dot lookaheads: decimals and abbreviations are not sentence ends.
+    const char *c = "Цена 3.14 рубля и ещё много текста. Конец.";
+    cut = speech_stream_cut(c, strlen(c), 0);
+    check(cut == strlen("Цена 3.14 рубля и ещё много текста."),
+          "stream cut: decimals stay inside the sentence");
+    const char *d = "т.е. это пример длинного предложения без конца. Далее идёт ещё текст и конец.";
+    cut = speech_stream_cut(d, strlen(d), 0);
+    check(cut > 0 && cut <= strlen("т.е. это пример длинного предложения без конца.") &&
+          cut > 10, "stream cut: abbreviations do not split early");
+
+    // Fenced code is never cut mid-block; it flushes once the fence closes.
+    const char *e = "```c\nint x = 1.5;\n```\nПосле кода идёт длинное предложение. Хвост.";
+    cut = speech_stream_cut(e, strlen(e), 0);
+    const char *fence_end = strstr(e, "```\nПосле");
+    check(fence_end && cut == (size_t)(fence_end + 4 - e),
+          "stream cut: code block flushes after its closing fence");
+
+    // Run-on text without punctuation is bounded at a space.
+    char f[1400];
+    size_t fn = 0;
+    for (int i = 0; i < 120 && fn + 11 < sizeof f; i++) {
+        memcpy(f + fn, "слово ", 11);   // Cyrillic letters are 2 bytes
+        fn += 11;
+    }
+    f[fn] = 0;
+    cut = speech_stream_cut(f, fn, 0);
+    check(cut > 300 && cut < fn && f[cut - 1] == ' ',
+          "stream cut: run-on text is cut at a word boundary");
+    check(speech_stream_cut("", 0, 0) == 0 &&
+          speech_stream_cut("x", 1, 1) == 1,
+          "stream cut: empty input and finish flag");
+}
+
 static void test_playback_api(void) {
     check(chat_speak_busy() == 0, "api: worker starts idle");
     check(chat_speak_stop() == 0, "api: stopping an idle voice is a no-op");
     ChatConfig c;
     chatc_defaults(&c);
     check(chat_speak_play(&c, "") == 1, "api: empty text is not queued");
+    check(chat_speak_stream_start(&c) == 0, "api: streaming voice starts");
+    check(chat_speak_stream_feed("short", 5) == 0 &&
+          chat_speak_stream_feed("", 0) == 0,
+          "api: incomplete stream text waits without queueing");
+    chat_speak_stop();
+    check(chat_speak_stream_end() == 0 && chat_speak_busy() == 0,
+          "api: stop discards the pending stream tail");
     chat_speak_shutdown();
     chat_speak_shutdown();
     check(chat_speak_busy() == 0, "api: shutdown is idempotent");
@@ -237,6 +295,7 @@ int main(void) {
     test_prepare();
     test_sentences();
     test_hands_free_text();
+    test_stream_cut();
     test_playback_api();
     printf(fails ? "test_speak: %d failure(s)\n" : "test_speak: all checks passed\n",
            fails);

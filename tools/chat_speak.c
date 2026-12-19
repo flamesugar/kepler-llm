@@ -19,19 +19,32 @@
 
 // ---- background playback ---------------------------------------------------
 
+typedef struct SpeakJob {
+    char *text;
+    char model[512];           // TTS directory for this utterance
+    char lang[8];
+    int max_chars;
+    struct SpeakJob *next;
+} SpeakJob;
+
 typedef struct {
     pthread_mutex_t m;
     pthread_cond_t cv;
-    char *job;                 // pending utterance (owned)
-    char model[512];           // TTS directory for the queued job
-    char lang[8];
-    int max_chars;
-    int stop, quit, busy, thread_started;
+    SpeakJob *head, *tail;     // FIFO of utterances awaiting synthesis
+    int stop, quit, working, thread_started;
     pthread_t thread;
+    // Streaming reply mode: raw model text is cut into speakable pieces as
+    // it arrives, so synthesis starts before the whole answer exists.
+    int stream_active, stream_jobs;
+    char *stream_buf;
+    size_t stream_n, stream_cap;
+    char stream_model[512], stream_lang[8];
+    int stream_max;
 } SpeakState;
 
 static int stop_requested(void);
 static double since(const struct timespec *t0);
+static void *speak_worker(void *arg);
 
 // Streaming sink: the TTS decoder hands us PCM as soon as a chunk is ready,
 // so playback starts before the full sentence exists and the whole waveform
@@ -210,6 +223,50 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
     return rc;
 }
 
+static void jobs_free(SpeakJob *j) {
+    while (j) {
+        SpeakJob *n = j->next;
+        free(j->text);
+        free(j);
+        j = n;
+    }
+}
+
+static SpeakJob *job_new(const char *text, const char *model,
+                         const char *lang, int max_chars) {
+    if (!text || !*text) return NULL;
+    SpeakJob *j = calloc(1, sizeof *j);
+    if (!j) return NULL;
+    j->text = strdup(text);
+    if (!j->text) { free(j); return NULL; }
+    snprintf(j->model, sizeof j->model, "%s", model ? model : "");
+    snprintf(j->lang, sizeof j->lang, "%s", lang && *lang ? lang : "en");
+    j->max_chars = max_chars;
+    return j;
+}
+
+static void job_push_locked(SpeakJob *j) {
+    if (!g_s.head) g_s.head = j;
+    else g_s.tail->next = j;
+    g_s.tail = j;
+}
+
+static SpeakJob *job_pop_locked(void) {
+    SpeakJob *j = g_s.head;
+    if (!j) return NULL;
+    g_s.head = j->next;
+    if (!g_s.head) g_s.tail = NULL;
+    j->next = NULL;
+    return j;
+}
+
+static int worker_start_locked(void) {
+    if (g_s.thread_started) return 0;
+    if (pthread_create(&g_s.thread, NULL, speak_worker, NULL)) return -1;
+    g_s.thread_started = 1;
+    return 0;
+}
+
 static void *speak_worker(void *arg) {
     (void)arg;
     // A worker that shares the process context must bind it to this thread;
@@ -219,24 +276,42 @@ static void *speak_worker(void *arg) {
     char cur[512] = "";
     for (;;) {
         pthread_mutex_lock(&g_s.m);
-        while (!g_s.job && !g_s.quit) pthread_cond_wait(&g_s.cv, &g_s.m);
+        while (!g_s.head && !g_s.quit) pthread_cond_wait(&g_s.cv, &g_s.m);
         if (g_s.quit) {
             pthread_mutex_unlock(&g_s.m);
             break;
         }
-        char *text = g_s.job;
-        g_s.job = NULL;
-        char model[512], lang[8];
-        snprintf(model, sizeof model, "%s", g_s.model);
-        snprintf(lang, sizeof lang, "%s", g_s.lang);
-        int maxc = g_s.max_chars;
+        if (g_s.stop) {
+            // A stop raced with a queued job: drop it instead of playing it.
+            jobs_free(g_s.head);
+            g_s.head = g_s.tail = NULL;
+            pthread_cond_broadcast(&g_s.cv);
+            pthread_mutex_unlock(&g_s.m);
+            continue;
+        }
+        SpeakJob *j = job_pop_locked();
+        if (!j) {
+            pthread_mutex_unlock(&g_s.m);
+            continue;
+        }
+        g_s.working = 1;
         pthread_mutex_unlock(&g_s.m);
 
-        synthesize_and_play(&tts, cur, sizeof cur, model, lang, text, maxc);
-        free(text);
+        int rc = synthesize_and_play(&tts, cur, sizeof cur, j->model, j->lang,
+                                     j->text, j->max_chars);
+        free(j->text);
+        free(j);
 
         pthread_mutex_lock(&g_s.m);
-        g_s.busy = 0;
+        if (rc != 0 && !g_s.stop) {
+            // Synthesis or playback failed: skip the rest of this reply so
+            // the same error is not repeated for every queued sentence.
+            g_s.stop = 1;
+            jobs_free(g_s.head);
+            g_s.head = g_s.tail = NULL;
+        }
+        g_s.working = 0;
+        pthread_cond_broadcast(&g_s.cv);
         pthread_mutex_unlock(&g_s.m);
     }
     if (tts) tts_close(tts);
@@ -247,43 +322,144 @@ static void *speak_worker(void *arg) {
 int chat_speak_play(const ChatConfig *cfg, const char *text) {
     if (!text || !*text) return 1;
     pthread_mutex_lock(&g_s.m);
-    if (g_s.busy || g_s.job) {
+    if (g_s.working || g_s.head) {
         pthread_mutex_unlock(&g_s.m);
         return 1;
     }
-    if (!g_s.thread_started) {
-        if (pthread_create(&g_s.thread, NULL, speak_worker, NULL)) {
-            pthread_mutex_unlock(&g_s.m);
-            return -1;
-        }
-        g_s.thread_started = 1;
-    }
-    g_s.job = strdup(text);
-    if (!g_s.job) {
+    if (worker_start_locked()) {
         pthread_mutex_unlock(&g_s.m);
         return -1;
     }
-    snprintf(g_s.model, sizeof g_s.model, "%s", cfg ? cfg->speak_model : "");
-    snprintf(g_s.lang, sizeof g_s.lang, "%s", cfg && cfg->lang[0] ? cfg->lang : "en");
-    g_s.max_chars = cfg ? cfg->speak_max : 0;
+    SpeakJob *j = job_new(text, cfg ? cfg->speak_model : "",
+                          cfg && cfg->lang[0] ? cfg->lang : "en",
+                          cfg ? cfg->speak_max : 0);
+    if (!j) {
+        pthread_mutex_unlock(&g_s.m);
+        return -1;
+    }
     g_s.stop = 0;
-    g_s.busy = 1;
+    job_push_locked(j);
     pthread_cond_signal(&g_s.cv);
     pthread_mutex_unlock(&g_s.m);
     return 0;
 }
 
+// ---- streaming reply speech ------------------------------------------------
+
+// Begin a streamed reply: later feed() calls cut raw model text and queue
+// complete sentences while the model is still generating. Cancels the stop
+// flag only after an earlier playback has actually observed it.
+int chat_speak_stream_start(const ChatConfig *cfg) {
+    pthread_mutex_lock(&g_s.m);
+    if (worker_start_locked()) {
+        pthread_mutex_unlock(&g_s.m);
+        return -1;
+    }
+    if (g_s.stop) {
+        while (g_s.working) pthread_cond_wait(&g_s.cv, &g_s.m);
+        jobs_free(g_s.head);
+        g_s.head = g_s.tail = NULL;
+        g_s.stop = 0;
+    }
+    g_s.stream_active = 1;
+    g_s.stream_jobs = 0;
+    g_s.stream_n = 0;
+    if (g_s.stream_buf) g_s.stream_buf[0] = 0;
+    snprintf(g_s.stream_model, sizeof g_s.stream_model, "%s",
+             cfg ? cfg->speak_model : "");
+    snprintf(g_s.stream_lang, sizeof g_s.stream_lang, "%s",
+             cfg && cfg->lang[0] ? cfg->lang : "en");
+    g_s.stream_max = cfg ? cfg->speak_max : 0;
+    pthread_mutex_unlock(&g_s.m);
+    return 0;
+}
+
+int chat_speak_stream_feed(const char *text, size_t len) {
+    if (!text || !len) return 0;
+    pthread_mutex_lock(&g_s.m);
+    if (!g_s.stream_active || g_s.stop) {
+        pthread_mutex_unlock(&g_s.m);
+        return 0;
+    }
+    if (g_s.stream_n + len + 1 > g_s.stream_cap) {
+        size_t cap = g_s.stream_cap ? g_s.stream_cap : 512;
+        while (cap < g_s.stream_n + len + 1) cap *= 2;
+        char *p = realloc(g_s.stream_buf, cap);
+        if (!p) {
+            pthread_mutex_unlock(&g_s.m);
+            return -1;
+        }
+        g_s.stream_buf = p;
+        g_s.stream_cap = cap;
+    }
+    memcpy(g_s.stream_buf + g_s.stream_n, text, len);
+    g_s.stream_n += len;
+    g_s.stream_buf[g_s.stream_n] = 0;
+    int queued = 0;
+    for (;;) {
+        size_t cut = speech_stream_cut(g_s.stream_buf, g_s.stream_n, 0);
+        if (!cut || cut > g_s.stream_n) break;
+        char *piece = malloc(cut + 1);
+        if (!piece) break;
+        memcpy(piece, g_s.stream_buf, cut);
+        piece[cut] = 0;
+        memmove(g_s.stream_buf, g_s.stream_buf + cut, g_s.stream_n - cut);
+        g_s.stream_n -= cut;
+        g_s.stream_buf[g_s.stream_n] = 0;
+        SpeakJob *j = job_new(piece, g_s.stream_model, g_s.stream_lang,
+                              g_s.stream_max);
+        free(piece);
+        if (j) {
+            job_push_locked(j);
+            g_s.stream_jobs++;
+            queued = 1;
+        }
+    }
+    if (queued) pthread_cond_signal(&g_s.cv);
+    pthread_mutex_unlock(&g_s.m);
+    return 0;
+}
+
+// Finish a streamed reply and queue whatever text is still pending. Returns
+// how many pieces were queued over the whole stream (0 = nothing was spoken).
+int chat_speak_stream_end(void) {
+    int jobs;
+    pthread_mutex_lock(&g_s.m);
+    if (!g_s.stream_active) {
+        pthread_mutex_unlock(&g_s.m);
+        return 0;
+    }
+    g_s.stream_active = 0;
+    int queued = 0;
+    if (!g_s.stop && g_s.stream_n > 0) {
+        SpeakJob *j = job_new(g_s.stream_buf, g_s.stream_model,
+                              g_s.stream_lang, g_s.stream_max);
+        g_s.stream_n = 0;
+        if (g_s.stream_buf) g_s.stream_buf[0] = 0;
+        if (j) {
+            job_push_locked(j);
+            g_s.stream_jobs++;
+            queued = 1;
+        }
+    } else {
+        g_s.stream_n = 0;
+        if (g_s.stream_buf) g_s.stream_buf[0] = 0;
+    }
+    if (queued) pthread_cond_signal(&g_s.cv);
+    jobs = g_s.stream_jobs;
+    g_s.stream_jobs = 0;
+    pthread_mutex_unlock(&g_s.m);
+    return jobs;
+}
+
 // Ask the worker to stop. Returns 1 when something was playing or queued.
 int chat_speak_stop(void) {
-    int was;
     pthread_mutex_lock(&g_s.m);
-    was = g_s.busy;
+    int was = g_s.working || g_s.head;
     g_s.stop = 1;
-    if (g_s.job) {                 // still queued: cancel it outright
-        free(g_s.job);
-        g_s.job = NULL;
-        g_s.busy = 0;
-    }
+    jobs_free(g_s.head);           // queued but not started: cancel outright
+    g_s.head = g_s.tail = NULL;
+    pthread_cond_broadcast(&g_s.cv);
     pthread_mutex_unlock(&g_s.m);
     return was;
 }
@@ -298,7 +474,7 @@ void chat_speak_wait(void) {
 
 int chat_speak_busy(void) {
     pthread_mutex_lock(&g_s.m);
-    int b = g_s.busy;
+    int b = g_s.working || g_s.head;
     pthread_mutex_unlock(&g_s.m);
     return b;
 }
@@ -307,13 +483,19 @@ void chat_speak_shutdown(void) {
     pthread_mutex_lock(&g_s.m);
     g_s.quit = 1;
     g_s.stop = 1;
-    free(g_s.job);
-    g_s.job = NULL;
-    g_s.busy = 0;
+    jobs_free(g_s.head);
+    g_s.head = g_s.tail = NULL;
+    g_s.stream_active = 0;
+    free(g_s.stream_buf);
+    g_s.stream_buf = NULL;
+    g_s.stream_n = g_s.stream_cap = 0;
     int started = g_s.thread_started;
     pthread_cond_broadcast(&g_s.cv);
     pthread_mutex_unlock(&g_s.m);
     if (started) pthread_join(g_s.thread, NULL);
+    pthread_mutex_lock(&g_s.m);
     g_s.thread_started = 0;
+    g_s.working = 0;
     g_s.quit = 0;
+    pthread_mutex_unlock(&g_s.m);
 }

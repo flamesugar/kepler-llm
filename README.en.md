@@ -367,7 +367,8 @@ spoken). Say `стоп`/`stop` or press `Ctrl+C` to return to the prompt, and
 `выход`/`exit` to leave the session; a configured `wake_word` (for example
 `--wake-word кеплер`) must start each request, while an empty wake word
 accepts any speech. `Ctrl+T` or `/speak last` speaks the last answer, and
-`--speak-auto` speaks every reply. `--asr-list`
+`--speak-auto` speaks every reply (sentence by sentence as the reply streams,
+so TTS starts before the answer is complete). `--asr-list`
 shows recognisers and `--asr-auto-pull` allows downloading a missing model.
 Vision is enabled with `--image`: `--mmproj` or `KEPLER_VISION_MMPROJ` wins
 when set, otherwise chat looks for a compatible `mmproj*.gguf` next to the

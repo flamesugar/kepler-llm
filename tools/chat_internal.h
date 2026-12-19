@@ -67,6 +67,7 @@ typedef struct {
     int page;                    // records per scrollback page
     int paged;                   // view is not the live tail
     int repl;                    // the interactive loop is running
+    int voice_stream;            // stream answer text into TTS as it arrives
 
     // snapshot of the KV/recurrent state next to the journal, so a later
     // /resume can skip most of the prefill
@@ -136,6 +137,12 @@ int chat_voice_asr_pull(const ChatConfig *cfg, const char *model);
 // Queue a reply for background synthesis + playback: 0 queued, 1 busy or
 // empty, -1 thread failure. Errors inside the worker go to stderr as "speak:".
 int chat_speak_play(const ChatConfig *cfg, const char *text);
+// Streaming reply speech: start cancels a previous stop, feed cuts raw model
+// text at sentence boundaries and queues pieces while generation continues,
+// end flushes the tail and returns how many pieces were queued (0 = silent).
+int chat_speak_stream_start(const ChatConfig *cfg);
+int chat_speak_stream_feed(const char *text, size_t len);
+int chat_speak_stream_end(void);
 int chat_speak_stop(void);          // 1 if something was playing or queued
 int chat_speak_busy(void);
 void chat_speak_wait(void);         // block until idle (one-shot mode)
