@@ -310,8 +310,11 @@ give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
-`type_text`, `press_key` and `mouse`; `plan` is read-only (`read_file`,
-`list_dir`, `view_image`).
+`type_text`, `press_key` and `mouse`; `plan` is read-only: `read_file`,
+`list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`,
+`web_search`, `read_page`, `memory_recall`, `schedule_list`, `system_info`,
+`list_processes`, `list_windows`, `active_window` and `clipboard_read` (no
+writes, commands or desktop control).
 `find_files` recursively searches files and directories under `path` (default:
 the current directory) whose relative path contains the `query` substring
 case-insensitively (ASCII and Cyrillic); `limit` defaults to 20, max 200.

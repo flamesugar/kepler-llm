@@ -236,7 +236,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
 | `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
+| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, напоминания, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
   `chat.conf`. `/model [путь]`, `/models`, `/ctx [N]` — смена модели/ctx
@@ -673,8 +673,8 @@ JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"ad
 обязателен, `title`, `in` или `at`, `every`; сообщение — как в CLI),
 `schedule_list` (только чтение; `limit` 1..100, по умолчанию 20,
 `history=true` добавляет историю) и `schedule_cancel` (требует
-подтверждения; `id`). `plan` по-прежнему содержит только три read-only
-инструмента и планировщик туда не входит.
+подтверждения; `id`). `plan` содержит весь read-only набор (включая
+`schedule_list`, но без изменения напоминаний).
 
 ### MCP-серверы
 

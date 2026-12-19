@@ -268,9 +268,14 @@ int feed_text(Chat *c, const char *text, int *ntok, double *ms) {
 char *mode_rules_alloc(const Chat *c) {
     const char *base = NULL;
     if (c->mode == MODE_PLAN)
-        base = "You are in plan mode. Use read_file and list_dir to inspect the "
-               "workspace, then propose a concrete step-by-step plan. Do not write "
-               "files or run commands; ask the user before changing anything.";
+        base = "You are in plan mode. Only read-only tools are available: "
+               "read_file, list_dir, find_files, search_text, fetch_url, "
+               "web_search, read_page, memory_recall, schedule_list, "
+               "system_info, list_processes, list_windows, active_window and "
+               "clipboard_read (plus view_image with a vision model). Inspect "
+               "what you need, then propose a concrete step-by-step plan. Do "
+               "not claim to have changed anything; ask the user to switch to "
+               "agent mode to carry it out.";
     else if (c->mode == MODE_AGENT)
         base = "You are in agent mode. Use read_file and list_dir to understand "
                "the workspace, and write_file or run_command to complete the task. "
@@ -285,7 +290,13 @@ char *mode_rules_alloc(const Chat *c) {
     const char *h = getenv("HOME");
     if (h && *h) snprintf(home, sizeof home, "%s", h);
     if (agent_desktop_dir(desk, sizeof desk) != 0) desk[0] = 0;
-    const char *extra =
+    const char *extra = c->mode == MODE_PLAN ?
+        " Environment: current directory is %s. Home directory is %s. "
+        "Desktop directory is %s. Plan mode cannot create or edit files or "
+        "run commands; describe the changes a later agent turn should make. "
+        "If a tool call is denied by the user or the permission policy, do "
+        "not retry it with another spelling or tool: explain the limitation "
+        "in your answer." :
         " Environment: current directory is %s. Home directory is %s. "
         "Desktop directory is %s. Create or edit files with write_file and an "
         "absolute path; do not use run_command with echo/cat redirection for "

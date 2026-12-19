@@ -304,7 +304,11 @@ kepler chat model.gguf --ctx auto
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
 `clipboard_read`, `clipboard_write`, `type_text`, `press_key` и `mouse`; в
 `plan` — только
-чтение (`read_file`, `list_dir`, `view_image`). `find_files` рекурсивно ищет
+чтение: `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`,
+`fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`,
+`system_info`, `list_processes`, `list_windows`, `active_window` и
+`clipboard_read` (запись, команды и управление рабочим столом недоступны).
+`find_files` рекурсивно ищет
 файлы и каталоги под `path` (по умолчанию текущий каталог), у которых
 относительный путь содержит подстроку `query` без учёта регистра (ASCII и
 кириллица); `limit` — по умолчанию 20, максимум 200. Результаты

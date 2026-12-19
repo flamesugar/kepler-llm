@@ -819,10 +819,40 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 35 && plan.n == 3, "tools: agent has 35, plan has 3");
-    check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
-          !strcmp(plan.v[2].name, "view_image"),
-          "tools: plan is read-only subset");
+    check(all.n == 35 && plan.n == 15, "tools: agent has 35, plan has 15");
+    static const char *const ro_names[] = {
+        "read_file", "list_dir", "view_image", "find_files", "search_text",
+        "fetch_url", "web_search", "read_page", "memory_recall",
+        "schedule_list", "system_info", "list_processes", "list_windows",
+        "active_window", "clipboard_read"
+    };
+    int ro_ok = plan.n == (int)(sizeof ro_names / sizeof ro_names[0]);
+    for (int i = 0; ro_ok && i < plan.n; i++) {
+        ro_ok = !strcmp(plan.v[i].name, ro_names[i]) && plan.v[i].description &&
+                plan.v[i].spec;
+        int in_all = 0;
+        for (int j = 0; j < all.n; j++)
+            if (!strcmp(all.v[j].name, plan.v[i].name) &&
+                all.v[j].description == plan.v[i].description &&
+                all.v[j].spec == plan.v[i].spec)
+                in_all = 1;
+        if (!in_all) ro_ok = 0;
+    }
+    check(ro_ok, "tools: plan exposes the read-only subset");
+    AgentToolSet plan2 = agent_tools(1);
+    check(plan2.n == plan.n && plan2.v == plan.v,
+          "tools: plan set is built once and stable");
+    const char *mut[] = { "write_file", "write_doc", "write_report",
+                          "run_command", "screenshot", "open", "volume",
+                          "player", "brightness", "notify", "kill_process",
+                          "window", "clipboard_write", "type_text", "press_key",
+                          "mouse", "memory_save", "memory_forget",
+                          "schedule_add", "schedule_cancel" };
+    int mut_ok = 1;
+    for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
+        for (int j = 0; j < plan.n; j++)
+            if (!strcmp(plan.v[j].name, mut[i])) mut_ok = 0;
+    check(mut_ok, "tools: plan excludes mutating and desktop-control tools");
     check(agent_tool_needs_approval("write_file") &&
           agent_tool_needs_approval("write_doc") &&
           agent_tool_needs_approval("write_report") &&

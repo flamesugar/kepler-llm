@@ -422,8 +422,39 @@ static const ChatTool g_agent[] = {
       "\"required\":[]}" },
 };
 
+// Tools that only read: local files, the web, memory, reminders, system
+// facts and the clipboard. Plan mode exposes exactly these. Anything that
+// writes, runs or controls the desktop stays out, including screenshot (it
+// saves a PNG) and the mixed read/change tools (volume, player, brightness,
+// window).
+static int tool_read_only(const char *name) {
+    static const char *const names[] = {
+        "read_file", "list_dir", "view_image", "find_files", "search_text",
+        "fetch_url", "web_search", "read_page", "memory_recall",
+        "schedule_list", "system_info", "list_processes", "list_windows",
+        "active_window", "clipboard_read",
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (!strcmp(name, names[i])) return 1;
+    return 0;
+}
+
 AgentToolSet agent_tools(int plan) {
-    AgentToolSet s = { g_agent, plan ? 3 : (int)(sizeof g_agent / sizeof g_agent[0]) };
+    static const int total = (int)(sizeof g_agent / sizeof g_agent[0]);
+    if (!plan) {
+        AgentToolSet s = { g_agent, total };
+        return s;
+    }
+    static ChatTool ro[sizeof g_agent / sizeof g_agent[0]];
+    static int nro = -1;
+    if (nro < 0) {
+        int k = 0;
+        for (int i = 0; i < total; i++)
+            if (tool_read_only(g_agent[i].name)) ro[k++] = g_agent[i];
+        nro = k;
+    }
+    AgentToolSet s = { ro, nro };
     return s;
 }
 

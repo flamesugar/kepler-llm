@@ -186,7 +186,16 @@ static int cmd_agents(int json) {
         "screenshot", "active_window", "clipboard_read", "clipboard_write",
         "type_text", "press_key", "mouse"
     };
-    static const char *const plan_tools[] = { "read_file", "list_dir", "view_image" };
+    static const char *const plan_tools[] = {
+        "read_file", "list_dir", "view_image", "find_files", "search_text",
+        "fetch_url", "web_search", "read_page", "memory_recall",
+        "schedule_list", "system_info", "list_processes", "list_windows",
+        "active_window", "clipboard_read"
+    };
+    static const char plan_names[] =
+        "read_file list_dir view_image find_files search_text fetch_url "
+        "web_search read_page memory_recall schedule_list system_info "
+        "list_processes list_windows active_window clipboard_read";
     static PolicyRow rows[POLICY_MAX_LINES];
     char sys[1024], user[1024], files[2200] = "";
     chat_conf_paths(sys, sizeof sys, user, sizeof user);
@@ -225,7 +234,7 @@ static int cmd_agents(int json) {
     printf("agent  %s\n", "read_file list_dir view_image write_file run_command "
            "screenshot active_window clipboard_read clipboard_write type_text "
            "press_key mouse");
-    printf("plan   %s (read-only)\n", "read_file list_dir view_image");
+    printf("plan   %s (read-only)\n", plan_names);
     if (!nr) puts("policy none (read tools allow, write/exec/MCP ask)");
     else {
         printf("policy from %s (later rules win):\n", files);
