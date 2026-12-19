@@ -208,13 +208,6 @@ static char *tn(const char *fmt, int il, const char *suffix) {
     return b;
 }
 
-// Accept both naming schemes used by different converters.
-static QTensor *opt_mat(QwModel *m, const char *name, const char *alt, int *M, int *K) {
-    QTensor *t = need_mat(m, name, M, K);
-    if (!t && alt) t = need_mat(m, alt, M, K);
-    return t;
-}
-
 static int load_impl(QwModel *m, const char *path) {
     memset(m, 0, sizeof *m);
     if (gguf_open(&m->gguf, path)) {

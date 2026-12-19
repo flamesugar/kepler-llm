@@ -28,18 +28,6 @@ static size_t qt_bytes(const QTensor *t) {
     if (t->fmt < QF_NFMT) by_fmt[t->fmt] += b;
     return b;
 }
-static size_t qt_bytes_unused(const QTensor *t) {
-    size_t n = (size_t)t->Mp * t->nb;
-    switch (t->fmt) {
-        case QF_Q4:  return n * 2 + n * 16;
-        case QF_Q4K: return n * 4 + n * 16;
-        case QF_Q5K: return n * 4 + (size_t)t->Mp * t->K;
-        case QF_Q6K: return n * 2 + (size_t)t->Mp * t->K;
-        case QF_Q8:  return n * 2 + (size_t)t->Mp * t->K;
-        default:     return (size_t)t->Mp * t->K * 4;
-    }
-}
-
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
     QwModel m;

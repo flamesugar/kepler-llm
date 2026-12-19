@@ -30,24 +30,6 @@ static int upf(unsigned long long *dst, const float *src, size_t n, const char *
     return 0;
 }
 
-// Upload a small matrix that the kernels consume as plain fp32. GGUF may store
-// it quantized (ssm_alpha/ssm_beta are Q8_0 in some 2B files), so dequantize
-// on the host when there is no f32 side buffer.
-static int upf_tensor(unsigned long long *dst, const QTensor *t, const char *name) {
-    size_t n = (size_t)t->M * t->K;
-    if (t->fmt == QF_F32 && t->f32) return upf(dst, t->f32, n, name);
-    float *buf = malloc(n * 4);
-    float *row = malloc((size_t)t->K * 4);
-    if (!buf || !row) { free(buf); free(row); return -1; }
-    for (int r = 0; r < t->M; r++) {
-        qf_row_f32(t, r, row);
-        memcpy(buf + (size_t)r * t->K, row, (size_t)t->K * 4);
-    }
-    int rc = upf(dst, buf, n, name);
-    free(buf); free(row);
-    return rc;
-}
-
 // Fused ssm_beta_alpha stores rows as [beta0, alpha0, beta1, alpha1, ...],
 // i.e. row 2r is beta and 2r+1 is alpha (CPU forward reads ba[2*hh]=beta).
 // The GDN kernel wants two separate contiguous [R][K] matrices, so split the
