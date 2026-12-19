@@ -298,7 +298,8 @@ kepler chat model.gguf --ctx auto
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
 `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`,
 `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`,
-`schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, при подключённом vision-проекторе
+`schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`,
+`check_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -306,8 +307,14 @@ kepler chat model.gguf --ctx auto
 `plan` — только
 чтение: `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`,
 `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`,
-`system_info`, `list_processes`, `list_windows`, `active_window` и
-`clipboard_read` (запись, команды и управление рабочим столом недоступны).
+`check_command`, `system_info`, `list_processes`, `list_windows`,
+`active_window` и `clipboard_read` (запись, команды и управление рабочим
+столом недоступны). `check_command` выполняет одну read-only проверку без
+shell: `git status/log/diff/show` (плюс списочные `branch`/`tag`/`remote`/
+`stash list|show`/`worktree list`/`reflog show` и другие читающие
+подкоманды), `ls`, `pwd`, `stat`, `file`, `wc`, `du`, `df`, `uname`, `id`,
+`readlink`; пишущие флаги, внешние diff/textconv-программы, пайпы и
+редиректы отвергаются, вывод ограничен 32 КиБ, таймаут 20 с.
 `find_files` рекурсивно ищет
 файлы и каталоги под `path` (по умолчанию текущий каталог), у которых
 относительный путь содержит подстроку `query` без учёта регистра (ASCII и
@@ -480,7 +487,7 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `check_command`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `write_report`,
 `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`,
 `schedule_cancel`, буфер обмена, ввод, запуск

@@ -287,10 +287,12 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 
 - `plan` — модель только читает (`read_file`, `list_dir`, `find_files`,
   `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`,
-  `schedule_list`, `system_info`, `list_processes`, `list_windows`,
-  `active_window`, `clipboard_read`, а с vision-проектором ещё
-  `view_image`) и предлагает план. Ничего не записывается, команды не
-  запускаются, рабочий стол не управляется.
+  `schedule_list`, `check_command`, `system_info`, `list_processes`,
+  `list_windows`, `active_window`, `clipboard_read`, а с vision-проектором
+  ещё `view_image`) и предлагает план. `check_command` запускает одну
+  read-only проверку без shell (`git status/log/diff/show`, `ls`, `stat`,
+  `df` и т.п., без пишущих флагов и пайпов). Ничего не записывается,
+  команды изменения не запускаются, рабочий стол не управляется.
 - `agent` — модель умеет читать и писать файлы (`write_file`) и запускать
   команды (`run_command`). Каждая запись и каждая команда сначала
   показывается и ждёт подтверждения: Enter, `н` или `y` — разрешить один раз,

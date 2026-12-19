@@ -318,6 +318,19 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{"
       "\"command\":{\"type\":\"string\",\"description\":\"Command line to execute.\"}},"
       "\"required\":[\"command\"]}" },
+    { "check_command",
+      "Run a read-only inspection command without a shell (arguments are "
+      "split on whitespace, quotes group; pipes and redirection are refused). "
+      "Allowed: git status, log, diff, show, branch/tag/remote list forms, "
+      "rev-parse, rev-list, describe, blame, grep, shortlog, ls-files, "
+      "ls-tree, cat-file, for-each-ref, name-rev, merge-base, diff-tree, "
+      "show-ref, symbolic-ref, reflog, stash list/show and worktree list; "
+      "plus ls, pwd, stat, file, wc, du, df, uname, id and readlink. Flags "
+      "that write or launch external diff/textconv programs are rejected. "
+      "Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"command\":{\"type\":\"string\",\"description\":\"One inspection command with arguments, e.g. 'git status --short' or 'git log --oneline -5'.\"}},"
+      "\"required\":[\"command\"]}" },
     { "screenshot",
       "Take a screenshot and look at it. Use target \"active\" for the focused "
       "window or omit target for the full desktop. With \"url\" it renders that "
@@ -431,8 +444,8 @@ static int tool_read_only(const char *name) {
     static const char *const names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "system_info", "list_processes", "list_windows",
-        "active_window", "clipboard_read",
+        "schedule_list", "check_command", "system_info", "list_processes",
+        "list_windows", "active_window", "clipboard_read",
     };
     if (!name) return 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -777,6 +790,12 @@ char *agent_tool_summary(const char *name, const char *args) {
             for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
             return kl_asprintf("run_command($ %s)", cmd);
         }
+    } else if (!strcmp(name, "check_command")) {
+        char cmd[160];
+        if (agent_arg_str(args, "command", cmd, sizeof cmd) == 0) {
+            for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            return kl_asprintf("check_command(%s)", cmd);
+        }
     } else if (!strcmp(name, "clipboard_write")) {
         char *text = agent_arg_dup(args, "text");
         size_t n = text ? strlen(text) : 0;
@@ -968,6 +987,21 @@ char *agent_tool_resource(const char *name, const char *args) {
     if (!strcmp(name, "run_command")) {
         char *cmd = agent_arg_dup(args, "command");
         return cmd ? cmd : strdup("");
+    }
+    if (!strcmp(name, "check_command")) {
+        char *cmd = agent_arg_dup(args, "command");
+        if (!cmd) return strdup("");
+        char *p = cmd;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        size_t n = strlen(p);
+        while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' ||
+                     p[n - 1] == '\r' || p[n - 1] == '\n'))
+            p[--n] = 0;
+        for (char *q = p; *q; q++)
+            if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
+        char *r = strdup(p);
+        free(cmd);
+        return r ? r : strdup("");
     }
     if (!strcmp(name, "screenshot")) {
         char *url = agent_arg_dup(args, "url");
@@ -1947,6 +1981,18 @@ static int tool_run_command(const char *args, char **out) {
     return interrupted || timed_out || WIFSIGNALED(status) || WEXITSTATUS(status) != 0 ? -1 : 0;
 }
 
+static int tool_check_command(const char *args, char **out) {
+    char *cmd = agent_arg_dup(args, "command");
+    if (!cmd || !cmd[0]) {
+        free(cmd);
+        *out = strdup("ERROR: check_command needs a non-empty \"command\".");
+        return -1;
+    }
+    int rc = agent_check_command(cmd, out);
+    free(cmd);
+    return rc;
+}
+
 // ---- view_image ------------------------------------------------------------
 
 // Tools whose result is an image reference. The chat feed path turns the
@@ -2232,6 +2278,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "write_report")) return tool_write_report(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
+    if (!strcmp(name, "check_command")) return tool_check_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
     if (!strcmp(name, "open")) return tool_open(args, out);
     if (!strcmp(name, "volume")) return tool_volume(args, out);
@@ -2253,7 +2300,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_forget, "
                        "schedule_add, schedule_list, schedule_cancel, "
-                       "write_file, write_doc, write_report, run_command, screenshot, open, "
+                       "write_file, write_doc, write_report, run_command, "
+                       "check_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

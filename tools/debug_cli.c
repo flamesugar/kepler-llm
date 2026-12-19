@@ -189,13 +189,13 @@ static int cmd_agents(int json) {
     static const char *const plan_tools[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "system_info", "list_processes", "list_windows",
-        "active_window", "clipboard_read"
+        "schedule_list", "check_command", "system_info", "list_processes",
+        "list_windows", "active_window", "clipboard_read"
     };
     static const char plan_names[] =
         "read_file list_dir view_image find_files search_text fetch_url "
-        "web_search read_page memory_recall schedule_list system_info "
-        "list_processes list_windows active_window clipboard_read";
+        "web_search read_page memory_recall schedule_list check_command "
+        "system_info list_processes list_windows active_window clipboard_read";
     static PolicyRow rows[POLICY_MAX_LINES];
     char sys[1024], user[1024], files[2200] = "";
     chat_conf_paths(sys, sizeof sys, user, sizeof user);

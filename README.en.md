@@ -306,15 +306,21 @@ kepler chat model.gguf --ctx auto
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
 `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
 `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`,
-`schedule_cancel`, `write_file`, `write_doc`, `write_report` and `run_command`, plus `view_image` and `screenshot` when a
+`schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command` and `check_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
 `type_text`, `press_key` and `mouse`; `plan` is read-only: `read_file`,
 `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`,
-`web_search`, `read_page`, `memory_recall`, `schedule_list`, `system_info`,
-`list_processes`, `list_windows`, `active_window` and `clipboard_read` (no
-writes, commands or desktop control).
+`web_search`, `read_page`, `memory_recall`, `schedule_list`, `check_command`,
+`system_info`, `list_processes`, `list_windows`, `active_window` and
+`clipboard_read` (no writes, commands or desktop control). `check_command`
+runs one read-only check without a shell: `git status/log/diff/show` (plus
+listing `branch`/`tag`/`remote`/`stash list|show`/`worktree list`/`reflog
+show` and other reading subcommands), `ls`, `pwd`, `stat`, `file`, `wc`,
+`du`, `df`, `uname`, `id`, `readlink`; writing flags, external
+diff/textconv programs, pipes and redirection are refused, output is capped
+at 32 KiB and the timeout is 20 s.
 `find_files` recursively searches files and directories under `path` (default:
 the current directory) whose relative path contains the `query` substring
 case-insensitively (ASCII and Cyrillic); `limit` defaults to 20, max 200.
@@ -485,7 +491,7 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
 capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`,
-`list_windows`, `system_info`, `schedule_list` and `list_processes` are read-only, while
+`list_windows`, `system_info`, `schedule_list`, `check_command` and `list_processes` are read-only, while
 `write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,

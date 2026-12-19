@@ -269,13 +269,14 @@ char *mode_rules_alloc(const Chat *c) {
     const char *base = NULL;
     if (c->mode == MODE_PLAN)
         base = "You are in plan mode. Only read-only tools are available: "
-               "read_file, list_dir, find_files, search_text, fetch_url, "
-               "web_search, read_page, memory_recall, schedule_list, "
-               "system_info, list_processes, list_windows, active_window and "
-               "clipboard_read (plus view_image with a vision model). Inspect "
-               "what you need, then propose a concrete step-by-step plan. Do "
-               "not claim to have changed anything; ask the user to switch to "
-               "agent mode to carry it out.";
+               "read_file, list_dir, find_files, search_text, check_command "
+               "(git status/log/diff/show and similar inspections), "
+               "fetch_url, web_search, read_page, memory_recall, "
+               "schedule_list, system_info, list_processes, list_windows, "
+               "active_window and clipboard_read (plus view_image with a "
+               "vision model). Inspect what you need, then propose a concrete "
+               "step-by-step plan. Do not claim to have changed anything; ask "
+               "the user to switch to agent mode to carry it out.";
     else if (c->mode == MODE_AGENT)
         base = "You are in agent mode. Use read_file and list_dir to understand "
                "the workspace, and write_file or run_command to complete the task. "

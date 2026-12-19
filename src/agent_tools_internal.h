@@ -39,6 +39,10 @@ int agent_desktop_window(const char *action, const char *match,
 // Read-only native system facts (agent_sysinfo.c).
 int agent_system_info(char **out);
 
+// Read-only inspection command (agent_check.c): argv without a shell, strict
+// program/git-subcommand allowlist, no file writes.
+int agent_check_command(const char *command, char **out);
+
 // Read-only recursive path search (agent_search.c).
 int agent_find_files(const char *path, const char *query, int limit,
                      char **out);

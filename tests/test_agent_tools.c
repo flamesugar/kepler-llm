@@ -788,6 +788,37 @@ static void fake_cdp_serve(int lfd, int port) {
     }
 }
 
+static void check_read_file(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = 0;
+    fclose(f);
+}
+
+static int run_check_cmd(const char *cmd, char **out) {
+    char a[2048];
+    snprintf(a, sizeof a, "{\"command\":\"%s\"}", cmd);
+    return agent_tool_run("check_command", a, out);
+}
+
+static int check_cmd_ok(const char *cmd) {
+    char *r = NULL;
+    int ok = run_check_cmd(cmd, &r) == 0;
+    free(r);
+    return ok;
+}
+
+static int check_cmd_refused(const char *cmd, const char *needle) {
+    char *r = NULL;
+    int rc = run_check_cmd(cmd, &r);
+    int ok = rc == -1 && r && strstr(r, needle) != NULL;
+    free(r);
+    return ok;
+}
+
 int main(void) {
     char dir[] = "/tmp/kepler-agent-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
@@ -819,12 +850,12 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 35 && plan.n == 15, "tools: agent has 35, plan has 15");
+    check(all.n == 36 && plan.n == 16, "tools: agent has 36, plan has 16");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "system_info", "list_processes", "list_windows",
-        "active_window", "clipboard_read"
+        "schedule_list", "check_command", "system_info", "list_processes",
+        "list_windows", "active_window", "clipboard_read"
     };
     int ro_ok = plan.n == (int)(sizeof ro_names / sizeof ro_names[0]);
     for (int i = 0; ro_ok && i < plan.n; i++) {
@@ -876,6 +907,7 @@ int main(void) {
           agent_tool_needs_approval("schedule_cancel") &&
           !agent_tool_needs_approval("memory_recall") &&
           !agent_tool_needs_approval("schedule_list") &&
+          !agent_tool_needs_approval("check_command") &&
           !agent_tool_needs_approval("list_windows") &&
           !agent_tool_needs_approval("list_processes") &&
           !agent_tool_needs_approval("system_info") &&
@@ -1054,6 +1086,199 @@ int main(void) {
           has(res, "interrupted"), "run_command: interrupt kills the child");
     agent_tools_set_interrupt(NULL);
     free(res); res = NULL;
+
+    // ---- check_command: read-only allowlist with a fake git in PATH -------
+    {
+        char *csum = agent_tool_summary("check_command",
+                                        "{\"command\":\"git status --short\"}");
+        check(csum && !strcmp(csum, "check_command(git status --short)"),
+              "check_command: summary shows the command");
+        free(csum);
+        char *cres = agent_tool_resource("check_command",
+                                         "{\"command\":\"  git\\tstatus --short \\n\"}");
+        check(cres && !strcmp(cres, "git status --short"),
+              "check_command: policy resource is the trimmed command");
+        free(cres);
+        check(agent_tool_run("check_command", "{}", &res) == -1 &&
+              has(res, "non-empty"), "check_command: missing command rejected");
+        free(res); res = NULL;
+        check(agent_tool_run("check_command", "{\"command\":\"   \"}", &res) == -1 &&
+              has(res, "non-empty"), "check_command: blank command rejected");
+        free(res); res = NULL;
+    }
+    {
+        char ctmp[] = "/tmp/kepler-check-XXXXXX";
+        if (mkdtemp(ctmp)) {
+            char cbin[512], clog[512], logbuf[1024], gp[512], lp[512], up[512],
+                 dp[512], empty[512];
+            snprintf(cbin, sizeof cbin, "%s/bin", ctmp);
+            mkdir(cbin, 0755);
+            snprintf(empty, sizeof empty, "%s/empty", ctmp);
+            mkdir(empty, 0755);
+            snprintf(clog, sizeof clog, "%s/log", ctmp);
+            const char *oldp = getenv("PATH");
+            char *savedp = oldp ? strdup(oldp) : NULL;
+            setenv("PATH", cbin, 1);
+            setenv("CHECK_LOG", clog, 1);
+            snprintf(gp, sizeof gp, "%s/git", cbin);
+            const char *gitsh =
+                "#!/bin/sh\n"
+                "{ printf 'locks=%s\\n' \"${GIT_OPTIONAL_LOCKS:-}\";"
+                " printf 'pager=%s\\n' \"${GIT_PAGER:-}\";"
+                " printf 'ext=%s\\n' \"${GIT_EXTERNAL_DIFF-unset}\";"
+                " printf 'args:'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done;"
+                " printf '\\n'; } > \"$CHECK_LOG\"\n"
+                "printf 'fake-output\\n'\n";
+            FILE *cf = fopen(gp, "w");
+            if (cf) { fputs(gitsh, cf); fclose(cf); chmod(gp, 0755); }
+            snprintf(lp, sizeof lp, "%s/ls", cbin);
+            cf = fopen(lp, "w");
+            if (cf) {
+                fputs("#!/bin/sh\necho 'ls failed' >&2\nexit 3\n", cf);
+                fclose(cf); chmod(lp, 0755);
+            }
+            snprintf(up, sizeof up, "%s/uname", cbin);
+            cf = fopen(up, "w");
+            if (cf) {
+                fputs("#!/bin/sh\ni=0; while [ $i -lt 2000 ]; do "
+                      "printf '0123456789abcdef0123456789abcdef\\n'; "
+                      "i=$((i+1)); done\n", cf);
+                fclose(cf); chmod(up, 0755);
+            }
+            snprintf(dp, sizeof dp, "%s/du", cbin);
+            cf = fopen(dp, "w");
+            if (cf) {
+                fputs("#!/bin/sh\n/bin/sleep 5\n", cf);
+                fclose(cf); chmod(dp, 0755);
+            }
+
+            check(run_check_cmd("git status --short", &res) == 0 &&
+                  has(res, "fake-output") && has(res, "exit: 0"),
+                  "check_command: git status runs and reports exit code");
+            free(res); res = NULL;
+            check_read_file(clog, logbuf, sizeof logbuf);
+            check(has(logbuf, "locks=0") && has(logbuf, "pager=cat") &&
+                  has(logbuf, "ext=unset") &&
+                  has(logbuf, "args: [status] [--short]"),
+                  "check_command: git gets optional locks off, pager cat, no ext diff");
+
+            check(run_check_cmd("git log --oneline -5", &res) == 0 &&
+                  has(res, "fake-output"), "check_command: git log allowed");
+            free(res); res = NULL;
+            check_read_file(clog, logbuf, sizeof logbuf);
+            check(has(logbuf, "args: [log] [--no-ext-diff] [--no-textconv] "
+                              "[--oneline] [-5]"),
+                  "check_command: git log gets safe diff flags");
+
+            check(run_check_cmd("git diff --stat -- '*.c'", &res) == 0,
+                  "check_command: git diff with a quoted pathspec allowed");
+            free(res); res = NULL;
+            check_read_file(clog, logbuf, sizeof logbuf);
+            check(has(logbuf, "args: [diff] [--no-ext-diff] [--no-textconv] "
+                              "[--stat] [--] [*.c]"),
+                  "check_command: quotes group one argument");
+
+            check(run_check_cmd("git show --stat HEAD", &res) == 0,
+                  "check_command: git show allowed");
+            free(res); res = NULL;
+            check_read_file(clog, logbuf, sizeof logbuf);
+            check(has(logbuf, "args: [show] [--no-ext-diff] [--no-textconv] "
+                              "[--stat] [HEAD]"),
+                  "check_command: git show gets safe diff flags");
+
+            check(check_cmd_ok("git branch -a -v") &&
+                  check_cmd_ok("git branch --list 'feat/*'") &&
+                  check_cmd_ok("git branch --contains HEAD"),
+                  "check_command: git branch list forms allowed");
+            check(check_cmd_ok("git tag -l 'v*'") &&
+                  check_cmd_ok("git tag -n2"),
+                  "check_command: git tag list forms allowed");
+            check(check_cmd_ok("git remote -v") &&
+                  check_cmd_ok("git remote show origin"),
+                  "check_command: git remote list forms allowed");
+            check(check_cmd_ok("git stash list") &&
+                  check_cmd_ok("git stash show -p") &&
+                  check_cmd_ok("git worktree list --porcelain"),
+                  "check_command: git stash/worktree read forms allowed");
+            check(check_cmd_ok("git reflog show --oneline") &&
+                  check_cmd_refused("git -C . status", "subcommand is not allowed"),
+                  "check_command: git reflog show allowed, global -C refused");
+            check(check_cmd_ok("git symbolic-ref HEAD"),
+                  "check_command: git symbolic-ref read allowed");
+
+            unlink(clog);
+            check(check_cmd_refused("git branch -D old", "not allowed") &&
+                  check_cmd_refused("git branch newname", "only lists"),
+                  "check_command: git branch delete/create refused");
+            check(check_cmd_refused("git tag -d v1", "not allowed") &&
+                  check_cmd_refused("git tag v1", "only lists"),
+                  "check_command: git tag delete/create refused");
+            check(check_cmd_refused("git remote add origin u", "git remote allows") &&
+                  check_cmd_refused("git stash drop", "git stash allows") &&
+                  check_cmd_refused("git worktree add /tmp/x", "git worktree allows"),
+                  "check_command: git remote/stash/worktree writes refused");
+            check(check_cmd_refused("git reflog expire --all", "git reflog allows") &&
+                  check_cmd_refused("git symbolic-ref HEAD refs/heads/x",
+                                    "git symbolic-ref reads") &&
+                  check_cmd_refused("git symbolic-ref -d x", "git symbolic-ref reads"),
+                  "check_command: git reflog/symbolic-ref writes refused");
+            check(check_cmd_refused("git push origin main", "subcommand is not allowed"),
+                  "check_command: git push refused");
+            check(check_cmd_refused("git status --output=/tmp/x", "not allowed") &&
+                  check_cmd_refused("git log --output=/tmp/x", "not allowed"),
+                  "check_command: git --output refused");
+            check(check_cmd_refused("git grep --open-files-in-pager=less foo",
+                                    "not allowed") &&
+                  check_cmd_refused("git cat-file --filters HEAD:a", "not allowed") &&
+                  check_cmd_refused("git diff --textconv", "not allowed") &&
+                  check_cmd_refused("git diff --ext-diff", "not allowed") &&
+                  check_cmd_refused("git grep -O less foo", "not allowed"),
+                  "check_command: git pager/filters/textconv/ext-diff refused");
+            check(access(clog, F_OK) != 0,
+                  "check_command: refused git commands never ran");
+
+            check(check_cmd_refused("rm -rf /", "not allowed"),
+                  "check_command: rm refused");
+            check(check_cmd_refused("/bin/ls -l", "program name, not a path"),
+                  "check_command: program paths refused");
+            check(check_cmd_refused("git status; rm -rf /", "shell operator") &&
+                  check_cmd_refused("git log $(pwd)", "shell operator"),
+                  "check_command: shell operators refused");
+            check(agent_tool_run("check_command",
+                                 "{\"command\":\"git log 'unterminated\"}", &res) == -1 &&
+                  has(res, "unterminated quote"),
+                  "check_command: unterminated quote refused");
+            free(res); res = NULL;
+            check(check_cmd_refused("file -C magic", "not allowed"),
+                  "check_command: file -C refused");
+
+            check(run_check_cmd("ls -l", &res) == -1 &&
+                  has(res, "ls failed") && has(res, "exit: 3"),
+                  "check_command: non-zero exit returns output and code");
+            free(res); res = NULL;
+            check(run_check_cmd("uname -a", &res) == 0 &&
+                  has(res, "truncated") && strlen(res) < 34000,
+                  "check_command: output is capped");
+            free(res); res = NULL;
+            volatile sig_atomic_t cflag = 1;
+            agent_tools_set_interrupt(&cflag);
+            check(run_check_cmd("du -sh .", &res) == -1 &&
+                  has(res, "interrupted"), "check_command: interrupt kills the child");
+            agent_tools_set_interrupt(NULL);
+            free(res); res = NULL;
+
+            setenv("PATH", empty, 1);
+            check(run_check_cmd("pwd", &res) == -1 &&
+                  has(res, "cannot run pwd"),
+                  "check_command: missing program reports an error");
+            free(res); res = NULL;
+            if (savedp) setenv("PATH", savedp, 1); else unsetenv("PATH");
+            free(savedp);
+            unsetenv("CHECK_LOG");
+            unlink(gp); unlink(lp); unlink(up); unlink(dp); unlink(clog);
+            rmdir(empty); rmdir(cbin); rmdir(ctmp);
+        }
+    }
 
     check(agent_tool_run("no_such_tool", "{}", &res) == -1 && has(res, "unknown tool"),
           "dispatch: unknown tool");
