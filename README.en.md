@@ -363,7 +363,9 @@ in the input line (hold while speaking, release to stop); `--mic` and
 `--hands-free` or `/hands-free [on|off|wake WORD]`: the chat records until
 silence, answers, waits for speech playback to finish and listens again
 (half-duplex: the microphone is closed while the reply is generated and
-spoken). Say `стоп`/`stop` or press `Ctrl+C` to return to the prompt, and
+spoken). Tool approval in this mode is spoken too: say "yes", "no" or
+"always" instead of pressing a key (an unclear answer counts as no). Say
+`стоп`/`stop` or press `Ctrl+C` to return to the prompt, and
 `выход`/`exit` to leave the session; a configured `wake_word` (for example
 `--wake-word кеплер`) must start each request, while an empty wake word
 accepts any speech. `Ctrl+T` or `/speak last` speaks the last answer, and

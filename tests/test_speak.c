@@ -220,6 +220,21 @@ static void test_hands_free_text(void) {
           speech_voice_command("не стоп") == 0 &&
           speech_voice_command(NULL) == 0,
           "voice command: ordinary requests and NULL are not commands");
+
+    // Spoken tool approval answers.
+    check(speech_approval("Да.") == 1 && speech_approval("Yes!") == 1 &&
+          speech_approval("разрешаю") == 1 && speech_approval("OK") == 1,
+          "approval: yes answers");
+    check(speech_approval("Всегда") == 2 &&
+          speech_approval("Always allow") == 2 &&
+          speech_approval("Разреши всегда, пожалуйста") == 2,
+          "approval: always answers");
+    check(speech_approval("Нет") == 0 && speech_approval("No") == 0 &&
+          speech_approval("Отмена") == 0 && speech_approval("не разрешай") == 0,
+          "approval: no answers");
+    check(speech_approval("окно") == -1 && speech_approval("дальше") == -1 &&
+          speech_approval("") == -1 && speech_approval(NULL) == -1,
+          "approval: unknown/ambiguous is not a yes");
 }
 
 static void test_stream_cut(void) {

@@ -87,6 +87,11 @@ static int tool_index(Chat *c, const char *name) {
     return -1;
 }
 
+static int approve_stop(void *ctx) {
+    (void)ctx;
+    return g_intr != 0;
+}
+
 // Permission decision: policy rules (chat.conf `policy tool pattern effect`,
 // last match wins) override the built-in default (read-only allow, write/exec
 // and every MCP tool ask). deny is final even with --auto/--allow-tools; allow
@@ -110,44 +115,80 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
         return 0;
     }
 
-    char q[320];
-    if (g_lang_ru)
-        snprintf(q, sizeof q,
-                 "разрешить %s?  [Enter/н/y] да  [т/n] нет  [ф/a] всегда", name);
-    else
-        snprintf(q, sizeof q,
-                 "allow %s?  [Enter/y] yes  [n] no  [a] always", name);
-    if (ui_on()) cui_set_ask(g_cui, q);
-    else { chat_log("  %s: ", q); fflush(stdout); }
+    char q[360];
     int ok = 0, always = 0;
-    for (;;) {
-        unsigned char k = 0;
-        int r = read_key(&k);
-        if (r <= 0) break;
-        unsigned char k2 = 0;
-        if (k == 0xD0 || k == 0xD1) {
-            if (read_key(&k2) != 1) k2 = 0;
-        }
-        int yes = (k == 'y' || k == 'Y' || k == '\r' || k == '\n');
-        int no = (k == 'n' || k == 'N' || k == 0x1b);
-        int always_k = (k == 'a' || k == 'A');
-        // Russian layout: y->н/Н (also д/Д), n->т/Т, a->ф/Ф.
-        if (k == 0xD0) {
-            if (k2 == 0xBD || k2 == 0x9D || k2 == 0xB4 || k2 == 0x94) yes = 1;
-            else if (k2 == 0xA2) no = 1;            // U+0422 Т
-            else if (k2 == 0xA4) always_k = 1;      // U+0424 Ф
-        } else if (k == 0xD1) {
-            if (k2 == 0x82) no = 1;                 // U+0442 т
-            else if (k2 == 0x84) always_k = 1;      // U+0444 ф
-        }
-        if (yes) { ok = 1; break; }
-        if (always_k) {
+    if (c->cfg.hands_free) {
+        // Hands-free approval stays hands-free: listen for one short answer
+        // instead of waiting for a keypress. Any preamble speech must finish
+        // first or the microphone would record our own voice.
+        if (g_lang_ru)
+            snprintf(q, sizeof q,
+                     "разрешить %s? скажите «да», «нет» или «всегда»", name);
+        else
+            snprintf(q, sizeof q,
+                     "allow %s? say \"yes\", \"no\" or \"always\"", name);
+        if (ui_on()) cui_set_ask(g_cui, q);
+        else { chat_log("  %s: ", q); fflush(stdout); }
+        chat_speak_wait();
+        int failed = 0;
+        char *heard = chat_voice_listen(6000, &c->cfg, approve_stop, NULL, &failed);
+        int decision = heard ? speech_approval(heard) : -1;
+        if (g_intr) decision = -1;
+        if (heard && *heard) chat_log("[%s]\n", heard);
+        free(heard);
+        if (decision == 1 || decision == 2) {
             ok = 1;
-            always = 1;
-            if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
-            break;
+            if (decision == 2) {
+                always = 1;
+                if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
+            }
+        } else if (failed) {
+            chat_log("%s", trc("[voice approval unavailable: microphone or "
+                               "recogniser failed; denied]\n",
+                               "[голосовое подтверждение недоступно: микрофон или "
+                               "распознаватель; отказ]\n"));
+        } else {
+            chat_log("%s", trc("[not confirmed by voice; denied]\n",
+                               "[голосом не подтверждено; отказ]\n"));
         }
-        if (no) break;
+    } else {
+        if (g_lang_ru)
+            snprintf(q, sizeof q,
+                     "разрешить %s?  [Enter/н/y] да  [т/n] нет  [ф/a] всегда", name);
+        else
+            snprintf(q, sizeof q,
+                     "allow %s?  [Enter/y] yes  [n] no  [a] always", name);
+        if (ui_on()) cui_set_ask(g_cui, q);
+        else { chat_log("  %s: ", q); fflush(stdout); }
+        for (;;) {
+            unsigned char k = 0;
+            int r = read_key(&k);
+            if (r <= 0) break;
+            unsigned char k2 = 0;
+            if (k == 0xD0 || k == 0xD1) {
+                if (read_key(&k2) != 1) k2 = 0;
+            }
+            int yes = (k == 'y' || k == 'Y' || k == '\r' || k == '\n');
+            int no = (k == 'n' || k == 'N' || k == 0x1b);
+            int always_k = (k == 'a' || k == 'A');
+            // Russian layout: y->н/Н (also д/Д), n->т/Т, a->ф/Ф.
+            if (k == 0xD0) {
+                if (k2 == 0xBD || k2 == 0x9D || k2 == 0xB4 || k2 == 0x94) yes = 1;
+                else if (k2 == 0xA2) no = 1;            // U+0422 Т
+                else if (k2 == 0xA4) always_k = 1;      // U+0424 Ф
+            } else if (k == 0xD1) {
+                if (k2 == 0x82) no = 1;                 // U+0442 т
+                else if (k2 == 0x84) always_k = 1;      // U+0444 ф
+            }
+            if (yes) { ok = 1; break; }
+            if (always_k) {
+                ok = 1;
+                always = 1;
+                if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
+                break;
+            }
+            if (no) break;
+        }
     }
     if (ui_on()) {
         cui_set_ask(g_cui, NULL);
@@ -218,18 +259,22 @@ void run_turn(Chat *c, const char *line) {
     ui_user_message(line);
 
     // Speak sentences while the model is still generating instead of waiting
-    // for the whole reply. Agent turns stay in the same stream across tool
-    // rounds; tool-call markup is already held back from the visible text.
+    // for the whole reply. Each generation round has its own stream so audio
+    // finishes before a tool (or its voice approval) runs; tool-call markup
+    // is already held back from the visible text.
     int voice_on = c->cfg.speak && c->cfg.speak_auto && !c->raw && !g_intr;
-    if (voice_on && chat_speak_stream_start(&c->cfg) == 0)
-        c->voice_stream = 1;
-    else
-        voice_on = 0;
+    int last_voice_round = 0;
 
     int total_pt = 0, total_gt = 0, ttfb = -1, rounds = 0, final_step = 0;
     double total_pms = 0, total_gms = 0;
 
     for (;;) {
+        int round_voice = 0;
+        if (voice_on && !g_intr && chat_speak_stream_start(&c->cfg) == 0) {
+            c->voice_stream = 1;
+            round_voice = 1;
+        }
+        last_voice_round = round_voice;
         ui_thinking_start();
         int pt = 0, gt = 0; double pms = 0, gms = 0, tf = -1;
         char *asst = NULL;
@@ -243,6 +288,10 @@ void run_turn(Chat *c, const char *line) {
                               &pt, &pms, &gt, &gms, &tf)
             : generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
                        &pt, &pms, &gt, &gms, &tf);
+        if (round_voice) {
+            c->voice_stream = 0;
+            chat_speak_stream_end();
+        }
         if (grc) {
             int used = chat_pos(c), cap = chat_ctx(c);
             if (c->last_err[0])
@@ -254,10 +303,6 @@ void run_turn(Chat *c, const char *line) {
             else
                 chat_log("[error: generation failed]\n");
             free(asst); free(pre);
-            if (voice_on) {
-                c->voice_stream = 0;
-                chat_speak_stream_end();
-            }
             if (ui_on()) cui_break(g_cui);
             print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
             return;
@@ -439,13 +484,10 @@ void run_turn(Chat *c, const char *line) {
         if (g_intr) break;
     }
 
-    if (voice_on) {
-        c->voice_stream = 0;
-        chat_speak_stream_end();
-    }
     if (ui_on()) cui_break(g_cui);
     print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
-    if (c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw && !voice_on) {
+    if (c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw &&
+        (!voice_on || !last_voice_round)) {
         const char *answer = last_answer(c);
         if (answer) chat_speak_play(&c->cfg, answer);
     }

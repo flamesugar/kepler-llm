@@ -43,6 +43,12 @@ char *speech_wake_strip(const char *text, const char *wake);
 // (выход/quit/...).
 int speech_voice_command(const char *text);
 
+// Classify a spoken tool-approval answer: 1 = yes once, 2 = always for the
+// session, 0 = no, -1 = not understood/empty. Case-insensitive (ru/en),
+// punctuation-tolerant and deliberately conservative: anything ambiguous
+// counts as not understood.
+int speech_approval(const char *text);
+
 // Merge chunks shorter than `min` characters into a neighbour, in place.
 // The voice model clips or silences very short fragments even when the
 // reference runtime is fed the same ids, so short pieces are joined before

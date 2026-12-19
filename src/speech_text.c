@@ -665,6 +665,46 @@ int speech_voice_command(const char *text) {
     return cmd;
 }
 
+int speech_approval(const char *text) {
+    const char *s = skip_voice_space(text ? text : "");
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' ||
+                 s[n - 1] == '\n' || s[n - 1] == '.' || s[n - 1] == '!' ||
+                 s[n - 1] == '?' || s[n - 1] == ',' || s[n - 1] == ';'))
+        n--;
+    if (!n) return -1;
+    char *trimmed = malloc(n + 1);
+    if (!trimmed) return -1;
+    memcpy(trimmed, s, n);
+    trimmed[n] = 0;
+    Buf f = {0};
+    fold_utf8(trimmed, &f);
+    free(trimmed);
+    if (!f.p || !f.n) { free(f.p); return -1; }
+    static const struct { const char *phrase; int action; } tbl[] = {
+        { "всегда разрешай", 2 }, { "разреши всегда", 2 }, { "всегда", 2 },
+        { "always allow", 2 }, { "allow always", 2 }, { "always", 2 },
+        { "да разрешаю", 1 }, { "да", 1 }, { "yes", 1 },
+        { "разрешаю", 1 }, { "разреши", 1 }, { "можно", 1 },
+        { "конечно", 1 }, { "подтверждаю", 1 }, { "хорошо", 1 },
+        { "давай", 1 }, { "окей", 1 }, { "ок", 1 }, { "okay", 1 }, { "ok", 1 },
+        { "нет", 0 }, { "no", 0 }, { "не", 0 }, { "нельзя", 0 },
+        { "отмена", 0 }, { "отмени", 0 }, { "запрещаю", 0 },
+        { "deny", 0 }, { "cancel", 0 }, { "never", 0 },
+    };
+    int verdict = -1;
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
+        size_t l = strlen(tbl[i].phrase);
+        if (f.n >= l && !memcmp(f.p, tbl[i].phrase, l) &&
+            wake_boundary((const unsigned char *)f.p + l)) {
+            verdict = tbl[i].action;
+            break;
+        }
+    }
+    free(f.p);
+    return verdict;
+}
+
 static size_t utf8_chars(const char *s) {
     size_t n = 0;
     for (; *s; s++)
