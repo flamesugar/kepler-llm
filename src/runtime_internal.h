@@ -101,8 +101,29 @@ struct RtSnap {
     unsigned char *skv[GPU_MAX_SLOTS];  size_t skv_bytes[GPU_MAX_SLOTS];
 };
 
-// Speculative-decoding helpers implemented in runtime.c and used by snapshots.
+const char *rt_set_error(const char *fmt, ...);
+
+// Architecture-neutral accessors. Gemma 4 keeps its hparams in Gm4Model and
+// has no GPU path yet; the Qwen3.5 fields stay untouched.
+static inline int rt_m_vocab(const RtModel *m) {
+    return m->arch == RT_ARCH_GEMMA4 ? m->gm4.hp.n_vocab : m->m.hp.n_vocab;
+}
+static inline int rt_m_embd(const RtModel *m) {
+    return m->arch == RT_ARCH_GEMMA4 ? m->gm4.hp.n_embd : m->m.hp.n_embd;
+}
+static inline int rt_m_layer(const RtModel *m) {
+    return m->arch == RT_ARCH_GEMMA4 ? m->gm4.hp.n_layer : m->m.hp.n_layer;
+}
+static inline int rt_is_g4(const Runtime *rt) {
+    return rt && rt->mdl && rt->mdl->arch == RT_ARCH_GEMMA4;
+}
+
+// Speculative decoding (runtime_spec.c); snapshots and feeds use these.
 void rt_spec_discard(Runtime *rt);
 int  rt_spec_settle(Runtime *rt);
+void rt_spec_pending_discard(Runtime *rt);
+void rt_spec_disable(Runtime *rt);
+int  rt_spec_try(Runtime *rt);
+int  rt_spec_argmax(const float *v, int n);
 
 #endif // KLLM_RUNTIME_INTERNAL_H
