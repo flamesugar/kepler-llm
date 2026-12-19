@@ -218,10 +218,12 @@ static int render_generic(SB *b, const ChatMsg *msgs, int n, const ChatTool *too
 // turn. JSON Schema specs arrive as ordinary JSON, so translate them value by
 // value; call arguments are translated back into JSON.
 
-typedef struct { const char *p; } G4J;
+typedef struct { const char *p; } G4Cur;
+typedef G4Cur G4J;
+typedef G4Cur G4P;
 
-static void g4j_ws(G4J *j) {
-    while (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r') j->p++;
+static void g4_ws(G4Cur *c) {
+    while (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r') c->p++;
 }
 
 static int g4j_key(char *dst, size_t cap, G4J *j) {
@@ -253,20 +255,23 @@ static int g4j_string(SB *b, G4J *j, int upper) {
         if (c == '\\' && *j->p) {
             char e = *j->p++;
             if (e == 'n') c = '\n'; else if (e == 't') c = '\t'; else if (e == 'r') c = '\r';
-            else if (e == 'u' && j->p[0] && j->p[1] && j->p[2] && j->p[3]) {
-                char hb[5] = { j->p[0], j->p[1], j->p[2], j->p[3], 0 };
-                unsigned cp = (unsigned)strtoul(hb, NULL, 16);
-                j->p += 4;
-                char u[3];
-                int ul;
-                if (cp < 0x80) { u[0] = (char)cp; ul = 1; }
-                else if (cp < 0x800) { u[0] = (char)(0xC0 | (cp >> 6));
-                                       u[1] = (char)(0x80 | (cp & 0x3F)); ul = 2; }
-                else { u[0] = (char)(0xE0 | (cp >> 12));
-                       u[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                       u[2] = (char)(0x80 | (cp & 0x3F)); ul = 3; }
-                if (kl_buf_add(b, u, (size_t)ul)) return -1;
-                continue;
+            else if (e == 'u') {
+                unsigned cp;
+                if (kl_hex4(j->p, &cp)) { c = e; }
+                else {
+                    j->p += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && j->p[0] == '\\' && j->p[1] == 'u') {
+                        unsigned lo;
+                        if (kl_hex4(j->p + 2, &lo) == 0 && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            j->p += 6;
+                        }
+                    }
+                    char u[4];
+                    size_t ul = kl_utf8_put(u, cp);
+                    if (kl_buf_add(b, u, ul)) return -1;
+                    continue;
+                }
             } else c = e;
         }
         if (upper && c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
@@ -278,25 +283,25 @@ static int g4j_string(SB *b, G4J *j, int upper) {
 }
 
 static int g4j_value(SB *b, G4J *j, int upper) {
-    g4j_ws(j);
+    g4_ws(j);
     if (*j->p == '"') return g4j_string(b, j, upper);
     if (*j->p == '{') {
         j->p++;
         if (kl_buf_c(b, '{')) return -1;
-        g4j_ws(j);
+        g4_ws(j);
         int first = 1;
         while (*j->p && *j->p != '}') {
             if (!first && kl_buf_c(b, ',')) return -1;
             first = 0;
             char key[64];
             if (g4j_key(key, sizeof key, j)) return -1;
-            g4j_ws(j);
+            g4_ws(j);
             if (*j->p != ':') return -1;
             j->p++;
             if (kl_buf_s(b, key) || kl_buf_c(b, ':')) return -1;
             if (g4j_value(b, j, !strcmp(key, "type"))) return -1;
-            g4j_ws(j);
-            if (*j->p == ',') { j->p++; g4j_ws(j); }
+            g4_ws(j);
+            if (*j->p == ',') { j->p++; g4_ws(j); }
             else break;
         }
         if (*j->p != '}') return -1;
@@ -306,14 +311,14 @@ static int g4j_value(SB *b, G4J *j, int upper) {
     if (*j->p == '[') {
         j->p++;
         if (kl_buf_c(b, '[')) return -1;
-        g4j_ws(j);
+        g4_ws(j);
         int first = 1;
         while (*j->p && *j->p != ']') {
             if (!first && kl_buf_c(b, ',')) return -1;
             first = 0;
             if (g4j_value(b, j, 0)) return -1;
-            g4j_ws(j);
-            if (*j->p == ',') { j->p++; g4j_ws(j); }
+            g4_ws(j);
+            if (*j->p == ',') { j->p++; g4_ws(j); }
             else break;
         }
         if (*j->p != ']') return -1;
@@ -337,11 +342,11 @@ static int g4_declaration(SB *b, const ChatTool *t) {
     }
     if (t->spec && *t->spec) {
         G4J j = { t->spec };
-        g4j_ws(&j);
+        g4_ws(&j);
         if (*j.p == '{') {
             SB tmp = {0};
             int ok = g4j_value(&tmp, &j, 0) == 0;
-            g4j_ws(&j);
+            g4_ws(&j);
             ok = ok && *j.p == 0;
             if (ok && tmp.n > 2) {
                 if (comma && kl_buf_c(b, ',')) { free(tmp.p); return -1; }
@@ -356,11 +361,6 @@ static int g4_declaration(SB *b, const ChatTool *t) {
 
 // The body of a call/response: `{key:value,...}` with bare keys, <|"|> strings
 // and JSON-shaped containers, translated into a JSON object.
-typedef struct { const char *p; } G4P;
-
-static void g4p_ws(G4P *p) {
-    while (*p->p == ' ' || *p->p == '\t' || *p->p == '\n' || *p->p == '\r') p->p++;
-}
 
 static int g4p_str(SB *b, G4P *p) {
     if (strncmp(p->p, "<|\"|>", 5)) return -1;
@@ -383,41 +383,44 @@ static int g4p_str(SB *b, G4P *p) {
     return kl_buf_c(b, '"');
 }
 
+static int g4p_key(SB *b, G4P *p) {
+    g4_ws(p);
+    const char *ks = p->p;
+    while (*p->p && *p->p != ':' && *p->p != ',' && *p->p != '}') p->p++;
+    const char *ke = p->p;
+    while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\n' || ke[-1] == '\r')) ke--;
+    if (ke == ks || *p->p != ':') return -1;
+    p->p++;
+    if (kl_buf_c(b, '"')) return -1;
+    for (const char *q = ks; q < ke; q++) {
+        if ((*q == '"' || *q == '\\') && kl_buf_c(b, '\\')) return -1;
+        if (kl_buf_c(b, *q)) return -1;
+    }
+    return kl_buf_s(b, "\":");
+}
+
+static int g4p_object(SB *b, G4P *p);
+
 static int g4p_value(SB *b, G4P *p) {
-    g4p_ws(p);
+    g4_ws(p);
     if (!strncmp(p->p, "<|\"|>", 5)) return g4p_str(b, p);
-    if (*p->p == '{' || *p->p == '[') {
-        char open = *p->p, close = open == '{' ? '}' : ']';
+    if (*p->p == '{') return g4p_object(b, p);
+    if (*p->p == '[') {
         p->p++;
-        if (kl_buf_c(b, open)) return -1;
-        g4p_ws(p);
+        if (kl_buf_c(b, '[')) return -1;
+        g4_ws(p);
         int first = 1;
-        while (*p->p && *p->p != close) {
+        while (*p->p && *p->p != ']') {
             if (!first && kl_buf_c(b, ',')) return -1;
             first = 0;
-            if (open == '{') {
-                g4p_ws(p);
-                const char *ks = p->p;
-                while (*p->p && *p->p != ':' && *p->p != ',' && *p->p != '}') p->p++;
-                const char *ke = p->p;
-                while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\n')) ke--;
-                if (ke == ks || *p->p != ':') return -1;
-                p->p++;
-                if (kl_buf_c(b, '"')) return -1;
-                for (const char *q = ks; q < ke; q++) {
-                    if ((*q == '"' || *q == '\\') && kl_buf_c(b, '\\')) return -1;
-                    if (kl_buf_c(b, *q)) return -1;
-                }
-                if (kl_buf_s(b, "\":")) return -1;
-            }
             if (g4p_value(b, p)) return -1;
-            g4p_ws(p);
-            if (*p->p == ',') { p->p++; g4p_ws(p); }
+            g4_ws(p);
+            if (*p->p == ',') { p->p++; g4_ws(p); }
             else break;
         }
-        if (*p->p != close) return -1;
+        if (*p->p != ']') return -1;
         p->p++;
-        return kl_buf_c(b, close);
+        return kl_buf_c(b, ']');
     }
     const char *s = p->p;
     while (*p->p && *p->p != ',' && *p->p != '}' && *p->p != ']') p->p++;
@@ -448,27 +451,15 @@ static int g4p_object(SB *b, G4P *p) {
     if (*p->p != '{') return -1;
     p->p++;
     if (kl_buf_c(b, '{')) return -1;
-    g4p_ws(p);
+    g4_ws(p);
     int first = 1;
     while (*p->p && *p->p != '}') {
         if (!first && kl_buf_c(b, ',')) return -1;
         first = 0;
-        g4p_ws(p);
-        const char *ks = p->p;
-        while (*p->p && *p->p != ':' && *p->p != ',' && *p->p != '}') p->p++;
-        const char *ke = p->p;
-        while (ke > ks && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\n')) ke--;
-        if (ke == ks || *p->p != ':') return -1;
-        p->p++;
-        if (kl_buf_c(b, '"')) return -1;
-        for (const char *q = ks; q < ke; q++) {
-            if ((*q == '"' || *q == '\\') && kl_buf_c(b, '\\')) return -1;
-            if (kl_buf_c(b, *q)) return -1;
-        }
-        if (kl_buf_s(b, "\":")) return -1;
+        if (g4p_key(b, p)) return -1;
         if (g4p_value(b, p)) return -1;
-        g4p_ws(p);
-        if (*p->p == ',') { p->p++; g4p_ws(p); }
+        g4_ws(p);
+        if (*p->p == ',') { p->p++; g4_ws(p); }
         else break;
     }
     if (*p->p != '}') return -1;
