@@ -1,6 +1,7 @@
 // debug_cli.c — see debug_cli.h.
 #define _GNU_SOURCE
 #include "debug_cli.h"
+#include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,14 +15,7 @@ static const char *home_dir(void) {
 
 static void json_str(FILE *f, const char *s) {
     fputc('"', f);
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '"' || *p == '\\') { fputc('\\', f); fputc(*p, f); }
-        else if (*p == '\n') fputs("\\n", f);
-        else if (*p == '\r') fputs("\\r", f);
-        else if (*p == '\t') fputs("\\t", f);
-        else if (*p < 0x20) fprintf(f, "\\u%04x", *p);
-        else fputc(*p, f);
-    }
+    kl_json_fput(f, s);
     fputc('"', f);
 }
 

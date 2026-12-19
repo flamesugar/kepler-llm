@@ -351,7 +351,6 @@ static int g4_declaration(SB *b, const ChatTool *t) {
             free(tmp.p);
         }
     }
-    (void)comma;
     return kl_buf_s(b, "}<tool|>");
 }
 

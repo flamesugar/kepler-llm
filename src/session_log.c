@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "session_log.h"
+#include "kl_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,22 +23,7 @@ struct SessionLog {
 
 static int parse_line(const char *line, char **role, char **text);
 
-static void json_escape(FILE *f, const char *s) {
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        switch (*p) {
-        case '"':  fputs("\\\"", f); break;
-        case '\\': fputs("\\\\", f); break;
-        case '\n': fputs("\\n", f); break;
-        case '\r': fputs("\\r", f); break;
-        case '\t': fputs("\\t", f); break;
-        default:
-            if (*p < 0x20) fprintf(f, "\\u%04x", *p);
-            else fputc(*p, f);
-        }
-    }
-}
-
-void slog_json_escape(FILE *f, const char *s) { json_escape(f, s); }
+void slog_json_escape(FILE *f, const char *s) { kl_json_fput(f, s); }
 
 static char *meta_path_for(const char *journal) {
     if (!journal || !*journal) return NULL;
@@ -264,9 +250,9 @@ int slog_append(SessionLog *l, const char *role, const char *text) {
     off_t at = ftello(l->fp);
     if (at < 0 || at > LONG_MAX) { l->broken = 1; return -1; }
     fputs("{\"role\":\"", l->fp);
-    json_escape(l->fp, role ? role : "");
+    kl_json_fput(l->fp, role ? role : "");
     fputs("\",\"content\":\"", l->fp);
-    json_escape(l->fp, text ? text : "");
+    kl_json_fput(l->fp, text ? text : "");
     fputs("\"}\n", l->fp);
     if (fflush(l->fp) != 0) {
         l->broken = 1;

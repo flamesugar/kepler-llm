@@ -5,6 +5,7 @@
 // stdin/stdout (stdio), and a Streamable HTTP endpoint (POST + JSON or SSE).
 #include "mcp.h"
 #include "kl_util.h"
+#include "kl_json.h"
 #include "clocksub.h"
 #include <ctype.h>
 #include <errno.h>
@@ -62,242 +63,25 @@ static int env_ms(const char *name, int def) {
     return def;
 }
 
-static char *fmt_alloc(const char *fmt, ...) {
-    va_list ap, aq;
-    va_start(ap, fmt);
-    va_copy(aq, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (n < 0) { va_end(aq); return NULL; }
-    char *s = malloc((size_t)n + 1);
-    if (s) vsnprintf(s, (size_t)n + 1, fmt, aq);
-    va_end(aq);
-    return s;
-}
-
 // ---- tiny JSON reader ------------------------------------------------------
-// Span-based: a Cur is always a subrange of the original message. Copying is
-// only done for short strings (keys, names, text) and for the final values we
-// hand back.
 
-typedef struct { const char *p, *e; } Cur;
-
-static void c_ws(Cur *c) {
-    while (c->p < c->e && (*c->p == ' ' || *c->p == '\t' ||
-                          *c->p == '\n' || *c->p == '\r')) c->p++;
+static char *member_str(KlJsonCur obj, const char *key) {
+    KlJsonCur v;
+    if (!kl_json_member(obj, key, &v)) return NULL;
+    return kl_json_str(&v);
 }
 
-static int c_skip(const char *p, const char *e, const char **out, int depth) {
-    if (depth > 64) return -1;
-    Cur c = { p, e };
-    c_ws(&c);
-    if (c.p >= c.e) return -1;
-    if (*c.p == '"') {
-        c.p++;
-        while (c.p < c.e && *c.p != '"') {
-            if (*c.p == '\\') { c.p++; if (c.p >= c.e) return -1; }
-            c.p++;
-        }
-        if (c.p >= c.e) return -1;
-        c.p++;
-        *out = c.p;
-        return 0;
-    }
-    if (*c.p == '{' || *c.p == '[') {
-        char open = *c.p, close = open == '{' ? '}' : ']';
-        c.p++;
-        c_ws(&c);
-        if (c.p < c.e && *c.p == close) { c.p++; *out = c.p; return 0; }
-        for (;;) {
-            if (open == '{') {
-                c_ws(&c);
-                if (c.p >= c.e || *c.p != '"') return -1;
-                const char *kp = NULL;
-                if (c_skip(c.p, c.e, &kp, depth + 1)) return -1;
-                c.p = kp;
-                c_ws(&c);
-                if (c.p >= c.e || *c.p != ':') return -1;
-                c.p++;
-            }
-            const char *vp = NULL;
-            if (c_skip(c.p, c.e, &vp, depth + 1)) return -1;
-            c.p = vp;
-            c_ws(&c);
-            if (c.p >= c.e) return -1;
-            if (*c.p == ',') { c.p++; continue; }
-            if (*c.p == close) { c.p++; *out = c.p; return 0; }
-            return -1;
-        }
-    }
-    // number / true / false / null
-    const char *s = c.p;
-    while (c.p < c.e && *c.p != ',' && *c.p != ']' && *c.p != '}' &&
-           *c.p != ' ' && *c.p != '\t' && *c.p != '\n' && *c.p != '\r') c.p++;
-    if (c.p == s) return -1;
-    *out = c.p;
-    return 0;
-}
-
-static char *c_str(Cur *c) {
-    c_ws(c);
-    if (c->p >= c->e || *c->p != '"') return NULL;
-    const char *p = c->p + 1;
-    size_t cap = 64, n = 0;
-    char *s = malloc(cap);
-    if (!s) return NULL;
-    while (p < c->e && *p != '"') {
-        unsigned char ch = (unsigned char)*p++;
-        char tmp[8];
-        size_t tn = 1;
-        tmp[0] = (char)ch;
-        if (ch == '\\' && p < c->e) {
-            char esc = *p++;
-            switch (esc) {
-            case 'n': tmp[0] = '\n'; break;
-            case 'r': tmp[0] = '\r'; break;
-            case 't': tmp[0] = '\t'; break;
-            case 'b': tmp[0] = '\b'; break;
-            case 'f': tmp[0] = '\f'; break;
-            case '"': tmp[0] = '"'; break;
-            case '\\': tmp[0] = '\\'; break;
-            case '/': tmp[0] = '/'; break;
-            case 'u': {
-                unsigned cp = 0;
-                if (p + 4 > c->e || kl_hex4(p, &cp)) { tmp[0] = '?'; break; }
-                p += 4;
-                if (cp >= 0xD800 && cp <= 0xDBFF &&
-                    p + 6 <= c->e && p[0] == '\\' && p[1] == 'u') {
-                    unsigned lo = 0;
-                    if (!kl_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        p += 6;
-                    }
-                }
-                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-                tn = kl_utf8_put(tmp, cp);
-                break;
-            }
-            default: tmp[0] = esc; break;
-            }
-        }
-        if (n + tn + 1 > cap) {
-            cap = (n + tn + 1) * 2;
-            char *np = realloc(s, cap);
-            if (!np) { free(s); return NULL; }
-            s = np;
-        }
-        memcpy(s + n, tmp, tn);
-        n += tn;
-    }
-    if (p >= c->e || *p != '"') { free(s); return NULL; }
-    c->p = p + 1;
-    s[n] = 0;
-    return s;
-}
-
-static int c_member(Cur obj, const char *key, Cur *val) {
-    Cur c = obj;
-    c_ws(&c);
-    if (c.p >= c.e || *c.p != '{') return 0;
-    c.p++;
-    for (;;) {
-        c_ws(&c);
-        if (c.p >= c.e || *c.p == '}') return 0;
-        Cur kc = c;
-        char *k = c_str(&kc);
-        if (!k) return 0;
-        int match = !strcmp(k, key);
-        free(k);
-        c = kc;
-        c_ws(&c);
-        if (c.p >= c.e || *c.p != ':') return 0;
-        c.p++;
-        Cur v = c;
-        const char *end = NULL;
-        if (c_skip(v.p, v.e, &end, 0)) return 0;
-        v.e = end;
-        c_ws(&v);               // drop the whitespace before the value
-        if (match) { *val = v; return 1; }
-        c.p = end;
-        c_ws(&c);
-        if (c.p < c.e && *c.p == ',') { c.p++; continue; }
-        return 0;
-    }
-}
-
-static char *member_str(Cur obj, const char *key) {
-    Cur v;
-    if (!c_member(obj, key, &v)) return NULL;
-    return c_str(&v);
-}
-
-static char *member_raw(Cur obj, const char *key) {
-    Cur v;
-    if (!c_member(obj, key, &v)) return NULL;
-    return fmt_alloc("%.*s", (int)(v.e - v.p), v.p);
-}
-
-// 1 = element, 0 = end, -1 = malformed.
-static int c_arr_next(Cur *arr, Cur *elem) {
-    c_ws(arr);
-    if (arr->p >= arr->e) return -1;
-    if (*arr->p == '[') arr->p++;
-    else if (*arr->p == ',') arr->p++;
-    else return -1;
-    c_ws(arr);
-    if (arr->p >= arr->e) return -1;
-    if (*arr->p == ']') { arr->p++; return 0; }
-    const char *end = NULL;
-    if (c_skip(arr->p, arr->e, &end, 0)) return -1;
-    elem->p = arr->p;
-    elem->e = end;
-    arr->p = end;
-    return 1;
-}
-
-static long long cur_ll(Cur v) {
-    char b[32];
-    size_t n = (size_t)(v.e - v.p);
-    if (n >= sizeof b) return -1;
-    memcpy(b, v.p, n);
-    b[n] = 0;
-    errno = 0;
-    char *end = NULL;
-    long long x = strtoll(b, &end, 10);
-    if (errno || end == b) return -1;
-    return x;
+static char *member_raw(KlJsonCur obj, const char *key) {
+    KlJsonCur v;
+    if (!kl_json_member(obj, key, &v)) return NULL;
+    return kl_asprintf("%.*s", (int)(v.e - v.p), v.p);
 }
 
 static char *json_escape(const char *s) {
-    size_t cap = strlen(s) * 2 + 8, n = 0;
-    char *out = malloc(cap);
-    if (!out) return NULL;
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        const char *rep = NULL;
-        char tmp[8];
-        if (c == '"') rep = "\\\"";
-        else if (c == '\\') rep = "\\\\";
-        else if (c == '\n') rep = "\\n";
-        else if (c == '\r') rep = "\\r";
-        else if (c == '\t') rep = "\\t";
-        else if (c < 0x20 || c == 0x7F) {
-            snprintf(tmp, sizeof tmp, "\\u%04x", c);
-            rep = tmp;
-        }
-        size_t rl = rep ? strlen(rep) : 1;
-        if (n + rl + 1 > cap) {
-            cap = (n + rl + 1) * 2;
-            char *np = realloc(out, cap);
-            if (!np) { free(out); return NULL; }
-            out = np;
-        }
-        if (rep) memcpy(out + n, rep, rl);
-        else out[n] = (char)c;
-        n += rl;
-    }
-    out[n] = 0;
-    return out;
+    KlBuf b = {0};
+    if (kl_json_escape(&b, s ? s : "")) { kl_buf_free(&b); return NULL; }
+    if (!b.p) return strdup("");
+    return b.p;
 }
 
 // ---- child process ---------------------------------------------------------
@@ -539,7 +323,7 @@ static int http_read_response(Hr *r, int need_body, HttpReply *p, char **err) {
     p->clen = -1;
     if (hr_line(r, line, sizeof line)) { *err = strdup("no HTTP response"); return -1; }
     if (sscanf(line, "HTTP/%*s %d", &p->status) != 1) {
-        *err = fmt_alloc("bad HTTP status line: %.80s", line);
+        *err = kl_asprintf("bad HTTP status line: %.80s", line);
         return -1;
     }
     for (;;) {
@@ -581,7 +365,7 @@ static int http_connect(Server *s, long deadline, char **err) {
     hints.ai_socktype = SOCK_STREAM;
     int g = getaddrinfo(s->host, s->port, &hints, &ai);
     if (g) {
-        *err = fmt_alloc("cannot resolve %s: %s", s->host, gai_strerror(g));
+        *err = kl_asprintf("cannot resolve %s: %s", s->host, gai_strerror(g));
         return -1;
     }
     int fd = -1;
@@ -608,7 +392,7 @@ static int http_connect(Server *s, long deadline, char **err) {
     }
     freeaddrinfo(ai);
     if (fd < 0) {
-        *err = fmt_alloc("cannot connect to %s:%s", s->host, s->port);
+        *err = kl_asprintf("cannot connect to %s:%s", s->host, s->port);
         return -1;
     }
     return fd;
@@ -699,9 +483,9 @@ static int http_reply_message(const HttpReply *p, long long id,
 static char *http_host_header(const Server *s) {
     int defport = !strcmp(s->port, "80");
     if (strchr(s->host, ':'))
-        return fmt_alloc("[%s]%s%s", s->host,
+        return kl_asprintf("[%s]%s%s", s->host,
                          defport ? "" : ":", defport ? "" : s->port);
-    return fmt_alloc("%s%s%s", s->host,
+    return kl_asprintf("%s%s%s", s->host,
                      defport ? "" : ":", defport ? "" : s->port);
 }
 
@@ -711,20 +495,20 @@ static int http_rpc(Server *s, const char *method, const char *params,
     long deadline = kllm_mono_ms() + timeout_ms;
     long long id = want_reply ? ++s->next_id : 0;
     char *msg = want_reply
-        ? fmt_alloc("{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}",
+        ? kl_asprintf("{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}",
                     id, method, params ? params : "{}")
-        : fmt_alloc("{\"jsonrpc\":\"2.0\",\"method\":\"%s\"%s%s}", method,
+        : kl_asprintf("{\"jsonrpc\":\"2.0\",\"method\":\"%s\"%s%s}", method,
                     params ? ",\"params\":" : "", params ? params : "");
     if (!msg) return -1;
 
     char *hosthdr = http_host_header(s);
-    char *sess = s->session ? fmt_alloc("Mcp-Session-Id: %s\r\n", s->session) : strdup("");
-    char *proto = s->proto ? fmt_alloc("MCP-Protocol-Version: %s\r\n", s->proto) : strdup("");
+    char *sess = s->session ? kl_asprintf("Mcp-Session-Id: %s\r\n", s->session) : strdup("");
+    char *proto = s->proto ? kl_asprintf("MCP-Protocol-Version: %s\r\n", s->proto) : strdup("");
     if (!hosthdr || !sess || !proto) {
         free(msg); free(hosthdr); free(sess); free(proto);
         return -1;
     }
-    char *req = fmt_alloc(
+    char *req = kl_asprintf(
         "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
         "Accept: application/json, text/event-stream\r\nContent-Length: %zu\r\n"
         "Connection: close\r\n%s%s\r\n%s",
@@ -780,10 +564,10 @@ static int http_rpc(Server *s, const char *method, const char *params,
     if (rep.status < 200 || rep.status >= 300) {
         if (result) {
             if (rep.body && rep.blen)
-                *result = fmt_alloc("HTTP %d from %s: %.200s",
+                *result = kl_asprintf("HTTP %d from %s: %.200s",
                                     rep.status, s->name, rep.body);
             else
-                *result = fmt_alloc("HTTP %d from %s", rep.status, s->name);
+                *result = kl_asprintf("HTTP %d from %s", rep.status, s->name);
         }
         http_reply_free(&rep);
         return -1;
@@ -793,7 +577,7 @@ static int http_rpc(Server *s, const char *method, const char *params,
     if (rc < 0) return -1;
     if (rc == 0 && want_reply) {
         if (result)
-            *result = fmt_alloc("no reply to %s from %s", method, s->name);
+            *result = kl_asprintf("no reply to %s from %s", method, s->name);
         return -1;
     }
     return 0;
@@ -810,7 +594,7 @@ static void http_delete(Server *s) {
     free(ce);
     if (fd < 0) return;
     char *host = http_host_header(s);
-    char *req = host ? fmt_alloc(
+    char *req = host ? kl_asprintf(
         "DELETE %s HTTP/1.1\r\nHost: %s\r\nMcp-Session-Id: %s\r\n"
         "MCP-Protocol-Version: %s\r\nContent-Length: 0\r\n"
         "Connection: close\r\n\r\n",
@@ -942,19 +726,19 @@ static int srv_spawn(Server *s) {
 // message (a notification or an unrelated id), 1 on a result, -1 on an error
 // (with *result set to the error text).
 static int rpc_reply(const char *line, long long id, char **result) {
-    Cur top = { line, line + strlen(line) };
-    Cur idv;
-    if (!c_member(top, "id", &idv)) return 0;
-    if (cur_ll(idv) != id) return 0;
-    Cur errv;
-    if (c_member(top, "error", &errv)) {
+    KlJsonCur top = { line, line + strlen(line) };
+    KlJsonCur idv;
+    if (!kl_json_member(top, "id", &idv)) return 0;
+    if (kl_json_ll(idv) != id) return 0;
+    KlJsonCur errv;
+    if (kl_json_member(top, "error", &errv)) {
         char *msg = member_str(errv, "message");
-        if (result) *result = msg ? msg : fmt_alloc("server error");
+        if (result) *result = msg ? msg : kl_asprintf("server error");
         return -1;
     }
-    Cur resv;
-    if (!c_member(top, "result", &resv)) return 0;
-    if (result) *result = fmt_alloc("%.*s", (int)(resv.e - resv.p), resv.p);
+    KlJsonCur resv;
+    if (!kl_json_member(top, "result", &resv)) return 0;
+    if (result) *result = kl_asprintf("%.*s", (int)(resv.e - resv.p), resv.p);
     return 1;
 }
 
@@ -963,7 +747,7 @@ static int srv_rpc(Server *s, const char *method, const char *params,
     if (result) *result = NULL;
     if (s->in_fd < 0 || s->out_fd < 0) return -1;
     long long id = ++s->next_id;
-    char *req = fmt_alloc(
+    char *req = kl_asprintf(
         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}\n",
         id, method, params ? params : "{}");
     if (!req) return -1;
@@ -982,12 +766,12 @@ static int srv_rpc(Server *s, const char *method, const char *params,
 
 static int parse_tool_list(Server *s, const char *res, const char *end,
                            char **next_cursor) {
-    Cur r = { res, end };
-    Cur tools;
-    if (!c_member(r, "tools", &tools)) return 0;
-    Cur arr = tools, el;
+    KlJsonCur r = { res, end };
+    KlJsonCur tools;
+    if (!kl_json_member(r, "tools", &tools)) return 0;
+    KlJsonCur arr = tools, el;
     int got;
-    while ((got = c_arr_next(&arr, &el)) == 1) {
+    while ((got = kl_json_arr_next(&arr, &el)) == 1) {
         char *name = member_str(el, "name");
         if (!name || !name[0]) { free(name); continue; }
         if (s->ntools >= MCP_MAX_TOOLS) { free(name); break; }
@@ -997,7 +781,7 @@ static int parse_tool_list(Server *s, const char *res, const char *end,
         size_t sl = strlen(s->name);
         char *exposed = (!strncmp(name, s->name, sl) && name[sl] == '_')
                       ? strdup(name)
-                      : fmt_alloc("%s_%s", s->name, name);
+                      : kl_asprintf("%s_%s", s->name, name);
         if (!orig || !exposed) { free(name); free(desc); free(schema); free(orig); free(exposed); break; }
         // Tool names go into the model's markup: keep them simple.
         for (char *p = exposed; *p; p++)
@@ -1009,7 +793,7 @@ static int parse_tool_list(Server *s, const char *res, const char *end,
             for (int i = 0; i < s->ntools; i++)
                 if (!strcmp(s->tools[i].name, exposed)) { clash = 1; break; }
             if (!clash) break;
-            char *nw = fmt_alloc("%s_%d", exposed, attempt + 2);
+            char *nw = kl_asprintf("%s_%d", exposed, attempt + 2);
             if (!nw) break;
             free(exposed);
             exposed = nw;
@@ -1037,7 +821,7 @@ static int http_start(Server *s) {
         else free(res);
         return -1;
     }
-    Cur r = { res, res + strlen(res) };
+    KlJsonCur r = { res, res + strlen(res) };
     char *pv = member_str(r, "protocolVersion");
     if (pv) { free(s->proto); s->proto = pv; }
     else if (!s->proto) s->proto = strdup("2025-03-26");
@@ -1052,7 +836,7 @@ static int http_start(Server *s) {
     char *cursor = NULL;
     for (int page = 0; page < 64; page++) {
         char *params = cursor && *cursor
-            ? fmt_alloc("{\"cursor\":\"%s\"}", cursor) : strdup("{}");
+            ? kl_asprintf("{\"cursor\":\"%s\"}", cursor) : strdup("{}");
         free(cursor);
         cursor = NULL;
         if (!params) { s->err = strdup("out of memory"); return -1; }
@@ -1100,7 +884,7 @@ static int srv_start(Server *s) {
     char *cursor = NULL;
     for (int page = 0; page < 64; page++) {
         char *params = cursor && *cursor
-            ? fmt_alloc("{\"cursor\":\"%s\"}", cursor) : strdup("{}");
+            ? kl_asprintf("{\"cursor\":\"%s\"}", cursor) : strdup("{}");
         free(cursor);
         cursor = NULL;
         if (!params) { s->err = strdup("out of memory"); return -1; }
@@ -1142,7 +926,7 @@ McpSet *mcp_open(const char *conf_path, char **err) {
     FILE *f = conf_path && *conf_path ? fopen(conf_path, "rb") : NULL;
     if (!f) {
         if (err && conf_path && *conf_path)
-            *err = fmt_alloc("cannot read %s: %s", conf_path, strerror(errno));
+            *err = kl_asprintf("cannot read %s: %s", conf_path, strerror(errno));
         return NULL;
     }
     McpSet *set = calloc(1, sizeof *set);
@@ -1275,18 +1059,18 @@ int mcp_call(McpSet *set, const char *name, const char *args, char **out) {
     McpTool *tool = NULL;
     Server *s = server_for_tool(set, name, &tool);
     if (!s || !tool) {
-        *out = fmt_alloc("ERROR: no MCP tool named \"%s\".", name ? name : "");
+        *out = kl_asprintf("ERROR: no MCP tool named \"%s\".", name ? name : "");
         return -1;
     }
     if (!s->ok) {
-        *out = fmt_alloc("ERROR: MCP server \"%s\" is not running: %s",
+        *out = kl_asprintf("ERROR: MCP server \"%s\" is not running: %s",
                          s->name, s->err ? s->err : "unknown error");
         return -1;
     }
     char *en = json_escape(tool->orig);
     if (!en) { *out = strdup("ERROR: out of memory"); return -1; }
     const char *a = args && *args ? args : "{}";
-    char *params = fmt_alloc("{\"name\":\"%s\",\"arguments\":%s}", en, a);
+    char *params = kl_asprintf("{\"name\":\"%s\",\"arguments\":%s}", en, a);
     free(en);
     if (!params) { *out = strdup("ERROR: out of memory"); return -1; }
 
@@ -1304,27 +1088,27 @@ int mcp_call(McpSet *set, const char *name, const char *args, char **out) {
         return -1;
     }
 
-    Cur r = { res, res + strlen(res) };
+    KlJsonCur r = { res, res + strlen(res) };
     int is_err = 0;
-    Cur ev;
-    if (c_member(r, "isError", &ev)) {
-        long long b = cur_ll(ev);
+    KlJsonCur ev;
+    if (kl_json_member(r, "isError", &ev)) {
+        long long b = kl_json_ll(ev);
         is_err = b == 1 || (ev.p < ev.e && *ev.p == 't');
     }
     size_t cap = 256, n = 0;
     char *text = malloc(cap);
     if (!text) { free(res); *out = strdup("ERROR: out of memory"); return -1; }
     text[0] = 0;
-    Cur content;
-    if (c_member(r, "content", &content)) {
-        Cur arr = content, el;
+    KlJsonCur content;
+    if (kl_json_member(r, "content", &content)) {
+        KlJsonCur arr = content, el;
         int got;
-        while ((got = c_arr_next(&arr, &el)) == 1) {
+        while ((got = kl_json_arr_next(&arr, &el)) == 1) {
             char *piece = NULL;
             char *type = member_str(el, "type");
             if (type && !strcmp(type, "text")) piece = member_str(el, "text");
             free(type);
-            if (!piece) piece = fmt_alloc("%.*s", (int)(el.e - el.p), el.p);
+            if (!piece) piece = kl_asprintf("%.*s", (int)(el.e - el.p), el.p);
             if (!piece) continue;
             size_t pn = strlen(piece);
             if (n + pn + 2 > cap) {

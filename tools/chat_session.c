@@ -3,6 +3,7 @@
 // Split out of tools/chat.c (PLAN-DRAFT §9, phase R2). All functions here are
 // frontend-private; shared declarations are in chat_internal.h.
 #include "chat_internal.h"
+#include "kl_util.h"
 #include "oneshot.h"
 #include "clocksub.h"
 #include "runtime.h"
@@ -1125,20 +1126,6 @@ void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttf
     else fprintf(stderr, "%s\n", msg);
 }
 
-static void jesc(FILE *f, const char *s) {
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-        case '"':  fputs("\\\"", f); break;
-        case '\\': fputs("\\\\", f); break;
-        case '\n': fputs("\\n", f); break;
-        case '\r': fputs("\\r", f); break;
-        case '\t': fputs("\\t", f); break;
-        default:
-            if (*p < 0x20) fprintf(f, "\\u%04x", *p);
-            else fputc(*p, f);
-        }
-    }
-}
 
 typedef struct {
     FILE *f;
@@ -1152,9 +1139,9 @@ static int save_visit(void *vp, const char *role, const char *text) {
     if (!s->first) fputc(',', s->f);
     s->first = 0;
     fputs("{\"role\":\"", s->f);
-    jesc(s->f, role ? role : "");
+    kl_json_fput(s->f, role ? role : "");
     fputs("\",\"content\":\"", s->f);
-    jesc(s->f, text ? text : "");
+    kl_json_fput(s->f, text ? text : "");
     fputs("\"}", s->f);
     return 0;
 }
@@ -1169,9 +1156,9 @@ void save_chat(Chat *c, const char *path) {
     }
     FILE *f = fopen(path, "w");
     if (!f) { perror(path); return; }
-    fputs("{\"model\":\"", f); jesc(f, c->model ? c->model : ""); fputs("\",\"messages\":[", f);
+    fputs("{\"model\":\"", f); kl_json_fput(f, c->model ? c->model : ""); fputs("\",\"messages\":[", f);
     int first = 1, count = 0;
-    if (c->sys) { fputs("{\"role\":\"system\",\"content\":\"", f); jesc(f, c->sys); fputs("\"}", f); first = 0; count++; }
+    if (c->sys) { fputs("{\"role\":\"system\",\"content\":\"", f); kl_json_fput(f, c->sys); fputs("\"}", f); first = 0; count++; }
     if (c->log && slog_count(c->log) > 0) {
         SaveCtx s = { f, first };
         slog_each(c->log, 0, -1, save_visit, &s);
@@ -1185,15 +1172,15 @@ void save_chat(Chat *c, const char *path) {
             first = 0;
             fputs("{\"role\":\"system\",\"content\":\"Earlier conversation "
                   "(compressed):\\n", f);
-            jesc(f, c->summary);
+            kl_json_fput(f, c->summary);
             fputs("\"}", f);
             count++;
         }
         for (int i = 0; i < c->n_hist; i++) {
             if (!first) fputc(',', f);
             first = 0;
-            fputs("{\"role\":\"", f); jesc(f, c->h_role[i]);
-            fputs("\",\"content\":\"", f); jesc(f, c->h_text[i]); fputs("\"}", f);
+            fputs("{\"role\":\"", f); kl_json_fput(f, c->h_role[i]);
+            fputs("\",\"content\":\"", f); kl_json_fput(f, c->h_text[i]); fputs("\"}", f);
             count++;
         }
     }

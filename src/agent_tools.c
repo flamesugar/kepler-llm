@@ -134,19 +134,6 @@ int agent_tool_expand_path(const char *in, char *out, size_t cap) {
     return 0;
 }
 
-static char *fmt_alloc(const char *fmt, ...) {
-    va_list ap, aq;
-    va_start(ap, fmt);
-    va_copy(aq, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (n < 0) { va_end(aq); return NULL; }
-    char *s = malloc((size_t)n + 1);
-    if (s) vsnprintf(s, (size_t)n + 1, fmt, aq);
-    va_end(aq);
-    return s;
-}
-
 // ---- tool declarations -----------------------------------------------------
 
 static const ChatTool g_agent[] = {
@@ -281,7 +268,7 @@ char *agent_arg_dup(const char *json, const char *key) {
     const char *e = v;
     while (*e && *e != ',' && *e != '}' && *e != '\n' && *e != '\r') e++;
     while (e > v && (e[-1] == ' ' || e[-1] == '\t')) e--;
-    return fmt_alloc("%.*s", (int)(e - v), v);
+    return kl_asprintf("%.*s", (int)(e - v), v);
 }
 
 int agent_arg_str(const char *json, const char *key, char *out, size_t cap) {
@@ -311,11 +298,11 @@ char *agent_tool_summary(const char *name, const char *args) {
     if (!strcmp(name, "read_file")) {
         char path[512];
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
-            return fmt_alloc("read_file(%s)", path);
+            return kl_asprintf("read_file(%s)", path);
     } else if (!strcmp(name, "list_dir")) {
         char path[512];
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
-            return fmt_alloc("list_dir(%s)", path);
+            return kl_asprintf("list_dir(%s)", path);
         return strdup("list_dir(.)");
     } else if (!strcmp(name, "write_file")) {
         char path[512];
@@ -323,12 +310,12 @@ char *agent_tool_summary(const char *name, const char *args) {
         size_t n = content ? strlen(content) : 0;
         free(content);
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
-            return fmt_alloc("write_file(%s, %zu bytes)", path, n);
+            return kl_asprintf("write_file(%s, %zu bytes)", path, n);
     } else if (!strcmp(name, "run_command")) {
         char cmd[160];
         if (agent_arg_str(args, "command", cmd, sizeof cmd) == 0) {
             for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
-            return fmt_alloc("run_command($ %s)", cmd);
+            return kl_asprintf("run_command($ %s)", cmd);
         }
     }
     return strdup(name);
@@ -391,7 +378,7 @@ static int tool_read_file(const char *args, char **out) {
         return -1;
     }
     if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
-        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
     int off = agent_arg_int(args, "offset", 1);
@@ -402,7 +389,7 @@ static int tool_read_file(const char *args, char **out) {
 
     FILE *f = fopen(path, "rb");
     if (!f) {
-        *out = fmt_alloc("ERROR: cannot open %s: %s", path, strerror(errno));
+        *out = kl_asprintf("ERROR: cannot open %s: %s", path, strerror(errno));
         return -1;
     }
     Buf b = {0};
@@ -414,7 +401,7 @@ static int tool_read_file(const char *args, char **out) {
         lineno++;
         if (memchr(line, 0, (size_t)lr)) {
             free(line); free(b.p); fclose(f);
-            *out = fmt_alloc("ERROR: %s looks like a binary file (NUL byte at line %d).", path, lineno);
+            *out = kl_asprintf("ERROR: %s looks like a binary file (NUL byte at line %d).", path, lineno);
             return -1;
         }
         if (lineno < off) continue;
@@ -434,9 +421,9 @@ static int tool_read_file(const char *args, char **out) {
 
     if (kept == 0) {
         if (lineno == 0) {
-            *out = fmt_alloc("(%s is empty)", path);
+            *out = kl_asprintf("(%s is empty)", path);
         } else {
-            *out = fmt_alloc("(offset %d is past the end of %s, %d lines)", off, path, lineno);
+            *out = kl_asprintf("(offset %d is past the end of %s, %d lines)", off, path, lineno);
         }
         free(b.p);
         return 0;
@@ -460,13 +447,13 @@ static int tool_list_dir(const char *args, char **out) {
     agent_arg_str(args, "path", raw, sizeof raw);
     if (!raw[0]) snprintf(raw, sizeof raw, ".");
     if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
-        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
 
     DIR *d = opendir(path);
     if (!d) {
-        *out = fmt_alloc("ERROR: cannot open directory %s: %s", path, strerror(errno));
+        *out = kl_asprintf("ERROR: cannot open directory %s: %s", path, strerror(errno));
         return -1;
     }
     char **names = NULL;
@@ -503,7 +490,7 @@ static int tool_list_dir(const char *args, char **out) {
     if (!b.p) { *out = strdup("ERROR: out of memory"); return -1; }
     if (b.n == 0) {
         free(b.p);
-        *out = fmt_alloc("(%s is empty)", path);
+        *out = kl_asprintf("(%s is empty)", path);
         return 0;
     }
     if (more || b.n >= LIST_MAX_BYTES) {
@@ -524,13 +511,13 @@ static int tool_write_file(const char *args, char **out) {
         return -1;
     }
     if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
-        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
     {
         struct stat st;
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
-            *out = fmt_alloc("ERROR: refusing to overwrite existing image %s; "
+            *out = kl_asprintf("ERROR: refusing to overwrite existing image %s; "
                              "choose a new path (for example a .txt file on the "
                              "Desktop) unless the user explicitly asked to edit it.", path);
             return -1;
@@ -544,23 +531,23 @@ static int tool_write_file(const char *args, char **out) {
     size_t n = strlen(content);
     if (n > WRITE_MAX_BYTES) {
         free(content);
-        *out = fmt_alloc("ERROR: refusing to write %zu bytes (limit %d).", n, WRITE_MAX_BYTES);
+        *out = kl_asprintf("ERROR: refusing to write %zu bytes (limit %d).", n, WRITE_MAX_BYTES);
         return -1;
     }
     FILE *f = fopen(path, "wb");
     if (!f) {
         free(content);
-        *out = fmt_alloc("ERROR: cannot write %s: %s", path, strerror(errno));
+        *out = kl_asprintf("ERROR: cannot write %s: %s", path, strerror(errno));
         return -1;
     }
     size_t wr = fwrite(content, 1, n, f);
     int bad = wr != n || fclose(f) != 0;
     free(content);
     if (bad) {
-        *out = fmt_alloc("ERROR: short write to %s", path);
+        *out = kl_asprintf("ERROR: short write to %s", path);
         return -1;
     }
-    *out = fmt_alloc("wrote %zu bytes to %s", n, path);
+    *out = kl_asprintf("wrote %zu bytes to %s", n, path);
     return 0;
 }
 
@@ -683,7 +670,7 @@ static int refuse_image_overwrite(const char *cmd, char **out) {
         if (agent_tool_expand_path(raw, path, sizeof path) != 0) continue;
         struct stat st;
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
-            *out = fmt_alloc("ERROR: refusing to overwrite existing image %s with "
+            *out = kl_asprintf("ERROR: refusing to overwrite existing image %s with "
                              "shell redirection; use write_file with a new path "
                              "(for example a .txt file on the Desktop).", path);
             return -1;
@@ -705,14 +692,14 @@ static int tool_run_command(const char *args, char **out) {
     int pfd[2];
     if (pipe(pfd)) {
         free(cmd);
-        *out = fmt_alloc("ERROR: pipe: %s", strerror(errno));
+        *out = kl_asprintf("ERROR: pipe: %s", strerror(errno));
         return -1;
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(pfd[0]); close(pfd[1]);
         free(cmd);
-        *out = fmt_alloc("ERROR: fork: %s", strerror(errno));
+        *out = kl_asprintf("ERROR: fork: %s", strerror(errno));
         return -1;
     }
     if (pid == 0) {
@@ -807,19 +794,19 @@ static int tool_view_image(const char *args, char **out) {
         return -1;
     }
     if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
-        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
     struct stat st;
     if (stat(path, &st) || !S_ISREG(st.st_mode)) {
-        *out = fmt_alloc("ERROR: cannot read image %s: %s", path, strerror(errno));
+        *out = kl_asprintf("ERROR: cannot read image %s: %s", path, strerror(errno));
         return -1;
     }
     if (st.st_size == 0) {
-        *out = fmt_alloc("ERROR: image %s is empty.", path);
+        *out = kl_asprintf("ERROR: image %s is empty.", path);
         return -1;
     }
-    *out = fmt_alloc("Image %s (%lld bytes):\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
+    *out = kl_asprintf("Image %s (%lld bytes):\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
                      path, (long long)st.st_size, path);
     return 0;
 }
@@ -1019,7 +1006,7 @@ static int tool_screenshot(const char *args, char **out) {
     agent_arg_str(args, "url", url, sizeof url);
     if (agent_arg_str(args, "path", raw, sizeof raw)) raw[0] = 0;
     if (raw[0] && agent_tool_expand_path(raw, path, sizeof path) != 0) {
-        *out = fmt_alloc("ERROR: path too long: %s", raw);
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
     if (!path[0]) {
@@ -1028,17 +1015,17 @@ static int tool_screenshot(const char *args, char **out) {
         snprintf(path, sizeof path, "%s/kepler-shot-%d-%lld.png", dir, (int)getpid(), kllm_mono_ms());
     }
     if (url[0] && strncmp(url, "http", 4)) {
-        *out = fmt_alloc("ERROR: screenshot url must start with http:// or https://");
+        *out = kl_asprintf("ERROR: screenshot url must start with http:// or https://");
         return -1;
     }
     int rc = url[0] ? capture_url(url, path) : capture_desktop(path);
     if (rc || !file_ok(path)) {
         const char *why = url[0] ? "Playwright is not installed or the page failed to load"
                                  : "no screenshot backend worked (install grim/gnome-screenshot, or python3-gi for the GNOME portal)";
-        *out = fmt_alloc("ERROR: screenshot failed: %s.", why);
+        *out = kl_asprintf("ERROR: screenshot failed: %s.", why);
         return -1;
     }
-    *out = fmt_alloc("Screenshot saved to %s.\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE, path, path);
+    *out = kl_asprintf("Screenshot saved to %s.\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE, path, path);
     return 0;
 }
 
@@ -1053,6 +1040,6 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return tool_screenshot(args, out);
-    *out = fmt_alloc("ERROR: unknown tool \"%s\". Available: read_file, list_dir, view_image, write_file, run_command, screenshot.", name);
+    *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, view_image, write_file, run_command, screenshot.", name);
     return -1;
 }

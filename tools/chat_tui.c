@@ -83,9 +83,7 @@ void ui_footer_update(long gen, double tps) {
 }
 
 void ui_write_out(const char *s, size_t n) {
-    if (ui_on()) cui_append(g_cui, CUI_ASSIST, s, n);
-    else if (oneshot_quiet_on() || oneshot_json_on()) oneshot_answer_add(s, n);
-    else { fwrite(s, 1, n, stdout); fflush(stdout); }
+    ui_stream(CUI_ASSIST, s, n);
 }
 
 void ui_stream(CuiStyle st, const char *s, size_t n) {

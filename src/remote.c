@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "clocksub.h"
 #include "kl_util.h"
+#include "kl_json.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,7 +25,6 @@
 #endif
 
 typedef KlBuf Sb;
-typedef struct { const char *p, *e; } Cur;
 
 struct Remote {
     char url[256];       // normalized handle (llama://host:port or cloud://model)
@@ -44,207 +44,10 @@ static volatile sig_atomic_t *g_interrupt;
 
 void remote_set_interrupt(volatile sig_atomic_t *flag) { g_interrupt = flag; }
 
-// ---- tiny JSON reader -----------------------------------------------------
-
-static void c_ws(Cur *c) {
-    while (c->p < c->e && (*c->p == ' ' || *c->p == '\t' ||
-                          *c->p == '\n' || *c->p == '\r')) c->p++;
-}
-
-static int c_skip(const char *p, const char *e, const char **out, int depth) {
-    if (depth > 64) return -1;
-    Cur c = { p, e };
-    c_ws(&c);
-    if (c.p >= c.e) return -1;
-    if (*c.p == '"') {
-        c.p++;
-        while (c.p < c.e && *c.p != '"') {
-            if (*c.p == '\\') { c.p++; if (c.p >= c.e) return -1; }
-            c.p++;
-        }
-        if (c.p >= c.e) return -1;
-        c.p++;
-        *out = c.p;
-        return 0;
-    }
-    if (*c.p == '{' || *c.p == '[') {
-        char open = *c.p, close = open == '{' ? '}' : ']';
-        c.p++;
-        c_ws(&c);
-        if (c.p < c.e && *c.p == close) { c.p++; *out = c.p; return 0; }
-        for (;;) {
-            if (open == '{') {
-                c_ws(&c);
-                if (c.p >= c.e || *c.p != '"') return -1;
-                const char *kp = NULL;
-                if (c_skip(c.p, c.e, &kp, depth + 1)) return -1;
-                c.p = kp;
-                c_ws(&c);
-                if (c.p >= c.e || *c.p != ':') return -1;
-                c.p++;
-            }
-            const char *vp = NULL;
-            if (c_skip(c.p, c.e, &vp, depth + 1)) return -1;
-            c.p = vp;
-            c_ws(&c);
-            if (c.p >= c.e) return -1;
-            if (*c.p == ',') { c.p++; continue; }
-            if (*c.p == close) { c.p++; *out = c.p; return 0; }
-            return -1;
-        }
-    }
-    const char *s = c.p;
-    while (c.p < c.e && *c.p != ',' && *c.p != ']' && *c.p != '}' &&
-           *c.p != ' ' && *c.p != '\t' && *c.p != '\n' && *c.p != '\r') c.p++;
-    if (c.p == s) return -1;
-    *out = c.p;
-    return 0;
-}
-
-static char *c_str(Cur *c) {
-    c_ws(c);
-    if (c->p >= c->e || *c->p != '"') return NULL;
-    const char *p = c->p + 1;
-    size_t cap = 64, n = 0;
-    char *s = malloc(cap);
-    if (!s) return NULL;
-    while (p < c->e && *p != '"') {
-        unsigned char ch = (unsigned char)*p++;
-        unsigned char tmp[4];
-        size_t tn = 1;
-        tmp[0] = ch;
-        if (ch == '\\' && p < c->e) {
-            char esc = *p++;
-            switch (esc) {
-            case 'n': tmp[0] = '\n'; break;
-            case 'r': tmp[0] = '\r'; break;
-            case 't': tmp[0] = '\t'; break;
-            case 'b': tmp[0] = '\b'; break;
-            case 'f': tmp[0] = '\f'; break;
-            case '"': tmp[0] = '"'; break;
-            case '\\': tmp[0] = '\\'; break;
-            case '/': tmp[0] = '/'; break;
-            case 'u': {
-                unsigned cp = 0;
-                if (p + 4 > c->e || kl_hex4(p, &cp)) { tmp[0] = '?'; break; }
-                p += 4;
-                if (cp >= 0xD800 && cp <= 0xDBFF &&
-                    p + 6 <= c->e && p[0] == '\\' && p[1] == 'u') {
-                    unsigned lo = 0;
-                    if (!kl_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        p += 6;
-                    }
-                }
-                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-                tn = kl_utf8_put((char *)tmp, cp);
-                break;
-            }
-            default: tmp[0] = (unsigned char)esc; break;
-            }
-        }
-        if (n + tn + 1 > cap) {
-            cap = (n + tn + 1) * 2;
-            char *np = realloc(s, cap);
-            if (!np) { free(s); return NULL; }
-            s = np;
-        }
-        memcpy(s + n, tmp, tn);
-        n += tn;
-    }
-    if (p >= c->e || *p != '"') { free(s); return NULL; }
-    c->p = p + 1;
-    s[n] = 0;
-    return s;
-}
-
-static int c_member(Cur obj, const char *key, Cur *val) {
-    Cur c = obj;
-    c_ws(&c);
-    if (c.p >= c.e || *c.p != '{') return 0;
-    c.p++;
-    for (;;) {
-        c_ws(&c);
-        if (c.p >= c.e || *c.p == '}') return 0;
-        Cur kc = c;
-        char *k = c_str(&kc);
-        if (!k) return 0;
-        int match = !strcmp(k, key);
-        free(k);
-        c = kc;
-        c_ws(&c);
-        if (c.p >= c.e || *c.p != ':') return 0;
-        c.p++;
-        Cur v = c;
-        const char *end = NULL;
-        if (c_skip(v.p, v.e, &end, 0)) return 0;
-        v.e = end;
-        c_ws(&v);
-        if (match) { *val = v; return 1; }
-        c.p = end;
-        c_ws(&c);
-        if (c.p < c.e && *c.p == ',') { c.p++; continue; }
-        return 0;
-    }
-}
-
-static long long cur_ll(Cur v) {
-    char b[40];
-    size_t n = (size_t)(v.e - v.p);
-    if (n >= sizeof b) return -1;
-    memcpy(b, v.p, n);
-    b[n] = 0;
-    char *end = NULL;
-    errno = 0;
-    long long x = strtoll(b, &end, 10);
-    if (errno || end == b) return -1;
-    return x;
-}
-
-static double cur_double(Cur v) {
-    char b[64];
-    size_t n = (size_t)(v.e - v.p);
-    if (n >= sizeof b) return -1;
-    memcpy(b, v.p, n);
-    b[n] = 0;
-    return atof(b);
-}
-
-static int cur_bool(Cur v) {
-    c_ws(&v);
-    return v.p < v.e && *v.p == 't';
-}
-
-static int c_arr_next(Cur *arr, Cur *elem) {
-    c_ws(arr);
-    if (arr->p >= arr->e) return -1;
-    if (*arr->p == '[') arr->p++;
-    else if (*arr->p == ',') arr->p++;
-    else return -1;
-    c_ws(arr);
-    if (arr->p >= arr->e) return -1;
-    if (*arr->p == ']') { arr->p++; return 0; }
-    const char *end = NULL;
-    if (c_skip(arr->p, arr->e, &end, 0)) return -1;
-    elem->p = arr->p;
-    elem->e = end;
-    arr->p = end;
-    return 1;
-}
+// ---- JSON output ----------------------------------------------------------
 
 static void sb_json_n(Sb *b, const char *s, size_t n) {
-    kl_buf_add(b, "\"", 1);
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '"') kl_buf_add(b, "\\\"", 2);
-        else if (c == '\\') kl_buf_add(b, "\\\\", 2);
-        else if (c == '\n') kl_buf_add(b, "\\n", 2);
-        else if (c == '\r') kl_buf_add(b, "\\r", 2);
-        else if (c == '\t') kl_buf_add(b, "\\t", 2);
-        else if (c < 0x20) kl_buf_addf(b, "\\u%04x", c);
-        else kl_buf_add(b, (const char *)&c, 1);
-    }
-    kl_buf_add(b, "\"", 1);
+    (void)kl_json_quote_n(b, s, n);
 }
 
 static void sb_json(Sb *b, const char *s) {
@@ -725,9 +528,9 @@ static int cloud_config(char *base, size_t bcap, char *key, size_t kcap) {
         char *body = NULL;
         size_t bn = 0;
         if (read_small_file(path, &body, &bn) == 0) {
-            Cur root = { body, body + bn }, v;
-            if (c_member(root, "forwardKey", &v)) {
-                char *s = c_str(&v);
+            KlJsonCur root = { body, body + bn }, v;
+            if (kl_json_member(root, "forwardKey", &v)) {
+                char *s = kl_json_str(&v);
                 if (s) {
                     snprintf(key, kcap, "%s", s);
                     free(s);
@@ -755,19 +558,19 @@ static int cloud_ctx(const char *model) {
     char *body = NULL;
     size_t bn = 0;
     if (read_small_file(path, &body, &bn) != 0) return ctx;
-    Cur root = { body, body + bn }, entries, row;
-    if (c_member(root, "entries", &entries)) {
-        while (c_arr_next(&entries, &row) == 1) {
-            Cur idv;
-            if (!c_member(row, "id", &idv)) continue;
-            char *id = c_str(&idv);
+    KlJsonCur root = { body, body + bn }, entries, row;
+    if (kl_json_member(root, "entries", &entries)) {
+        while (kl_json_arr_next(&entries, &row) == 1) {
+            KlJsonCur idv;
+            if (!kl_json_member(row, "id", &idv)) continue;
+            char *id = kl_json_str(&idv);
             if (!id) continue;
             int match = !strcmp(id, model);
             free(id);
             if (!match) continue;
-            Cur cv;
-            if (c_member(row, "context_length", &cv)) {
-                long long v = cur_ll(cv);
+            KlJsonCur cv;
+            if (kl_json_member(row, "context_length", &cv)) {
+                long long v = kl_json_ll(cv);
                 if (v > 0 && v < 100000000) ctx = (int)v;
             }
             break;
@@ -822,18 +625,18 @@ static int cloud_model_ids(const char *base, const char *key,
     if (cloud_request_json(base, key, "GET", "/models", NULL, 0, 3000,
                            &resp, &rn, err, errcap))
         return -1;
-    Cur root = { resp, resp + rn }, data, e;
-    if (!c_member(root, "data", &data)) {
+    KlJsonCur root = { resp, resp + rn }, data, e;
+    if (!kl_json_member(root, "data", &data)) {
         snprintf(err, errcap, "gateway /models has no data list");
         free(resp);
         return -1;
     }
     int cap = 0, n = 0;
     char **ids = NULL;
-    while (c_arr_next(&data, &e) == 1) {
-        Cur idv;
-        if (!c_member(e, "id", &idv)) continue;
-        char *id = c_str(&idv);
+    while (kl_json_arr_next(&data, &e) == 1) {
+        KlJsonCur idv;
+        if (!kl_json_member(e, "id", &idv)) continue;
+        char *id = kl_json_str(&idv);
         if (!id || !*id) { free(id); continue; }
         if (n == cap) {
             int nc = cap ? cap * 2 : 16;
@@ -875,12 +678,12 @@ static int cloud_has_model(const char *base, const char *key, const char *model,
 }
 
 static int json_tokens(const char *body, size_t n) {
-    Cur root = { body, body + n };
-    Cur a;
-    if (!c_member(root, "tokens", &a)) return -1;
+    KlJsonCur root = { body, body + n };
+    KlJsonCur a;
+    if (!kl_json_member(root, "tokens", &a)) return -1;
     int count = 0;
-    Cur e;
-    while (c_arr_next(&a, &e) == 1) count++;
+    KlJsonCur e;
+    while (kl_json_arr_next(&a, &e) == 1) count++;
     return count;
 }
 
@@ -922,22 +725,22 @@ static int remote_tokenize_raw(const char *url, const char *text, int *count,
 // ---- probe / discovery ----------------------------------------------------
 
 static int parse_props(const char *body, size_t n, RemoteInfo *out) {
-    Cur root = { body, body + n };
-    Cur v;
+    KlJsonCur root = { body, body + n };
+    KlJsonCur v;
     out->ctx = 0;
     out->model[0] = 0;
-    if (c_member(root, "n_ctx", &v)) out->ctx = (int)cur_ll(v);
-    if (c_member(root, "model_path", &v)) {
-        char *s = c_str(&v);
+    if (kl_json_member(root, "n_ctx", &v)) out->ctx = (int)kl_json_ll(v);
+    if (kl_json_member(root, "model_path", &v)) {
+        char *s = kl_json_str(&v);
         if (s) { snprintf(out->model, sizeof out->model, "%s", s); free(s); }
     }
-    if (!out->model[0] && c_member(root, "model_alias", &v)) {
-        char *s = c_str(&v);
+    if (!out->model[0] && kl_json_member(root, "model_alias", &v)) {
+        char *s = kl_json_str(&v);
         if (s) { snprintf(out->model, sizeof out->model, "%s", s); free(s); }
     }
-    if (!out->ctx && c_member(root, "default_generation_settings", &v)) {
-        Cur d;
-        if (c_member(v, "n_ctx", &d)) out->ctx = (int)cur_ll(d);
+    if (!out->ctx && kl_json_member(root, "default_generation_settings", &v)) {
+        KlJsonCur d;
+        if (kl_json_member(v, "n_ctx", &d)) out->ctx = (int)kl_json_ll(d);
     }
     return out->ctx > 0;
 }
@@ -1231,13 +1034,13 @@ static int cloud_sse_event(const char *js, int *final, Sb *content,
                            int *usage_out, int *usage_in,
                            CloudCall *calls, int ncalls,
                            char *err, size_t errcap) {
-    Cur root = { js, js + strlen(js) }, v;
-    if (c_member(root, "error", &v)) {
-        char *m = c_str(&v);
+    KlJsonCur root = { js, js + strlen(js) }, v;
+    if (kl_json_member(root, "error", &v)) {
+        char *m = kl_json_str(&v);
         if (!m) {
-            Cur ev;
-            if (c_member(v, "message", &ev)) m = c_str(&ev);
-            if (!m && c_member(v, "detail", &ev)) m = c_str(&ev);
+            KlJsonCur ev;
+            if (kl_json_member(v, "message", &ev)) m = kl_json_str(&ev);
+            if (!m && kl_json_member(v, "detail", &ev)) m = kl_json_str(&ev);
         }
         if (!m) {
             size_t rn = (size_t)(v.e - v.p);
@@ -1249,21 +1052,21 @@ static int cloud_sse_event(const char *js, int *final, Sb *content,
         }
         return -1;
     }
-    if (c_member(root, "usage", &v)) {
-        Cur u;
-        if (c_member(v, "prompt_tokens", &u)) *usage_pt = (int)cur_ll(u);
-        if (c_member(v, "completion_tokens", &u)) *usage_gt = (int)cur_ll(u);
+    if (kl_json_member(root, "usage", &v)) {
+        KlJsonCur u;
+        if (kl_json_member(v, "prompt_tokens", &u)) *usage_pt = (int)kl_json_ll(u);
+        if (kl_json_member(v, "completion_tokens", &u)) *usage_gt = (int)kl_json_ll(u);
         if (*usage_pt > 0) *usage_out = 1;
         if (*usage_gt > 0) *usage_in = 1;
     }
-    Cur choices, choice;
-    if (!c_member(root, "choices", &choices)) return 0;
-    if (c_arr_next(&choices, &choice) != 1) return 0;
-    Cur d = {0}, seg;
-    int has_body = c_member(choice, "delta", &d) || c_member(choice, "message", &d);
+    KlJsonCur choices, choice;
+    if (!kl_json_member(root, "choices", &choices)) return 0;
+    if (kl_json_arr_next(&choices, &choice) != 1) return 0;
+    KlJsonCur d = {0}, seg;
+    int has_body = kl_json_member(choice, "delta", &d) || kl_json_member(choice, "message", &d);
     if (has_body) {
-        if (c_member(d, "content", &seg)) {
-            char *s = c_str(&seg);
+        if (kl_json_member(d, "content", &seg)) {
+            char *s = kl_json_str(&seg);
             if (s) {
                 size_t len = strlen(s);
                 if (len) {
@@ -1281,16 +1084,16 @@ static int cloud_sse_event(const char *js, int *final, Sb *content,
     // OpenAI tool calls are admitted by OFM only when the request declared
     // tools. Accumulate their JSON arguments and replay them in Qwen's XML
     // dialect below, so chat's existing agent loop can execute them.
-    if (has_body && c_member(d, "tool_calls", &seg)) {
-        Cur item;
-        while (c_arr_next(&seg, &item) == 1) {
-            Cur iv, fv, sv;
+    if (has_body && kl_json_member(d, "tool_calls", &seg)) {
+        KlJsonCur item;
+        while (kl_json_arr_next(&seg, &item) == 1) {
+            KlJsonCur iv, fv, sv;
             int idx = -1;
-            if (c_member(item, "index", &iv)) idx = (int)cur_ll(iv);
+            if (kl_json_member(item, "index", &iv)) idx = (int)kl_json_ll(iv);
             if (idx < 0 || idx >= ncalls) continue;
-            if (c_member(item, "function", &fv)) {
-                if (c_member(fv, "name", &sv)) {
-                    char *nm = c_str(&sv);
+            if (kl_json_member(item, "function", &fv)) {
+                if (kl_json_member(fv, "name", &sv)) {
+                    char *nm = kl_json_str(&sv);
                     if (nm) {
                         const char *local = !strcmp(nm, "read") ? "read_file"
                                           : !strcmp(nm, "shell") ? "run_command" : nm;
@@ -1298,15 +1101,15 @@ static int cloud_sse_event(const char *js, int *final, Sb *content,
                         free(nm);
                     }
                 }
-                if (c_member(fv, "arguments", &sv)) {
-                    char *part = c_str(&sv);
+                if (kl_json_member(fv, "arguments", &sv)) {
+                    char *part = kl_json_str(&sv);
                     if (part) { kl_buf_add(&calls[idx].args, part, strlen(part)); free(part); }
                 }
             }
         }
     }
-    if (c_member(choice, "finish_reason", &seg)) {
-        c_ws(&seg);
+    if (kl_json_member(choice, "finish_reason", &seg)) {
+        kl_json_ws(&seg);
         if (seg.p < seg.e && *seg.p != 'n') *final = 1;
     }
     return 0;
@@ -1321,10 +1124,10 @@ static int sse_process(Remote *r, const char *line, int *final,
     const char *js = line + 5;
     while (*js == ' ') js++;
     if (!strcmp(js, "[DONE]")) { *final = 1; return 0; }
-    Cur root = { js, js + strlen(js) };
-    Cur v;
-    if (c_member(root, "content", &v)) {
-        char *s = c_str(&v);
+    KlJsonCur root = { js, js + strlen(js) };
+    KlJsonCur v;
+    if (kl_json_member(root, "content", &v)) {
+        char *s = kl_json_str(&v);
         if (s) {
             size_t n = strlen(s);
             if (n) {
@@ -1338,14 +1141,14 @@ static int sse_process(Remote *r, const char *line, int *final,
             free(s);
         }
     }
-    if (c_member(root, "tokens_predicted", &v)) *predicted = (int)cur_ll(v);
-    if (c_member(root, "tokens_evaluated", &v)) *evaluated = (int)cur_ll(v);
-    if (c_member(root, "timings", &v)) {
-        Cur t;
-        if (c_member(v, "prompt_ms", &t)) *prompt_ms = cur_double(t);
-        if (c_member(v, "predicted_ms", &t)) *pred_ms = cur_double(t);
+    if (kl_json_member(root, "tokens_predicted", &v)) *predicted = (int)kl_json_ll(v);
+    if (kl_json_member(root, "tokens_evaluated", &v)) *evaluated = (int)kl_json_ll(v);
+    if (kl_json_member(root, "timings", &v)) {
+        KlJsonCur t;
+        if (kl_json_member(v, "prompt_ms", &t)) *prompt_ms = kl_json_double(t);
+        if (kl_json_member(v, "predicted_ms", &t)) *pred_ms = kl_json_double(t);
     }
-    if (c_member(root, "stop", &v) && cur_bool(v)) *final = 1;
+    if (kl_json_member(root, "stop", &v) && kl_json_bool(v)) *final = 1;
     return 0;
 }
 

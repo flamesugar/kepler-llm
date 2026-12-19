@@ -13,7 +13,7 @@ typedef struct {
     int  ctx;                  // context size in tokens
     int  n_gpu_layers;         // -1 = all, 0 = CPU only, N = first N layers on GPU
     char backend[16];          // auto | gpu | cpu
-    char kv_type[16];          // f16 | q8_0 | q4_0 (sets both K and V)
+    char kv_type[16];          // legacy alias: writes both kv_k and kv_v
     char kv_k[16];             // K cache: f16 | q8_0 (q4_0 is clamped to q8_0)
     char kv_v[16];             // V cache: f16 | q8_0 | q4_0
     int  flash;                // accepted for compatibility; tiled prefill is always on
@@ -80,8 +80,9 @@ typedef struct {
 
 // Read only the GGUF header/tensor table — no weights are loaded.
 int  kc_plan(const char *path, const KeplerConfig *c, KcPlan *p);
-// Same, but with a device budget already queried by the caller (pass 0, 0 to
-// probe). Used by the runtime so one load uses one snapshot of free VRAM.
+// Same, but with a device budget already queried by the caller (0, 0
+// means no GPU probe). Used by the runtime so one load uses one snapshot of
+// free VRAM.
 int  kc_plan_budget(const char *path, const KeplerConfig *c, KcPlan *p,
                     unsigned long long free_b, unsigned long long total_b);
 // Header-only variant: no CUDA device query (budget/free stay 0).

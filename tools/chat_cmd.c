@@ -198,8 +198,8 @@ void cfg_from_chat(Chat *c) {
 }
 
 
-// Apply the settings struct to the live session. A mode change resets the
-// context, exactly like /mode.
+// Apply the settings struct to the live session. A mode change keeps the
+// conversation, exactly like /mode.
 void chat_apply_cfg(Chat *c) {
     ChatConfig *g = &c->cfg;
     g_lang_ru = !strcmp(g->lang, "ru");
@@ -218,8 +218,9 @@ void chat_apply_cfg(Chat *c) {
     c->max_steps = g->max_steps;
     int m = !strcmp(g->mode, "agent") ? MODE_AGENT
           : !strcmp(g->mode, "plan") ? MODE_PLAN : MODE_CHAT;
+    int mode_changed = (m != c->mode);
     mode_switch(c, m);
-    mcp_sync(c);                 // /set mcp on|off takes effect at once
+    if (!mode_changed) mcp_sync(c); // mode_switch already syncs on a change
     if (g->log) history_open(c); // /set log on|off takes effect at once
     else history_close(c);
     mouse_set(g->mouse);

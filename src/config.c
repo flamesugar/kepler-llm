@@ -52,14 +52,6 @@ void kc_defaults(KeplerConfig *c) {
 
 // ---------------------------------------------------------------- helpers
 
-static void expand_tilde(const char *in, char *out, size_t cap) {
-    if (in[0] == '~' && (in[1] == '/' || in[1] == 0)) {
-        snprintf(out, cap, "%s%s", home_dir(), in + 1);
-    } else {
-        snprintf(out, cap, "%s", in);
-    }
-}
-
 static int parse_bool(const char *v) {
     return !strcmp(v, "1") || !strcmp(v, "on") || !strcmp(v, "true") ||
            !strcmp(v, "yes") || !strcmp(v, "flash") || !strcmp(v, "enabled");
@@ -101,9 +93,9 @@ void kc_export_kv(const KeplerConfig *c) {
 int kc_set(KeplerConfig *c, const char *key, const char *val) {
     // Accept both "section.key" and a bare key from the matching section.
     if (!strcmp(key, "model.dir") || !strcmp(key, "model_dir")) {
-        expand_tilde(val, c->model_dir, sizeof c->model_dir);
+        kl_expand_tilde_home(val, c->model_dir, sizeof c->model_dir, home_dir());
     } else if (!strcmp(key, "model.file") || !strcmp(key, "model")) {
-        expand_tilde(val, c->model, sizeof c->model);
+        kl_expand_tilde_home(val, c->model, sizeof c->model, home_dir());
     } else if (!strcmp(key, "model.ctx") || !strcmp(key, "ctx")) {
         c->ctx = !strcmp(val, "auto") ? 0 : atoi(val);
     } else if (!strcmp(key, "model.n_gpu_layers") || !strcmp(key, "n_gpu_layers")) {
@@ -427,12 +419,11 @@ typedef struct {
     char arch[64];
     int block_count, n_embd, n_ff, n_head, n_head_kv, head_dim, nextn, interval;
     int conv_kernel, d_inner, d_state, dt_rank, n_group;
-    int gemma4, head_dim_swa, shared_kv, ple_dim;
+    int gemma4, head_dim_swa, shared_kv;
     unsigned char swa[256];
     int n_swa;
     int n_vocab, ctx_train;
     unsigned long long emb_bytes, head_bytes;
-    int has_output;
 } Probe;
 
 static int skip_meta_val(Rd *r, uint32_t type) {
@@ -522,7 +513,6 @@ static void handle_meta(Probe *p, const char *key, uint32_t type, Rd *r) {
     if (!strcmp(suf, "attention.key_length")) { SCALAR_U(p->head_dim); return; }
     if (!strcmp(suf, "attention.key_length_swa")) { SCALAR_U(p->head_dim_swa); return; }
     if (!strcmp(suf, "attention.shared_kv_layers")) { SCALAR_U(p->shared_kv); return; }
-    if (!strcmp(suf, "embedding_length_per_layer_input")) { SCALAR_U(p->ple_dim); return; }
     if (!strcmp(suf, "nextn_predict_layers")) { SCALAR_U(p->nextn); return; }
     if (!strcmp(suf, "context_length")) { SCALAR_U(p->ctx_train); return; }
     if (!strcmp(suf, "full_attention_interval")) { SCALAR_U(p->interval); return; }
@@ -585,7 +575,6 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
             p.emb_bytes = nb;
         } else if (!strcmp(name, "output.weight")) {
             p.head_bytes = nb;
-            p.has_output = 1;
         }
     }
     if (r.err) fprintf(stderr, "[probe] parse error at byte %lld of %lld (kv=%llu tensors=%llu)\n",

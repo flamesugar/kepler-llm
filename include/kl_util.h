@@ -40,11 +40,16 @@ static inline const char *kl_home(void) {
     return h && *h ? h : "";
 }
 
-static inline void kl_expand_tilde(const char *in, char *out, size_t cap) {
+static inline void kl_expand_tilde_home(const char *in, char *out, size_t cap,
+                                        const char *home) {
     if (in && in[0] == '~' && (in[1] == 0 || in[1] == '/'))
-        snprintf(out, cap, "%s%s", kl_home(), in + 1);
+        snprintf(out, cap, "%s%s", home ? home : "", in + 1);
     else
         snprintf(out, cap, "%s", in ? in : "");
+}
+
+static inline void kl_expand_tilde(const char *in, char *out, size_t cap) {
+    kl_expand_tilde_home(in, out, cap, kl_home());
 }
 
 static inline char *kl_trim(char *s) {
@@ -60,6 +65,26 @@ static inline char *kl_strndup(const char *s, size_t n) {
     if (n) memcpy(r, s, n);
     r[n] = 0;
     return r;
+}
+
+// printf-style allocation. The va_list variant consumes `ap` like vsnprintf.
+static inline char *kl_vasprintf(const char *fmt, va_list ap) {
+    va_list aq;
+    va_copy(aq, ap);
+    int n = vsnprintf(NULL, 0, fmt, aq);
+    va_end(aq);
+    if (n < 0) return NULL;
+    char *s = malloc((size_t)n + 1);
+    if (s) vsnprintf(s, (size_t)n + 1, fmt, ap);
+    return s;
+}
+
+static inline char *kl_asprintf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char *s = kl_vasprintf(fmt, ap);
+    va_end(ap);
+    return s;
 }
 
 static inline void kl_mkdir_p(const char *path) {
@@ -188,6 +213,65 @@ static inline void kl_buf_free(KlBuf *b) {
     free(b->p);
     b->p = NULL;
     b->n = b->cap = 0;
+}
+
+// JSON string escaping shared by the HTTP server, journals and tool calls.
+// `_n` writes the escaped bytes without surrounding quotes; `quote_n` adds
+// the quotes; `kl_json_fput` writes the raw escaped bytes to a FILE.
+static inline int kl_json_escape_n(KlBuf *b, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        const char *rep = NULL;
+        char tmp[8];
+        if (c == '"') rep = "\\\"";
+        else if (c == '\\') rep = "\\\\";
+        else if (c == '\b') rep = "\\b";
+        else if (c == '\f') rep = "\\f";
+        else if (c == '\n') rep = "\\n";
+        else if (c == '\r') rep = "\\r";
+        else if (c == '\t') rep = "\\t";
+        else if (c < 0x20 || c == 0x7F) {
+            snprintf(tmp, sizeof tmp, "\\u%04x", c);
+            rep = tmp;
+        }
+        if (rep) {
+            if (kl_buf_add(b, rep, strlen(rep))) return -1;
+        } else if (kl_buf_c(b, (char)c)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int kl_json_escape(KlBuf *b, const char *s) {
+    return kl_json_escape_n(b, s ? s : "", s ? strlen(s) : 0);
+}
+
+static inline int kl_json_quote_n(KlBuf *b, const char *s, size_t n) {
+    if (kl_buf_c(b, '"')) return -1;
+    if (kl_json_escape_n(b, s, n)) return -1;
+    return kl_buf_c(b, '"');
+}
+
+static inline int kl_json_quote(KlBuf *b, const char *s) {
+    return kl_json_quote_n(b, s ? s : "", s ? strlen(s) : 0);
+}
+
+static inline void kl_json_fput(FILE *f, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+        case '"':  fputs("\\\"", f); break;
+        case '\\': fputs("\\\\", f); break;
+        case '\b': fputs("\\b", f); break;
+        case '\f': fputs("\\f", f); break;
+        case '\n': fputs("\\n", f); break;
+        case '\r': fputs("\\r", f); break;
+        case '\t': fputs("\\t", f); break;
+        default:
+            if (*p < 0x20 || *p == 0x7F) fprintf(f, "\\u%04x", *p);
+            else fputc(*p, f);
+        }
+    }
 }
 
 #endif
