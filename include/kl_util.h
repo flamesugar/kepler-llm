@@ -101,6 +101,13 @@ static inline void kl_mkdir_p(const char *path) {
     mkdir(tmp, 0755);
 }
 
+// Back a byte cut off a UTF-8 continuation byte so a slice never ends inside
+// a multi-byte character. `s` is the source and `n` the copied byte count.
+static inline size_t kl_utf8_floor(const char *s, size_t n) {
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    return n;
+}
+
 // Parse exactly four hex digits; 0 on success, -1 on malformed input.
 static inline int kl_hex4(const char *p, unsigned *out) {
     unsigned v = 0;

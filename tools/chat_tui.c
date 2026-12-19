@@ -590,6 +590,21 @@ static int voice_stop_poll(void *ctx) {
     return now - g_voice_last_key_ms >= quiet;
 }
 
+// Drop the current input line after a cancellation, resetting the palette,
+// dictation counter and on-screen buffer.
+static void input_drop_line(LineEdit *e, int *pal, int *dict_parts) {
+    le_clear(e);
+    le_reset(e);
+    *pal = 0;
+    *dict_parts = 0;
+    if (ui_on()) {
+        cui_clear_palette(g_cui);
+        cui_set_input(g_cui, "", 0, 0);
+    } else {
+        fputs("^C\n", stdout);
+    }
+}
+
 char *read_message_tty(Chat *c, const char *prompt) {
     (void)prompt;
     LineEdit e;
@@ -709,16 +724,7 @@ char *read_message_tty(Chat *c, const char *prompt) {
         }
         if (r == -2) {                       // Ctrl-C while editing: drop line
             g_intr = 0;
-            le_clear(&e);
-            le_reset(&e);
-            pal = 0;
-            dict_parts = 0;
-            if (ui_on()) {
-                cui_clear_palette(g_cui);
-                cui_set_input(g_cui, "", 0, 0);
-            } else {
-                fputs("^C\n", stdout);
-            }
+            input_drop_line(&e, &pal, &dict_parts);
             continue;
         }
         if (r <= 0) { le_free(&e); return NULL; }
@@ -836,16 +842,7 @@ char *read_message_tty(Chat *c, const char *prompt) {
             }
             if (e.eof) { le_free(&e); return NULL; }
             if (e.cancel) {
-                le_clear(&e);
-                le_reset(&e);
-                pal = 0;
-                dict_parts = 0;
-                if (ui_on()) {
-                    cui_clear_palette(g_cui);
-                    cui_set_input(g_cui, "", 0, 0);
-                } else {
-                    fputs("^C\n", stdout);
-                }
+                input_drop_line(&e, &pal, &dict_parts);
                 continue;
             }
         }

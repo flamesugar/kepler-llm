@@ -12,6 +12,8 @@
 
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 typedef struct SessionLog SessionLog;
@@ -69,5 +71,22 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx);
 // Escape a string as JSON (without the surrounding quotes). Used to write the
 // journal and to export it as one JSON document.
 void slog_json_escape(FILE *f, const char *s);
+
+// True when `name` is a chat journal ("*.jsonl" with a non-empty stem).
+static inline int slog_is_journal_name(const char *name) {
+    if (!name) return 0;
+    size_t l = strlen(name);
+    return l >= 7 && strcmp(name + l - 6, ".jsonl") == 0;
+}
+
+// Size in MiB of the KV snapshot beside `journal`, 0 when absent.
+static inline long slog_snap_mb(const char *journal) {
+    char kv[PATH_MAX + 4];
+    struct stat st;
+    if (snprintf(kv, sizeof kv, "%s.kv", journal) < (int)sizeof kv &&
+        stat(kv, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
+        return (long)((st.st_size + 1048575) / 1048576);
+    return 0;
+}
 
 #endif

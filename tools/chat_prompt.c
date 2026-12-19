@@ -6,6 +6,7 @@
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "clocksub.h"
+#include "kl_util.h"
 #include "vision_find.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -441,10 +442,7 @@ char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
 
 // Back a byte cut off a UTF-8 continuation byte so a slice never ends inside a
 // multi-byte character. The digest and the tool budget both cut by bytes.
-size_t utf8_floor(const char *s, size_t n) {
-    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
-    return n;
-}
+size_t utf8_floor(const char *s, size_t n) { return kl_utf8_floor(s, n); }
 
 // Copy up to `budget` bytes of history [from,to) into a digest, extending the
 // previous one. Per-message slices are equal so every turn leaves a trace;

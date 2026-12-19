@@ -3,6 +3,7 @@
 
 #include "sessions_cli.h"
 #include "session_log.h"
+#include "kl_util.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -29,7 +30,7 @@ static void make_title(char *dst, size_t cap, const char *src) {
         n++;
     }
     if (src[n] && src[n] != '\n' && src[n] != '\r') {
-        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+        n = kl_utf8_floor(src, n);
         memcpy(dst + n, "...", 3);
         dst[n + 3] = 0;
         return;
@@ -54,8 +55,7 @@ int sessions_scan(SessionRow **out) {
     int n = 0, cap = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        size_t l = strlen(e->d_name);
-        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
+        if (!slog_is_journal_name(e->d_name)) continue;
         char path[PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
             (int)sizeof path) continue;
@@ -85,11 +85,7 @@ int sessions_scan(SessionRow **out) {
         make_title(r->title, sizeof r->title, first);
         free(first);
 
-        char kv[PATH_MAX + 4];
-        struct stat ks;
-        if (snprintf(kv, sizeof kv, "%s.kv", path) < (int)sizeof kv &&
-            stat(kv, &ks) == 0 && S_ISREG(ks.st_mode) && ks.st_size > 0)
-            r->snap_mb = (long)((ks.st_size + 1048575) / 1048576);
+        r->snap_mb = slog_snap_mb(path);
 
         SlogMeta m;
         if (slog_meta_read(path, &m) == 0) {

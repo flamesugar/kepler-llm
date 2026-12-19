@@ -211,8 +211,7 @@ static int session_list(SessionEntry **out) {
     int n = 0, cap = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        size_t l = strlen(e->d_name);
-        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
+        if (!slog_is_journal_name(e->d_name)) continue;
         char path[PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path)
             continue;
@@ -233,11 +232,7 @@ static int session_list(SessionEntry **out) {
         snprintf(s->path, sizeof s->path, "%s", path);
         s->mtime = st.st_mtime;
         s->msgs = msgs;
-        char kv[PATH_MAX + 4];
-        struct stat ks;
-        if (snprintf(kv, sizeof kv, "%s.kv", path) < (int)sizeof kv &&
-            stat(kv, &ks) == 0 && S_ISREG(ks.st_mode) && ks.st_size > 0)
-            s->snap_mb = (long)((ks.st_size + 1048575) / 1048576);
+        s->snap_mb = slog_snap_mb(path);
         SlogMeta jm;
         if (slog_meta_read(path, &jm) == 0) {
             char mn[40] = "";
@@ -292,8 +287,7 @@ static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
     int n = 0, cap = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        size_t l = strlen(e->d_name);
-        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
+        if (!slog_is_journal_name(e->d_name)) continue;
         char path[PATH_MAX];
         if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
             (int)sizeof path) continue;
@@ -452,6 +446,14 @@ static void resume_free(ResumeMsg *m, int n) {
     for (int i = 0; i < n; i++) { free(m[i].role); free(m[i].text); }
 }
 
+// Number of leading tool-result messages, capped at `max_drop`.
+static int tool_prefix_len(const ResumeMsg *m, int max_drop) {
+    int drop = 0;
+    while (drop < max_drop && m[drop].role && !strcmp(m[drop].role, "tool"))
+        drop++;
+    return drop;
+}
+
 // Newest `max` records that fit `budget` bytes, returned in chronological
 // order. A lone oversized last message is still kept: dropping it would make
 // /resume silently lose the answer the user is looking at.
@@ -475,8 +477,7 @@ static int resume_load(SessionLog *l, int n, int max, size_t budget,
     }
     // Starting on a tool result without its call confuses the model; fold it
     // into the first kept turn instead.
-    int drop = 0;
-    while (drop < got - 1 && out[drop].role && !strcmp(out[drop].role, "tool")) drop++;
+    int drop = tool_prefix_len(out, got > 1 ? got - 1 : 0);
     if (drop) {
         resume_free(out, drop);
         memmove(out, out + drop, sizeof *out * (size_t)(got - drop));
@@ -760,8 +761,7 @@ int resume_session(Chat *c, char *arg) {
             if (k > 0 && k < ctx && (!ctx || k <= ctx * 85 / 100)) break;
             k = -1;
             keep--;
-            while (keep > 0 && m[got - keep].role &&
-                   !strcmp(m[got - keep].role, "tool")) keep--;
+            keep -= tool_prefix_len(m + (got - keep), keep);
         }
     }
     // Prefer the per-turn chunking of the live session, so a snapshot can
