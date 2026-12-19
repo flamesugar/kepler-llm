@@ -118,7 +118,7 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
                                      S->d_apart[il], S->d_aml[il], S->d_out,
                                      S->d_pos, D, KVH, H / KVH, H, S->max_t,
                                      G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D),
-                                     S->kv_chunk, gt);
+                                     S->kv_dchunk, gt);
     }
     PMARK(P_GOPS);
 }

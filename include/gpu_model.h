@@ -113,8 +113,10 @@ typedef struct {
     unsigned long long d_mpos;                  // (t, h, w) mrope positions on device
     int max_t;
     int attn_ng;                                 // query rows the score scratch can hold
-    int kv_chunk;                                // keys per split-K block
-    int kv_nchunk;                               // chunks per head at max_t
+    int kv_chunk;                                // keys per split-K block (prefill)
+    int kv_nchunk;                               // chunks per head at max_t (prefill)
+    int kv_dchunk;                               // keys per split-K block (decode)
+    int kv_ndchunk;                              // chunks per head at max_t (decode)
 
     // per-token scratch (persistent, reused every layer)
     unsigned long long d_x, d_xn, d_attn, d_qkv_raw, d_qkv, d_z, d_out;
