@@ -27,7 +27,7 @@ CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -
 # GEMV goes from ~1.0x to ~1.3x (Q4_0) / ~1.6x (Q8) over -O2. The rest of the
 # tree stays at -O2.
 src/qfmt.o src/qfmt.pic.o src/qfmt_gemv.o src/qfmt_gemv.pic.o: CFLAGS += -O3
-src/vision.o src/vision.pic.o src/vision_gpu.o src/vision_gpu.pic.o src/vision_gemma4.o src/vision_gemma4.pic.o src/vision_gemma4_gpu.o src/vision_gemma4_gpu.pic.o: CFLAGS += -O3
+src/vision.o src/vision.pic.o src/vision_image.o src/vision_image.pic.o src/vision_gpu.o src/vision_gpu.pic.o src/vision_gemma4.o src/vision_gemma4.pic.o src/vision_gemma4_gpu.o src/vision_gemma4_gpu.pic.o: CFLAGS += -O3
 src/audio.o src/audio.pic.o src/audio_gemma4.o src/audio_gemma4.pic.o: CFLAGS += -O3
 CXXFLAGS += -Iinclude -Wall -Wextra
 LDLIBS  += -ldl -lm -pthread
@@ -50,7 +50,7 @@ R ?= 4
 W ?= 4
 
 SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/tts_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
-SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/runtime_snap.c src/runtime_spec.c src/runtime_media.c src/ngram.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/gpu_stream.c src/gpu_split.c src/vision.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c
+SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/runtime_snap.c src/runtime_spec.c src/runtime_media.c src/ngram.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/gpu_stream.c src/gpu_split.c src/vision.c src/vision_image.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # Terminal line editing is chat frontend code, not engine code: it links into
@@ -250,7 +250,7 @@ tools/serve: tools/serve.c tools/serve_chat.c tools/serve_audio.c tools/serve_im
 tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_log.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
