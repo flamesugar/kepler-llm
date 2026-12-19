@@ -491,7 +491,10 @@ startup the chat checks GitHub for a newer release; when one is available,
 a clickable `↑ vX.Y.Z` badge appears next to the version. Clicking it or
 running `/update` updates the installed copy (with confirmation),
 `/update check` only reports the version, and `update_check off` /
-`KLLM_UPDATE_CHECK=0` disables the check.
+`KLLM_UPDATE_CHECK=0` disables the check. Installation replaces files
+atomically, so updating works while `chat`/`serve` are running; restart them
+to pick up the new version (until then a running process keeps the old
+binary).
 `Ctrl+P` opens a command palette with descriptions and `Shift+Tab` cycles the
 modes. Mouse capture is on by default: the wheel and `PgUp`/`PgDn` scroll the
 transcript, while dragging over it selects and copies text (to the clipboard

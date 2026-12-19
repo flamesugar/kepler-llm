@@ -4,8 +4,8 @@
 // a child with a short timeout, the latest release tag is compared with the
 // running version, and the caller is notified from a background thread. If
 // neither tool nor the network is available the check simply stays silent.
-// The installer delegates to the release's install.sh, downloading it into a
-// temporary directory and running it with the detected install prefix.
+// The installer delegates to the repository's current install.sh, downloading
+// it into a temporary directory and running it with the detected prefix.
 #ifndef KLLM_UPDATE_CHECK_H
 #define KLLM_UPDATE_CHECK_H
 
@@ -53,7 +53,8 @@ void update_check_stop(UpdateCheck *uc);
 int  update_check_target(UpdateCheck *uc, char *out, size_t cap);
 
 // Download and install `version` (normalized, with or without leading v) into
-// the detected prefix via the release's install.sh. Returns 0 on success.
+// the detected prefix via the repository's current install.sh. Returns 0 on
+// success.
 int  update_install(const char *version, char *err, size_t errcap);
 
 #endif

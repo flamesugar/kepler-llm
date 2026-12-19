@@ -24,6 +24,51 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t kepler-llm)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
+# Copy the staged archive tree into dst. Existing files are replaced by
+# rename(2) from a sibling staging directory, never opened for writing:
+# a running kepler/chat/serve binary keeps its old inode instead of failing
+# the whole install with ETXTBSY ("Text file busy"). The staging directory
+# lives inside dst so every move stays on the same filesystem.
+install_tree() {
+    ist_src=$1
+    ist_dst=$2
+    ist_stage="$ist_dst/.kepler-install.$$"
+    rm -rf "$ist_stage"
+    mkdir -p "$ist_stage" || die "cannot create a staging directory in $ist_dst"
+    if ! cp -a "$ist_src"/. "$ist_stage"/; then
+        rm -rf "$ist_stage"
+        die "cannot stage the archive for $ist_dst"
+    fi
+
+    if ! ( cd "$ist_stage" && find . -type d -print ) > "$tmp/install-dirs"; then
+        rm -rf "$ist_stage"
+        die "cannot list directories in the archive"
+    fi
+    while IFS= read -r ist_d; do
+        mkdir -p "$ist_dst/$ist_d" || {
+            rm -rf "$ist_stage"
+            die "cannot create directories in $ist_dst"
+        }
+    done < "$tmp/install-dirs"
+
+    if ! ( cd "$ist_stage" && find . \( -type f -o -type l \) -print ) > "$tmp/install-files"; then
+        rm -rf "$ist_stage"
+        die "cannot list files in the archive"
+    fi
+    while IFS= read -r ist_f; do
+        ist_dir=${ist_f%/*}
+        mkdir -p "$ist_dst/$ist_dir" || {
+            rm -rf "$ist_stage"
+            die "cannot create a directory in $ist_dst"
+        }
+        mv -f "$ist_stage/$ist_f" "$ist_dst/$ist_f" || {
+            rm -rf "$ist_stage"
+            die "cannot replace $ist_dst/$ist_f"
+        }
+    done < "$tmp/install-files"
+    rm -rf "$ist_stage"
+}
+
 os=$(uname -s 2>/dev/null || echo unknown)
 arch=$(uname -m 2>/dev/null || echo unknown)
 
@@ -88,7 +133,7 @@ try_prebuilt() {
     fi
 
     mkdir -p "$PREFIX"
-    cp -a "$pre"/. "$PREFIX"/ || die "cannot copy the archive into $PREFIX"
+    install_tree "$pre" "$PREFIX"
     # The archive ships a PATH-based Exec= because the unpack location is not
     # known at build time. Point it at this prefix's binary now.
     d="$PREFIX/share/applications/kepler-chat.desktop"

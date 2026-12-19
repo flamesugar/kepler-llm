@@ -436,8 +436,7 @@ int update_install(const char *version, char *err, size_t errcap) {
     snprintf(script, sizeof script, "%s/install.sh", tmp);
     char url[512];
     snprintf(url, sizeof url,
-             "https://raw.githubusercontent.com/" UPDATE_CHECK_REPO "/%s/install.sh",
-             tag);
+             "https://raw.githubusercontent.com/" UPDATE_CHECK_REPO "/main/install.sh");
 
     char body[CAPTURE_MAX];
     int rc = fetch_url_raw(url, body, sizeof body, err, errcap);
@@ -449,8 +448,10 @@ int update_install(const char *version, char *err, size_t errcap) {
         return -1;
     }
 
-    // Run the release's installer as a child with the release tag and the
-    // detected prefix. Output is captured so a failure can be explained.
+    // Run the repository's installer (not the target tag's, so installer
+    // fixes reach updates whose release tag predates them) with the target
+    // tag and the detected prefix. Output is captured so a failure can be
+    // explained.
     int pfd[2];
     if (pipe(pfd) != 0) {
         unlink(script);

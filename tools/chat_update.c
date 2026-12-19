@@ -80,11 +80,26 @@ static int update_confirm(const char *tag) {
         else { chat_log("%s ", q); fflush(stdout); }
         int ok = 0;
         for (;;) {
-            unsigned char k = 0;
+            unsigned char k = 0, k2 = 0;
             int r = read_key(&k);
             if (r <= 0) break;
-            if (k == 'y' || k == 'Y') { ok = 1; break; }
-            if (k == '\r' || k == '\n' || k == 'n' || k == 'N' || k == 0x1b) break;
+            int yes = (k == 'y' || k == 'Y');
+            int no = (k == 'n' || k == 'N' || k == '\r' || k == '\n' ||
+                      k == 0x1b);
+            // Russian layout: physical y -> н/Н (also d/Д), matching the
+            // tool-approval prompt; n -> т/Т.
+            if (k == 0xD0 || k == 0xD1) {
+                if (read_key(&k2) != 1) break;
+                if (k == 0xD0) {
+                    if (k2 == 0xBD || k2 == 0x9D ||
+                        k2 == 0xB4 || k2 == 0x94) yes = 1;
+                    else if (k2 == 0xA2) no = 1;
+                } else if (k2 == 0x82) {
+                    no = 1;
+                }
+            }
+            if (yes) { ok = 1; break; }
+            if (no) break;
         }
         if (ui_on()) cui_set_ask(g_cui, NULL);
         return ok;
@@ -93,7 +108,12 @@ static int update_confirm(const char *tag) {
     fflush(stdout);
     char ans[32] = "";
     if (!fgets(ans, sizeof ans, stdin)) return 0;
-    return ans[0] == 'y' || ans[0] == 'Y';
+    const unsigned char *p = (const unsigned char *)ans;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == 'y' || *p == 'Y') return 1;
+    if (*p == 0xD0 && (p[1] == 0xBD || p[1] == 0x9D ||
+                       p[1] == 0xB4 || p[1] == 0x94)) return 1;
+    return 0;
 }
 
 static int update_apply(Chat *c, const char *tag) {

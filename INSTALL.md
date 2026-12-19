@@ -193,6 +193,11 @@ make -j"$(nproc)"
 make install
 ```
 
+Both replace installed binaries and libraries atomically (write a sibling
+temp file, then rename), so updating works even while `serve` or `chat` is
+running. Restart those processes to use the new version; an already-running
+process keeps the old binary until then.
+
 ## Troubleshooting
 
 **`libcuda.so` not found / GPU not usable.** Install or repair the NVIDIA

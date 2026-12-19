@@ -20,6 +20,7 @@ jobs:
         run: |
           make test-fast
           make pull-test
+          make install-test
       - name: Memory check (CPU-only)
         run: |
           sudo apt-get update -qq
@@ -54,3 +55,4 @@ jobs:
         run: |
           make test-fast ARCHFLAGS="-msse2"
           make pull-test
+          make install-test

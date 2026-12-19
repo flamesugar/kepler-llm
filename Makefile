@@ -114,7 +114,7 @@ TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(TOOLS)
 
@@ -299,6 +299,10 @@ python-test: lib
 # Model downloader: local file:// copy, no re-download, bad-magic rejection.
 pull-test: tools/kepler
 	sh tests/test_pull.sh ./tools/kepler
+
+# Prebuilt install.sh: replaces files atomically while a binary is executing.
+install-test:
+	sh tests/test_install.sh
 
 # HTTP robustness of tools/serve. Needs KLLM_MODEL, so it is a local check;
 # without the variable it prints a skip and exits 0 (safe for CI).

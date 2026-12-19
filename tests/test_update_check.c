@@ -80,10 +80,36 @@ int main(void) {
     snprintf(curl, sizeof curl, "%s/curl", bin);
     // Write more than one pipe buffer and exit at once: the parent must drain
     // everything after the child is gone, not just the first 4 KB block.
+    // The same stub serves the installer for the update_install check below;
+    // it fails unless update_install asks for main/install.sh and passes the
+    // target tag, prebuilt flag and prefix through to the child shell.
     put_exe(curl,
         "#!/bin/sh\n"
-        "head -c 100000 /dev/zero | tr '\\0' ' '\n"
-        "printf '%s\\n' '<feed><entry><link href=\"https://github.com/x/y/releases/tag/v0.2.0\"/></entry></feed>'\n");
+        "for a do url=$a; done\n"
+        "case \"$url\" in\n"
+        "  */releases.atom)\n"
+        "    head -c 100000 /dev/zero | tr '\\0' ' '\n"
+        "    printf '%s\\n' '<feed><entry><link href=\"https://github.com/x/y/releases/tag/v0.2.0\"/></entry></feed>'\n"
+        "    ;;\n"
+        "  */main/install.sh)\n"
+        "    cat <<'SCRIPT'\n"
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "if [ \"$KEPLER_VERSION\" != v9.9.9 ]; then\n"
+        "  echo 'simulated install failure' >&2\n"
+        "  exit 3\n"
+        "fi\n"
+        "[ \"$KEPLER_REF\" = v9.9.9 ] || { echo 'bad ref' >&2; exit 4; }\n"
+        "[ \"$KEPLER_PREBUILT\" = 1 ] || { echo 'bad prebuilt flag' >&2; exit 5; }\n"
+        "[ \"$PREFIX\" = \"$KEPLER_TEST_PREFIX\" ] || { echo 'bad prefix' >&2; exit 6; }\n"
+        "[ -z \"${KEPLER_TARBALL:-}\" ] || { echo 'tarball leaked' >&2; exit 7; }\n"
+        "mkdir -p \"$PREFIX\"\n"
+        "printf '%s\\n' \"$KEPLER_VERSION\" > \"$PREFIX/updated\"\n"
+        "echo \"installed $KEPLER_VERSION\"\n"
+        "SCRIPT\n"
+        "    ;;\n"
+        "  *) echo \"unexpected URL: $url\" >&2; exit 22;;\n"
+        "esac\n");
     char oldpath[2048];
     snprintf(oldpath, sizeof oldpath, "%s", getenv("PATH") ? getenv("PATH") : "");
     char newpath[2600];
@@ -113,6 +139,34 @@ int main(void) {
     char err[128] = "";
     check(update_install("not a version", err, sizeof err) < 0 && err[0],
           "install: rejects an invalid version before touching the system");
+
+    // update_install fetches the repository installer and runs it with the
+    // target tag and detected prefix; no network touches this stub.
+    char pfx[560];
+    snprintf(pfx, sizeof pfx, "%s/prefix", dir);
+    setenv("KEPLER_PREFIX", pfx, 1);
+    setenv("KEPLER_TEST_PREFIX", pfx, 1);
+    setenv("KEPLER_TARBALL", "/should/not/leak", 1);
+    char ierr[256] = "";
+    check(update_install("v9.9.9", ierr, sizeof ierr) == 0,
+          "install: runs the repository installer with the target tag");
+    char marker[620], got[64] = "";
+    snprintf(marker, sizeof marker, "%s/updated", pfx);
+    FILE *mf = fopen(marker, "rb");
+    if (mf) {
+        if (!fgets(got, sizeof got, mf)) got[0] = 0;
+        fclose(mf);
+    }
+    check(!strcmp(got, "v9.9.9\n"), "install: installer saw version, ref and prefix");
+    ierr[0] = 0;
+    check(update_install("v9.9.8", ierr, sizeof ierr) < 0 &&
+          strstr(ierr, "simulated install failure") != NULL,
+          "install: reports the installer's last error line");
+    unlink(marker);
+    rmdir(pfx);
+    unsetenv("KEPLER_PREFIX");
+    unsetenv("KEPLER_TEST_PREFIX");
+    unsetenv("KEPLER_TARBALL");
 
     unlink(curl);
     rmdir(bin);
