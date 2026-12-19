@@ -657,7 +657,12 @@ static const char *find_json_call(const char *s, const char **end) {
         if (depth) return NULL;
         char *obj = kl_strndup(p, (size_t)(q - p));
         if (!obj) return NULL;
-        int hit = strstr(obj, "\"name\"\"") != NULL || strstr(obj, "\"name\" ") != NULL;
+        int hit = 0;
+        for (const char *nm = obj; (nm = strstr(nm, "\"name\"")) != NULL; nm++) {
+            const char *v = nm + 6;
+            while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r') v++;
+            if (*v == ':') { hit = 1; break; }
+        }
         free(obj);
         if (hit) { *end = q; return p; }
     }

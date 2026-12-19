@@ -263,6 +263,19 @@ static void test_prompt(void) {
     check(chat_detect_mode("plain text") == CHAT_MODE_GENERIC, "detect: no markers is generic");
     check(chat_detect_mode(NULL) == CHAT_MODE_GENERIC, "detect: NULL is generic");
 
+    // OpenAI-style JSON tool call: the standard `"name":` form must parse.
+    {
+        ChatToolCalls tc; char *clean = NULL;
+        const char *txt = "Before {\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"}} after";
+        chat_parse_calls_mode(txt, CHAT_MODE_JSON, &tc, &clean);
+        check(tc.n == 1 && !strcmp(tc.v[0].name, "read_file") &&
+              !strcmp(tc.v[0].args, "{\"path\":\"x\"}"),
+              "parse: JSON tool call");
+        check(clean && strstr(clean, "Before") && strstr(clean, "after"),
+              "parse: JSON tool call clean text");
+        chat_tool_calls_free(&tc); free(clean);
+    }
+
     // Blank lines around the tags (the model writes them) and a call with no
     // closing tag yet (cut off by the limit) must still parse.
     {
