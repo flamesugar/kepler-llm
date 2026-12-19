@@ -1,8 +1,8 @@
 // chat_tui.c — terminal raw mode, line editor loop, command palette and
 // transcript UI helpers.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R3). Frontend-private:
-// shared declarations live in chat_internal.h, the engine stays in kepler.h.
+// Frontend-private: shared declarations live in chat_internal.h, the engine
+// stays in kepler.h.
 #include "chat_internal.h"
 #include "oneshot.h"
 #include <stdio.h>

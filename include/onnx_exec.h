@@ -1,6 +1,6 @@
 // onnx_exec.h — native executor for the ONNX subset the engine needs.
 //
-// This is the "ours" side of T7.1/T7.3: the graph is parsed by onnx.c, weights
+// The graph is parsed by onnx.c, weights
 // stay in the model blob (no copy), and every operator is implemented here on
 // plain C buffers. onnxruntime is only a numerical reference in tests.
 #ifndef KLLM_ONNX_EXEC_H

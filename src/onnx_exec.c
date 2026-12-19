@@ -1,4 +1,4 @@
-// onnx_exec.c — ONNX-subset executor on plain C buffers (T7.1/T7.3).
+// onnx_exec.c — ONNX-subset executor on plain C buffers.
 //
 // Weights are borrowed from the model blob; activations are ours. Every op is
 // implemented directly; an unsupported op fails loudly with node name and type

@@ -1,8 +1,7 @@
 // chat_prompt.c — prompt rendering, context compaction, prefix cache and
 // vision feed.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R6). Frontend-private:
-// shared declarations live in chat_internal.h.
+// Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "clocksub.h"

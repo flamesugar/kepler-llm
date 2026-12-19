@@ -1,6 +1,6 @@
 // chat_session.c — journal, scrollback pages, in-memory history and stats.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R2). Saved sessions,
+// Saved sessions,
 // snapshots and /resume live in chat_resume.c. All functions here are
 // frontend-private; shared declarations are in chat_internal.h.
 #include "chat_internal.h"

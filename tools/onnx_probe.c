@@ -4,8 +4,8 @@
 //
 // Prints IR/opset, graph inputs/outputs, operator histogram and initializer
 // totals. The histogram also says which operators the native executor covers
-// on the CPU and on the card, and what share of the nodes can stay on device. This is the first step of the native audio path (T7.1): it shows
-// exactly which operators the converter and kernels must support.
+// on the CPU and on the card, and what share of the nodes can stay on device:
+// it shows which operators the converter and kernels must support.
 #include "onnx.h"
 #include "onnx_exec.h"
 

@@ -1,7 +1,6 @@
 // chat_turn.c — one dialog turn, tool approval and the REPL loop.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R5). Frontend-private:
-// shared declarations live in chat_internal.h.
+// Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "oneshot.h"

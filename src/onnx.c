@@ -2,7 +2,7 @@
 //
 // We parse protobuf by hand: no libprotobuf, no generated code. Every read is
 // checked against the buffer end, and unknown fields are skipped by wire type.
-// This is the ingest half of T7.1/T7.2; the converter consumes the structures.
+// The executor and converter consume these structures.
 #include "onnx.h"
 
 #include <errno.h>

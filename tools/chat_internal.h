@@ -1,8 +1,8 @@
 // chat_internal.h — declarations shared between the chat frontend modules.
 //
-// tools/chat.c is split by responsibility (see AGENT.md §3.6 and
-// PLAN-DRAFT §9). Everything here is frontend-private: the engine API stays
-// in include/kepler.h, never here.
+// tools/chat.c is split by responsibility into tools/chat_*.c. Everything
+// here is frontend-private: the engine API stays in include/kepler.h, never
+// here.
 #ifndef KEPLER_CHAT_INTERNAL_H
 #define KEPLER_CHAT_INTERNAL_H
 
@@ -133,7 +133,7 @@ void chat_speak_shutdown(void);     // stop and join the worker (safe twice)
 
 
 // ---- shared chat state and helpers ----------------------------------------
-// The frontend is split by responsibility (tools/chat_*.c, PLAN-DRAFT §9).
+// The frontend is split by responsibility (tools/chat_*.c).
 // Chat and the helpers shared across modules live here; engine API stays in
 // include/kepler.h.
 

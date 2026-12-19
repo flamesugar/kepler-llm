@@ -29,17 +29,21 @@
   между адаптерами. Attention/rope/conv не тащить в таблицу ради полноты:
   в vision attention — это два GEMM, в ONNX — граф.
 - **Модульность:** фронтенд чата разложен на модули (`tools/chat.c` —
-  CLI/main, рядом `chat_core.c`, `chat_session.c`, `chat_tui.c`,
-  `chat_panel.c`, `chat_turn.c`, `chat_prompt.c`, `chat_cmd.c`,
-  `chat_voice.c`, общие объявления — в `tools/chat_internal.h`).
-  Ядро и сервер тоже разнесены: `src/runtime.c` + `runtime_snap.c`,
-  `src/onnx_exec.c` + `onnx_exec_cpu.c` + `onnx_exec_gpu.c`,
-  `src/gpu.c` + `gpu_tune.c`, `src/chat_ui.c` + `chat_ui_render.c`,
-  `tools/serve.c` + `serve_http.c` + `serve_audio.c` + `serve_image.c` +
-  `serve_queue.c`. Крупные модули, которые ещё можно делить без смены
-  поведения: `src/qfmt_gemv.c`, `src/remote.c`, `src/mcp.c`,
-  `src/forward_cpu.c`, оставшиеся части `src/runtime.c` и `tools/serve.c`.
-  Новый код чата — в модуль, а не в `tools/chat.c`.
+  CLI/main, рядом `chat_core.c`, `chat_session.c`, `chat_resume.c`,
+  `chat_tui.c`, `chat_panel.c`, `chat_turn.c`, `chat_prompt.c`,
+  `chat_cmd.c`, `chat_update.c`, `chat_voice.c`, `chat_voice_preview.c`,
+  `chat_speak.c`; общие объявления — в `tools/chat_internal.h`).
+  Ядро, сервер и утилиты тоже разнесены: `src/runtime.c` + `runtime_gpu.c`
+  + `runtime_snap.c` + `runtime_spec.c` + `runtime_media.c`,
+  `src/onnx_exec.c` + `onnx_exec_cpu.c` + `onnx_exec_cpu_shape.c` +
+  `onnx_exec_gpu.c`, `src/gpu.c` + `gpu_tune.c`, `src/chat.c` +
+  `chat_render.c`, `src/chat_ui.c` + `chat_ui_render.c`, `src/remote.c` +
+  `remote_cloud.c`, `src/mcp.c` + `mcp_http.c`, `tools/serve.c` +
+  `serve_chat.c` + `serve_http.c` + `serve_audio.c` + `serve_image.c` +
+  `serve_queue.c`, `tools/kepler.c` + `kepler_runs.c`. Крупные модули,
+  которые ещё можно делить без смены поведения: `src/forward_cpu.c`,
+  `src/chat_ui_render.c`, а `src/qfmt_gemv.c` — горячее ядро, его трогаем
+  только при явном шве. Новый код чата — в модуль, а не в `tools/chat.c`.
 - **Железо:** в глубину проверены Kepler (`sm_30`) и узкий набор моделей;
   на других картах и драйверах возможны сюрпризы. Тензорного параллелизма
   (TP) нет — для одной модели на нескольких картах используется layer split

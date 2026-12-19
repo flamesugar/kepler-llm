@@ -1,7 +1,6 @@
 // chat_cmd.c — slash commands, MCP servers, mode switches and config.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R7). Frontend-private:
-// shared declarations live in chat_internal.h.
+// Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "clocksub.h"

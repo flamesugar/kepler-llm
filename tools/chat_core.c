@@ -1,7 +1,6 @@
 // chat_core.c — shared globals and small helpers for the chat frontend.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R8). Frontend-private:
-// shared declarations live in chat_internal.h.
+// Frontend-private: shared declarations live in chat_internal.h.
 #include "clocksub.h"
 #include "chat.h"
 #include "chat_internal.h"

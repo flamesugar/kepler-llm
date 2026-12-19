@@ -1,4 +1,4 @@
-// slot_pool.h — in-process manager of resident models (see §8.13 M1).
+// slot_pool.h — in-process manager of resident models.
 //
 // The on-disk registry in slots.h says what is loaded; this pool decides what
 // may stay loaded. Every resident is an entry with an estimated RAM and VRAM

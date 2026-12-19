@@ -4,8 +4,8 @@
 // the proportional-RoPE clamp table on full-attention layers, sliding-window
 // or full causal attention, GELU-tanh FFN and the per-layer embedding (PLE)
 // branch. K/V of trailing shared layers is not written; those layers read the
-// cache of their source layer. This path is the correctness reference; it is
-// not wired into Runtime yet (see PLAN-DRAFT §P4 / T4.3).
+// cache of their source layer. This path is the correctness reference and
+// backs Runtime's CPU Gemma 4 path; GPU Gemma 4 is not implemented yet.
 #include "gemma4.h"
 #include "kl_math.h"
 #include <stdio.h>

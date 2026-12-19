@@ -45,7 +45,7 @@ void kc_export_kv(const KeplerConfig *c);          // KLLM_KV_K/V for the forwar
 const char *kc_backend_cpu(const KeplerConfig *c); // non-NULL reason when the CPU path must be forced
 
 int  kc_place_valid(const char *name);
-// Placement profile (§8.14.5): which device each modality prefers. `place`
+// Placement profile: which device each modality prefers. `place`
 // is the requested profile (CLI > KEPLER_PLACE > config); `out` receives the
 // resolved one ("auto" becomes voice_gpu on a CUDA host, else llm_cpu).
 // Sets KEPLER_ASR_GPU/KEPLER_TTS_GPU (and KLLM_CPU for llm_cpu) only when the

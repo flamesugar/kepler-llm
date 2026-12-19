@@ -1,10 +1,9 @@
 // chat_voice.c — microphone input for `chat --mic`.
 //
-// Split out of tools/chat.c (R1 in PLAN-DRAFT §9). Recording uses
-// audio_capture (arecord/parec child, energy VAD, WAV); transcription goes
-// through asr_cmd from chat.conf, KEPLER_ASR_CMD, or the `kepler-asr` wrapper.
-// The native ASR encoder (src/asr.c, P1.4) will replace the wrapper without
-// changing this interface.
+// Recording uses audio_capture (arecord/parec child, energy VAD, WAV).
+// Transcription uses the native ASR engine (src/asr.c) when its model is
+// installed, otherwise an external command from chat.conf, KEPLER_ASR_CMD or
+// the `kepler-asr` wrapper.
 #include "chat_internal.h"
 #include "audio_capture.h"
 #include "asr.h"

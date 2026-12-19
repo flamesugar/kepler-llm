@@ -1,7 +1,6 @@
 // chat_panel.c — settings panel and model picker.
 //
-// Split out of tools/chat.c (PLAN-DRAFT §9, phase R4). Frontend-private:
-// shared declarations live in chat_internal.h.
+// Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
 #include <stdio.h>
 #include <stdlib.h>

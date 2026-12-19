@@ -946,8 +946,8 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
 
 // Text-only Gemma 4 turn template: <bos>, an optional system turn, one
 // <|turn>role\n...<turn|>\n block per message, then the model generation
-// prompt. Tool declarations and the reasoning channel are a later step (T4.6);
-// this covers plain conversation so the model is usable end to end.
+// prompt. Tool declarations and the reasoning channel are not part of this
+// fallback template; it covers plain conversation end to end.
 static int g4_cat(char *out, size_t cap, size_t *at, const char *s) {
     size_t n = strlen(s);
     if (*at + n + 1 > cap) return -1;
@@ -979,7 +979,7 @@ static int gemma4_chat_prompt(const ChatMsg *msgs, int n,
     for (int i = first; i < n; i++) {
         const char *role = msgs[i].role ? msgs[i].role : "user";
         if (!strcmp(role, "assistant")) role = "model";
-        if (!strcmp(role, "tool")) continue;   // tool results are T4.6
+        if (!strcmp(role, "tool")) continue;   // tool results not rendered here
         if (g4_catf(out, cap, &at, "<|turn>%s\n", role)) return -1;
         if (msgs[i].content && g4_cat(out, cap, &at, msgs[i].content)) return -1;
         if (g4_cat(out, cap, &at, "<turn|>\n")) return -1;
