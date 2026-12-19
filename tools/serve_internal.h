@@ -14,6 +14,7 @@
 
 // Admission-control pool shared by the LLM, vision, ASR and TTS residents.
 extern SlotPool *g_pool;
+extern Runtime *g_rt;
 
 typedef KlBuf SB;
 typedef struct { char **v; int n, cap; } ImgTemps;
@@ -40,5 +41,16 @@ void asr_cost_refresh(void);
 int handle_transcriptions(int fd, const char *head, const char *body,
                           size_t blen);
 int handle_speech(int fd, const char *body, size_t blen);
+
+// Shared server plumbing from serve.c.
+uint64_t serve_now_ns(void);
+int serve_connection(int c);
+
+// Request queue / idle prewarm (serve_queue.c).
+void serve_queue_configure(void);
+int  serve_queue_start(void);
+int  serve_queue_poll(void);
+void serve_queue_accept(int fd);
+void serve_queue_stop(void);
 
 #endif
