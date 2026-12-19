@@ -18,7 +18,7 @@
 #include <time.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.2.0"
+#define KEPLER_VERSION "0.3.0"
 #endif
 
 double now_ms(void) {

@@ -19,7 +19,7 @@
 #include <sys/stat.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.2.0"
+#define KEPLER_VERSION "0.3.0"
 #endif
 
 // ---- session journal and scrollback --------------------------------------

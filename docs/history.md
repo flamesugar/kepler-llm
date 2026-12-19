@@ -264,6 +264,25 @@
   Проверка: `make -j4 all` без предупреждений, `test-fast` — 58 проверок,
   полный `make test` — 78 проверок, SSE2 `baseline` собирается.
 
+## 2026-12-19 — v0.3.0: Gemma 4, worker-движок и политики инструментов
+
+- Собран **v0.3.0**: экспериментальный Gemma 4 (текст/чат/tool DSL, зрение
+  CPU/GPU, аудио CPU библиотечно), worker-процесс с RPC и общим loaded-моделью,
+  GPU-инвентарь/пул/лизы, layer split и host-RAM streaming, n-граммный
+  speculative decode, opt-in paged KV phase 1, очередь запросов и prewarm.
+- Чат/CLI: политики инструментов `allow/ask/deny`, `kepler sessions`,
+  одноразовый `kepler chat -p/-q/-f` с JSON, `cloud://`-шлюз OFM,
+  `/models`, `/update`, `kepler debug`.
+- `libkepler`: отмена/таймаут, очередь генераций, отчёт о возможностях
+  устройства, C++-обёртки и абстракции `GpuDriver`/`KlBackend`.
+- Исправлен разбор стандартных JSON tool-call; крупные модули разнесены,
+  тесты переведены на манифест и общий `tests/testsuite`, `make/all` собирает
+  только production-инструменты.
+- Проверка: `make test` — 78/78, `make test-fast` — 58/58, SSE2-baseline —
+  58/58, `make lint` — 153 ядра/0 ошибок, фазз под ASan/UBSan, python/smoke,
+  serve/git/agent/soak-скрипты и сборка `dist`/`release-tarball` — успешно;
+  `make memcheck` выполняется в CI.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом
