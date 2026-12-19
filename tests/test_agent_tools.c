@@ -1,11 +1,20 @@
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
+#include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -42,6 +51,312 @@ static void remove_tree(const char *path) {
     }
 }
 
+
+// ---- fake loopback Chrome DevTools Protocol server for read_page ----------
+
+static int test_read_n(int fd, void *buf, size_t n) {
+    unsigned char *p = buf;
+    while (n) {
+        ssize_t r = read(fd, p, n);
+        if (r > 0) { p += r; n -= (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
+static void test_write_all(int fd, const void *buf, size_t n) {
+    const char *p = buf;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w > 0) { p += w; n -= (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        return;
+    }
+}
+
+static int test_read_headers(int fd, char *buf, size_t cap) {
+    size_t n = 0;
+    while (n + 1 < cap) {
+        char ch;
+        ssize_t r = read(fd, &ch, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        buf[n++] = ch;
+        buf[n] = 0;
+        if (n >= 4 && !memcmp(buf + n - 4, "\r\n\r\n", 4)) return (int)n;
+    }
+    return -1;
+}
+
+static int test_header_value(const char *head, const char *name, char *out,
+                             size_t cap) {
+    size_t nl = strlen(name);
+    const char *p = head;
+    while (*p) {
+        const char *e = strstr(p, "\r\n");
+        if (!e) break;
+        if ((size_t)(e - p) > nl && !strncasecmp(p, name, nl) && p[nl] == ':') {
+            const char *v = p + nl + 1;
+            while (v < e && (*v == ' ' || *v == '\t')) v++;
+            size_t n = (size_t)(e - v);
+            if (n >= cap) n = cap - 1;
+            memcpy(out, v, n);
+            out[n] = 0;
+            return 0;
+        }
+        p = e + 2;
+    }
+    return -1;
+}
+
+typedef struct {
+    uint32_t h[5];
+    uint64_t len;
+    unsigned char block[64];
+    size_t used;
+} TestSha1;
+
+static uint32_t test_rol(uint32_t v, int n) {
+    return (v << n) | (v >> (32 - n));
+}
+
+static void test_sha1_block(TestSha1 *s, const unsigned char *p) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (int i = 16; i < 80; i++)
+        w[i] = test_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3], e = s->h[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+        else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+        uint32_t t = test_rol(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = test_rol(b, 30); b = a; a = t;
+    }
+    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e;
+}
+
+static void test_sha1(const unsigned char *data, size_t n,
+                      unsigned char out[20]) {
+    TestSha1 s = { { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u,
+                     0xC3D2E1F0u }, 0, {0}, 0 };
+    s.len = n;
+    size_t i = 0;
+    while (i + 64 <= n) { test_sha1_block(&s, data + i); i += 64; }
+    size_t used = n - i;
+    memcpy(s.block, data + i, used);
+    s.block[used++] = 0x80;
+    if (used > 56) {
+        memset(s.block + used, 0, 64 - used);
+        test_sha1_block(&s, s.block);
+        used = 0;
+    }
+    memset(s.block + used, 0, 56 - used);
+    uint64_t bits = (uint64_t)n * 8;
+    for (int j = 0; j < 8; j++)
+        s.block[56 + j] = (unsigned char)(bits >> ((7 - j) * 8));
+    test_sha1_block(&s, s.block);
+    for (int j = 0; j < 5; j++) {
+        out[j * 4] = (unsigned char)(s.h[j] >> 24);
+        out[j * 4 + 1] = (unsigned char)(s.h[j] >> 16);
+        out[j * 4 + 2] = (unsigned char)(s.h[j] >> 8);
+        out[j * 4 + 3] = (unsigned char)s.h[j];
+    }
+}
+
+static void test_b64(const unsigned char *in, size_t n, char *out) {
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)in[i] << 16;
+        if (i + 1 < n) v |= (unsigned)in[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = (i + 1 < n) ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < n) ? tbl[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+
+static void test_ws_accept(const char *key, char *out) {
+    char src[256];
+    snprintf(src, sizeof src, "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+    unsigned char digest[20];
+    test_sha1((const unsigned char *)src, strlen(src), digest);
+    test_b64(digest, sizeof digest, out);
+}
+
+static char *test_read_ws_frame(int fd) {
+    unsigned char h[2];
+    if (test_read_n(fd, h, 2) != 0) return NULL;
+    int masked = (h[1] & 0x80) != 0;
+    uint64_t len = h[1] & 0x7f;
+    if (len == 126) {
+        unsigned char b[2];
+        if (test_read_n(fd, b, 2) != 0) return NULL;
+        len = ((uint64_t)b[0] << 8) | b[1];
+    } else if (len == 127) {
+        unsigned char b[8];
+        if (test_read_n(fd, b, 8) != 0) return NULL;
+        len = 0;
+        for (int i = 0; i < 8; i++) len = (len << 8) | b[i];
+    }
+    if (len > 65536) return NULL;
+    unsigned char mask[4] = {0, 0, 0, 0};
+    if (masked && test_read_n(fd, mask, 4) != 0) return NULL;
+    char *s = malloc((size_t)len + 1);
+    if (!s) return NULL;
+    if (len && test_read_n(fd, s, (size_t)len) != 0) { free(s); return NULL; }
+    if (masked)
+        for (uint64_t i = 0; i < len; i++) s[i] ^= (char)mask[i & 3];
+    s[len] = 0;
+    return s;
+}
+
+static void test_send_ws_text(int fd, const char *s) {
+    size_t n = strlen(s);
+    unsigned char h[10];
+    size_t hn = 0;
+    h[hn++] = 0x81;
+    if (n <= 125) {
+        h[hn++] = (unsigned char)n;
+    } else if (n <= 65535) {
+        h[hn++] = 126;
+        h[hn++] = (unsigned char)(n >> 8);
+        h[hn++] = (unsigned char)n;
+    } else {
+        h[hn++] = 127;
+        for (int i = 7; i >= 0; i--)
+            h[hn++] = (unsigned char)((uint64_t)n >> (8 * i));
+    }
+    test_write_all(fd, h, hn);
+    test_write_all(fd, s, n);
+}
+
+static void test_json_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in;
+         *p && o + 8 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '"' || c == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c == '\n') {
+            out[o++] = '\\';
+            out[o++] = 'n';
+        } else if (c == '\r') {
+            out[o++] = '\\';
+            out[o++] = 'r';
+        } else if (c == '\t') {
+            out[o++] = '\\';
+            out[o++] = 't';
+        } else if (c < 0x20) {
+            o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = 0;
+}
+
+static void fake_cdp_serve(int lfd, int port) {
+    signal(SIGPIPE, SIG_IGN);
+    for (;;) {
+        int c = accept(lfd, NULL, NULL);
+        if (c < 0) {
+            if (errno == EINTR) continue;
+            _exit(0);
+        }
+        char head[8192];
+        if (test_read_headers(c, head, sizeof head) < 0) { close(c); continue; }
+        char method[16] = "", path[512] = "";
+        if (sscanf(head, "%15s %511s", method, path) != 2) { close(c); continue; }
+        if (!strcmp(path, "/json/list")) {
+            char body[4096];
+            int bn = snprintf(body, sizeof body,
+                "[{\"id\":\"tab1\",\"type\":\"page\",\"title\":\"First Tab\","
+                "\"url\":\"https://example.com/one\","
+                "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:%d/devtools/page/tab1\"},"
+                "{\"id\":\"sw1\",\"type\":\"service_worker\",\"title\":\"sw\","
+                "\"url\":\"https://example.com/sw.js\","
+                "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:%d/devtools/page/sw1\"},"
+                "{\"id\":\"tab2\",\"type\":\"page\",\"title\":\"Вторая\","
+                "\"url\":\"https://example.org/two\","
+                "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:%d/devtools/page/tab2\"},"
+                "{\"id\":\"tab3\",\"type\":\"page\",\"title\":\"Broken\","
+                "\"url\":\"https://example.org/err\","
+                "\"webSocketDebuggerUrl\":\"ws://127.0.0.1:%d/devtools/page/err\"},"
+                "{\"id\":\"tab4\",\"type\":\"page\",\"title\":\"Remote\","
+                "\"url\":\"https://example.org/remote\","
+                "\"webSocketDebuggerUrl\":\"ws://10.1.2.3:9222/devtools/page/tab4\"}]",
+                port, port, port, port);
+            char resp[512];
+            int rn = snprintf(resp, sizeof resp,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                "Content-Length: %d\r\nConnection: close\r\n\r\n", bn);
+            test_write_all(c, resp, (size_t)rn);
+            test_write_all(c, body, (size_t)bn);
+        } else if (!strncmp(path, "/devtools/page/", 15) &&
+                   !strcmp(method, "GET")) {
+            char key[128];
+            if (test_header_value(head, "Sec-WebSocket-Key", key, sizeof key) != 0) {
+                close(c);
+                continue;
+            }
+            char accept[64], resp[512];
+            test_ws_accept(key, accept);
+            int rn = snprintf(resp, sizeof resp,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
+                accept);
+            test_write_all(c, resp, (size_t)rn);
+            char *req = test_read_ws_frame(c);
+            if (!req) { close(c); continue; }
+            const char *inner = NULL;
+            if (!strcmp(path, "/devtools/page/tab1"))
+                inner = "{\"title\":\"First Tab\",\"url\":\"https://example.com/one\","
+                        "\"text\":\"Hello from tab one\\nLine two\","
+                        "\"truncated\":false,"
+                        "\"links\":[{\"text\":\"Docs\",\"url\":\"https://example.com/docs\"},"
+                        "{\"text\":\"\",\"url\":\"https://example.com/empty\"},"
+                        "{\"text\":\"Third\",\"url\":\"https://example.com/three\"}],"
+                        "\"links_total\":3}";
+            else if (!strcmp(path, "/devtools/page/tab2"))
+                inner = "{\"title\":\"Вторая\",\"url\":\"https://example.org/two\","
+                        "\"text\":\"Привет\\nмир\",\"truncated\":false,"
+                        "\"links\":[],\"links_total\":0}";
+            if (!strcmp(path, "/devtools/page/err")) {
+                test_send_ws_text(c, "{\"id\":1,\"error\":{\"code\":-32000,"
+                                     "\"message\":\"Cannot evaluate\"}}");
+            } else if (inner && strstr(req, "\"Runtime.evaluate\"")) {
+                char *esc = malloc(8192);
+                char *outer = esc ? malloc(16384) : NULL;
+                if (esc && outer) {
+                    test_json_escape(inner, esc, 8192);
+                    snprintf(outer, 16384,
+                             "{\"id\":1,\"result\":{\"result\":{\"type\":"
+                             "\"string\",\"value\":\"%s\"}}}", esc);
+                    test_send_ws_text(c, outer);
+                }
+                free(outer);
+                free(esc);
+            } else {
+                test_send_ws_text(c, "{\"id\":1,\"error\":{\"code\":-32601,"
+                                     "\"message\":\"bad request\"}}");
+            }
+            free(req);
+        }
+        close(c);
+    }
+}
+
 int main(void) {
     char dir[] = "/tmp/kepler-agent-XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
@@ -73,7 +388,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 26 && plan.n == 3, "tools: agent has 26, plan has 3");
+    check(all.n == 27 && plan.n == 3, "tools: agent has 27, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -91,6 +406,7 @@ int main(void) {
           agent_tool_needs_approval("notify") &&
           agent_tool_needs_approval("window") &&
           agent_tool_needs_approval("kill_process") &&
+          agent_tool_needs_approval("read_page") &&
           !agent_tool_needs_approval("list_windows") &&
           !agent_tool_needs_approval("list_processes") &&
           !agent_tool_needs_approval("system_info") &&
@@ -1359,6 +1675,138 @@ int main(void) {
         unlink(wlog); unlink(wcurl);
         remove_tree(wcachedir);
         rmdir(wbin); rmdir(wempty); rmdir(wtmp);
+    }
+
+
+    // ---- read_page via a fake loopback CDP server -------------------------
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        check(lfd >= 0, "read_page: creates fake CDP listener");
+        if (lfd >= 0) {
+            int one = 1;
+            setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof addr);
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            int bound = bind(lfd, (struct sockaddr *)&addr, sizeof addr) == 0 &&
+                        listen(lfd, 16) == 0;
+            socklen_t alen = sizeof addr;
+            if (bound && getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0)
+                bound = 0;
+            pid_t srv = -1;
+            int port = bound ? ntohs(addr.sin_port) : 0;
+            if (bound) {
+                srv = fork();
+                if (srv == 0) {
+                    fake_cdp_serve(lfd, port);
+                    _exit(0);
+                }
+                if (srv < 0) bound = 0;
+            }
+            check(bound && srv > 0, "read_page: fake CDP server starts");
+            if (bound && srv > 0) {
+                char url[128];
+                snprintf(url, sizeof url, "http://127.0.0.1:%d", port);
+                const char *old_cdp = getenv("KEPLER_CDP_URL");
+                char *saved_cdp = old_cdp ? strdup(old_cdp) : NULL;
+                setenv("KEPLER_CDP_URL", url, 1);
+                char *rp = agent_tool_resource("read_page", "{\"tab\":2}");
+                check(rp && !strcmp(rp, "tab:2"),
+                      "read_page: policy resource is tab index");
+                free(rp);
+                char *sum = agent_tool_summary("read_page", "{\"tab\":3}");
+                check(sum && !strcmp(sum, "read_page(tab 3)"),
+                      "read_page: summary names the tab");
+                free(sum);
+                check(agent_tool_run("read_page", "{}", &res) == 0 &&
+                      has(res, "tabs: 4\n") &&
+                      has(res, "[1] * First Tab - https://example.com/one\n") &&
+                      has(res, "[2] Вторая - https://example.org/two\n") &&
+                      has(res, "tab: 1/4\n") &&
+                      has(res, "title: First Tab\n") &&
+                      has(res, "url: https://example.com/one\n") &&
+                      has(res, "text:\nHello from tab one\nLine two\n"
+                               "links: 3 (showing 3)\n") &&
+                      has(res, "[1] Docs - https://example.com/docs\n") &&
+                      has(res, "[2] (no text) - https://example.com/empty\n") &&
+                      !has(res, "service_worker") && !has(res, "sw1"),
+                      "read_page: default tab returns tabs, text and links");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"tab\":2}", &res) == 0 &&
+                      has(res, "tab: 2/4\n") &&
+                      has(res, "[2] * Вторая - https://example.org/two\n") &&
+                      has(res, "title: Вторая\n") &&
+                      has(res, "url: https://example.org/two\n") &&
+                      has(res, "text:\nПривет\nмир\nlinks: 0\n"),
+                      "read_page: selects a tab and preserves Cyrillic text");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"max_chars\":5}", &res) == 0 &&
+                      has(res, "text:\nHello\n[truncated]\n") &&
+                      !has(res, "from tab one"),
+                      "read_page: max_chars truncates text");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"max_links\":1}", &res) == 0 &&
+                      has(res, "links: 3 (showing 1)\n") &&
+                      has(res, "[1] Docs - https://example.com/docs\n") &&
+                      !has(res, "[2] (no text)"),
+                      "read_page: max_links caps link list");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"max_links\":0}", &res) == 0 &&
+                      has(res, "links: 3 (not shown)\n") &&
+                      !has(res, "[1] Docs"),
+                      "read_page: zero max_links hides links");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"tab\":3}", &res) == -1 &&
+                      has(res, "browser error: Cannot evaluate"),
+                      "read_page: reports CDP errors");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"tab\":4}", &res) == -1 &&
+                      has(res, "refusing non-loopback CDP websocket"),
+                      "read_page: refuses non-loopback tab websocket");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"tab\":99}", &res) == -1 &&
+                      has(res, "out of range (1..4)"),
+                      "read_page: rejects out-of-range tab");
+                free(res); res = NULL;
+                setenv("KEPLER_CDP_URL", "http://93.184.216.34:9222", 1);
+                check(agent_tool_run("read_page", "{}", &res) == -1 &&
+                      has(res, "invalid KEPLER_CDP_URL"),
+                      "read_page: rejects non-loopback CDP endpoint config");
+                free(res); res = NULL;
+                int pfd = socket(AF_INET, SOCK_STREAM, 0);
+                if (pfd >= 0) {
+                    struct sockaddr_in pa;
+                    memset(&pa, 0, sizeof pa);
+                    pa.sin_family = AF_INET;
+                    pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    pa.sin_port = 0;
+                    socklen_t plen = sizeof pa;
+                    int deadport = 0;
+                    if (bind(pfd, (struct sockaddr *)&pa, sizeof pa) == 0 &&
+                        getsockname(pfd, (struct sockaddr *)&pa, &plen) == 0)
+                        deadport = ntohs(pa.sin_port);
+                    close(pfd);
+                    char deadurl[128];
+                    snprintf(deadurl, sizeof deadurl, "http://127.0.0.1:%d",
+                             deadport ? deadport : 9);
+                    setenv("KEPLER_CDP_URL", deadurl, 1);
+                    check(agent_tool_run("read_page", "{}", &res) == -1 &&
+                          has(res, "cannot connect to CDP endpoint"),
+                          "read_page: reports unreachable CDP endpoint");
+                    free(res); res = NULL;
+                }
+                if (saved_cdp) setenv("KEPLER_CDP_URL", saved_cdp, 1);
+                else unsetenv("KEPLER_CDP_URL");
+                free(saved_cdp);
+            }
+            if (srv > 0) {
+                kill(srv, SIGTERM);
+                waitpid(srv, NULL, 0);
+            }
+            close(lfd);
+        }
     }
 
     unlink(report); unlink(cyr);

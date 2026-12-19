@@ -194,6 +194,17 @@ static const ChatTool g_agent[] = {
       "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results to return (default 5, max 10).\"},"
       "\"offline\":{\"type\":\"boolean\",\"description\":\"Search only the local page cache, without network access (default false).\"}},"
       "\"required\":[\"query\"]}" },
+    { "read_page",
+      "Read an open page tab in a Chromium-based browser through the local "
+      "DevTools Protocol endpoint (KEPLER_CDP_URL, default "
+      "http://127.0.0.1:9222). Returns the page tab list, the selected tab's "
+      "title and URL, readable text and http(s) links. Read-only locally, but "
+      "it accesses browser contents, so it needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"tab\":{\"type\":\"integer\",\"description\":\"1-based page tab to read (default: first tab).\"},"
+      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum page text characters to return (default 8000, max 48000).\"},"
+      "\"max_links\":{\"type\":\"integer\",\"description\":\"Maximum links to list (default 20, max 100, 0 hides links).\"}},"
+      "\"required\":[]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -321,7 +332,8 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "mouse") || !strcmp(name, "open") ||
                     !strcmp(name, "volume") || !strcmp(name, "player") ||
                     !strcmp(name, "brightness") || !strcmp(name, "notify") ||
-                    !strcmp(name, "window") || !strcmp(name, "kill_process"));
+                    !strcmp(name, "window") || !strcmp(name, "kill_process") ||
+                    !strcmp(name, "read_page"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -475,6 +487,10 @@ char *agent_tool_summary(const char *name, const char *args) {
         free(canon);
         free(query);
         return kl_asprintf("web_search(\"%s\")", shown);
+    } else if (!strcmp(name, "read_page")) {
+        int tab = agent_arg_int(args, "tab", 0);
+        if (tab < 1) tab = 1;
+        return kl_asprintf("read_page(tab %d)", tab);
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -624,6 +640,11 @@ char *agent_tool_resource(const char *name, const char *args) {
             return norm;
         }
         return query;
+    }
+    if (!strcmp(name, "read_page")) {
+        int tab = agent_arg_int(args, "tab", 0);
+        if (tab < 1) tab = 1;
+        return kl_asprintf("tab:%d", tab);
     }
     if (!strcmp(name, "run_command")) {
         char *cmd = agent_arg_dup(args, "command");
@@ -945,6 +966,18 @@ static int tool_web_search(const char *args, char **out) {
     free(query);
     if (rc != 0) {
         if (!*out) *out = strdup("ERROR: web_search failed.");
+        return -1;
+    }
+    return 0;
+}
+
+static int tool_read_page(const char *args, char **out) {
+    int tab = agent_arg_int(args, "tab", 0);
+    int max_chars = agent_arg_int(args, "max_chars", 8000);
+    int max_links = agent_arg_int(args, "max_links", 20);
+    int rc = agent_browser_read_page(tab, max_chars, max_links, out);
+    if (rc != 0) {
+        if (!*out) *out = strdup("ERROR: read_page failed.");
         return -1;
     }
     return 0;
@@ -1505,6 +1538,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
     if (!strcmp(name, "web_search")) return tool_web_search(args, out);
+    if (!strcmp(name, "read_page")) return tool_read_page(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
@@ -1525,7 +1559,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, find_files, search_text, fetch_url, web_search, write_file, run_command, screenshot, open, "
+                       "view_image, find_files, search_text, fetch_url, web_search, read_page, write_file, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

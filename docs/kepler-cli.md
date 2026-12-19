@@ -232,7 +232,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, ищет в сети и локально, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `run_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image` | только чтение, собирает план |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
@@ -244,16 +244,16 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
-- `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска
-  (`open`, `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
-  `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
-  спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
-  `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
-  подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `web_search`, `active_window`, `list_windows`, `system_info`,
-  `list_processes` и `screenshot` только читают и разрешены без вопроса.
-  Ресурс политики для `fetch_url` — URL, для `web_search` — канонизированный
-  запрос.
+- `write_file`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
+  а также `read_page` (`open`, `volume`, `player`, `brightness`, `notify`,
+  `kill_process`, `window`, `clipboard_read`, `clipboard_write`, `type_text`,
+  `press_key`, `mouse`) спрашивают подтверждение (Enter/`н`/`y` — один раз,
+  `т`/`n` — отказ, `ф`/`a` — always в сессии). `--allow-tools` отключает
+  вопросы, `--auto` подтверждает только `ask` (но не `deny`). `find_files`,
+  `search_text`, `fetch_url`, `web_search`, `active_window`, `list_windows`,
+  `system_info`, `list_processes` и `screenshot` только читают и разрешены
+  без вопроса. Ресурс политики для `fetch_url` — URL, для `web_search` —
+  канонизированный запрос, для `read_page` — `tab:<N>`.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -323,6 +323,23 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `search: N cached results ...` со сниппетами вокруг совпадения; пустой
   кэш даёт `search: 0 cached results ...`, а отключённый кэш — конкретную
   ошибку.
+- `read_page` (с подтверждением, локально только чтение, но даёт доступ к
+  содержимому браузера) читает открытую вкладку Chromium/Chrome нативным
+  CDP-клиентом без `curl`, shell и внешних помощников по `KEPLER_CDP_URL`
+  (по умолчанию `http://127.0.0.1:9222`; допустимы только loopback
+  `127.0.0.1`/`localhost`/`[::1]` с портом). Сначала запрашивается
+  `/json/list` (только `type=page`), затем один `Runtime.evaluate` по
+  WebSocket к выбранной вкладке. Вывод: `tabs: N`, строки
+  `[i] [* ]<заголовок> - <url>` (до 64 вкладок, остальные считаются как
+  `... N more tabs`), `tab: N/M`, `title`, `url`, `text` (нормализованные
+  пробелы, без скриптов и стилей; `max_chars` — по умолчанию 8000, максимум
+  48000, обрезка отмечается `[truncated]`) и `links: N (showing K)` со
+  строками `[i] <подпись> - <url>` только для http(s) (`max_links` — по
+  умолчанию 20, максимум 100, `0` скрывает ссылки). `tab` — 1-based номер
+  вкладки (по умолчанию 1). Каждый `webSocketDebuggerUrl` обязан быть
+  loopback и на том же порту; неверный/недоступный `KEPLER_CDP_URL`, выход
+  `tab` за диапазон, отсутствие вкладок и ошибки CDP дают конкретную
+  ошибку. Ресурс политики — `tab:<N>` (`policy read_page ... allow|ask|deny`).
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -369,8 +386,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; для `fetch_url` шаблон
   применяется к URL, для `web_search` — к канонизированному запросу,
-  для `write_file`/`read_file` — к пути, для `run_command` — к командной
-  строке. Побеждает последнее правило.
+  для `read_page` — к `tab:<N>`, для `write_file`/`read_file` — к пути,
+  для `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с
   предупреждением, а не теряется. `--max-steps N` ограничивает раунды

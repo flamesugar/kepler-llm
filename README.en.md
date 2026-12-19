@@ -304,7 +304,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`search_text`, `fetch_url`, `web_search`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
+`search_text`, `fetch_url`, `web_search`, `read_page`, `write_file` and `run_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
@@ -354,7 +354,20 @@ query is split into up to 16 terms, each of which must match
 case-insensitively (ASCII and Cyrillic) in the title, URL or text; results
 are ranked (title, URL, text; fresher first) and returned as
 `search: N cached results ...` with snippets around the match, while an
-empty cache yields `0 cached results`. `open` launches
+empty cache yields `0 cached results`. `read_page` (approval-gated: it only
+reads locally but exposes browser contents) reads an open Chromium/Chrome tab
+through a native CDP client without `curl` or a shell using `KEPLER_CDP_URL`
+(default `http://127.0.0.1:9222`; only the loopback hosts
+`127.0.0.1`/`localhost`/`[::1]` with a port are accepted). Start the browser
+with `--remote-debugging-port=9222`. It returns the tab list as `tabs: N`
+(up to 64 shown, the rest counted), the selected `tab: N/M`, `title`, `url`,
+cleaned page text and http(s) links; `tab` is the 1-based index (default:
+first), `max_chars` defaults to 8000 and maxes out at 48000 (`[truncated]`
+marks cuts), `max_links` defaults to 20, maxes out at 100 (`0` hides links).
+Every `webSocketDebuggerUrl` must be loopback on the same port; an
+unreachable/invalid endpoint, missing tab and CDP errors return a concrete
+error. Its policy resource is `tab:<N>` (`policy read_page ...
+allow|ask|deny`). `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -381,7 +394,7 @@ close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
 capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `active_window`,
 `list_windows`, `system_info` and `list_processes` are read-only, while
-clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
+`read_page`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,
 `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
@@ -607,7 +620,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
@@ -752,6 +765,7 @@ the split path.
 | `KLLM_ENGINE_PORTS=8080,18081` | ports scanned for remote llama.cpp engines |
 | `KEPLER_CLOUD_URL=URL` | base URL of an OpenAI-compatible cloud gateway (default OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | cloud gateway key (defaults to OFM `forwardKey`) |
+| `KEPLER_CDP_URL=URL` | loopback CDP endpoint for `read_page` (default `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
 | `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |

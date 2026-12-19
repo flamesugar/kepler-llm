@@ -51,6 +51,9 @@ int agent_web_canonical_query(const char *in, char **out);
 int agent_web_fetch(const char *url, int max_chars, int offline, char **out);
 int agent_web_search(const char *query, int limit, int offline, char **out);
 
+// Native Chrome DevTools Protocol page reader (agent_browser.c).
+int agent_browser_read_page(int tab, int max_chars, int max_links, char **out);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

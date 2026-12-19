@@ -185,12 +185,21 @@ static inline int kl_json_bool(KlJsonCur v) {
 static inline int kl_json_arr_next(KlJsonCur *arr, KlJsonCur *elem) {
     kl_json_ws(arr);
     if (arr->p >= arr->e) return -1;
-    if (*arr->p == '[') arr->p++;
-    else if (*arr->p == ',') arr->p++;
-    else return -1;
-    kl_json_ws(arr);
+    if (*arr->p == '[') {
+        arr->p++;
+        kl_json_ws(arr);
+        if (arr->p < arr->e && *arr->p == ']') { arr->p++; return 0; }
+    } else if (*arr->p == ',') {
+        arr->p++;
+        kl_json_ws(arr);
+        if (arr->p < arr->e && *arr->p == ']') return -1;
+    } else if (*arr->p == ']') {
+        arr->p++;
+        return 0;
+    } else {
+        return -1;
+    }
     if (arr->p >= arr->e) return -1;
-    if (*arr->p == ']') { arr->p++; return 0; }
     const char *end = NULL;
     if (kl_json_skip(arr->p, arr->e, &end, 0)) return -1;
     elem->p = arr->p;

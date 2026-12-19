@@ -296,7 +296,7 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
-`find_files`, `search_text`, `fetch_url`, `web_search`, `write_file`, `run_command`, при подключённом vision-проекторе
+`find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `write_file`, `run_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -347,7 +347,21 @@ percent-кодировкой запроса; без плейсхолдера д�
 (до 16), каждое слово без учёта регистра (ASCII и кириллица) должно
 встречаться в заголовке, URL или тексте, результаты ранжируются (заголовок,
 URL, текст; свежие выше) и выводятся как `search: N cached results ...` со
-сниппетами вокруг совпадения; пустой кэш даёт `0 cached results`. `open`
+сниппетами вокруг совпадения; пустой кэш даёт `0 cached results`.
+`read_page` (с подтверждением: локально это чтение, но даёт доступ к
+содержимому браузера) читает открытую вкладку Chromium/Chrome через нативный
+CDP-клиент без `curl` и shell по `KEPLER_CDP_URL` (по умолчанию
+`http://127.0.0.1:9222`; допустим только loopback-адрес
+`127.0.0.1`/`localhost`/`[::1]` с портом). Браузер запускается с
+`--remote-debugging-port=9222`. Инструмент возвращает список вкладок
+`tabs: N` (показывает до 64, остальные считает), выбранную `tab: N/M`,
+`title`, `url`, очищенный текст страницы и http(s)-ссылки; `tab` — 1-based
+номер (по умолчанию первая), `max_chars` — 8000 по умолчанию и максимум
+48000 (`[truncated]` при обрезке), `max_links` — 20 по умолчанию, максимум
+100 (`0` скрывает ссылки). Каждый `webSocketDebuggerUrl` проверяется на
+loopback и тот же порт; недоступный/неверный эндпоинт, отсутствие вкладки и
+ошибки CDP возвращают конкретную ошибку. Ресурс политики — `tab:<N>`
+(`policy read_page ... allow|ask|deny`). `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -373,9 +387,9 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
 `search_text`, `fetch_url`, `web_search`, `active_window`, `list_windows`, `system_info` и
-`list_processes` только читают, а буфер обмена, ввод, запуск `open`,
-`volume`, `player`, `brightness`, `notify`, `kill_process` и `window`
-требуют подтверждения, как запись и команды. Для действий используются уже
+`list_processes` только читают, а `read_page`, буфер обмена, ввод, запуск
+`open`, `volume`, `player`, `brightness`, `notify`, `kill_process` и
+`window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
 `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`, `xprop`,
 `xdotool`, `grim`/`gnome-screenshot`/`spectacle`/`scrot`/`import`/`maim`,
@@ -610,7 +624,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
@@ -755,6 +769,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KLLM_ENGINE_PORTS=8080,18081` | порты поиска удалённых серверов llama.cpp |
 | `KEPLER_CLOUD_URL=URL` | базовый URL OpenAI-совместимого облачного шлюза (по умолчанию OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | ключ облачного шлюза (по умолчанию `forwardKey` из OFM) |
+| `KEPLER_CDP_URL=URL` | loopback-эндпоинт CDP для `read_page` (по умолчанию `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
