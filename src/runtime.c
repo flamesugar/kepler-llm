@@ -614,6 +614,21 @@ static int rt_gpu_new_split(RtModel *r, const char *dev_env) {
     return 0;
 }
 
+static void rt_clamp_ctx(RtModel *r, int ctx_train) {
+    if (ctx_train > 0 && r->n_ctx > ctx_train) {
+        fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
+                r->n_ctx, ctx_train);
+        r->n_ctx = ctx_train;
+    }
+}
+
+static RtModel *rt_load_done(RtModel *r, const char *path, int il0, double t0) {
+    r->path = strdup(path);
+    r->il0 = il0;
+    rt_slot_register(r, t0);
+    return r;
+}
+
 RtModel *rt_model_load(const char *path, int n_ctx) {
     if (!path) return NULL;
     double t_load0 = kllm_now_ms();
@@ -653,26 +668,15 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             rt_set_error("%s: unsupported or corrupt Gemma 4 GGUF (details above)", path);
             tok_free(r->tok); free(r); return NULL;
         }
-        if (r->gm4.hp.ctx_train > 0 && r->n_ctx > r->gm4.hp.ctx_train) {
-            fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
-                    r->n_ctx, r->gm4.hp.ctx_train);
-            r->n_ctx = r->gm4.hp.ctx_train;
-        }
-        r->path = strdup(path);
-        r->il0 = 0;
-        rt_slot_register(r, t_load0);
-        return r;
+        rt_clamp_ctx(r, r->gm4.hp.ctx_train);
+        return rt_load_done(r, path, 0, t_load0);
     }
 
     if (qw_load(&r->m, path)) {
         rt_set_error("%s: unsupported or corrupt GGUF (details above)", path);
         tok_free(r->tok); free(r); return NULL;
     }
-    if (r->m.hp.ctx_train > 0 && r->n_ctx > r->m.hp.ctx_train) {
-        fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
-                r->n_ctx, r->m.hp.ctx_train);
-        r->n_ctx = r->m.hp.ctx_train;
-    }
+    rt_clamp_ctx(r, r->m.hp.ctx_train);
 
     int want = -1;
     {
@@ -843,10 +847,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
 
     // The handle holds weights only; each session allocates its own KV,
     // recurrent and scratch buffers in session_new().
-    r->path = strdup(path);
-    r->il0 = il0;
-    rt_slot_register(r, t_load0);
-    return r;
+    return rt_load_done(r, path, il0, t_load0);
 }
 
 void rt_model_free(RtModel *r) {
@@ -1397,6 +1398,11 @@ static int rt_special_id(Runtime *rt, const char *s) {
     return tok_encode(rt->mdl->tok, s, &id, 1, 1) == 1 ? id : -1;
 }
 
+static int rt_feed_trailer(Runtime *rt, int tok_end, int with_head) {
+    if (with_head) return rt_feed(rt, tok_end) ? -1 : 0;
+    return rt_feed_prefill(rt, tok_end) ? -1 : 0;
+}
+
 // Feed one image file: <|vision_start|>, one embedding per merged patch with
 // (t, row, col) mrope positions, then <|vision_end|>. p0 is the position of the
 // first pad, matching llama.cpp's mtmd_helper.
@@ -1440,11 +1446,58 @@ static int rt_feed_image(Runtime *rt, const VisionEngine *vis, const char *path,
         if (rt_feed_prefill_embd(rt, hist_tok, emb + (size_t)j * E, mp)) rc = -1;
     }
     free(emb);
-    if (!rc) {
-        if (with_head) rc = rt_feed(rt, tok_end) ? -1 : 0;
-        else           rc = rt_feed_prefill(rt, tok_end) ? -1 : 0;
-    }
+    if (!rc) rc = rt_feed_trailer(rt, tok_end, with_head);
     return rc;
+}
+
+// Walk `text` splitting on <open>path<close> markers: plain text is encoded
+// and prefilled, each marked path is handed to `fn` (with_head set when no
+// text follows it). Malformed markers stay as literal text.
+typedef int (*RtTaggedFn)(Runtime *rt, const char *path, int with_head, void *ctx);
+
+static int rt_feed_tagged(Runtime *rt, const char *text, const char *open,
+                          const char *close, RtTaggedFn fn, void *ctx) {
+    char *buf = strdup(text);
+    int *ids = malloc(sizeof(int) * (size_t)rt->n_ctx);
+    if (!buf || !ids) {
+        free(buf); free(ids);
+        rt_set_error("out of memory");
+        return -1;
+    }
+    int rc = 0;
+    char *p = buf;
+    while (rc == 0) {
+        char *m = strstr(p, open);
+        char *path = NULL;
+        if (m) {
+            *m = 0;
+            path = m + strlen(open);
+            char *c = strchr(path, close[0]);
+            if (!c) { m = NULL; path = NULL; }   // malformed: keep as text
+            else *c = 0;
+        }
+        if (*p) {
+            int n = rt_encode(rt, p, ids, rt->n_ctx);
+            if (n <= 0 || rt_prefill(rt, ids, n)) { rc = -1; break; }
+        }
+        if (!m) break;
+        // A media item followed by more text must not end on the LM head yet.
+        char *after = path + strlen(path) + 1;
+        int last = (*after == 0);
+        if (fn(rt, path, last, ctx)) { rc = -1; break; }
+        if (last) break;
+        p = after;
+    }
+    free(buf);
+    free(ids);
+    return rc;
+}
+
+typedef struct { const VisionEngine *vis; int vs, vp, ve; } VisionFeed;
+
+static int feed_vision_part(Runtime *rt, const char *path, int with_head, void *ctx) {
+    const VisionFeed *vf = ctx;
+    return rt_feed_image(rt, vf->vis, path, vf->vs, vf->vp, vf->ve, with_head);
 }
 
 int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
@@ -1475,36 +1528,8 @@ int rt_feed_vision(Runtime *rt, const VisionEngine *vis, const char *text) {
             return -1;
         }
     }
-    char *buf = strdup(text);
-    int *ids = malloc(sizeof(int) * (size_t)rt->n_ctx);
-    if (!buf || !ids) { free(buf); free(ids); return -1; }
-    int rc = 0;
-    char *p = buf;
-    while (rc == 0) {
-        char *m = strstr(p, RT_IMG_OPEN);
-        char *img = NULL;
-        if (m) {
-            *m = 0;
-            img = m + strlen(RT_IMG_OPEN);
-            char *c = strchr(img, RT_IMG_CLOSE[0]);
-            if (!c) { m = NULL; img = NULL; }   // malformed: keep as text
-            else *c = 0;
-        }
-        if (*p) {
-            int n = rt_encode(rt, p, ids, rt->n_ctx);
-            if (n <= 0 || rt_prefill(rt, ids, n)) { rc = -1; break; }
-        }
-        if (!m) break;
-        // An image followed by more text must not end on the LM head yet.
-        char *after = img + strlen(img) + 1;
-        int last = (*after == 0);
-        if (rt_feed_image(rt, vis, img, vs, vp, ve, last)) { rc = -1; break; }
-        if (last) break;
-        p = after;
-    }
-    free(buf);
-    free(ids);
-    return rc;
+    VisionFeed vf = { vis, vs, vp, ve };
+    return rt_feed_tagged(rt, text, RT_IMG_OPEN, RT_IMG_CLOSE, feed_vision_part, &vf);
 }
 
 // Feed one audio file: <|audio>, one embedding per encoder token in the
@@ -1547,11 +1572,15 @@ static int rt_feed_audio_file(Runtime *rt, const AudioEngine *aud, const char *p
         if (rt_feed_prefill_embd(rt, 0, emb + (size_t)j * E, NULL)) rc = -1;
     }
     free(emb);
-    if (!rc) {
-        if (with_head) rc = rt_feed(rt, tok_end) ? -1 : 0;
-        else           rc = rt_feed_prefill(rt, tok_end) ? -1 : 0;
-    }
+    if (!rc) rc = rt_feed_trailer(rt, tok_end, with_head);
     return rc;
+}
+
+typedef struct { const AudioEngine *aud; int as, ae; } AudioFeed;
+
+static int feed_audio_part(Runtime *rt, const char *path, int with_head, void *ctx) {
+    const AudioFeed *af = ctx;
+    return rt_feed_audio_file(rt, af->aud, path, af->as, af->ae, with_head);
 }
 
 int rt_feed_audio(Runtime *rt, const AudioEngine *aud, const char *text) {
@@ -1565,45 +1594,13 @@ int rt_feed_audio(Runtime *rt, const AudioEngine *aud, const char *text) {
         return -1;
     }
     const int as = rt_special_id(rt, "<|audio>");
-    const int ae = rt_special_id(rt, "<audio|>");
+    const int ae = rt_special_id(rt, "<|audio|>");
     if (as < 0 || ae < 0) {
         rt_set_error("tokenizer has no <|audio>/<audio|> tokens; not an audio-capable Gemma 4 vocabulary");
         return -1;
     }
-    char *buf = strdup(text);
-    int *ids = malloc(sizeof(int) * (size_t)rt->n_ctx);
-    if (!buf || !ids) {
-        free(buf); free(ids);
-        rt_set_error("out of memory");
-        return -1;
-    }
-    int rc = 0;
-    char *p = buf;
-    while (rc == 0) {
-        char *m = strstr(p, RT_AUD_OPEN);
-        char *apath = NULL;
-        if (m) {
-            *m = 0;
-            apath = m + strlen(RT_AUD_OPEN);
-            char *c = strchr(apath, RT_AUD_CLOSE[0]);
-            if (!c) { m = NULL; apath = NULL; }   // malformed: keep as text
-            else *c = 0;
-        }
-        if (*p) {
-            int n = rt_encode(rt, p, ids, rt->n_ctx);
-            if (n <= 0 || rt_prefill(rt, ids, n)) { rc = -1; break; }
-        }
-        if (!m) break;
-        // Audio followed by more text must not end on the LM head yet.
-        char *after = apath + strlen(apath) + 1;
-        int last = (*after == 0);
-        if (rt_feed_audio_file(rt, aud, apath, as, ae, last)) { rc = -1; break; }
-        if (last) break;
-        p = after;
-    }
-    free(buf);
-    free(ids);
-    return rc;
+    AudioFeed af = { aud, as, ae };
+    return rt_feed_tagged(rt, text, RT_AUD_OPEN, RT_AUD_CLOSE, feed_audio_part, &af);
 }
 
 const float *rt_logits(Runtime *rt) {
@@ -1710,6 +1707,15 @@ static int spec_argmax(const float *v, int n) {
     return b;
 }
 
+// RMS-norm one row and apply the output scale (o may alias x).
+static void rms_norm_row(const float *x, const float *w, int E, float eps, float *o) {
+    double ss = 0;
+    for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)(ss / E) + eps);
+    for (int i = 0; i < E; i++)
+        o[i] = x[i] * inv * (w ? w[i] : 1.0f);
+}
+
 // Final norm + LM head for `k` hidden rows. Norms are computed on the host,
 // rows go through batched head GEMV in blocks of up to 8 (the largest batch
 // the shipped q4k/q5k/q6k SMEM kernels cover) so one weight pass over the
@@ -1721,15 +1727,9 @@ static int spec_logits_rows(Runtime *rt, const float *hx, int k, float *xn,
                             float *logits) {
     const QwModel *m = &rt->mdl->m;
     const int E = m->hp.n_embd, V = m->hp.n_vocab;
-    for (int r = 0; r < k; r++) {
-        const float *x = hx + (size_t)r * E;
-        float *o = xn + (size_t)r * E;
-        double ss = 0;
-        for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
-        float inv = 1.0f / sqrtf((float)(ss / E) + m->hp.eps);
-        for (int i = 0; i < E; i++)
-            o[i] = x[i] * inv * (m->output_norm ? m->output_norm[i] : 1.0f);
-    }
+    for (int r = 0; r < k; r++)
+        rms_norm_row(hx + (size_t)r * E, m->output_norm, E, m->hp.eps,
+                     xn + (size_t)r * E);
     QwGpu *G = rt->mdl->g;
     GpuTensor *head = G->has_output ? &G->out_head : &G->tok_embd;
     const int HK = head->K, HM = head->M;
@@ -1960,14 +1960,9 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     double *acc = calloc((size_t)E, sizeof(double));
     if (!acc) { free(hx); return -1; }
     for (int t = 0; t < n; t++) {
-        const float *x = hx + (size_t)t * E;
-        double ss = 0;
-        for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
-        float inv = 1.0f / sqrtf((float)(ss / E) + eps);
-        for (int i = 0; i < E; i++) {
-            float v = x[i] * inv * (rt->mdl->m.output_norm ? rt->mdl->m.output_norm[i] : 1.0f);
-            acc[i] += v;
-        }
+        float *x = hx + (size_t)t * E;
+        rms_norm_row(x, rt->mdl->m.output_norm, E, eps, x);
+        for (int i = 0; i < E; i++) acc[i] += x[i];
     }
     double nrm = 0;
     for (int i = 0; i < E; i++) { acc[i] /= n; nrm += acc[i] * acc[i]; }
