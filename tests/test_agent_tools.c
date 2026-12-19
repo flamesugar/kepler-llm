@@ -48,7 +48,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 22 && plan.n == 3, "tools: agent has 22, plan has 3");
+    check(all.n == 23 && plan.n == 3, "tools: agent has 23, plan has 3");
     check(!strcmp(plan.v[0].name, "read_file") && !strcmp(plan.v[1].name, "list_dir") &&
           !strcmp(plan.v[2].name, "view_image"),
           "tools: plan is read-only subset");
@@ -71,6 +71,7 @@ int main(void) {
           !agent_tool_needs_approval("system_info") &&
           !agent_tool_needs_approval("read_file") &&
           !agent_tool_needs_approval("list_dir") &&
+          !agent_tool_needs_approval("find_files") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
 
@@ -111,6 +112,50 @@ int main(void) {
     snprintf(args, sizeof args, "{\"path\":\"%s\"}", dir);
     check(agent_tool_run("list_dir", args, &res) == 0 && has(res, "note.txt") &&
           has(res, "sub/") && !has(res, "../"), "list_dir: files and directories");
+    free(res); res = NULL;
+
+    char report[512], cyr[512];
+    snprintf(report, sizeof report, "%s/report.txt", sub);
+    f = fopen(report, "wb");
+    if (f) { fputs("report", f); fclose(f); }
+    snprintf(cyr, sizeof cyr, "%s/Отчёт.txt", sub);
+    f = fopen(cyr, "wb");
+    if (f) { fputs("cyr", f); fclose(f); }
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"REPORT\"}", dir);
+    check(agent_tool_run("find_files", args, &res) == 0 &&
+          has(res, "find: 1 matches for \"REPORT\"") &&
+          has(res, "sub/report.txt"),
+          "find_files: recursive case-insensitive path match");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"отчёт\"}", dir);
+    check(agent_tool_run("find_files", args, &res) == 0 &&
+          has(res, "sub/Отчёт.txt"),
+          "find_files: Cyrillic case folding");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"txt\",\"limit\":1}", dir);
+    check(agent_tool_run("find_files", args, &res) == 0 &&
+          has(res, "find: ") && has(res, "[truncated]"),
+          "find_files: limit truncates matches");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"zzz\"}", dir);
+    check(agent_tool_run("find_files", args, &res) == 0 &&
+          has(res, "No paths matching"),
+          "find_files: reports no matches");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\"}", dir);
+    check(agent_tool_run("find_files", args, &res) == -1 &&
+          has(res, "needs a non-empty \"query\""),
+          "find_files: requires a query");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"x\"}", missing);
+    check(agent_tool_run("find_files", args, &res) == -1 &&
+          has(res, "cannot open directory"),
+          "find_files: missing directory is an error");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"x\"}", file);
+    check(agent_tool_run("find_files", args, &res) == -1 &&
+          has(res, "not a directory"),
+          "find_files: a file path is not a directory");
     free(res); res = NULL;
 
     char created[512];
@@ -747,6 +792,7 @@ int main(void) {
         rmdir(db); rmdir(dtmp);
     }
 
+    unlink(report); unlink(cyr);
     unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(spaced); rmdir(dir);
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;

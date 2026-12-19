@@ -155,6 +155,15 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"Image file to look at.\"}},"
       "\"required\":[\"path\"]}" },
+    { "find_files",
+      "Recursively find files and directories under a path whose relative path "
+      "contains a case-insensitive substring. Read-only; skips symlinked "
+      "directories and pseudo filesystems under /.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: current directory). May start with ~ or Desktop/.\"},"
+      "\"query\":{\"type\":\"string\",\"description\":\"Non-empty substring to match (case-insensitive, ASCII/Cyrillic).\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to show (default 20, max 200).\"}},"
+      "\"required\":[\"query\"]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -405,6 +414,12 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
             return kl_asprintf("list_dir(%s)", path);
         return strdup("list_dir(.)");
+    } else if (!strcmp(name, "find_files")) {
+        char path[512] = ".", query[256] = "";
+        if (agent_arg_str(args, "path", path, sizeof path) != 0 || !path[0])
+            snprintf(path, sizeof path, ".");
+        agent_arg_str(args, "query", query, sizeof query);
+        return kl_asprintf("find_files(%s, \"%s\")", path, query);
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -523,7 +538,7 @@ char *agent_tool_resource(const char *name, const char *args) {
         }
         return strdup("");
     }
-    if (!strcmp(name, "list_dir")) {
+    if (!strcmp(name, "list_dir") || !strcmp(name, "find_files")) {
         if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
             char path[PATH_MAX];
             if (agent_tool_expand_path(raw, path, sizeof path) == 0)
@@ -767,6 +782,26 @@ static int tool_list_dir(const char *args, char **out) {
 // ---- write_file ------------------------------------------------------------
 
 static int has_image_ext(const char *p);
+
+static int tool_find_files(const char *args, char **out) {
+    char raw[PATH_MAX] = ".", path[PATH_MAX], query[512];
+    if (agent_arg_str(args, "path", raw, sizeof raw) != 0 || !raw[0])
+        snprintf(raw, sizeof raw, ".");
+    if (agent_arg_str(args, "query", query, sizeof query) != 0 || !query[0]) {
+        *out = strdup("ERROR: find_files needs a non-empty \"query\".");
+        return -1;
+    }
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
+        return -1;
+    }
+    int lim = agent_arg_int(args, "limit", 20);
+    if (agent_find_files(path, query, lim, out) != 0) {
+        if (!*out) *out = strdup("ERROR: find_files failed.");
+        return -1;
+    }
+    return 0;
+}
 
 static int tool_write_file(const char *args, char **out) {
     char raw[PATH_MAX], path[PATH_MAX];
@@ -1319,6 +1354,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "read_file"))  return tool_read_file(args, out);
     if (!strcmp(name, "list_dir"))   return tool_list_dir(args, out);
     if (!strcmp(name, "view_image")) return tool_view_image(args, out);
+    if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
@@ -1339,7 +1375,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, write_file, run_command, screenshot, open, "
+                       "view_image, find_files, write_file, run_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

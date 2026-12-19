@@ -296,13 +296,20 @@ kepler chat model.gguf --ctx auto
 
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
-`write_file`, `run_command`, при подключённом vision-проекторе ещё
-`view_image` и `screenshot`, а также нативные инструменты рабочего стола
+`find_files`, `write_file`, `run_command`, при подключённом vision-проекторе
+ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
 `clipboard_read`, `clipboard_write`, `type_text`, `press_key` и `mouse`; в
 `plan` — только
-чтение (`read_file`, `list_dir`, `view_image`). `open`
+чтение (`read_file`, `list_dir`, `view_image`). `find_files` рекурсивно ищет
+файлы и каталоги под `path` (по умолчанию текущий каталог), у которых
+относительный путь содержит подстроку `query` без учёта регистра (ASCII и
+кириллица); `limit` — по умолчанию 20, максимум 200. Результаты
+отсортированы, на каталоги указывает `/`, симлинки-каталоги не обходятся,
+псевдофайловые системы `proc`/`sys`/`dev`/`run` под `/` пропускаются,
+глубина ограничена 16, а недоступные каталоги отмечаются в конце вывода.
+`open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -326,9 +333,9 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 (`focuswindow`/`closewindow` по адресу, `cyclenext`, `killactive`), в X11 —
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
-сообщает, если доступен только снимок всего экрана; `active_window`,
-`list_windows`, `system_info` и `list_processes` только читают, а буфер
-обмена, ввод, запуск `open`, `volume`, `player`, `brightness`, `notify`,
+сообщает, если доступен только снимок всего экрана; `find_files`,
+`active_window`, `list_windows`, `system_info` и `list_processes` только
+читают, а буфер обмена, ввод, запуск `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` и `window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
 `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`, `xprop`,
@@ -564,9 +571,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`,
-  `active_window`, буфер обмена, ввод текста/клавиш/мыши) под контролем
-  политики доступа.
+  `find_files`, `system_info`, `list_processes`, `kill_process`,
+  `list_windows`, `window`, `active_window`, буфер обмена, ввод
+  текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
   инструментами, MCP-серверами, автосжатием контекста, журналом и
   `/resume`, удалённым движком llama.cpp, отдельным файлом настроек, голосом,
