@@ -5,6 +5,7 @@
 #include "clocksub.h"
 #include "chat.h"
 #include "chat_internal.h"
+#include "chat_engine.h"
 #include "agent_tools.h"
 #include "chat_config.h"
 #include "chat_ui.h"
@@ -370,6 +371,38 @@ int main(int argc, char **argv) {
                     !strncmp(model, "cloud://", 8) ||
                     !strncmp(model, "http://", 7) ||
                     !strncmp(model, "https://", 8);
+    // A running `kepler serve` owns the model and VRAM. For a plain GGUF path
+    // inside its model directory, ask it to load the model and talk to it over
+    // the llama.cpp-compatible API; KLLM_CHAT_ENGINE=0 keeps the in-process
+    // runtime (also used for image/raw runs that need the local model).
+    char engine_url[64] = "", engine_model[PATH_MAX] = "";
+    if (!is_engine && !image_path && !mmproj_path && !c.raw) {
+        const char *ee = getenv("KLLM_CHAT_ENGINE");
+        int off = ee && (*ee == '0' || *ee == 'n' || *ee == 'N' ||
+                         !strcmp(ee, "off") || !strcmp(ee, "local"));
+        if (!off) {
+            char mdir[1024];
+            int eport = chat_engine_running(mdir, sizeof mdir);
+            if (eport > 0 && chat_engine_model_ok(model, mdir)) {
+                char eerr[512] = "", eres[PATH_MAX] = "";
+                if (chat_engine_load(eport, model, ctx, eres, sizeof eres,
+                                     eerr, sizeof eerr) == 0) {
+                    snprintf(engine_model, sizeof engine_model, "%s",
+                             eres[0] ? eres : model);
+                    snprintf(engine_url, sizeof engine_url, "llama://127.0.0.1:%d", eport);
+                    c.engine_port = eport;
+                    model = engine_url;
+                    is_engine = 1;
+                } else {
+                    char emsg[600];
+                    snprintf(emsg, sizeof emsg, "engine load failed: %s", eerr);
+                    if (oneshot_json_on()) { oneshot_error_set(emsg); return oneshot_emit(1); }
+                    fprintf(stderr, "chat: %s\n", emsg);
+                    return 1;
+                }
+            }
+        }
+    }
     if (!is_engine && ctx <= 0) {
         const char *gl = getenv("KLLM_GPU_LAYERS");
         if (gl && *gl) kc.n_gpu_layers = atoi(gl);
@@ -463,7 +496,10 @@ int main(int argc, char **argv) {
     }
     install_sigint();          // after driver init, which may reset handlers
     agent_tools_set_interrupt(&g_intr);
-    c.model = strdup(model);
+    // Keep the GGUF path as the session identity: journals, .meta and
+    // model/ctx reloads work the same as with a local model, while requests
+    // still go to the engine through c.rem.
+    c.model = strdup(engine_model[0] ? engine_model : model);
     c.sys = sys ? strdup(sys) : NULL;
     if (c.rt) rt_seed(c.rt, c.sp.seed);
 

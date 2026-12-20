@@ -202,6 +202,7 @@ int main(void) {
     int hn = http_call(port, "GET", "/props", NULL, resp, sizeof resp);
     ok(hn > 0 && strstr(resp, "HTTP/1.1 200") && strstr(resp, "\"n_ctx\":") &&
        strstr(resp, "\"model_alias\":\"model-b\"") &&
+       strstr(resp, "\"model_dir\":\"") &&
        strstr(resp, "\"model_path\":\"") && strstr(resp, "model-b.gguf"),
        "GET /props answers from the engine without loading the model");
     hn = http_call(port, "POST", "/tokenize",
@@ -209,6 +210,11 @@ int main(void) {
                    resp, sizeof resp);
     ok(hn > 0 && strstr(resp, "HTTP/1.1 404") && strstr(resp, "not found"),
        "POST /tokenize rejects an unknown model");
+    hn = http_call(port, "POST", "/api/kepler/load",
+                   "{\"model\":\"no-such-model\"}",
+                   resp, sizeof resp);
+    ok(hn > 0 && strstr(resp, "HTTP/1.1 404") && strstr(resp, "not found"),
+       "POST /api/kepler/load rejects an unknown model");
     hn = http_call(port, "POST", "/api/kepler/snapshot/load",
                    "{\"model\":\"no-such-model\",\"path\":\"/tmp/x.jsonl.kv\",\"ids\":[]}",
                    resp, sizeof resp);

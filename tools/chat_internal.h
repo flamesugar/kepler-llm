@@ -25,6 +25,7 @@ typedef struct {
     Remote *rem;                 // non-NULL: tokens come from a llama.cpp server
     SampleParams sp;
     int greedy, raw_greedy, think, raw, stats_on, show_all, npred, ctx;
+    int engine_port;             // >0: rem is our local `kepler serve` engine
     char *sys, *model;
     int started;                 // KV already holds the base + at least one turn
     int mode_dirty;              // next turn must announce the new tool set

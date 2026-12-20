@@ -1,6 +1,7 @@
 // chat_resume.c — saved sessions (/sessions), retention, KV snapshots and
 // /resume, split out of chat_session.c.
 #include "chat_internal.h"
+#include "chat_engine.h"
 #include "kl_util.h"
 #include "oneshot.h"
 #include "clocksub.h"
@@ -899,8 +900,151 @@ static void model_vision_env(Chat *c, const char *model) {
     }
 }
 
+// Rebuild the transcript a remote engine will resend after a model or ctx
+// switch. Mirrors /resume: keep the newest user-anchored suffix that fits,
+// and start fresh when none does.
+static void engine_remote_rebuild(Chat *c, int *keep_out, int *tok_out) {
+    *keep_out = 0;
+    *tok_out = 0;
+    if (c->rem) remote_reset(c->rem);
+    c->started = 0;
+    c->mode_dirty = 1;
+    int total = c->n_hist;
+    int ctxn = c->rem ? remote_ctx(c->rem) : 0;
+    if (!c->rem || total <= 0 || ctxn <= 0) return;
+    ResumeMsg *m = calloc((size_t)total, sizeof *m);
+    if (!m) return;
+    for (int i = 0; i < total; i++) {
+        m[i].role = c->h_role[i];
+        m[i].text = c->h_text[i];
+    }
+    int keep = total, k = -1;
+    char *rtext = NULL;
+    while (keep > 0) {
+        const char *r0 = m[total - keep].role;
+        if (!r0 || strcmp(r0, "user")) {
+            keep--;
+            keep -= tool_prefix_len(m + (total - keep), keep);
+            if (keep < 0) keep = 0;
+            continue;
+        }
+        free(rtext);
+        rtext = resume_remote_text(c, m + (total - keep), keep);
+        if (!rtext) {
+            keep--;
+            keep -= tool_prefix_len(m + (total - keep), keep);
+            if (keep < 0) keep = 0;
+            continue;
+        }
+        k = remote_token_count(c->rem, rtext);
+        if (k > 0 && k < ctxn && k <= ctxn * 85 / 100) break;
+        k = -1;
+        keep--;
+        keep -= tool_prefix_len(m + (total - keep), keep);
+        if (keep < 0) keep = 0;
+    }
+    if (k > 0 && rtext && remote_set_history(c->rem, rtext) >= 0) {
+        c->started = 1;
+        c->mode_dirty = 0;
+        *keep_out = keep;
+        *tok_out = k;
+    }
+    free(rtext);
+    free(m);
+    if (!c->started) c->mode_dirty = 1;
+}
+
+// A chat attached to the local `kepler serve` engine can swap models and the
+// context window in place: the engine owns the LLM process, so the chat shell
+// survives while its remote transport is reopened against the new model.
+static int engine_reload_in_place(Chat *c, const char *model, int ctx) {
+    char old_model[PATH_MAX], new_model[PATH_MAX];
+    snprintf(old_model, sizeof old_model, "%s", c->model ? c->model : "");
+    snprintf(new_model, sizeof new_model, "%s", model);
+    if (engine_path_remote(new_model)) return 1;
+    char mdir[1024];
+    int port = chat_engine_running(mdir, sizeof mdir);
+    if (port <= 0) return 1;            // engine stopped: re-exec falls back to local
+    if (!chat_engine_model_ok(new_model, mdir)) {
+        chat_log("[error: %s %s]\n",
+                 trc("model is outside the engine's model directory",
+                     "модель вне каталога моделей движка"),
+                 mdir[0] ? mdir : "");
+        chat_log("[engine: %s]\n", trc("kept the previous model",
+                                       "оставлена прежняя модель"));
+        return -1;
+    }
+    int old_ctx = c->ctx > 0 ? c->ctx : chat_ctx(c);
+    int want_ctx = ctx > 1 ? ctx : old_ctx;
+    char resolved[PATH_MAX] = "", err[512] = "";
+    if (chat_engine_load(port, new_model, want_ctx, resolved, sizeof resolved,
+                         err, sizeof err) != 0) {
+        // The failed load may have stopped the old backend; ask the engine
+        // for the previous model again so the next turn can keep going.
+        if (old_model[0]) {
+            char rst[PATH_MAX] = "", ierr[256] = "";
+            (void)chat_engine_load(port, old_model, old_ctx, rst, sizeof rst,
+                                   ierr, sizeof ierr);
+        }
+        chat_log("[error: %s]\n", err[0] ? err : "failed to load model");
+        chat_log("[engine: %s]\n", trc("kept the previous model",
+                                       "оставлена прежняя модель"));
+        return -1;
+    }
+    char url[64];
+    snprintf(url, sizeof url, "llama://127.0.0.1:%d", port);
+    char rerr[256] = "";
+    Remote *nrem = remote_open(url, rerr, sizeof rerr);
+    if (!nrem) {
+        chat_log("[error: %s]\n", rerr[0] ? rerr : "cannot connect to the engine");
+        return -1;
+    }
+    remote_close(c->rem);
+    c->rem = nrem;
+    remote_set_interrupt(&g_intr);
+    c->engine_port = port;
+    free(c->model);
+    c->model = strdup(resolved[0] ? resolved : new_model);
+    c->ctx = remote_ctx(c->rem);
+    c->cmode = CHAT_MODE_QWEN;
+    c->last_err[0] = 0;
+
+    // The old KV snapshot belongs to the previous model/ctx; the journal now
+    // describes the new one. Rebuild the remote transcript when it fits.
+    snapshot_forget(c);
+    c->snap_off = 0;
+    c->snap_fail = 0;
+    c->snap_turn = c->turn_no;
+    journal_meta_write(c);
+
+    int keep = 0, k = 0, total = c->n_hist;
+    engine_remote_rebuild(c, &keep, &k);
+    char mname[128];
+    model_short_name(c->model, mname, sizeof mname);
+    if (ui_on()) {
+        cui_set_meta(g_cui, mname, chat_backend(c), mode_name(c->mode), chat_ctx(c));
+        cui_set_context_used(g_cui, chat_pos(c));
+    }
+    if (c->started) {
+        chat_log("[%s %s (%s, ctx %d, %d msgs, %d tokens)]\n",
+                trc("reloaded", "перезапущено"), mname, chat_backend(c),
+                chat_ctx(c), keep, k);
+    } else if (total > 0) {
+        chat_log("[%s %s (%s, ctx %d); %s]\n",
+                trc("reloaded", "перезапущено"), mname, chat_backend(c),
+                chat_ctx(c), trc("history does not fit, context starts fresh",
+                                 "история не влезает, контекст с чистого листа"));
+    } else {
+        chat_log("[%s %s (%s, ctx %d)]\n",
+                trc("reloaded", "перезапущено"), mname, chat_backend(c),
+                chat_ctx(c));
+    }
+    return 0;
+}
+
 int chat_engine_reload(Chat *c, const char *model, int ctx) {
     if (!c || !model || !*model) return -1;
+    if (c->engine_port > 0) return engine_reload_in_place(c, model, ctx);
     // Remote engines have their own transport and keep the fatal-failure
     // semantics of the old process: let the caller re-exec for those.
     if (c->rem || engine_path_remote(model)) return 1;

@@ -182,15 +182,18 @@ kepler debug paths --json
   движок продолжает слушать порт. `kepler unload` без имени выгружает
   текущую модель.
 - Control API (только локально, как и остальной движок):
-  `GET /api/kepler/status`, `POST /api/kepler/load {"model":...}`,
+  `GET /api/kepler/status`, `POST /api/kepler/load {"model":...,"ctx":N}`
+  (`ctx` опционален; при смене бэкенд перезапускается с новым размером),
   `POST /api/kepler/unload [{"model":...}]`,
   `POST /api/kepler/default {"model":...}`. Загрузка/выгрузка выполняются в
   отдельных потоках на соединение, поэтому статус и остальные запросы
   отвечают во время загрузки или генерации; новый `load`/`unload` отменяет
   идущую загрузку. `/api/tags`, `/api/ps`, `/api/version`, `/api/show`,
-  `/props` отвечают без загрузки модели.
+  `/props` отвечают без загрузки модели; в `/api/kepler/status` и `/props`
+  есть `model_dir`. Неизвестная модель или модель вне `model_dir` в
+  `/api/kepler/load` — HTTP 404.
 - `serve` и движок понимают llama.cpp-совместимые запросы:
-  `GET /props` (`n_ctx`, `model_path`, `model_alias`,
+  `GET /props` (`n_ctx`, `model_path`, `model_alias`, `model_dir`,
   `default_generation_settings`), `POST /tokenize` (`content` → `tokens`,
   `eos_token_id`), `POST /completion` (`prompt`, `n_predict`,
   `stream:true|false`; SSE `data: {"content":...,"stop":bool}` и финальный
@@ -367,7 +370,18 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `llama://host:port` — удалённый llama.cpp или движок `kepler serve`
   (`/props`, `/tokenize`, `/completion`; KV-снимки через
   `/api/kepler/snapshot/save|load` движка; автообнаружение портов
-  8080–8085/18080 или `KLLM_ENGINE_PORTS`). `cloud://MODEL` — локальный OFM-шлюз
+  8080–8085/18080 или `KLLM_ENGINE_PORTS`). Если локальный движок
+  `kepler serve` запущен (реестр `$HOME/.local/share/kepler/engine.json` или
+  `KEPLER_ENGINE_PORT`), `kepler chat` с локальным GGUF (путём внутри
+  `model_dir` движка или именем модели) сам просит движок загрузить модель
+  через `/api/kepler/load` и подключается к нему как `llama://`-клиент;
+  журнал, `.meta` и KV-снимки при этом остаются локальными для chat.
+  `KLLM_CHAT_ENGINE=0` отключает авто-подключение и оставляет in-process
+  режим (он же используется для `--image`/`--mmproj`/`--raw`). В режиме
+  движка `/model` и `/ctx` переключаются на месте через движок, сохраняя
+  интерфейс, журнал и историю (история пересобирается, если влезает);
+  модель вне `model_dir` отклоняется с сохранением прежней, ошибка загрузки
+  возвращает прежнюю модель. `cloud://MODEL` — локальный OFM-шлюз
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML; KV-снимков нет, `/resume` переигрывает

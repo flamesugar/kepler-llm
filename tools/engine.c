@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -377,6 +378,30 @@ static int json_model(const char *body, size_t len, char *out, size_t cap) {
     return 0;
 }
 
+// Extract an integer field such as "ctx": 2048 from a JSON body.
+static int json_int_field(const char *body, size_t len, const char *key, int *out) {
+    if (!body || !key) return 0;
+    char pat[64];
+    int pl = snprintf(pat, sizeof pat, "\"%s\"", key);
+    if (pl <= 0 || pl >= (int)sizeof pat) return 0;
+    const char *end = body + len;
+    for (const char *p = body; p + pl < end; p++) {
+        if (memcmp(p, pat, (size_t)pl)) continue;
+        const char *q = p + pl;
+        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= end || *q != ':') continue;
+        q++;
+        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (q >= end || !isdigit((unsigned char)*q)) return 0;
+        char *e = NULL;
+        long v = strtol(q, &e, 10);
+        if (e == q || v <= 0 || v > INT_MAX) return 0;
+        *out = (int)v;
+        return 1;
+    }
+    return 0;
+}
+
 // Parses "keep_alive": 300 | "5m" | "1h" | -1 (seconds; -1 = keep forever).
 static int json_keep_alive(const char *body, size_t len, long *out) {
     if (!body) return 0;
@@ -688,12 +713,13 @@ static void status_json(int fd) {
     char dname[300] = "";
     if (s.default_model[0]) model_name_of_path(s.default_model, dname, sizeof dname);
 
-    char mj[2300], pj[2300], dj[1200], dnj[700], hj[300];
+    char mj[2300], pj[2300], dj[1200], dnj[700], hj[300], mdj[1200];
     jstr(mj, sizeof mj, name);
     jstr(pj, sizeof pj, s.path);
     jstr(dj, sizeof dj, s.default_model);
     jstr(dnj, sizeof dnj, dname);
     jstr(hj, sizeof hj, g_host);
+    jstr(mdj, sizeof mdj, g_kc.model_dir);
 
     size_t cap = 16384, n = 0;
     char *b = malloc(cap);
@@ -706,11 +732,11 @@ static void status_json(int fd) {
     bprintf(b, cap, &n,
         "{\"engine\":\"running\",\"pid\":%d,\"port\":%d,\"host\":%s,"
         "\"state\":\"%s\",\"model\":%s,\"model_path\":%s,"
-        "\"default_model\":%s,\"default_name\":%s,"
+        "\"model_dir\":%s,\"default_model\":%s,\"default_name\":%s,"
         "\"ctx\":%d,\"idle_sec\":%d,\"expires_at\":%s,\"loaded_at\":%s,"
         "\"load_elapsed_ms\":%lld,\"last_load_ms\":%lld,\"active_requests\":%d,"
         "\"backend_pid\":%d,\"backend_port\":%d}\n",
-        (int)getpid(), g_kc.port, hj, st, mj, pj, dj, dnj,
+        (int)getpid(), g_kc.port, hj, st, mj, pj, mdj, dj, dnj,
         g_kc.ctx, g_idle, exp, loaded, elapsed, s.last_load_ms, s.active,
         s.child, s.port);
     http_reply(fd, 200, "OK", b);
@@ -730,10 +756,18 @@ static void handle_kepler_load(int c, const char *body, size_t blen) {
         reply_error_json(c, 404, "Not Found", msg);
         return;
     }
+    int want_ctx = 0;
+    json_int_field(body, blen, "ctx", &want_ctx);
     // A new explicit load cancels an older load still in progress.
     __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ctl_mtx);
     __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+    if (want_ctx > 1 && want_ctx != g_kc.ctx) {
+        // The engine owns the window; a client asking for another ctx gets a
+        // fresh backend at that size (the loaded model is restarted).
+        backend_stop();
+        g_kc.ctx = want_ctx;
+    }
     char err[1024] = "";
     if (ensure_model(resolved, err, sizeof err)) {
         pthread_mutex_unlock(&g_ctl_mtx);
@@ -845,13 +879,15 @@ static void props_json(int fd) {
     char name[300] = "";
     if (path && *path) model_name_of_path(path, name, sizeof name);
     int ctx = g_kc.ctx > 0 ? g_kc.ctx : 8192;
-    char pj[2300], nj[700], b[4096];
+    char pj[2300], nj[700], mdj[1200], b[4096];
     jstr(pj, sizeof pj, path ? path : "");
     jstr(nj, sizeof nj, name);
+    jstr(mdj, sizeof mdj, g_kc.model_dir);
     snprintf(b, sizeof b,
              "{\"n_ctx\":%d,\"model_path\":%s,\"model_alias\":%s,"
+             "\"model_dir\":%s,"
              "\"default_generation_settings\":{\"n_ctx\":%d},\"total_slots\":1}\n",
-             ctx, pj, nj, ctx);
+             ctx, pj, nj, mdj, ctx);
     http_reply(fd, 200, "OK", b);
 }
 
