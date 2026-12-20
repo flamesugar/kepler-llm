@@ -1104,6 +1104,360 @@ static void check_extra_ops(void) {
     free(path);
 }
 
+
+// ---- CPU fast paths: SIMD elementwise, MI packing, alias views ------------
+
+#define MIF_M 5
+#define MIF_K 37
+#define MIF_N 140
+
+static uint8_t mif_a[MIF_M][MIF_K];
+static int8_t mif_b[MIF_K][MIF_N];
+
+static int mif_check(const OtTensor *t, const uint8_t *a, const int8_t *b) {
+    if (!t || t->dtype != ONNX_INT32 || t->ndim != 2 ||
+        t->dim[0] != MIF_M || t->dim[1] != MIF_N ||
+        t->nelem != (size_t)(MIF_M * MIF_N))
+        return 0;
+    const int32_t *got = t->data;
+    for (int i = 0; i < MIF_M; i++)
+        for (int j = 0; j < MIF_N; j++) {
+            int32_t want = 0;
+            for (int k = 0; k < MIF_K; k++) {
+                int32_t av = (int32_t)a[i * MIF_K + k] - (int32_t)137;
+                int32_t bv = (int32_t)b[k * MIF_N + j] - (int32_t)-7;
+                want += av * bv;
+            }
+            if (got[i * MIF_N + j] != want) {
+                printf("  mi fast [%d,%d] got %d want %d\n",
+                       i, j, got[i * MIF_N + j], want);
+                return 0;
+            }
+        }
+    return 1;
+}
+
+static void check_mi_fast(void) {
+    static uint8_t mif_a2[MIF_M][MIF_K];
+    static const uint8_t az = 137;
+    static const int8_t bz = -7;
+    for (int i = 0; i < MIF_M; i++)
+        for (int k = 0; k < MIF_K; k++) {
+            mif_a[i][k] = (uint8_t)((i * 73 + k * 19 + 250) % 256);
+            mif_a2[i][k] = (uint8_t)((i * 29 + k * 41 + 200) % 256);
+        }
+    mif_a[0][0] = 255;
+    mif_a[MIF_M - 1][MIF_K - 1] = 0;
+    mif_a2[0][0] = 0;
+    mif_a2[MIF_M - 1][MIF_K - 1] = 255;
+    for (int k = 0; k < MIF_K; k++)
+        for (int j = 0; j < MIF_N; j++)
+            mif_b[k][j] = (int8_t)((k * 31 + j * 17 + 5) % 256 - 128);
+    mif_b[0][0] = -128;
+    mif_b[0][1] = 127;
+    mif_b[MIF_K - 1][MIF_N - 1] = -128;
+    mif_b[MIF_K - 1][MIF_N - 2] = 127;
+
+    Shape sa = {{MIF_M, MIF_K}, 2}, sb = {{MIF_K, MIF_N}, 2};
+    Shape ss = {{1}, 1}, so = {{MIF_M, MIF_N}, 2};
+    Buf in_a = value_info("fa", ONNX_UINT8, &sa);
+    Buf out_o = value_info("fo", ONNX_INT32, &so);
+    Buf w_b = tensor_proto("fb", ONNX_INT8, &sb, mif_b, sizeof mif_b);
+    Buf w_az = tensor_proto("faz", ONNX_UINT8, &ss, &az, 1);
+    Buf w_bz = tensor_proto("fbz", ONNX_INT8, &ss, &bz, 1);
+    const char *ins[4] = { "fa", "fb", "faz", "fbz" };
+    Buf node = node_ins("MatMulInteger", ins, 4, "fo");
+    Buf graph = {0}, model = {0}, opset = {0};
+    fld_msg(&graph, 1, &node);
+    fld_msg(&graph, 5, &w_b);
+    fld_msg(&graph, 5, &w_az);
+    fld_msg(&graph, 5, &w_bz);
+    fld_msg(&graph, 11, &in_a);
+    fld_msg(&graph, 12, &out_o);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 13);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "mi fast: temp file");
+    if (path) {
+        char err[256];
+        OnnxModel *g = onnx_load(path, err, sizeof err);
+        OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+        check(ex != NULL, "mi fast: model loads");
+        if (ex) {
+            int64_t da[2] = { MIF_M, MIF_K };
+            check(ox_set_input(ex, "fa", ONNX_UINT8, da, 2, mif_a) == 0,
+                  "mi fast: input A");
+            check(ox_run(ex, err, sizeof err) == 0, "mi fast: first run");
+            check(mif_check(ox_get(ex, "fo"), &mif_a[0][0], &mif_b[0][0]),
+                  "mi fast: values K=37 N=140 multi-panel scalar zp");
+            check(ox_run(ex, err, sizeof err) == 0, "mi fast: cached rerun");
+            check(mif_check(ox_get(ex, "fo"), &mif_a[0][0], &mif_b[0][0]),
+                  "mi fast: cached values");
+            check(ox_set_input(ex, "fa", ONNX_UINT8, da, 2, mif_a2) == 0,
+                  "mi fast: input A2");
+            check(ox_run(ex, err, sizeof err) == 0, "mi fast: rerun new A");
+            check(mif_check(ox_get(ex, "fo"), &mif_a2[0][0], &mif_b[0][0]),
+                  "mi fast: cached weights with new A");
+            const char *old = getenv("KEPLER_MI_CACHE");
+            char saved[64] = {0};
+            int had = old && strlen(old) < sizeof saved;
+            if (had) strcpy(saved, old);
+            setenv("KEPLER_MI_CACHE", "0", 1);
+            check(ox_run(ex, err, sizeof err) == 0, "mi fast: cache off run");
+            check(mif_check(ox_get(ex, "fo"), &mif_a2[0][0], &mif_b[0][0]),
+                  "mi fast: uncached values");
+            if (had) setenv("KEPLER_MI_CACHE", saved, 1);
+            else unsetenv("KEPLER_MI_CACHE");
+            ox_free(ex);
+        }
+        if (g) onnx_free(g);
+        unlink(path);
+        free(path);
+    }
+    free(in_a.p); free(out_o.p); free(w_b.p); free(w_az.p); free(w_bz.p);
+    free(node.p); free(graph.p); free(opset.p); free(model.p);
+}
+
+static void check_ew_fast(void) {
+    enum { ER = 3, EC = 2, EK = 7, EN = ER * EC * EK };
+    static const char *on[13] = {
+        "ew1", "ew2", "ew3", "ew4", "ew5", "ew6", "ew7",
+        "ew8", "ew9", "ew10", "ew11", "ew12", "ew13"
+    };
+    static const char *ops[13] = {
+        "Sub", "Sub", "Div", "Div", "Sub", "Sub", "Sub",
+        "Sub", "Div", "Div", "Mul", "Add", "Sub"
+    };
+    static const char *lhs[13] = {
+        "fa", "frow", "fa", "fs", "fcol", "fa", "fa",
+        "fb", "fa", "fb", "fa", "fper", "fper"
+    };
+    static const char *rhs[13] = {
+        "frow", "fa", "fs", "fa", "fa", "fcol", "fb",
+        "fa", "fb", "fa", "fper", "fa", "fa"
+    };
+    float fa[EN], fb[EN], frow[EK], fper[EC][EK], fcol[ER][EC];
+    float want[13][EN];
+    for (int i = 0; i < EN; i++) {
+        fa[i] = (float)((i % 9) - 4.5f) * 0.4f;
+        fb[i] = (float)(((i * 5 + 1) % 11) - 5.5f) * 0.3f;
+    }
+    for (int k = 0; k < EK; k++)
+        frow[k] = (float)((k % 5) - 2.3f) * 0.6f;
+    for (int c = 0; c < EC; c++)
+        for (int k = 0; k < EK; k++)
+            fper[c][k] = (float)(((c * 7 + k) % 9) - 4.3f) * 0.5f;
+    for (int r = 0; r < ER; r++)
+        for (int c = 0; c < EC; c++)
+            fcol[r][c] = (float)(((r * 3 + c) % 7) - 2.7f) * 0.7f;
+    const float fs[1] = { 1.7f };
+    for (int r = 0; r < ER; r++)
+        for (int c = 0; c < EC; c++)
+            for (int k = 0; k < EK; k++) {
+                int i = (r * EC + c) * EK + k;
+                float a = fa[i], b = fb[i], row = frow[k];
+                float per = fper[c][k], col = fcol[r][c], s = fs[0];
+                want[0][i] = a - row;
+                want[1][i] = row - a;
+                want[2][i] = a / s;
+                want[3][i] = s / a;
+                want[4][i] = col - a;
+                want[5][i] = a - col;
+                want[6][i] = a - b;
+                want[7][i] = b - a;
+                want[8][i] = a / b;
+                want[9][i] = b / a;
+                want[10][i] = a * per;
+                want[11][i] = per + a;
+                want[12][i] = per - a;
+            }
+
+    Shape sa = {{ER, EC, EK}, 3}, swf = {{1, 1, EK}, 3};
+    Shape swp = {{1, EC, EK}, 3}, swc = {{ER, EC, 1}, 3};
+    Shape sws = {{1, 1, 1}, 3};
+    Buf in_a = value_info("fa", ONNX_FLOAT, &sa);
+    Buf w_b = tensor_proto("fb", ONNX_FLOAT, &sa, fb, sizeof fb);
+    Buf w_row = tensor_proto("frow", ONNX_FLOAT, &swf, frow, sizeof frow);
+    Buf w_per = tensor_proto("fper", ONNX_FLOAT, &swp, fper, sizeof fper);
+    Buf w_col = tensor_proto("fcol", ONNX_FLOAT, &swc, fcol, sizeof fcol);
+    Buf w_s = tensor_proto("fs", ONNX_FLOAT, &sws, fs, sizeof fs);
+    Buf nodes[13], outs[13];
+    for (int i = 0; i < 13; i++) {
+        const char *ins[2] = { lhs[i], rhs[i] };
+        nodes[i] = node_ins(ops[i], ins, 2, on[i]);
+        outs[i] = value_info(on[i], ONNX_FLOAT, &sa);
+    }
+    Buf graph = {0}, model = {0}, opset = {0};
+    for (int i = 0; i < 13; i++) fld_msg(&graph, 1, &nodes[i]);
+    Buf inits[5] = { w_b, w_row, w_per, w_col, w_s };
+    for (int i = 0; i < 5; i++) fld_msg(&graph, 5, &inits[i]);
+    fld_msg(&graph, 11, &in_a);
+    for (int i = 0; i < 13; i++) fld_msg(&graph, 12, &outs[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 13);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "ew fast: temp file");
+    if (path) {
+        char err[256];
+        OnnxModel *g = onnx_load(path, err, sizeof err);
+        OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+        check(ex != NULL, "ew fast: model loads");
+        if (ex) {
+            int64_t da[3] = { ER, EC, EK };
+            check(ox_set_input(ex, "fa", ONNX_FLOAT, da, 3, fa) == 0,
+                  "ew fast: input");
+            check(ox_run(ex, err, sizeof err) == 0, "ew fast: run");
+            for (int i = 0; i < 13; i++) {
+                const OtTensor *t = ox_get(ex, on[i]);
+                char msg[96];
+                int ok = t && t->dtype == ONNX_FLOAT && t->ndim == 3 &&
+                         t->dim[0] == ER && t->dim[1] == EC &&
+                         t->dim[2] == EK && t->nelem == EN &&
+                         close_enough(t->data, want[i], EN);
+                snprintf(msg, sizeof msg, "ew fast: %s %s", ops[i], on[i]);
+                check(ok, msg);
+            }
+            ox_free(ex);
+        }
+        if (g) onnx_free(g);
+        unlink(path);
+        free(path);
+    }
+    free(in_a.p); free(w_b.p); free(w_row.p); free(w_per.p);
+    free(w_col.p); free(w_s.p);
+    for (int i = 0; i < 13; i++) {
+        free(nodes[i].p); free(outs[i].p);
+    }
+    free(graph.p); free(opset.p); free(model.p);
+}
+
+static void check_shape_fast(void) {
+    static const int64_t sl_start[3] = { 1, 0, 0 };
+    static const int64_t sl_end[3] = { 3, 2, 2 };
+    static const int64_t sl_axes[3] = { 0, 1, 2 };
+    static const int64_t r_shape[2] = { 4, 3 };
+    Shape ssl = {{4, 3, 2}, 3}, sslo = {{2, 2, 2}, 3};
+    Shape six = {{2, 2, 3}, 3}, sifl = {{2, 6}, 2}, sir = {{4, 3}, 2};
+    Shape s3 = {{3}, 1}, s2 = {{2}, 1};
+    float sl_data[24], ix_data[12], ix2_data[12];
+    for (int i = 0; i < 24; i++) sl_data[i] = (float)(i + 1);
+    for (int i = 0; i < 12; i++) {
+        ix_data[i] = (float)(100 + i);
+        ix2_data[i] = (float)(200 - i);
+    }
+    Buf in_sl = value_info("sl", ONNX_FLOAT, &ssl);
+    Buf in_ix = value_info("ix", ONNX_FLOAT, &six);
+    Buf out_sl = value_info("slo", ONNX_FLOAT, &sslo);
+    Buf out_id = value_info("iid", ONNX_FLOAT, &six);
+    Buf out_fl = value_info("ifl", ONNX_FLOAT, &sifl);
+    Buf out_rs = value_info("ir", ONNX_FLOAT, &sir);
+    Buf w_start = tensor_proto("sstart", ONNX_INT64, &s3, sl_start, sizeof sl_start);
+    Buf w_end = tensor_proto("send", ONNX_INT64, &s3, sl_end, sizeof sl_end);
+    Buf w_axes = tensor_proto("saxes", ONNX_INT64, &s3, sl_axes, sizeof sl_axes);
+    Buf w_rshape = tensor_proto("rshape", ONNX_INT64, &s2, r_shape, sizeof r_shape);
+    const char *sl_in[4] = { "sl", "sstart", "send", "saxes" };
+    Buf n_sl = node_ins("Slice", sl_in, 4, "slo");
+    Buf n_id = node_ins("Identity", (const char *[]){ "ix" }, 1, "iid");
+    Buf n_fl = node_int_attr("Flatten", "ix", NULL, "ifl", "axis", 1);
+    char *rs_in[2] = { "ix", "rshape" };
+    Buf n_rs = node_ins("Reshape", (const char *const *)rs_in, 2, "ir");
+    Buf graph = {0}, model = {0}, opset = {0};
+    fld_msg(&graph, 1, &n_sl);
+    fld_msg(&graph, 1, &n_id);
+    fld_msg(&graph, 1, &n_fl);
+    fld_msg(&graph, 1, &n_rs);
+    fld_msg(&graph, 5, &w_start);
+    fld_msg(&graph, 5, &w_end);
+    fld_msg(&graph, 5, &w_axes);
+    fld_msg(&graph, 5, &w_rshape);
+    fld_msg(&graph, 11, &in_sl);
+    fld_msg(&graph, 11, &in_ix);
+    fld_msg(&graph, 12, &out_sl);
+    fld_msg(&graph, 12, &out_id);
+    fld_msg(&graph, 12, &out_fl);
+    fld_msg(&graph, 12, &out_rs);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 13);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "shape fast: temp file");
+    if (path) {
+        char err[256];
+        OnnxModel *g = onnx_load(path, err, sizeof err);
+        OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+        check(ex != NULL, "shape fast: model loads");
+        if (ex) {
+            int64_t dsl[3] = { 4, 3, 2 }, dix[3] = { 2, 2, 3 };
+            check(ox_set_input(ex, "sl", ONNX_FLOAT, dsl, 3, sl_data) == 0,
+                  "shape fast: slice input");
+            check(ox_set_input(ex, "ix", ONNX_FLOAT, dix, 3, ix_data) == 0,
+                  "shape fast: identity input");
+            check(ox_run(ex, err, sizeof err) == 0, "shape fast: run");
+
+            float want_sl[8];
+            for (int r = 1; r < 3; r++)
+                for (int c = 0; c < 2; c++)
+                    for (int d = 0; d < 2; d++)
+                        want_sl[((r - 1) * 2 + c) * 2 + d] =
+                            sl_data[(r * 3 + c) * 2 + d];
+            const OtTensor *t_sl = ox_get(ex, "slo");
+            check(t_sl && t_sl->ndim == 3 && t_sl->dim[0] == 2 &&
+                  t_sl->dim[1] == 2 && t_sl->dim[2] == 2 &&
+                  close_enough(t_sl->data, want_sl, 8),
+                  "shape fast: slice folds full trailing axis");
+            const OtTensor *t_id = ox_get(ex, "iid");
+            const OtTensor *t_fl = ox_get(ex, "ifl");
+            const OtTensor *t_rs = ox_get(ex, "ir");
+            const OtTensor *t_ix = ox_get(ex, "ix");
+            check(t_id && t_fl && t_rs && t_ix && t_ix->data &&
+                  t_id->data == t_ix->data && t_fl->data == t_ix->data &&
+                  t_rs->data == t_ix->data &&
+                  close_enough(t_id->data, ix_data, 12) &&
+                  t_fl->ndim == 2 && t_fl->dim[0] == 2 && t_fl->dim[1] == 6 &&
+                  t_rs->ndim == 2 && t_rs->dim[0] == 4 && t_rs->dim[1] == 3 &&
+                  close_enough(t_fl->data, ix_data, 12) &&
+                  close_enough(t_rs->data, ix_data, 12),
+                  "shape fast: identity/flatten/reshape alias input");
+            float *old_data = t_id ? (float *)t_id->data : NULL;
+            check(ox_set_input(ex, "ix", ONNX_FLOAT, dix, 3, ix2_data) == 0,
+                  "shape fast: rebind input");
+            t_id = ox_get(ex, "iid");
+            check(t_id && t_id->data == old_data &&
+                  close_enough(t_id->data, ix_data, 12),
+                  "shape fast: alias keeps old input alive across rebind");
+            check(ox_run(ex, err, sizeof err) == 0, "shape fast: rerun");
+            t_id = ox_get(ex, "iid");
+            t_fl = ox_get(ex, "ifl");
+            t_rs = ox_get(ex, "ir");
+            t_ix = ox_get(ex, "ix");
+            check(t_id && t_fl && t_rs && t_ix &&
+                  t_id->data == t_ix->data && t_fl->data == t_ix->data &&
+                  t_rs->data == t_ix->data &&
+                  close_enough(t_id->data, ix2_data, 12) &&
+                  close_enough(t_fl->data, ix2_data, 12) &&
+                  close_enough(t_rs->data, ix2_data, 12),
+                  "shape fast: rerun aliases new input");
+            ox_free(ex);
+        }
+        if (g) onnx_free(g);
+        unlink(path);
+        free(path);
+    }
+    free(in_sl.p); free(in_ix.p); free(out_sl.p); free(out_id.p);
+    free(out_fl.p); free(out_rs.p);
+    free(w_start.p); free(w_end.p); free(w_axes.p); free(w_rshape.p);
+    free(n_sl.p); free(n_id.p); free(n_fl.p); free(n_rs.p);
+    free(graph.p); free(opset.p); free(model.p);
+}
+
 int main(void) {
     mi_fill();
     Buf m = build_model();
@@ -1509,6 +1863,9 @@ int main(void) {
     check_dqlstm();
     check_lstm();
     check_extra_ops();
+    check_mi_fast();
+    check_ew_fast();
+    check_shape_fast();
     printf(fails ? "test_onnx_exec: %d failure(s)\n" : "test_onnx_exec: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

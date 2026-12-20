@@ -58,6 +58,9 @@ OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
     for (int i = 0; i < ndim; i++) t->dim[i] = dims[i];
     t->data = calloc(n ? n : 1, es);
     if (!t->data) { free(t); return NULL; }
+    t->href = malloc(sizeof *t->href);
+    if (!t->href) { free(t->data); free(t); return NULL; }
+    *t->href = 1;
     t->own = 1;
     t->host_ok = 1;
     return t;
@@ -77,12 +80,49 @@ static void ot_drop_dev(OtTensor *t) {
 
 void ox_ot_release(OtTensor *t) {
     if (!t) return;
-    if (t->own) free(t->data);
+    if (t->href) {
+        if (--*t->href == 0) {
+            free(t->data);
+            free(t->href);
+        }
+    } else if (t->own) {
+        free(t->data);
+    }
     if (t->dv && --t->dv->refs == 0) {
         og_dev_free(t->dv->ptr, t->dv->bytes);
         free(t->dv);
     }
     free(t);
+}
+
+// New shape handle over an existing host buffer (Reshape/Squeeze/...), with no
+// data copy. The shared host refcount keeps the buffer alive until every view
+// is released, including across executor runs and graph-input rebinds.
+OtTensor *ox_ot_alias_view(int dtype, int ndim, const int64_t *dims,
+                           const OtTensor *src) {
+    if (!src || !src->host_ok || !src->data) return NULL;
+    if (!src->href && src->own) return NULL;
+    if (ndim < 0 || ndim > OX_MAX_DIM) return NULL;
+    size_t n = 1;
+    for (int i = 0; i < ndim; i++) {
+        if (dims[i] < 0) return NULL;
+        if (dims[i] == 0) { n = 0; continue; }
+        if ((uint64_t)n > (uint64_t)-1 / (uint64_t)dims[i]) return NULL;
+        n *= (size_t)dims[i];
+    }
+    if (n != src->nelem) return NULL;
+    OtTensor *o = calloc(1, sizeof *o);
+    if (!o) return NULL;
+    o->dtype = dtype;
+    o->ndim = ndim;
+    o->nelem = n;
+    for (int i = 0; i < ndim; i++) o->dim[i] = dims[i];
+    o->data = src->data;
+    o->href = src->href;
+    if (o->href) (*o->href)++;
+    o->own = 0;
+    o->host_ok = 1;
+    return o;
 }
 
 // ---- device residency -----------------------------------------------------
@@ -485,6 +525,7 @@ void ox_free(OnnxExec *x) {
     }
     free(x->buckets);
     free(x->last_op);
+    ox_mi_cache_free(x);
     for (int i = 0; i < x->n_pins; i++) free(x->pins[i]);
     free(x->pins);
     free(x);
@@ -1147,10 +1188,19 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             clock_gettime(CLOCK_MONOTONIC, &b);
             double dt = (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
             const char *op = n->op_type ? n->op_type : "?";
-            if (getenv("OX_TRACE"))
-                fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up %zu dn %zu\n", i, op,
+            if (getenv("OX_TRACE")) {
+                const Entry *eo = n->n_outputs ? ox_map_find(x, n->outputs[0]) : NULL;
+                const OtTensor *to = eo ? eo->t : NULL;
+                fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up %zu dn %zu", i, op,
                         n->name ? n->name : "?", dt * 1e3, og_up_bytes() - up0,
                         og_dn_bytes() - dn0);
+                if (getenv("OX_SHAPE") && to) {
+                    fprintf(stderr, " dt=%s n=%zu [", onnx_dtype_name(to->dtype), to->nelem);
+                    for (int d = 0; d < to->ndim; d++) fprintf(stderr, "%s%lld", d ? "," : "", (long long)to->dim[d]);
+                    fprintf(stderr, "]");
+                }
+                fprintf(stderr, "\n");
+            }
             // Fold every node that had to fall back to the CPU into one
             // pseudo-op, otherwise its cost hides inside the node's op type.
             char fbk[24];

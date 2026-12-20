@@ -843,7 +843,8 @@ same machine).
   `frontend`/`step` caches and persistent decoder state process chunks of
   4×context mel frames (64 frames at 640 ms context); `AsrStream` publishes
   cumulative partials after each chunk and flushes the tail with the actual
-  `feature_lengths` (CPU step ~1.3 s/chunk, 2.35 s phrase ~5.1 s). `Ctrl+G` in chat
+  `feature_lengths` (steady CPU step ~0.5 s per 640 ms chunk, first chunk
+  ~0.7 s while the weight cache is packed; 2.35 s phrase ~2.3–2.4 s). `Ctrl+G` in chat
   (streamed dictation), `--mic`/`--mic-file`, hands-free
   `--hands-free` (`/hands-free`, optional `--wake-word`),
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,

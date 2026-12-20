@@ -48,6 +48,7 @@ struct OnnxExec {
     int n_fallback;         // nodes the GPU table handed to the CPU path
     int fb_warned;          // the summary was already printed
     char fb_first[48];      // first operator that fell back
+    void *mi_cache;         // packed MatMulInteger weights (onnx_exec_cpu.c)
 };
 
 
@@ -86,6 +87,8 @@ Entry *ox_map_find(const OnnxExec *x, const char *name);
 int ox_map_put(OnnxExec *x, const char *name, OtTensor *t);
 int ox_map_remove(OnnxExec *x, const char *name);
 OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims);
+OtTensor *ox_ot_alias_view(int dtype, int ndim, const int64_t *dims,
+                           const OtTensor *src);
 OtTensor *ox_ot_new_dev(int dtype, int ndim, const int64_t *dims);
 void ox_ot_release(OtTensor *t);
 int ox_ot_host(OnnxExec *x, OtTensor *t);
@@ -101,6 +104,8 @@ enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32,
        UN_SOFTPLUS, UN_FLOOR };
 enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
 enum { SM_SOFTMAX, SM_LOGSOFTMAX };
+
+void ox_mi_cache_free(OnnxExec *x);
 
 // ---- CPU operator implementations (defined in onnx_exec_cpu.c) -------------
 int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);

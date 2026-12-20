@@ -19,7 +19,8 @@ typedef struct {
     int64_t dim[8];
     size_t nelem;
     void *data;
-    int own;                // 1: free(data) on release
+    int own;                // 1: free(data) on release (non-shared buffers)
+    int *href;              // refcounted host buffer, or NULL for borrowed data
     OtDev *dv;              // device allocation (refcounted), or NULL
     int host_ok;            // data[] holds the current values
     int dev_ok;             // dv->ptr holds the current values

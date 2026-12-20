@@ -103,9 +103,12 @@ int ox_exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         return ox_fail(err, cap, "reshape %zu -> %zu [%s] (input ndim %d)",
                     a->nelem, total, shape, a->ndim);
     }
-    OtTensor *o = ox_ot_new(a->dtype, (int)s->nelem, d);
-    if (!o) return ox_fail(err, cap, "out of memory");
-    memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    OtTensor *o = ox_ot_alias_view(a->dtype, (int)s->nelem, d, a);
+    if (!o) {
+        o = ox_ot_new(a->dtype, (int)s->nelem, d);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -189,18 +192,24 @@ int ox_exec_flatten(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     for (int i = 0; i < axis; i++) d0 *= a->dim[i];
     for (int i = (int)axis; i < a->ndim; i++) d1 *= a->dim[i];
     int64_t od[2] = { d0, d1 };
-    OtTensor *o = ox_ot_new(a->dtype, 2, od);
-    if (!o) return ox_fail(err, cap, "out of memory");
-    memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    OtTensor *o = ox_ot_alias_view(a->dtype, 2, od, a);
+    if (!o) {
+        o = ox_ot_new(a->dtype, 2, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
 
 int ox_exec_identity(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
-    OtTensor *o = ox_ot_new(a->dtype, a->ndim, a->dim);
-    if (!o) return ox_fail(err, cap, "out of memory");
-    memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    OtTensor *o = ox_ot_alias_view(a->dtype, a->ndim, a->dim, a);
+    if (!o) {
+        o = ox_ot_new(a->dtype, a->ndim, a->dim);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -224,9 +233,12 @@ int ox_exec_squeeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t od[OX_MAX_DIM];
     int nd = 0;
     for (int i = 0; i < a->ndim; i++) if (keep[i]) od[nd++] = a->dim[i];
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
-    if (!o) return ox_fail(err, cap, "out of memory");
-    memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    OtTensor *o = ox_ot_alias_view(a->dtype, nd, od, a);
+    if (!o) {
+        o = ox_ot_new(a->dtype, nd, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -247,9 +259,12 @@ int ox_exec_unsqueeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int j = 0;
     for (int i = 0; i < nd; i++)
         od[i] = insert[i] ? 1 : a->dim[j++];
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
-    if (!o) return ox_fail(err, cap, "out of memory");
-    memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    OtTensor *o = ox_ot_alias_view(a->dtype, nd, od, a);
+    if (!o) {
+        o = ox_ot_new(a->dtype, nd, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
+    }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
@@ -333,15 +348,49 @@ int ox_exec_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     ox_strides_of(a->dim, nd, as);
     ox_strides_of(od, nd, os);
     size_t es = ox_dtype_size(a->dtype);
-    int idx[OX_MAX_DIM] = {0};
-    for (size_t k = 0; k < o->nelem; k++) {
-        size_t src = 0;
-        for (int i = 0; i < nd; i++)
-            src += (size_t)(begin[i] + (int64_t)idx[i] * stepv[i]) * as[i];
-        memcpy((char *)o->data + k * es, (const char *)a->data + src * es, es);
-        for (int i = nd - 1; i >= 0; i--) {
-            if (++idx[i] < od[i]) break;
-            idx[i] = 0;
+    // Fast path: the last axis is contiguous when step is 1, and full trailing
+    // axes fold into one block. Copy a block per outer index instead of one
+    // element per odometer step.
+    int fold = nd - 1;
+    if (stepv[fold] == 1 && o->nelem > 0) {
+        int kd = fold;
+        int full = begin[fold] == 0 && count[fold] == a->dim[fold];
+        while (full && kd > 0 && stepv[kd - 1] == 1 &&
+               begin[kd - 1] == 0 && count[kd - 1] == a->dim[kd - 1])
+            kd--;
+        size_t span = 1;
+        for (int i = kd; i <= fold; i++) span *= (size_t)count[i];
+        size_t outer = 1;
+        for (int i = 0; i < kd; i++) outer *= (size_t)count[i];
+        size_t inner_base = 0;
+        for (int i = kd; i < nd; i++)
+            inner_base += (size_t)begin[i] * as[i];
+        if (span > 0 && outer > 0) {
+            int idx[OX_MAX_DIM] = {0};
+            char *dst = (char *)o->data;
+            for (size_t r = 0; r < outer; r++) {
+                size_t src = inner_base;
+                for (int i = 0; i < kd; i++)
+                    src += (size_t)(begin[i] + (int64_t)idx[i] * stepv[i]) * as[i];
+                memcpy(dst, (const char *)a->data + src * es, span * es);
+                dst += span * es;
+                for (int i = kd - 1; i >= 0; i--) {
+                    if (++idx[i] < count[i]) break;
+                    idx[i] = 0;
+                }
+            }
+        }
+    } else {
+        int idx[OX_MAX_DIM] = {0};
+        for (size_t k = 0; k < o->nelem; k++) {
+            size_t src = 0;
+            for (int i = 0; i < nd; i++)
+                src += (size_t)(begin[i] + (int64_t)idx[i] * stepv[i]) * as[i];
+            memcpy((char *)o->data + k * es, (const char *)a->data + src * es, es);
+            for (int i = nd - 1; i >= 0; i--) {
+                if (++idx[i] < od[i]) break;
+                idx[i] = 0;
+            }
         }
     }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }

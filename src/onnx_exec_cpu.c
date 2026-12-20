@@ -12,7 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define EW_SSE2 1
+#endif
 
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
 static float *fw(OtTensor *t) { return (float *)t->data; }
@@ -196,6 +200,312 @@ static void dq_quant_worker(void *arg, int id) {
 
 // ---- elementwise ----------------------------------------------------------
 
+// Dense row-major operand with the same element count as the broadcast
+// output: no copy or index odometer is needed.
+static int ew_is_full(const OtTensor *t, const int64_t *od, int nd,
+                      const size_t *st, size_t outn) {
+    if (t->nelem != outn) return 0;
+    size_t exp = 1;
+    for (int d = nd - 1; d >= 0; d--) {
+        if (od[d] != 1 && st[d] != exp) return 0;
+        exp *= (size_t)od[d];
+    }
+    return 1;
+}
+
+// Operand whose values form a contiguous trailing block that is repeated over
+// the leading output axes: a bias vector, a shared positional table or a
+// per-head mask. Returns the block length, or 0 when the operand does not fit.
+static size_t ew_periodic_len(const OtTensor *t, const int64_t *od, int nd,
+                              const size_t *st, size_t outn) {
+    if (t->nelem >= outn) return 0;
+    size_t exp = 1;
+    int d = nd - 1;
+    for (; d >= 0; d--) {
+        if (od[d] == 1) continue;
+        if (st[d] == exp) { exp *= (size_t)od[d]; continue; }
+        if (st[d] == 0) break;
+        return 0;
+    }
+    if (d >= 0) {
+        for (; d >= 0; d--)
+            if (od[d] != 1 && st[d] != 0) return 0;
+    }
+    if (exp == outn || t->nelem != exp || exp == 0) return 0;
+    return exp;
+}
+
+// Operand broadcast over the innermost axis: one scalar per output row, such
+// as a per-token normalization scale of shape [..., 1].
+static int ew_is_colvec(const OtTensor *t, const int64_t *od, int nd,
+                        const size_t *st, size_t cols) {
+    if (cols <= 1 || nd < 2) return 0;
+    if (st[nd - 1] != 0) return 0;
+    size_t exp = 1;
+    for (int d = nd - 2; d >= 0; d--) {
+        if (od[d] != 1 && st[d] != exp) return 0;
+        exp *= (size_t)od[d];
+    }
+    return t->nelem == exp;
+}
+
+#ifdef EW_SSE2
+#define EW_FULL_FN(NAME, EXPR, SCAL)                                          \
+    static void NAME(const float *a, const float *b, float *o, size_t n) {    \
+        size_t i = 0;                                                         \
+        for (; i + 4 <= n; i += 4) {                                          \
+            __m128 va = _mm_loadu_ps(a + i);                                  \
+            __m128 vb = _mm_loadu_ps(b + i);                                  \
+            __m128 vr = EXPR;                                                 \
+            _mm_storeu_ps(o + i, vr);                                         \
+        }                                                                     \
+        for (; i < n; i++) {                                                  \
+            float av = a[i], bv = b[i];                                       \
+            o[i] = SCAL;                                                      \
+        }                                                                     \
+    }
+EW_FULL_FN(ew_full_add, _mm_add_ps(va, vb), av + bv)
+EW_FULL_FN(ew_full_sub, _mm_sub_ps(va, vb), av - bv)
+EW_FULL_FN(ew_full_mul, _mm_mul_ps(va, vb), av * bv)
+EW_FULL_FN(ew_full_div, _mm_div_ps(va, vb), av / bv)
+#undef EW_FULL_FN
+static void ew_f32_full(int kind, const float *a, const float *b, float *o,
+                        size_t n) {
+    switch (kind) {
+    case EW_ADD: ew_full_add(a, b, o, n); break;
+    case EW_SUB: ew_full_sub(a, b, o, n); break;
+    case EW_MUL: ew_full_mul(a, b, o, n); break;
+    case EW_DIV: ew_full_div(a, b, o, n); break;
+    case EW_POW:
+        for (size_t i = 0; i < n; i++) o[i] = powf(a[i], b[i]);
+        break;
+    }
+}
+
+// One full matrix operand and one vector of `cols` values repeated for each
+// row. `vec_left` keeps the original argument order for Sub/Div/Pow.
+#define EW_ROW_FN(NAME, INTRIN, SCALAR)                                       \
+    static void NAME(const float *m, const float *vec, float *o,              \
+                     size_t rows, size_t cols, int vec_left) {                \
+        if (!vec_left) {                                                      \
+            for (size_t r = 0; r < rows; r++) {                               \
+                const float *mr = m + r * cols;                               \
+                float *orow = o + r * cols;                                   \
+                size_t j = 0;                                                 \
+                for (; j + 4 <= cols; j += 4) {                               \
+                    __m128 vm = _mm_loadu_ps(mr + j);                         \
+                    __m128 vv = _mm_loadu_ps(vec + j);                        \
+                    _mm_storeu_ps(orow + j, INTRIN(vm, vv));                  \
+                }                                                             \
+                for (; j < cols; j++) orow[j] = SCALAR(mr[j], vec[j]);        \
+            }                                                                 \
+        } else {                                                              \
+            for (size_t r = 0; r < rows; r++) {                               \
+                const float *mr = m + r * cols;                               \
+                float *orow = o + r * cols;                                   \
+                size_t j = 0;                                                 \
+                for (; j + 4 <= cols; j += 4) {                               \
+                    __m128 vm = _mm_loadu_ps(mr + j);                         \
+                    __m128 vv = _mm_loadu_ps(vec + j);                        \
+                    _mm_storeu_ps(orow + j, INTRIN(vv, vm));                  \
+                }                                                             \
+                for (; j < cols; j++) orow[j] = SCALAR(vec[j], mr[j]);        \
+            }                                                                 \
+        }                                                                     \
+    }
+#define OP_EW_ADD(x, y) ((x) + (y))
+#define OP_EW_SUB(x, y) ((x) - (y))
+#define OP_EW_MUL(x, y) ((x) * (y))
+#define OP_EW_DIV(x, y) ((x) / (y))
+EW_ROW_FN(ew_row_add, _mm_add_ps, OP_EW_ADD)
+EW_ROW_FN(ew_row_sub, _mm_sub_ps, OP_EW_SUB)
+EW_ROW_FN(ew_row_mul, _mm_mul_ps, OP_EW_MUL)
+EW_ROW_FN(ew_row_div, _mm_div_ps, OP_EW_DIV)
+#undef OP_EW_ADD
+#undef OP_EW_SUB
+#undef OP_EW_MUL
+#undef OP_EW_DIV
+
+static void ew_f32_rowvec(int kind, const float *mat, const float *vec,
+                          float *o, size_t rows, size_t cols, int vec_left) {
+    switch (kind) {
+    case EW_ADD: ew_row_add(mat, vec, o, rows, cols, vec_left); break;
+    case EW_SUB: ew_row_sub(mat, vec, o, rows, cols, vec_left); break;
+    case EW_MUL: ew_row_mul(mat, vec, o, rows, cols, vec_left); break;
+    case EW_DIV: ew_row_div(mat, vec, o, rows, cols, vec_left); break;
+    case EW_POW:
+        for (size_t r = 0; r < rows; r++) {
+            const float *mr = mat + r * cols;
+            float *orow = o + r * cols;
+            for (size_t j = 0; j < cols; j++)
+                orow[j] = vec_left ? powf(vec[j], mr[j]) : powf(mr[j], vec[j]);
+        }
+        break;
+    }
+}
+
+static void ew_f32_colvec(int kind, const float *mat, const float *vec,
+                          float *o, size_t rows, size_t cols, int vec_left) {
+    for (size_t r = 0; r < rows; r++) {
+        const float *m = mat + r * cols;
+        float *orow = o + r * cols;
+        float s = vec[r];
+        size_t j = 0;
+        switch (kind) {
+        case EW_ADD:
+            for (; j + 4 <= cols; j += 4)
+                _mm_storeu_ps(orow + j, _mm_add_ps(_mm_loadu_ps(m + j), _mm_set1_ps(s)));
+            for (; j < cols; j++) orow[j] = m[j] + s;
+            break;
+        case EW_SUB:
+            if (!vec_left) {
+                for (; j + 4 <= cols; j += 4)
+                    _mm_storeu_ps(orow + j, _mm_sub_ps(_mm_loadu_ps(m + j), _mm_set1_ps(s)));
+                for (; j < cols; j++) orow[j] = m[j] - s;
+            } else {
+                for (; j + 4 <= cols; j += 4)
+                    _mm_storeu_ps(orow + j, _mm_sub_ps(_mm_set1_ps(s), _mm_loadu_ps(m + j)));
+                for (; j < cols; j++) orow[j] = s - m[j];
+            }
+            break;
+        case EW_MUL:
+            for (; j + 4 <= cols; j += 4)
+                _mm_storeu_ps(orow + j, _mm_mul_ps(_mm_loadu_ps(m + j), _mm_set1_ps(s)));
+            for (; j < cols; j++) orow[j] = m[j] * s;
+            break;
+        case EW_DIV:
+            if (!vec_left) {
+                for (; j + 4 <= cols; j += 4)
+                    _mm_storeu_ps(orow + j, _mm_div_ps(_mm_loadu_ps(m + j), _mm_set1_ps(s)));
+                for (; j < cols; j++) orow[j] = m[j] / s;
+            } else {
+                for (; j + 4 <= cols; j += 4)
+                    _mm_storeu_ps(orow + j, _mm_div_ps(_mm_set1_ps(s), _mm_loadu_ps(m + j)));
+                for (; j < cols; j++) orow[j] = s / m[j];
+            }
+            break;
+        case EW_POW:
+            for (; j < cols; j++) orow[j] = vec_left ? powf(s, m[j]) : powf(m[j], s);
+            break;
+        }
+    }
+}
+
+static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
+                          size_t n, int scalar_left) {
+    switch (kind) {
+    case EW_ADD: {
+        __m128 vs = _mm_set1_ps(s); size_t i = 0;
+        for (; i + 4 <= n; i += 4)
+            _mm_storeu_ps(o + i, _mm_add_ps(_mm_loadu_ps(mat + i), vs));
+        for (; i < n; i++) o[i] = mat[i] + s;
+        break;
+    }
+    case EW_SUB: {
+        __m128 vs = _mm_set1_ps(s); size_t i = 0;
+        if (!scalar_left) {
+            for (; i + 4 <= n; i += 4)
+                _mm_storeu_ps(o + i, _mm_sub_ps(_mm_loadu_ps(mat + i), vs));
+            for (; i < n; i++) o[i] = mat[i] - s;
+        } else {
+            for (; i + 4 <= n; i += 4)
+                _mm_storeu_ps(o + i, _mm_sub_ps(vs, _mm_loadu_ps(mat + i)));
+            for (; i < n; i++) o[i] = s - mat[i];
+        }
+        break;
+    }
+    case EW_MUL: {
+        __m128 vs = _mm_set1_ps(s); size_t i = 0;
+        for (; i + 4 <= n; i += 4)
+            _mm_storeu_ps(o + i, _mm_mul_ps(_mm_loadu_ps(mat + i), vs));
+        for (; i < n; i++) o[i] = mat[i] * s;
+        break;
+    }
+    case EW_DIV: {
+        __m128 vs = _mm_set1_ps(s); size_t i = 0;
+        if (!scalar_left) {
+            for (; i + 4 <= n; i += 4)
+                _mm_storeu_ps(o + i, _mm_div_ps(_mm_loadu_ps(mat + i), vs));
+            for (; i < n; i++) o[i] = mat[i] / s;
+        } else {
+            for (; i + 4 <= n; i += 4)
+                _mm_storeu_ps(o + i, _mm_div_ps(vs, _mm_loadu_ps(mat + i)));
+            for (; i < n; i++) o[i] = s / mat[i];
+        }
+        break;
+    }
+    case EW_POW:
+        for (size_t i = 0; i < n; i++)
+            o[i] = scalar_left ? powf(s, mat[i]) : powf(mat[i], s);
+        break;
+    }
+}
+#else
+static void ew_f32_full(int kind, const float *a, const float *b, float *o,
+                        size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = a[i] + b[i]; break;
+        case EW_SUB: o[i] = a[i] - b[i]; break;
+        case EW_MUL: o[i] = a[i] * b[i]; break;
+        case EW_DIV: o[i] = a[i] / b[i]; break;
+        case EW_POW: o[i] = powf(a[i], b[i]); break;
+        }
+    }
+}
+static void ew_f32_rowvec(int kind, const float *mat, const float *vec,
+                          float *o, size_t rows, size_t cols, int vec_left) {
+    for (size_t r = 0; r < rows; r++) {
+        const float *m = mat + r * cols;
+        float *orow = o + r * cols;
+        for (size_t j = 0; j < cols; j++) {
+            float x = vec_left ? vec[j] : m[j];
+            float y = vec_left ? m[j] : vec[j];
+            switch (kind) {
+            case EW_ADD: orow[j] = x + y; break;
+            case EW_SUB: orow[j] = x - y; break;
+            case EW_MUL: orow[j] = x * y; break;
+            case EW_DIV: orow[j] = x / y; break;
+            case EW_POW: orow[j] = powf(x, y); break;
+            }
+        }
+    }
+}
+static void ew_f32_colvec(int kind, const float *mat, const float *vec,
+                          float *o, size_t rows, size_t cols, int vec_left) {
+    for (size_t r = 0; r < rows; r++) {
+        const float *m = mat + r * cols;
+        float *orow = o + r * cols;
+        float s = vec[r];
+        for (size_t j = 0; j < cols; j++) {
+            float x = vec_left ? s : m[j];
+            float y = vec_left ? m[j] : s;
+            switch (kind) {
+            case EW_ADD: orow[j] = x + y; break;
+            case EW_SUB: orow[j] = x - y; break;
+            case EW_MUL: orow[j] = x * y; break;
+            case EW_DIV: orow[j] = x / y; break;
+            case EW_POW: orow[j] = powf(x, y); break;
+            }
+        }
+    }
+}
+static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
+                          size_t n, int scalar_left) {
+    for (size_t i = 0; i < n; i++) {
+        float x = scalar_left ? s : mat[i];
+        float y = scalar_left ? mat[i] : s;
+        switch (kind) {
+        case EW_ADD: o[i] = x + y; break;
+        case EW_SUB: o[i] = x - y; break;
+        case EW_MUL: o[i] = x * y; break;
+        case EW_DIV: o[i] = x / y; break;
+        case EW_POW: o[i] = powf(x, y); break;
+        }
+    }
+}
+#endif
+
 int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                             char *err, size_t cap) {
     const OtTensor *a, *b, *c = NULL;
@@ -289,7 +599,41 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
         int is64 = a->dtype == ONNX_INT64;
         size_t cols = (size_t)od[nd - 1];
         size_t rows = cols ? outn / cols : 0;
-        if (rows >= 2 && cols >= 128 && outn >= 65536 && par_threads() > 1) {
+        int fast_done = 0;
+        if (!ints && outn > 0) {
+            const float *va = fp(a), *vb = fp(b);
+            float *vo = fw(o);
+            int a_full = ew_is_full(a, od, nd, sa, outn);
+            int b_full = ew_is_full(b, od, nd, sb, outn);
+            size_t a_blk = a_full ? 0 : ew_periodic_len(a, od, nd, sa, outn);
+            size_t b_blk = b_full ? 0 : ew_periodic_len(b, od, nd, sb, outn);
+            if (a_full && b_full) {
+                ew_f32_full(kind, va, vb, vo, outn);
+                fast_done = 1;
+            } else if (a_full && b->nelem == 1) {
+                ew_f32_scalar(kind, va, vb[0], vo, outn, 0);
+                fast_done = 1;
+            } else if (b_full && a->nelem == 1) {
+                ew_f32_scalar(kind, vb, va[0], vo, outn, 1);
+                fast_done = 1;
+            } else if (a_full && b_blk) {
+                ew_f32_rowvec(kind, va, vb, vo, outn / b_blk, b_blk, 0);
+                fast_done = 1;
+            } else if (b_full && a_blk) {
+                ew_f32_rowvec(kind, vb, va, vo, outn / a_blk, a_blk, 1);
+                fast_done = 1;
+            } else if (a_full && ew_is_colvec(b, od, nd, sb, cols)) {
+                ew_f32_colvec(kind, va, vb, vo, rows, cols, 0);
+                fast_done = 1;
+            } else if (b_full && ew_is_colvec(a, od, nd, sa, cols)) {
+                ew_f32_colvec(kind, vb, va, vo, rows, cols, 1);
+                fast_done = 1;
+            }
+        }
+        if (fast_done) {
+            // handled by a dense path above
+        } else if (rows >= 2 && cols >= 128 && outn >= 65536 &&
+                   par_threads() > 1) {
             EwJob j = { .kind = kind, .a = a->data, .b = b->data, .o = o->data,
                         .nd = nd, .rows = rows, .cols = cols, .is64 = is64 };
             memcpy(j.od, od, sizeof(int64_t) * (size_t)nd);
@@ -332,7 +676,10 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
             }
         }
     }
-    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    if (ox_map_put(x, n->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
     return 0;
 }
 
@@ -706,6 +1053,9 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 #ifdef __SSE4_1__
 #include <smmintrin.h>
 #define MI_SIMD 1
+#if defined(__x86_64__) || defined(__i386__)
+#define MI_DOT4_ASM 1
+#endif
 #endif
 
 // Row/column blocking for MatMulInteger; see the comment in ox_exec_matmulinteger.
@@ -832,6 +1182,493 @@ static void mi_accum_multi(const int32_t *av, int ib, const void *row, int b_u,
     }
 }
 
+#ifdef MI_SIMD
+// ---- packed int8 MatMulInteger fast path ----------------------------------
+//
+// GigaAM-v4's streaming step graph quantizes every linear layer to uint8
+// activations times int8 weights with scalar zero points. The generic block
+// kernel below vectorizes over N with 32-bit multiplies, which is a poor fit
+// for small M (8..48). The fast path packs a panel of B columns into
+// contiguous K vectors, splits A into 4-bit nibbles, and evaluates exact int8
+// dot products with PMADDUBSW. Integer accumulation is exact, so the result is
+// bit-identical to the scalar path.
+enum { MI_PANEL = 64, MI_KSTEP = 16, MI_FLUSH = 8 };
+
+typedef struct {
+    int64_t M, K, N, Kpad, stride, npanels;
+    const int8_t *B;
+    const uint8_t *Alo, *Ahi;
+    const int32_t *sumA;
+    int32_t azp, bz;
+    int32_t *O;
+    const size_t *boff;
+    int8_t *scratch;          // nthreads * MI_PANEL * stride
+    int32_t *sumBscratch;     // nthreads * MI_PANEL
+    const int8_t *packed;     // cached full packed weights, or NULL
+    const int32_t *sumBAll;   // cached column sums, or NULL
+} MiFastJob;
+
+typedef struct MiCacheEntry {
+    const void *key;          // initializer data pointer + shape
+    int64_t K, N, Kpad, stride, npanels;
+    int8_t *pack;
+    int32_t *sumB;
+    struct MiCacheEntry *next;
+} MiCacheEntry;
+
+typedef struct MiFastCache {
+    MiCacheEntry *head;
+    size_t bytes;
+} MiFastCache;
+
+void ox_mi_cache_free(OnnxExec *x) {
+    MiFastCache *c = x ? (MiFastCache *)x->mi_cache : NULL;
+    if (!c) return;
+    MiCacheEntry *e = c->head;
+    while (e) {
+        MiCacheEntry *next = e->next;
+        free(e->pack);
+        free(e->sumB);
+        free(e);
+        e = next;
+    }
+    free(c);
+    x->mi_cache = NULL;
+}
+
+static const int16_t mi_ones_w[8] __attribute__((aligned(16))) = {
+    1, 1, 1, 1, 1, 1, 1, 1
+};
+
+static inline int32_t mi_hsum_epi32(__m128i v) {
+    __m128i s = _mm_add_epi32(v, _mm_srli_si128(v, 8));
+    s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+    return _mm_cvtsi128_si32(s);
+}
+
+// Dot product of one uint8 activation row with one packed int8 column.
+// A is split into low/high nibbles before the loop so the body only loads and
+// runs PMADDUBSW. Each pair sum fits in int16 (2*15*128 = 3840), and eight
+// such sums fit as well, so the flush interval is exact with no saturation.
+static inline int32_t mi_hsum_nibble(__m128i lo, __m128i hi,
+                                     __m128i ones) {
+    __m128i a = _mm_madd_epi16(lo, ones);
+    __m128i b = _mm_madd_epi16(hi, ones);
+    return mi_hsum_epi32(_mm_add_epi32(a, _mm_slli_epi32(b, 4)));
+}
+
+static inline int32_t mi_dot_nibble(const uint8_t *alo, const uint8_t *ahi,
+                                    const int8_t *b, int64_t Kpad) {
+    const __m128i ones = _mm_load_si128((const __m128i *)mi_ones_w);
+    int32_t total = 0;
+    int64_t k = 0;
+    while (k < Kpad) {
+        int64_t end = k + MI_FLUSH * MI_KSTEP;
+        if (end > Kpad) end = Kpad;
+        __m128i lo = _mm_setzero_si128();
+        __m128i hi = _mm_setzero_si128();
+        for (; k < end; k += MI_KSTEP) {
+            __m128i bv = _mm_loadu_si128((const __m128i *)(b + k));
+            __m128i a0 = _mm_loadu_si128((const __m128i *)(alo + k));
+            __m128i a1 = _mm_loadu_si128((const __m128i *)(ahi + k));
+            lo = _mm_add_epi16(lo, _mm_maddubs_epi16(a0, bv));
+            hi = _mm_add_epi16(hi, _mm_maddubs_epi16(a1, bv));
+        }
+        total += mi_hsum_nibble(lo, hi, ones);
+    }
+    return total;
+}
+
+// Four activation rows against one packed column: load the weight vector
+// once and reuse it across the block. Eight int16 accumulators stay live
+// across the inner loop, which allows eight K steps before widening.
+static inline void mi_dot4_nibble(const uint8_t *alo0, const uint8_t *ahi0,
+                                  const uint8_t *alo1, const uint8_t *ahi1,
+                                  const uint8_t *alo2, const uint8_t *ahi2,
+                                  const uint8_t *alo3, const uint8_t *ahi3,
+                                  const int8_t *b, int64_t Kpad,
+                                  int32_t out[4]) {
+    const __m128i ones = _mm_load_si128((const __m128i *)mi_ones_w);
+    int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    int64_t k = 0;
+    while (k < Kpad) {
+        int64_t end = k + MI_FLUSH * MI_KSTEP;
+        if (end > Kpad) end = Kpad;
+        __m128i lo0 = _mm_setzero_si128(), hi0 = _mm_setzero_si128();
+        __m128i lo1 = _mm_setzero_si128(), hi1 = _mm_setzero_si128();
+        __m128i lo2 = _mm_setzero_si128(), hi2 = _mm_setzero_si128();
+        __m128i lo3 = _mm_setzero_si128(), hi3 = _mm_setzero_si128();
+#ifdef MI_DOT4_ASM
+        for (; k < end; k += MI_KSTEP) {
+            // Hand-scheduled inner step: 8 accumulators stay live in
+            // xmm0-7, the shared weight vector in xmm8 and one activation
+            // plane in xmm9. GCC otherwise hoists all eight loads and spills
+            // an accumulator to the stack.
+            __asm__ volatile(
+                "movdqu (%[b],%[k]), %%xmm8\n\t"
+                "movdqu (%[a0l],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[lo0]\n\t"
+                "movdqu (%[a0h],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[hi0]\n\t"
+                "movdqu (%[a1l],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[lo1]\n\t"
+                "movdqu (%[a1h],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[hi1]\n\t"
+                "movdqu (%[a2l],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[lo2]\n\t"
+                "movdqu (%[a2h],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[hi2]\n\t"
+                "movdqu (%[a3l],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[lo3]\n\t"
+                "movdqu (%[a3h],%[k]), %%xmm9\n\t"
+                "pmaddubsw %%xmm8, %%xmm9\n\t"
+                "paddw %%xmm9, %[hi3]\n\t"
+                : [lo0] "+x"(lo0), [hi0] "+x"(hi0),
+                  [lo1] "+x"(lo1), [hi1] "+x"(hi1),
+                  [lo2] "+x"(lo2), [hi2] "+x"(hi2),
+                  [lo3] "+x"(lo3), [hi3] "+x"(hi3)
+                : [b] "r"(b), [k] "r"(k),
+                  [a0l] "r"(alo0), [a0h] "r"(ahi0),
+                  [a1l] "r"(alo1), [a1h] "r"(ahi1),
+                  [a2l] "r"(alo2), [a2h] "r"(ahi2),
+                  [a3l] "r"(alo3), [a3h] "r"(ahi3)
+                : "xmm8", "xmm9");
+        }
+#else
+        for (; k < end; k += MI_KSTEP) {
+            __m128i bv = _mm_loadu_si128((const __m128i *)(b + k));
+            __m128i a0 = _mm_loadu_si128((const __m128i *)(alo0 + k));
+            __m128i a1 = _mm_loadu_si128((const __m128i *)(ahi0 + k));
+            lo0 = _mm_add_epi16(lo0, _mm_maddubs_epi16(a0, bv));
+            hi0 = _mm_add_epi16(hi0, _mm_maddubs_epi16(a1, bv));
+            a0 = _mm_loadu_si128((const __m128i *)(alo1 + k));
+            a1 = _mm_loadu_si128((const __m128i *)(ahi1 + k));
+            lo1 = _mm_add_epi16(lo1, _mm_maddubs_epi16(a0, bv));
+            hi1 = _mm_add_epi16(hi1, _mm_maddubs_epi16(a1, bv));
+            a0 = _mm_loadu_si128((const __m128i *)(alo2 + k));
+            a1 = _mm_loadu_si128((const __m128i *)(ahi2 + k));
+            lo2 = _mm_add_epi16(lo2, _mm_maddubs_epi16(a0, bv));
+            hi2 = _mm_add_epi16(hi2, _mm_maddubs_epi16(a1, bv));
+            a0 = _mm_loadu_si128((const __m128i *)(alo3 + k));
+            a1 = _mm_loadu_si128((const __m128i *)(ahi3 + k));
+            lo3 = _mm_add_epi16(lo3, _mm_maddubs_epi16(a0, bv));
+            hi3 = _mm_add_epi16(hi3, _mm_maddubs_epi16(a1, bv));
+        }
+#endif
+        r0 += mi_hsum_nibble(lo0, hi0, ones);
+        r1 += mi_hsum_nibble(lo1, hi1, ones);
+        r2 += mi_hsum_nibble(lo2, hi2, ones);
+        r3 += mi_hsum_nibble(lo3, hi3, ones);
+    }
+    out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
+}
+
+static void mi_pack_panel(const int8_t *B, int64_t K, int64_t N,
+                          int64_t Kpad, int64_t stride, int64_t j0, int jb,
+                          int8_t *pack, int32_t *sumB) {
+    // Transpose B into contiguous per-column K streams in 16x16 byte tiles.
+    // A panel is one 64-byte cache row wide and the k loop is outermost, so
+    // the 16 source cache lines of a k-tile stay in L1 across the four column
+    // tiles and every byte of B is read once.
+    int64_t kfast = K & ~(int64_t)15;
+    int fullcols = jb & ~15;
+    for (int64_t k = 0; k < kfast; k += 16) {
+        for (int cblk = 0; cblk < fullcols; cblk += 16) {
+            __m128i r[16];
+            for (int q = 0; q < 16; q++)
+                r[q] = _mm_loadu_si128((const __m128i *)
+                    (B + (size_t)(k + q) * (size_t)N + (size_t)j0 +
+                     (size_t)cblk));
+            __m128i t[16], u[16], v[16], w[16];
+            for (int q = 0; q < 8; q++) {
+                t[2 * q]     = _mm_unpacklo_epi8(r[2 * q], r[2 * q + 1]);
+                t[2 * q + 1] = _mm_unpackhi_epi8(r[2 * q], r[2 * q + 1]);
+            }
+            for (int q = 0; q < 4; q++) {
+                int b = q * 4;
+                u[b + 0] = _mm_unpacklo_epi16(t[b + 0], t[b + 2]);
+                u[b + 1] = _mm_unpackhi_epi16(t[b + 0], t[b + 2]);
+                u[b + 2] = _mm_unpacklo_epi16(t[b + 1], t[b + 3]);
+                u[b + 3] = _mm_unpackhi_epi16(t[b + 1], t[b + 3]);
+            }
+            for (int cg = 0; cg < 4; cg++) {
+                v[2 * cg] = _mm_unpacklo_epi32(u[cg], u[4 + cg]);
+                v[2 * cg + 1] = _mm_unpackhi_epi32(u[cg], u[4 + cg]);
+                v[8 + 2 * cg] = _mm_unpacklo_epi32(u[8 + cg], u[12 + cg]);
+                v[8 + 2 * cg + 1] = _mm_unpackhi_epi32(u[8 + cg], u[12 + cg]);
+            }
+            for (int q = 0; q < 8; q++) {
+                w[2 * q] = _mm_unpacklo_epi64(v[q], v[q + 8]);
+                w[2 * q + 1] = _mm_unpackhi_epi64(v[q], v[q + 8]);
+            }
+            for (int c = 0; c < 16; c++)
+                _mm_storeu_si128((__m128i *)
+                    (pack + (size_t)(cblk + c) * (size_t)stride +
+                     (size_t)k), w[c]);
+        }
+        for (int c = fullcols; c < jb; c++)
+            for (int q = 0; q < 16; q++)
+                pack[(size_t)c * (size_t)stride + (size_t)(k + q)] =
+                    B[(size_t)(k + q) * (size_t)N + (size_t)j0 + (size_t)c];
+    }
+    for (int64_t k = kfast; k < K; k++)
+        for (int c = 0; c < jb; c++)
+            pack[(size_t)c * (size_t)stride + (size_t)k] =
+                B[(size_t)k * (size_t)N + (size_t)j0 + (size_t)c];
+    // Column sums for the scalar int8 zero point. SAD over biased bytes
+    // accumulates eight values per lane without widening each byte.
+    const __m128i bias = _mm_set1_epi8((char)0x80);
+    const __m128i zero = _mm_setzero_si128();
+    for (int c = 0; c < jb; c++) {
+        const int8_t *col = pack + (size_t)c * (size_t)stride;
+        __m128i acc = _mm_setzero_si128();
+        int64_t k = 0;
+        for (; k + 16 <= K; k += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(col + k));
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(_mm_xor_si128(v, bias), zero));
+        }
+        int64_t lo = (int64_t)_mm_cvtsi128_si64(acc);
+        int64_t hi = (int64_t)_mm_cvtsi128_si64(_mm_srli_si128(acc, 8));
+        int64_t sum = lo + hi - 128 * kfast;
+        for (; k < K; k++) sum += col[k];
+        sumB[c] = (int32_t)sum;
+    }
+
+}
+
+typedef struct {
+    const int8_t *B;
+    int64_t K, N, Kpad, stride, npanels;
+    int8_t *pack;
+    int32_t *sumB;
+} MiPackJob;
+
+static void mi_pack_worker(void *arg, int id) {
+    const MiPackJob *j = arg;
+    int64_t panel = (int64_t)id;
+    int64_t j0 = panel * MI_PANEL;
+    int jb = (int)(j->N - j0 < MI_PANEL ? j->N - j0 : MI_PANEL);
+    mi_pack_panel(j->B, j->K, j->N, j->Kpad, j->stride, j0, jb,
+                  j->pack + (size_t)panel * (size_t)MI_PANEL *
+                      (size_t)j->stride,
+                  j->sumB + (size_t)panel * (size_t)MI_PANEL);
+}
+
+static MiCacheEntry *mi_cache_get(OnnxExec *x, const OnnxTensor *init,
+                                  const OtTensor *b, int64_t K, int64_t N,
+                                  int64_t Kpad, int64_t stride,
+                                  int64_t npanels) {
+    const char *off = getenv("KEPLER_MI_CACHE");
+    if (off && !strcmp(off, "0")) return NULL;
+    MiFastCache *c = (MiFastCache *)x->mi_cache;
+    if (!c) {
+        c = calloc(1, sizeof *c);
+        if (!c) return NULL;
+        x->mi_cache = c;
+    }
+    for (MiCacheEntry *e = c->head; e; e = e->next)
+        if (e->key == init->raw && e->K == K && e->N == N)
+            return e;
+    size_t pack_bytes = (size_t)npanels * (size_t)MI_PANEL * (size_t)stride;
+    size_t sum_bytes = (size_t)npanels * (size_t)MI_PANEL * sizeof(int32_t);
+    size_t need = pack_bytes + sum_bytes;
+    size_t cap_mb = 512;
+    const char *cap = getenv("KEPLER_MI_CACHE_MB");
+    if (cap && *cap) {
+        long v = strtol(cap, NULL, 10);
+        if (v >= 0) cap_mb = (size_t)v;
+    }
+    if (cap_mb && c->bytes + need > cap_mb * 1024 * 1024) return NULL;
+    MiCacheEntry *e = calloc(1, sizeof *e);
+    if (!e) return NULL;
+    e->key = init->raw;
+    e->K = K; e->N = N; e->Kpad = Kpad; e->stride = stride;
+    e->npanels = npanels;
+    e->pack = malloc(pack_bytes);
+    e->sumB = malloc(sum_bytes);
+    if (!e->pack || !e->sumB) {
+        free(e->pack); free(e->sumB); free(e);
+        return NULL;
+    }
+    MiPackJob pj = {
+        .B = (const int8_t *)b->data, .K = K, .N = N, .Kpad = Kpad,
+        .stride = stride, .npanels = npanels, .pack = e->pack, .sumB = e->sumB,
+    };
+    par_run((int)npanels, mi_pack_worker, &pj);
+    e->next = c->head;
+    c->head = e;
+    c->bytes += need;
+    return e;
+}
+
+static void mi_fast_worker(void *arg, int id) {
+    const MiFastJob *j = arg;
+    size_t bt = (size_t)id / (size_t)j->npanels;
+    int64_t panel = (int64_t)((size_t)id % (size_t)j->npanels);
+    int64_t j0 = panel * MI_PANEL;
+    int jb = (int)(j->N - j0 < MI_PANEL ? j->N - j0 : MI_PANEL);
+    int64_t K = j->K, N = j->N, Kpad = j->Kpad, stride = j->stride;
+    const int8_t *B = j->B + j->boff[bt] * (size_t)K * (size_t)N;
+    int32_t *O = j->O + bt * (size_t)j->M * (size_t)N;
+    int8_t *pack;
+    int32_t *sumB;
+    if (j->packed) {
+        pack = (int8_t *)(j->packed + (size_t)panel * (size_t)MI_PANEL *
+                          (size_t)stride);
+        sumB = (int32_t *)(j->sumBAll + (size_t)panel * (size_t)MI_PANEL);
+    } else {
+        pack = j->scratch +
+            (size_t)par_tid() * (size_t)MI_PANEL * (size_t)stride;
+        sumB = j->sumBscratch + (size_t)par_tid() * MI_PANEL;
+        mi_pack_panel(B, K, N, Kpad, stride, j0, jb, pack, sumB);
+    }
+
+    const uint8_t *alo_base = j->Alo + bt * (size_t)j->M * (size_t)Kpad;
+    const uint8_t *ahi_base = j->Ahi + bt * (size_t)j->M * (size_t)Kpad;
+    const int32_t *sumA = j->sumA + bt * (size_t)j->M;
+    int64_t M = j->M;
+    int64_t azp = j->azp, bz = j->bz;
+    int64_t kterm = K * azp * bz;
+
+    for (int64_t i0 = 0; i0 < M; i0 += 4) {
+        int ib = (int)(M - i0 < 4 ? M - i0 : 4);
+        for (int c = 0; c < jb; c++) {
+            const int8_t *bcol = pack + (size_t)c * (size_t)stride;
+            int32_t raw[4];
+            if (ib == 4) {
+                mi_dot4_nibble(
+                    alo_base + (size_t)(i0 + 0) * Kpad,
+                    ahi_base + (size_t)(i0 + 0) * Kpad,
+                    alo_base + (size_t)(i0 + 1) * Kpad,
+                    ahi_base + (size_t)(i0 + 1) * Kpad,
+                    alo_base + (size_t)(i0 + 2) * Kpad,
+                    ahi_base + (size_t)(i0 + 2) * Kpad,
+                    alo_base + (size_t)(i0 + 3) * Kpad,
+                    ahi_base + (size_t)(i0 + 3) * Kpad,
+                    bcol, Kpad, raw);
+            } else {
+                for (int r = 0; r < ib; r++)
+                    raw[r] = mi_dot_nibble(
+                        alo_base + (size_t)(i0 + r) * Kpad,
+                        ahi_base + (size_t)(i0 + r) * Kpad,
+                        bcol, Kpad);
+            }
+            for (int r = 0; r < ib; r++) {
+                int64_t i = i0 + r;
+                int64_t v = (int64_t)raw[r] - (int64_t)azp * sumB[c]
+                          - (int64_t)bz * sumA[i] + kterm;
+                O[(size_t)i * (size_t)N + (size_t)j0 + (size_t)c] = (int32_t)v;
+            }
+        }
+    }
+}
+
+// Pack the activation rows into low/high nibble planes once per call.
+static int mi_fast_prepare(const uint8_t *A, int64_t M, int64_t K,
+                           int64_t Kpad, size_t batches, const size_t *aoff,
+                           uint8_t **alo_out, uint8_t **ahi_out,
+                           int32_t **suma_out) {
+    size_t rows = batches * (size_t)M;
+    uint8_t *alo = malloc(rows * (size_t)Kpad + 16);
+    uint8_t *ahi = malloc(rows * (size_t)Kpad + 16);
+    int32_t *suma = malloc(rows * sizeof(int32_t) + 16);
+    if (!alo || !ahi || !suma) {
+        free(alo); free(ahi); free(suma);
+        return -1;
+    }
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    for (size_t bt = 0; bt < batches; bt++) {
+        const uint8_t *src = A + aoff[bt] * (size_t)M * (size_t)K;
+        for (int64_t i = 0; i < M; i++) {
+            const uint8_t *srow = src + (size_t)i * (size_t)K;
+            uint8_t *lrow = alo + (bt * (size_t)M + (size_t)i) * (size_t)Kpad;
+            uint8_t *hrow = ahi + (bt * (size_t)M + (size_t)i) * (size_t)Kpad;
+            int32_t sum = 0;
+            int64_t k = 0;
+            for (; k + 16 <= K; k += 16) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(srow + k));
+                __m128i lo = _mm_and_si128(v, mask);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask);
+                _mm_storeu_si128((__m128i *)(lrow + k), lo);
+                _mm_storeu_si128((__m128i *)(hrow + k), hi);
+                for (int q = 0; q < 16; q++) sum += srow[k + q];
+            }
+            for (; k < K; k++) {
+                uint8_t v = srow[k];
+                lrow[k] = (uint8_t)(v & 0x0f);
+                hrow[k] = (uint8_t)(v >> 4);
+                sum += v;
+            }
+            if (K < Kpad) {
+                memset(lrow + K, 0, (size_t)(Kpad - K));
+                memset(hrow + K, 0, (size_t)(Kpad - K));
+            }
+            suma[bt * (size_t)M + (size_t)i] = sum;
+        }
+    }
+    *alo_out = alo; *ahi_out = ahi; *suma_out = suma;
+    return 0;
+}
+
+static int mi_exec_fast(OnnxExec *x, const OnnxTensor *init,
+                        const OtTensor *a, const OtTensor *b,
+                        const OtTensor *azp, const OtTensor *bzp,
+                        int64_t M, int64_t K, int64_t N, size_t batches,
+                        const size_t *aoff, const size_t *boff, int32_t *O,
+                        char *err, size_t cap) {
+    if (a->dtype != ONNX_UINT8 || b->dtype != ONNX_INT8) return 0;
+    if ((azp && azp->nelem > 1) || (bzp && bzp->nelem > 1)) return 0;
+    int32_t azero = azp && azp->nelem ? ox_zp_at(azp, 0) : 0;
+    int32_t bzero = bzp && bzp->nelem ? ox_zp_at(bzp, 0) : 0;
+    int64_t Kpad = (K + MI_KSTEP - 1) / MI_KSTEP * MI_KSTEP;
+    int64_t stride = Kpad + 16;   // stagger column streams to dodge set conflicts
+    int64_t npanels = (N + MI_PANEL - 1) / MI_PANEL;
+    int nthr = par_threads();
+    uint8_t *alo = NULL, *ahi = NULL;
+    int32_t *suma = NULL;
+    if (mi_fast_prepare((const uint8_t *)a->data, M, K, Kpad, batches,
+                        aoff, &alo, &ahi, &suma)) {
+        ox_fail(err, cap, "MatMulInteger: out of memory");
+        return -1;
+    }
+    MiCacheEntry *ce = NULL;
+    if (x && init && batches == 1 && boff[0] == 0 && b->ndim == 2)
+        ce = mi_cache_get(x, init, b, K, N, Kpad, stride, npanels);
+    int8_t *scratch = NULL;
+    int32_t *sumB = NULL;
+    if (!ce) {
+        scratch = malloc((size_t)nthr * MI_PANEL * (size_t)stride + 16);
+        sumB = malloc((size_t)nthr * MI_PANEL * sizeof(int32_t) + 16);
+        if (!scratch || !sumB) {
+            free(alo); free(ahi); free(suma); free(scratch); free(sumB);
+            ox_fail(err, cap, "MatMulInteger: out of memory");
+            return -1;
+        }
+    }
+    MiFastJob job = {
+        .M = M, .K = K, .N = N, .Kpad = Kpad, .stride = stride,
+        .npanels = npanels,
+        .B = (const int8_t *)b->data, .Alo = alo, .Ahi = ahi,
+        .sumA = suma, .azp = azero, .bz = bzero, .O = O, .boff = boff,
+        .scratch = scratch, .sumBscratch = sumB,
+        .packed = ce ? ce->pack : NULL,
+        .sumBAll = ce ? ce->sumB : NULL,
+    };
+    par_run((int)(batches * (size_t)npanels), mi_fast_worker, &job);
+    free(alo); free(ahi); free(suma); free(scratch); free(sumB);
+    return 1;
+}
+#else
+void ox_mi_cache_free(OnnxExec *x) { (void)x; }
+#endif
+
 int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *b = ox_map_find(x, n->inputs[1])->t;
@@ -891,6 +1728,25 @@ int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
 
     for (size_t bt = 0; bt < batches; bt++)
         bcast_batch_offsets(bt, bd, od, a, abd, b, bbd, &aoff[bt], &boff[bt]);
+
+#ifdef MI_SIMD
+    const OnnxTensor *binit = (n->n_inputs > 1 && n->inputs[1])
+        ? onnx_initializer(x->m, n->inputs[1]) : NULL;
+    int fast_rc = mi_exec_fast(x, binit, a, b, azp, bzp, M, K, N, batches,
+                               aoff, boff, (int32_t *)o->data, err, cap);
+    if (fast_rc < 0) {
+        free(acc); free(rs); free(aoff); free(boff); free(bz); ox_ot_release(o);
+        return -1;
+    }
+    if (fast_rc > 0) {
+        free(acc); free(rs); free(aoff); free(boff); free(bz);
+        if (ox_map_put(x, n->outputs[0], o)) {
+            ox_ot_release(o);
+            return ox_fail(err, cap, "out of memory");
+        }
+        return 0;
+    }
+#endif
 
     MiJob job = {
         .M = M, .K = K, .N = N,

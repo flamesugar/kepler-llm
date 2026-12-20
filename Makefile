@@ -27,6 +27,7 @@ CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -
 # GEMV goes from ~1.0x to ~1.3x (Q4_0) / ~1.6x (Q8) over -O2. The rest of the
 # tree stays at -O2.
 src/qfmt.o src/qfmt.pic.o src/qfmt_gemv.o src/qfmt_gemv.pic.o: CFLAGS += -O3
+src/onnx_exec_cpu.o src/onnx_exec_cpu.pic.o: CFLAGS += -O3
 src/vision.o src/vision.pic.o src/vision_image.o src/vision_image.pic.o src/vision_gpu.o src/vision_gpu.pic.o src/vision_gemma4.o src/vision_gemma4.pic.o src/vision_gemma4_gpu.o src/vision_gemma4_gpu.pic.o: CFLAGS += -O3
 src/audio.o src/audio.pic.o src/audio_gemma4.o src/audio_gemma4.pic.o src/audio_gemma4_mel.o src/audio_gemma4_mel.pic.o: CFLAGS += -O3
 CXXFLAGS += -Iinclude -Wall -Wextra
