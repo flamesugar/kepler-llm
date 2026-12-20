@@ -1,6 +1,11 @@
 // kepler.c — one command to run, list and stop models.
 //
-//   kepler list                 models found in [model].dir
+//   kepler list                 models found in [model].dir (selected/loaded)
+//   kepler use [model]          select the default model for chat and engine
+//   kepler unload [model]       unload the resident engine model, keep engine
+//   kepler serve start [model]  start the resident engine (optional preload)
+//   kepler serve stop [model]   stop the engine, or unload just one model
+//   kepler serve status         engine and loaded model state
 //   kepler info [model]         VRAM plan: weights / kv / state / scratch
 //   kepler run [model]          start the server (INTERACTIVE picker if tty)
 //   kepler run [model] --chat   open the terminal chat instead
@@ -62,7 +67,9 @@ static void help(FILE *f) {
 "\n"
 "usage: kepler <command> [model] [options]\n"
 "\n"
-"  list                     model names in the configured directory\n"
+"  list                     models: size, selected default, loaded state\n"
+"  use [model]              select the default model (writes kepler.conf)\n"
+"  unload [model]           unload the resident model from the engine\n"
 "  models [filter]          models with arch, params and context\n"
 "  pull   [name|url]        download a GGUF model (resume + GGUF check)\n"
 "  voice  [status|list|check|pull]  native ASR/TTS package and readiness\n"
@@ -71,7 +78,10 @@ static void help(FILE *f) {
 "  doctor [model]           host/device diagnostics: CPU threads, VRAM, ctx fit, backend\n"
 "  run    [model]           start one model server (picker on a tty)\n"
 "  chat   [model]           interactive terminal chat (chat/agent/plan modes)\n"
-"  start  [options]         start the resident engine (loads models on demand)\n"
+"  serve  start [model]     start the resident engine (optional model preload)\n"
+"  serve  stop [model]      stop the engine, or unload one model (engine stays)\n"
+"  serve  status            engine state, loaded model, default model\n"
+"  start  [options]         alias for `serve start`\n"
 "  sessions [list|export|delete]  saved chat journals (newest first)\n"
 "  memory list|search|set|forget|export|import|path  local agent memory\n"
 "  schedule list|add|cancel|run|log|next|path  local reminders\n"
@@ -95,7 +105,7 @@ static void help(FILE *f) {
 "  -p \"prompt\" -q           one answer instead of a REPL (add -f json)\n"
 "  --settings (edit ~/.config/kepler/chat.conf; no model needed)\n"
 "\n"
-"start options:\n"
+"serve start options:\n"
 "  --port N   --ctx N   --idle SEC   --foreground, -f\n"
 "\n"
 "benchmark options:\n"
@@ -112,10 +122,12 @@ static void help(FILE *f) {
 "  --json       machine-readable output where supported\n"
 "\n"
 "engine: keeps the configured port open (default 11435, since Ollama owns\n"
-"11434) and loads the model named in the first API request. One model is\n"
-"resident at a time; it is unloaded after --idle seconds (default 300) or\n"
-"when another model is requested. `kepler stop` without arguments lists\n"
-"what is running and lets you pick a number.\n");
+"11434) and loads the model named in the first API request (or the default\n"
+"selected with `kepler use`). One model is resident at a time; it is unloaded\n"
+"after --idle seconds (default 300), by `kepler unload` / `serve stop <model>`\n"
+"(engine keeps running), or when another model is requested. `serve stop`\n"
+"stops the engine itself. `kepler stop` without arguments lists what is\n"
+"running and lets you pick a number.\n");
 }
 
 static void usage(void) { help(stderr); }
@@ -129,13 +141,37 @@ static void scan_models(const KeplerConfig *c) {
     g_nmodels = model_scan_dir(c->model_dir, g_models, 256);
 }
 
+static void human_size(unsigned long long n, char *out, size_t cap);
+
+static int model_selected(const KeplerConfig *c, const ModelEntry *m) {
+    if (!c->model[0]) return 0;
+    if (!strcmp(c->model, m->path)) return 1;
+    char nm[256];
+    model_name_of_path(m->path, nm, sizeof nm);
+    return !strcmp(c->model, nm);
+}
+
+static int model_loaded(const EngineInfo *ei, const ModelEntry *m) {
+    if (!ei->running || !ei->model_path[0]) return 0;
+    return !strcmp(ei->model_path, m->path) ||
+           (ei->model[0] && !strcmp(ei->model, m->name));
+}
+
 static void print_models(const KeplerConfig *c) {
     scan_models(c);
+    EngineInfo ei;
+    memset(&ei, 0, sizeof ei);
+    kepler_engine_info(&ei);
     if (g_json) {
         printf("{\"dir\":\"%s\",\"models\":[", c->model_dir);
-        for (int i = 0; i < g_nmodels; i++)
-            printf("%s{\"name\":\"%s\",\"path\":\"%s\",\"size\":%llu}",
-                   i ? "," : "", g_models[i].name, g_models[i].path, g_models[i].size);
+        for (int i = 0; i < g_nmodels; i++) {
+            int sel = model_selected(c, &g_models[i]);
+            int loaded = model_loaded(&ei, &g_models[i]);
+            printf("%s{\"name\":\"%s\",\"path\":\"%s\",\"size\":%llu,"
+                   "\"selected\":%s,\"loaded\":%s}",
+                   i ? "," : "", g_models[i].name, g_models[i].path, g_models[i].size,
+                   sel ? "true" : "false", loaded ? "true" : "false");
+        }
         printf("]}\n");
         return;
     }
@@ -144,8 +180,19 @@ static void print_models(const KeplerConfig *c) {
         return;
     }
     printf("models in %s:\n", c->model_dir);
-    for (int i = 0; i < g_nmodels; i++)
-        printf("  %2d) %s\n", i + 1, g_models[i].name);
+    for (int i = 0; i < g_nmodels; i++) {
+        int sel = model_selected(c, &g_models[i]);
+        int loaded = model_loaded(&ei, &g_models[i]);
+        char sz[32], flags[80] = "";
+        size_t fl = 0;
+        human_size(g_models[i].size, sz, sizeof sz);
+        if (sel) fl += (size_t)snprintf(flags + fl, sizeof flags - fl, "  selected");
+        if (loaded)
+            fl += (size_t)snprintf(flags + fl, sizeof flags - fl, "  %s",
+                                   !strcmp(ei.state, "loading") ? "loading" : "loaded");
+        printf("  %2d) %c %-42s %9s%s\n", i + 1, sel ? '*' : ' ',
+               g_models[i].name, sz, flags);
+    }
 }
 
 static void human_size(unsigned long long n, char *out, size_t cap) {
@@ -491,6 +538,63 @@ void kepler_sibling_bin(const char *name, char *out, size_t cap) {
     else snprintf(out, cap, "./tools/%s", name);
 }
 
+static void json_put_str(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '"' || *p == '\\') { putchar('\\'); putchar((char)*p); }
+        else if (*p == '\n') fputs("\\n", stdout);
+        else if (*p == '\t') fputs("\\t", stdout);
+        else if (*p < 0x20) printf("\\u%04x", *p);
+        else putchar((char)*p);
+    }
+    putchar('"');
+}
+
+static int cmd_use(KeplerConfig *c, const char *arg) {
+    if (!arg || !*arg) {
+        if (g_json) {
+            fputs("{\"model\":", stdout);
+            if (c->model[0]) json_put_str(c->model);
+            else fputs("null", stdout);
+            puts("}");
+        } else if (c->model[0]) {
+            printf("current model: %s\n", c->model);
+        } else {
+            printf("no model selected (see `kepler list`, then `kepler use <model>`)\n");
+        }
+        return 0;
+    }
+    char *path = kepler_resolve_model(c, arg, 0);
+    if (!path) return 1;
+    char save[700];
+    snprintf(save, sizeof save, "%s", kc_path());
+    if (kc_set(c, "model.file", path) || kc_save(c, save)) {
+        fprintf(stderr, "kepler: cannot write %s\n", save);
+        free(path);
+        return 1;
+    }
+    char name[256];
+    model_name_of_path(path, name, sizeof name);
+    int eng = kepler_engine_set_default(path);
+    if (eng < 0)
+        fprintf(stderr, "kepler: engine is running but did not accept the new default\n");
+    if (g_json) {
+        fputs("{\"selected\":", stdout);
+        json_put_str(path);
+        fputs(",\"name\":", stdout);
+        json_put_str(name);
+        fputs(",\"config\":", stdout);
+        json_put_str(save);
+        printf(",\"engine_updated\":%s}\n", eng > 0 ? "true" : "false");
+    } else {
+        printf("selected %s\n", name);
+        printf("model:  %s\n", path);
+        printf("config: %s\n", save);
+    }
+    free(path);
+    return eng < 0 ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     ssize_t el = readlink("/proc/self/exe", g_exe, sizeof g_exe - 1);
     if (el > 0) g_exe[el] = 0; else snprintf(g_exe, sizeof g_exe, "%s", argv[0]);
@@ -520,6 +624,9 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { help(stdout); return 0; }
     if (!strcmp(cmd, "list")) { print_models(&c); return 0; }
     if (!strcmp(cmd, "models")) return cmd_models(&c, argc > 2 ? argv[2] : NULL);
+    if (!strcmp(cmd, "use")) return cmd_use(&c, argc > 2 ? argv[2] : NULL);
+    if (!strcmp(cmd, "unload")) return kepler_cmd_unload(argc > 2 ? argv[2] : NULL);
+    if (!strcmp(cmd, "serve")) return kepler_cmd_serve(&c, argc - 2, argv + 2);
     if (!strcmp(cmd, "debug")) return debug_cmd(argc - 2, argv + 2, &c, g_json);
     if (!strcmp(cmd, "pull")) return kepler_cmd_pull(&c, argc - 2, argv + 2, kepler_home(), g_json);
     if (!strcmp(cmd, "voice")) return voice_cmd(argc - 2, argv + 2, g_json);

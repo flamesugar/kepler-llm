@@ -227,7 +227,18 @@ kepler pull --list            # встроенный список
 
 Что уже лежит в каталоге, показывают `kepler list` и `kepler models` (второй
 читает заголовок GGUF и добавляет архитектуру, `ctx`, слои, эмбеддинг и
-наличие совместимого `mmproj` для картинок; `--json` — для скриптов). `kepler debug paths|config|agents` печатает пути,
+наличие совместимого `mmproj` для картинок; `--json` — для скриптов). `kepler list`
+помечает выбранную модель (`selected`) и загруженную в движке (`loaded`).
+Короткие команды движка: `kepler use [model]` выбирает модель по умолчанию
+(пишет `model.file` в `kepler.conf` и обновляет запущенный движок, не
+переключая уже загруженную модель), `kepler serve start [model]` поднимает
+резидентный движок (модель можно предзагрузить), `kepler serve status`
+показывает состояние, `kepler unload [model]` / `kepler serve stop <model>`
+выгружают только модель (движок продолжает работать), `kepler serve stop`
+останавливает движок целиком. Старый `kepler start` — алиас
+`kepler serve start`; контрольный API движка (`/api/kepler/status`,
+`/api/kepler/load`, `/api/kepler/unload`, `/api/kepler/default`) описан в
+`docs/kepler-cli.md`. `kepler debug paths|config|agents` печатает пути,
 действующий конфиг и режимы чата — удобно приложить к bug report.
 
 Голос и зрение настраиваются отдельно: TTS по умолчанию ищется в

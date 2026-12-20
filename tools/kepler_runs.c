@@ -327,6 +327,300 @@ static int engine_running(Run *r) {
     return alive(r->pid);
 }
 
+// ------------------------------------------------------------ engine client
+
+static void cli_json_esc(char *dst, size_t cap, const char *src) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && n + 7 < cap; p++) {
+        if (*p == '"' || *p == '\\') { dst[n++] = '\\'; dst[n++] = (char)*p; }
+        else if (*p == '\n') { dst[n++] = '\\'; dst[n++] = 'n'; }
+        else if (*p < 0x20) { n += (size_t)snprintf(dst + n, cap - n, "\\u%04x", *p); }
+        else dst[n++] = (char)*p;
+    }
+    dst[n] = 0;
+}
+
+static int cli_send_all(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        if (!w) return -1;
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+// One-shot HTTP request to the local engine. Writes the response body into
+// resp and returns the HTTP status code, or -1 when the engine did not answer.
+static int engine_http(int port, const char *method, const char *path,
+                       const char *body, char *resp, size_t cap, int timeout_s) {
+    if (cap) resp[0] = 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { timeout_s, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((unsigned short)port);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
+
+    size_t blen = body ? strlen(body) : 0;
+    char head[1024];
+    int n = snprintf(head, sizeof head,
+        "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n", method, path, blen);
+    if (cli_send_all(fd, head, (size_t)n) || (blen && cli_send_all(fd, body, blen))) {
+        close(fd);
+        return -1;
+    }
+    char raw[32768];
+    size_t rn = 0;
+    for (;;) {
+        if (rn + 1 >= sizeof raw) break;
+        ssize_t r = read(fd, raw + rn, sizeof raw - rn - 1);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (!r) break;
+        rn += (size_t)r;
+    }
+    close(fd);
+    raw[rn] = 0;
+    if (!rn) return -1;
+    int code = -1;
+    const char *sp = strchr(raw, ' ');
+    if (!strncmp(raw, "HTTP/", 5) && sp) code = atoi(sp + 1);
+    const char *sep = strstr(raw, "\r\n\r\n");
+    const char *b = sep ? sep + 4 : "";
+    if (cap) snprintf(resp, cap, "%s", b);
+    return code;
+}
+
+static const char *json_value(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    char pat[128];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    size_t pl = strlen(pat);
+    const char *p = json;
+    while ((p = strstr(p, pat))) {
+        const char *q = p + pl;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == ':') {
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            return q;
+        }
+        p += pl;
+    }
+    return NULL;
+}
+
+static int json_get_str(const char *json, const char *key, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    const char *v = json_value(json, key);
+    if (!v || *v != '"') return 0;
+    v++;
+    size_t n = 0;
+    while (*v && *v != '"') {
+        unsigned char ch = (unsigned char)*v++;
+        if (ch == '\\' && *v) {
+            char e = *v++;
+            if (e == 'n') ch = '\n';
+            else if (e == 't') ch = '\t';
+            else if (e == 'r') ch = '\r';
+            else ch = (unsigned char)e;
+        }
+        if (out && n + 1 < cap) out[n++] = (char)ch;
+    }
+    if (out && cap) out[n < cap ? n : cap - 1] = 0;
+    return 1;
+}
+
+static int json_get_ll(const char *json, const char *key, long long *out) {
+    const char *v = json_value(json, key);
+    if (!v || *v == 'n') return 0;
+    char *end = NULL;
+    long long x = strtoll(v, &end, 10);
+    if (end == v) return 0;
+    *out = x;
+    return 1;
+}
+
+int kepler_engine_info(EngineInfo *out) {
+    memset(out, 0, sizeof *out);
+    Run er;
+    if (!engine_running(&er)) return 0;
+    out->running = 1;
+    out->pid = er.pid;
+    out->port = er.port;
+    char resp[16384];
+    int code = engine_http(er.port, "GET", "/api/kepler/status", NULL, resp, sizeof resp, 3);
+    if (code == 200) {
+        long long v = 0;
+        if (json_get_ll(resp, "pid", &v) && v > 0) out->pid = (int)v;
+        if (json_get_ll(resp, "port", &v) && v > 0) out->port = (int)v;
+        json_get_str(resp, "state", out->state, sizeof out->state);
+        json_get_str(resp, "model", out->model, sizeof out->model);
+        json_get_str(resp, "model_path", out->model_path, sizeof out->model_path);
+        json_get_str(resp, "default_model", out->default_model, sizeof out->default_model);
+        json_get_str(resp, "default_name", out->default_name, sizeof out->default_name);
+    }
+    return 1;
+}
+
+int kepler_engine_set_default(const char *path) {
+    EngineInfo ei;
+    if (!kepler_engine_info(&ei)) return 0;
+    char esc[2200], body[2400], resp[8192];
+    cli_json_esc(esc, sizeof esc, path);
+    snprintf(body, sizeof body, "{\"model\":\"%s\"}", esc);
+    int code = engine_http(ei.port, "POST", "/api/kepler/default", body, resp, sizeof resp, 5);
+    return code == 200 ? 1 : -1;
+}
+
+static int serve_load_model(int port, const char *want) {
+    char esc[2200], body[2400], resp[16384];
+    cli_json_esc(esc, sizeof esc, want);
+    snprintf(body, sizeof body, "{\"model\":\"%s\"}", esc);
+    int code = engine_http(port, "POST", "/api/kepler/load", body, resp, sizeof resp, 600);
+    if (code < 0) {
+        fprintf(stderr, "kepler: engine did not answer on port %d\n", port);
+        return 1;
+    }
+    if (code >= 400) {
+        char err[1200] = "";
+        json_get_str(resp, "error", err, sizeof err);
+        fprintf(stderr, "kepler: %s\n", err[0] ? err : "failed to load model");
+        return 1;
+    }
+    if (g_json) {
+        fputs(resp, stdout);
+        if (!*resp || resp[strlen(resp) - 1] != '\n') putchar('\n');
+        return 0;
+    }
+    char name[300] = "";
+    long long ms = 0;
+    json_get_str(resp, "name", name, sizeof name);
+    json_get_ll(resp, "load_ms", &ms);
+    printf("loaded %s  (%.1fs)\n", name[0] ? name : want, (double)ms / 1000.0);
+    return 0;
+}
+
+int kepler_cmd_unload(const char *model_arg) {
+    EngineInfo ei;
+    if (!kepler_engine_info(&ei)) {
+        if (g_json) printf("{\"engine\":\"stopped\",\"status\":\"not_loaded\"}\n");
+        else printf("engine is not running\n");
+        return 0;
+    }
+    char esc[2200], body[2400], resp[16384];
+    if (model_arg && *model_arg) {
+        cli_json_esc(esc, sizeof esc, model_arg);
+        snprintf(body, sizeof body, "{\"model\":\"%s\"}", esc);
+    } else {
+        snprintf(body, sizeof body, "{}");
+    }
+    int code = engine_http(ei.port, "POST", "/api/kepler/unload", body, resp, sizeof resp, 15);
+    if (code < 0) {
+        fprintf(stderr, "kepler: engine did not answer on port %d\n", ei.port);
+        return 1;
+    }
+    if (g_json) {
+        fputs(resp, stdout);
+        if (!*resp || resp[strlen(resp) - 1] != '\n') putchar('\n');
+        return code >= 400 ? 1 : 0;
+    }
+    if (code >= 400) {
+        char err[1200] = "";
+        json_get_str(resp, "error", err, sizeof err);
+        fprintf(stderr, "kepler: %s\n", err[0] ? err : "unload failed");
+        return 1;
+    }
+    char status[64] = "", name[300] = "";
+    json_get_str(resp, "status", status, sizeof status);
+    json_get_str(resp, "name", name, sizeof name);
+    if (!strcmp(status, "unloaded"))
+        printf("unloaded %s\n", name[0] ? name : "model");
+    else if (!strcmp(status, "not_loaded"))
+        printf("no model is loaded\n");
+    else fputs(resp, stdout);
+    return 0;
+}
+
+static int kepler_cmd_status(void) {
+    Run er;
+    if (!engine_running(&er)) {
+        if (g_json) printf("{\"engine\":\"stopped\"}\n");
+        else printf("engine is not running\n");
+        return 0;
+    }
+    char resp[16384];
+    int code = engine_http(er.port, "GET", "/api/kepler/status", NULL, resp, sizeof resp, 3);
+    if (code != 200) {
+        fprintf(stderr, "kepler: engine is running (pid %d) but did not answer status\n", er.pid);
+        return 1;
+    }
+    if (g_json) {
+        fputs(resp, stdout);
+        if (!*resp || resp[strlen(resp) - 1] != '\n') putchar('\n');
+        return 0;
+    }
+    char state[32] = "", model[300] = "", defname[300] = "";
+    json_get_str(resp, "state", state, sizeof state);
+    json_get_str(resp, "model", model, sizeof model);
+    json_get_str(resp, "default_name", defname, sizeof defname);
+    long long pid = er.pid, port = er.port, ctx = 0, active = 0;
+    long long exp = 0, loaded = 0, elapsed = 0, last_ms = 0;
+    json_get_ll(resp, "pid", &pid);
+    json_get_ll(resp, "port", &port);
+    json_get_ll(resp, "ctx", &ctx);
+    json_get_ll(resp, "active_requests", &active);
+    json_get_ll(resp, "expires_at", &exp);
+    json_get_ll(resp, "loaded_at", &loaded);
+    json_get_ll(resp, "load_elapsed_ms", &elapsed);
+    json_get_ll(resp, "last_load_ms", &last_ms);
+    printf("engine:  running  pid=%lld  http://127.0.0.1:%lld\n", pid, port);
+    printf("state:   %s\n", state[0] ? state : "unknown");
+    if (!strcmp(state, "loading")) {
+        printf("model:   %s  loading %.1fs\n", model[0] ? model : "?", (double)elapsed / 1000.0);
+    } else if (!strcmp(state, "ready")) {
+        char tail[128];
+        if (exp > 0) {
+            long long now = (long long)time(NULL);
+            long long left = exp > now ? exp - now : 0;
+            snprintf(tail, sizeof tail, "expires in %llds", left);
+        } else {
+            snprintf(tail, sizeof tail, "kept loaded");
+        }
+        printf("model:   %s  ctx %lld  %s  active %lld\n",
+               model[0] ? model : "?", ctx, tail, active);
+        (void)loaded;
+        (void)last_ms;
+    } else {
+        printf("model:   -\n");
+    }
+    printf("default: %s\n", defname[0] ? defname : "-");
+    return 0;
+}
+
+static int engine_stop_wait(int quiet);
+
+int kepler_cmd_serve(KeplerConfig *c, int argc, char **argv) {
+    const char *sub = argc > 0 ? argv[0] : "status";
+    if (!strcmp(sub, "start")) return kepler_cmd_start(c, argc - 1, argv + 1);
+    if (!strcmp(sub, "stop")) {
+        if (argc > 1 && argv[1][0]) return kepler_cmd_unload(argv[1]);
+        engine_stop_wait(0);
+        return 0;
+    }
+    if (!strcmp(sub, "status")) return kepler_cmd_status();
+    fprintf(stderr,
+            "kepler: unknown serve command '%s'\n"
+            "usage: kepler serve [start [model]|stop [model]|status]\n", sub);
+    return 1;
+}
+
 static void kill_engine_child(const char *path, const Run *r, void *ctx) {
     (void)ctx;
     if (strcmp(r->owner, "engine")) return;
@@ -393,71 +687,86 @@ static void tail_log(const char *path) {
 
 int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
     int fg = 0, idle = 300, port = c->port, ctx = c->ctx;
+    const char *model_arg = NULL;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) idle = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--foreground") || !strcmp(argv[i], "-f")) fg = 1;
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) i++;
-        else { fprintf(stderr, "kepler: unknown option %s\n", argv[i]); return 1; }
+        else if (argv[i][0] != '-') {
+            if (model_arg) { fprintf(stderr, "kepler: only one model may be named\n"); return 1; }
+            model_arg = argv[i];
+        } else { fprintf(stderr, "kepler: unknown option %s\n", argv[i]); return 1; }
+    }
+    if (fg && model_arg) {
+        fprintf(stderr, "kepler: --foreground cannot preload a model; start the engine, "
+                        "then use `kepler serve start <model>`\n");
+        return 1;
     }
 
     Run er;
     if (engine_running(&er)) {
         printf("engine already running: pid=%d http://127.0.0.1:%d\n", er.pid, er.port);
-        printf("stop: kepler stop engine\n");
-        return 0;
-    }
-
-    if (!ku_port_free(port)) {
-        fprintf(stderr,
-            "kepler: port %d is busy; the engine keeps a stable address for API clients,\n"
-            "        so it will not drift to another port. Pass --port N (for example\n"
-            "        `kepler start --port 11436`) or stop whatever holds %d.\n", port, port);
-        return 1;
-    }
-
-    char binpath[4200], port_s[16], ctx_s[16], idle_s[16];
-    kepler_sibling_bin("engine", binpath, sizeof binpath);
-    snprintf(port_s, sizeof port_s, "%d", port);
-    snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
-    snprintf(idle_s, sizeof idle_s, "%d", idle);
-
-    runs_dir(g_dir, sizeof g_dir);
-    kl_mkdir_p(g_dir);
-    char log[700];
-    snprintf(log, sizeof log, "%s/engine.log", g_dir);
-
-    char *args[] = { binpath, "--port", port_s, "--ctx", ctx_s, "--idle", idle_s, NULL };
-    if (fg) {
-        execv(binpath, args);
-        perror(binpath);
-        return 1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) { perror("fork"); return 1; }
-    if (pid == 0) {
-        setsid();
-        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-        execv(binpath, args);
-        _exit(127);
-    }
-
-    for (int i = 0; i < 80 && alive(pid); i++) {
-        usleep(100 * 1000);
-        if (engine_running(&er)) {
-            printf("engine started  pid=%d  http://127.0.0.1:%d\n", er.pid, er.port);
-            printf("log:  %s\n", log);
-            printf("stop: kepler stop engine\n");
-            return 0;
+    } else {
+        if (!ku_port_free(port)) {
+            fprintf(stderr,
+                "kepler: port %d is busy; the engine keeps a stable address for API clients,\n"
+                "        so it will not drift to another port. Pass --port N (for example\n"
+                "        `kepler serve start --port 11436`) or stop whatever holds %d.\n", port, port);
+            return 1;
         }
+
+        char binpath[4200], port_s[16], ctx_s[16], idle_s[16];
+        kepler_sibling_bin("engine", binpath, sizeof binpath);
+        snprintf(port_s, sizeof port_s, "%d", port);
+        snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
+        snprintf(idle_s, sizeof idle_s, "%d", idle);
+
+        runs_dir(g_dir, sizeof g_dir);
+        kl_mkdir_p(g_dir);
+        char log[700];
+        snprintf(log, sizeof log, "%s/engine.log", g_dir);
+
+        char *args[] = { binpath, "--port", port_s, "--ctx", ctx_s, "--idle", idle_s, NULL };
+        if (fg) {
+            execv(binpath, args);
+            perror(binpath);
+            return 1;
+        }
+
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); return 1; }
+        if (pid == 0) {
+            setsid();
+            int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+            execv(binpath, args);
+            _exit(127);
+        }
+
+        int started = 0;
+        for (int i = 0; i < 80 && alive(pid); i++) {
+            usleep(100 * 1000);
+            if (engine_running(&er)) { started = 1; break; }
+        }
+        if (!started) {
+            fprintf(stderr, "kepler: engine failed to start\n");
+            tail_log(log);
+            fprintf(stderr, "(full log: %s)\n", log);
+            return 1;
+        }
+        printf("engine started  pid=%d  http://127.0.0.1:%d\n", er.pid, er.port);
+        printf("log:  %s\n", log);
+        printf("stop: kepler serve stop\n");
     }
-    fprintf(stderr, "kepler: engine failed to start\n");
-    tail_log(log);
-    fprintf(stderr, "(full log: %s)\n", log);
-    return 1;
+
+    if (model_arg && *model_arg) {
+        printf("loading %s ...\n", model_arg);
+        fflush(stdout);
+        return serve_load_model(er.port, model_arg);
+    }
+    return 0;
 }
 
 static void ps_json_cb(const char *path, const Run *r, void *ctx) {

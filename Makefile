@@ -543,6 +543,7 @@ $(TEST_LIB): $(TEST_LIB_OBJ) Makefile
 	$(AR) rcs $@ $(TEST_LIB_OBJ)
 
 tests/test_debug_cli tests/test_voice_cli: tools/kepler
+tests/test_engine_cli: tools/kepler tools/engine
 tests/test_engine_proc tests/test_engine_server: tools/engine_worker
 
 build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile

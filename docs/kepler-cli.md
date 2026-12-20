@@ -26,14 +26,19 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 Основные команды:
 
 ```sh
-./tools/kepler list                 # модели в [model].dir
+./tools/kepler list                 # модели: размер, выбранная/загруженная
+./tools/kepler use [model]          # выбрать модель по умолчанию
+./tools/kepler unload [model]       # выгрузить модель из движка (движок живёт)
 ./tools/kepler pull qwen3.5-0.8b    # скачать GGUF
 ./tools/kepler pull --list          # встроенный список
 ./tools/kepler voice status|list|check|pull   # ASR/TTS/VAD пакеты и готовность
 ./tools/kepler run [model]          # меню/сервер (занятый порт -> следующий)
 ./tools/kepler chat [model]         # интерактивный чат
 ./tools/kepler ps                   # запущенные инстансы и слоты
-./tools/kepler start                # резидентный движок на стабильном порту
+./tools/kepler serve start [model]  # резидентный движок (+ сразу загрузить модель)
+./tools/kepler serve stop [model]   # остановить движок или выгрузить одну модель
+./tools/kepler serve status         # состояние движка, модели и выбранной по умолчанию
+./tools/kepler start                # алиас `serve start`
 ./tools/kepler stop [name|all|engine]
 ./tools/kepler info <model>         # план памяти без загрузки весов
 ./tools/kepler config [init|set|path]
@@ -54,8 +59,13 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 
 ## Каталог моделей: `list`, `models`, `pull`
 
-- `kepler list` печатает `*.gguf` из `[model].dir` (с `--json` — массив
-  `{name,path,size}`).
+- `kepler list` печатает `*.gguf` из `[model].dir`: размер, звёздочку и
+  метку `selected` у выбранной по умолчанию модели, `loaded`/`loading` у
+  резидентной модели движка (с `--json` — `{name,path,size,selected,loaded}`
+  в `models`). `kepler use [model]` разрешает имя по каталогу (подстрока —
+  если однозначна), пишет `model.file` в `kepler.conf` и уведомляет
+  запущенный движок о новом значении по умолчанию (загруженную модель не
+  переключает); без аргумента показывает текущий выбор.
 - `kepler models [подстрока] [--json]` читает только заголовок GGUF:
   архитектура, training ctx, слои, embedding, поддерживаемость и `vision`
   (путь к совместимому `mmproj*.gguf` или `null`). Поддерживаются имена с
@@ -153,17 +163,35 @@ kepler debug paths --json
 показывает источник (или `(defaults)`); `agents --json` отдаёт
 `{agents,policy,policy_files}`.
 
-## Движок (`kepler start`) и порты
+## Движок (`kepler serve`) и порты
 
 Порт по умолчанию — **11435** (11434 обычно занят Ollama).
 
-- `kepler start` держит порт и грузит модель по имени из первого
-  API-запроса. Резидентна одна модель: новая выгружает предыдущую; после
-  `--idle` секунд простоя (300) модель выгружается сама. `/api/tags`,
-  `/api/ps`, `/api/version`, `/api/show` отвечают без загрузки модели.
-- Если порт занят, `kepler start` сообщает об ошибке (адрес должен быть
-  стабильным): поможет `--port N` или остановка занявшего порт. `kepler run`
-  берёт следующий свободный порт и печатает URL.
+- `kepler serve start [model]` поднимает резидентный движок; необязательное
+  имя модели сразу загружает её через control API (`--port N`, `--ctx N`,
+  `--idle SEC`, `--foreground/-f`; `--foreground` модель не предзагружает).
+  Старый `kepler start [опции]` — алиас. Движок держит порт и грузит модель
+  по имени из API-запроса, а если имя не указано — выбранную `kepler use`
+  (или `[model].file` из конфига). Резидентна одна модель: новая выгружает
+  предыдущую; после `--idle` секунд простоя (300) модель выгружается сама.
+- `kepler serve status [--json]` печатает pid/порт, состояние
+  `idle|loading|ready`, загруженную модель, оставшееся время до `--idle`,
+  число активных запросов и модель по умолчанию. `kepler serve stop`
+  останавливает движок целиком (модель выгружается, процесс завершается),
+  `kepler serve stop <model>` / `kepler unload [model]` — только модель,
+  движок продолжает слушать порт. `kepler unload` без имени выгружает
+  текущую модель.
+- Control API (только локально, как и остальной движок):
+  `GET /api/kepler/status`, `POST /api/kepler/load {"model":...}`,
+  `POST /api/kepler/unload [{"model":...}]`,
+  `POST /api/kepler/default {"model":...}`. Загрузка/выгрузка выполняются в
+  отдельных потоках на соединение, поэтому статус и остальные запросы
+  отвечают во время загрузки или генерации; новый `load`/`unload` отменяет
+  идущую загрузку. `/api/tags`, `/api/ps`, `/api/version`, `/api/show`
+  отвечают без загрузки модели.
+- Если порт занят, `kepler serve start` сообщает об ошибке (адрес должен
+  быть стабильным): поможет `--port N` или остановка занявшего порт.
+  `kepler run` берёт следующий свободный порт и печатает URL.
 - `kepler ps` показывает процессы и слоты из `$XDG_RUNTIME_DIR/kepler/slots`
   (fallback `~/.cache/kepler/slots`): модальность, pid, веса, VRAM, RSS,
   бэкенд, capabilities. Мёртвые/переиспользованные pid чистятся при чтении;
@@ -176,7 +204,9 @@ kepler debug paths --json
   только новая часть).
 - Промпт длиннее `[model] ctx` даёт HTTP 413, сервер остаётся жив.
 - `keep_alive` (`300`, `"5m"`, `-1`) управляет выгрузкой в движке; без него
-  действует `--idle`.
+  действует `--idle`. Явная выгрузка — `kepler unload [model]` или
+  `kepler serve stop <model>` через `/api/kepler/unload`, без остановки
+  движка.
 - `serve` слушает `[server] host` (`127.0.0.1`); выход в сеть — только
   явным `host = 0.0.0.0`, `--host 0.0.0.0` или `KLLM_HOST`. Движок принимает
   путь к модели только внутри `model_dir` (имена и symlink’и проверяются

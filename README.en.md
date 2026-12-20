@@ -232,9 +232,19 @@ Qwen3.5 entry also downloads the matching vision projector
 See what is already in the model directory with `kepler list` and
 `kepler models` (the latter reads the GGUF header and adds architecture,
 `ctx`, layers, embedding size and whether a compatible vision `mmproj` is
-available; `--json` for scripts). `kepler debug
-paths|config|agents` prints the resolved paths, the effective config and the
-chat modes — handy for bug reports.
+available; `--json` for scripts). `kepler list` marks the selected default
+(`selected`) and the model resident in the engine (`loaded`). Short engine
+commands: `kepler use [model]` selects the default model (writes
+`model.file` to `kepler.conf` and updates a running engine without switching
+the loaded model), `kepler serve start [model]` starts the resident engine
+(optionally preloading a model), `kepler serve status` shows its state,
+`kepler unload [model]` / `kepler serve stop <model>` unload only the model
+while the engine keeps running, and `kepler serve stop` stops the engine
+itself. The old `kepler start` is an alias for `kepler serve start`; the
+engine control API (`/api/kepler/status`, `/api/kepler/load`,
+`/api/kepler/unload`, `/api/kepler/default`) is documented in
+`docs/kepler-cli.md`. `kepler debug paths|config|agents` prints the resolved
+paths, the effective config and the chat modes — handy for bug reports.
 
 Voice and vision are configured separately: TTS looks in
 `~/.local/share/kepler/tts/ru_vits` by default (fallback `mms_rus`), ASR uses
