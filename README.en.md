@@ -306,13 +306,13 @@ kepler chat model.gguf --ctx auto
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
 `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
 `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`,
-`schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command` and `check_command`, plus `view_image` and `screenshot` when a
+`schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command` and `check_command`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
 `type_text`, `press_key` and `mouse`; `plan` is read-only: `read_file`,
 `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`,
-`web_search`, `read_page`, `memory_recall`, `schedule_list`, `check_command`,
+`web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`,
 `system_info`, `list_processes`, `list_windows`, `active_window` and
 `clipboard_read` (no writes, commands or desktop control). `check_command`
 runs one read-only check without a shell: `git status/log/diff/show` (plus
@@ -486,27 +486,37 @@ and `schedule_cancel` need approval (policy resources are the title and
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
 `docs/kepler-cli.md`.
 
-A persistent local command queue lives at `kepler queue
+A persistent local queue lives at `kepler queue
 list|add|show|cancel|clear|run|path`: JSONL store
 `$KEPLER_QUEUE_DIR/queue.jsonl` (default `$XDG_DATA_HOME/kepler/queue` or
 `~/.local/share/kepler/queue`; directory `0700`, files `0600`, atomic writes,
-up to 500 tasks and 4 MiB). A task stores an argv vector (1..64 entries, run
-through `execvp` without a shell, stdin from `/dev/null`), `due` time,
-`attempts`/`max_attempts` counters (1..20), per-attempt `timeout` (1s..24h)
-and status `pending|running|done|failed`; stdout+stderr are captured into a
-bounded tail (64 KiB, prefixed with `[...truncated...]` on overflow). `queue
+up to 500 tasks and 4 MiB). A task has one of two kinds. An `argv` task stores
+an argv vector (1..64 entries, run through `execvp` without a shell, stdin
+from `/dev/null`); stdout+stderr are captured into a bounded tail (64 KiB,
+prefixed with `[...truncated...]` on overflow). An agent task (`add
+--agent|--plan`) stores a prompt (1..4096 bytes), mode, step budget
+`--max-steps` (1..100, default 20), up to 32 `--policy` rules,
+`--allow-tools`/`--auto` flags and optional `--model`, `--ctx`, `-n`; the
+worker runs headless `chat --format json` and stores the final `answer` or a
+JSON/parse/process error. Both kinds store `due`, `attempts`/`max_attempts`
+(1..20), per-attempt `timeout` (1s..24h; default 60s for argv and 300s for
+agent) and status `pending|running|done|failed`. `queue
 add` takes `--in DURATION` or `--at UNIX_TIME` (default: now), `--attempts`
-(default 3), `--timeout` (default 60s) and the command after `--` (or starting
-at the first non-option argument). `queue run` executes due tasks one at a
-time in their own process group: a non-zero exit, signal or timeout (SIGTERM,
-then SIGKILL) schedules a retry with exponential backoff 5s, 10s, ... up to
-1h until attempts run out; only one worker per store runs at a time
+(default 3), `--timeout` and the command after `--` (or starting at the first
+non-option argument); for an agent task use `-p/--prompt` or positional
+words. `queue run` executes due tasks one at a time in their own process
+group: a non-zero exit, signal, invalid JSON or timeout (SIGTERM, then
+SIGKILL) schedules a retry with exponential backoff 5s, 10s, ... up to 1h
+until attempts run out; only one worker per store runs at a time
 (`worker.lock`). A task left `running` by a crashed worker is recovered on the
 next `run`: it is rescheduled or marked `failed` with `interrupted before
 completion`. `kepler daemon` holds `worker.lock` and processes the queue on
 every tick alongside reminders; when another worker already owns the lock it
 logs a warning and keeps delivering reminders. The queue persists on disk
-across daemon restarts. `open` launches
+across daemon restarts. Agent queue tools: `queue_list` (read-only, `limit`
+up to 500, `status` filter, available in `plan`), `queue_add`
+(prompt/mode/steps/policy/attempts/timeout, needs approval with policy
+resource `queue`) and `queue_cancel` (approval, resource `id:<N>`). `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -532,8 +542,8 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
 capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`,
-`list_windows`, `system_info`, `schedule_list`, `check_command` and `list_processes` are read-only, while
-`write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
+`list_windows`, `system_info`, `schedule_list`, `queue_list`, `check_command` and `list_processes` are read-only, while
+`write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, `queue_add`, `queue_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,
 `wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
@@ -787,7 +797,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

@@ -850,12 +850,12 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 36 && plan.n == 16, "tools: agent has 36, plan has 16");
+    check(all.n == 39 && plan.n == 17, "tools: agent has 39, plan has 17");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "check_command", "system_info", "list_processes",
-        "list_windows", "active_window", "clipboard_read"
+        "schedule_list", "queue_list", "check_command", "system_info",
+        "list_processes", "list_windows", "active_window", "clipboard_read"
     };
     int ro_ok = plan.n == (int)(sizeof ro_names / sizeof ro_names[0]);
     for (int i = 0; ro_ok && i < plan.n; i++) {
@@ -878,7 +878,8 @@ int main(void) {
                           "player", "brightness", "notify", "kill_process",
                           "window", "clipboard_write", "type_text", "press_key",
                           "mouse", "memory_save", "memory_forget",
-                          "schedule_add", "schedule_cancel" };
+                          "schedule_add", "schedule_cancel",
+                          "queue_add", "queue_cancel" };
     int mut_ok = 1;
     for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
         for (int j = 0; j < plan.n; j++)
@@ -905,6 +906,9 @@ int main(void) {
           agent_tool_needs_approval("memory_forget") &&
           agent_tool_needs_approval("schedule_add") &&
           agent_tool_needs_approval("schedule_cancel") &&
+          agent_tool_needs_approval("queue_add") &&
+          agent_tool_needs_approval("queue_cancel") &&
+          !agent_tool_needs_approval("queue_list") &&
           !agent_tool_needs_approval("memory_recall") &&
           !agent_tool_needs_approval("schedule_list") &&
           !agent_tool_needs_approval("check_command") &&
@@ -3929,6 +3933,184 @@ int main(void) {
         else unsetenv("KEPLER_SCHEDULE_DIR");
         free(saved_sch_copy);
         remove_tree(scheddir);
+    }
+
+    {   // queue tools: list/add/cancel schema, validation, summary, resource
+        char qdir[PATH_MAX];
+        snprintf(qdir, sizeof qdir, "%s/queue", dir);
+        char *saved_q = getenv("KEPLER_QUEUE_DIR");
+        saved_q = saved_q ? strdup(saved_q) : NULL;
+        setenv("KEPLER_QUEUE_DIR", qdir, 1);
+        char *qres = NULL;
+
+        check(agent_tool_run("queue_list", "{}", &qres) == 0 && qres &&
+              has(qres, "(no queued tasks)"),
+              "queue: list on empty queue prints placeholder");
+        free(qres); qres = NULL;
+
+        check(agent_tool_run("queue_add", "{}", &qres) == -1 && qres &&
+              has(qres, "needs a non-empty \"prompt\""),
+              "queue: add requires a prompt");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"mode\":\"chat\"}", &qres) == -1 && qres &&
+              has(qres, "mode must be agent or plan"),
+              "queue: add rejects unknown mode");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"max_steps\":0}", &qres) == -1 && qres &&
+              has(qres, "\"max_steps\" must be between 1 and 100"),
+              "queue: add rejects out-of-range max_steps");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"max_steps\":\"bad\"}", &qres) == -1 &&
+              qres && has(qres, "\"max_steps\" must be between 1 and 100"),
+              "queue: add rejects non-integer max_steps");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"attempts\":21}", &qres) == -1 && qres &&
+              has(qres, "\"attempts\" must be between 1 and 20"),
+              "queue: add rejects out-of-range attempts");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"timeout\":0}", &qres) == -1 && qres &&
+              has(qres, "\"timeout\" must be between 1 and 86400"),
+              "queue: add rejects out-of-range timeout");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"in\":5,\"at\":1800000000}", &qres) == -1 &&
+              qres && has(qres, "needs either \"in\" or \"at\""),
+              "queue: add rejects in together with at");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"policy\":\"read_file * allow\"}", &qres) == -1 &&
+              qres && has(qres, "\"policy\" must be a JSON array"),
+              "queue: add rejects non-array policy");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"policy\":[\"read_file * maybe\"]}",
+              &qres) == -1 && qres &&
+              has(qres, "invalid agent policy rule #1"),
+              "queue: add rejects malformed policy rule");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_add",
+              "{\"prompt\":\"x\",\"ctx\":-1}", &qres) == -1 && qres &&
+              has(qres, "\"ctx\" must be between 0 and"),
+              "queue: add rejects negative ctx");
+        free(qres); qres = NULL;
+
+        char qargs[1024];
+        snprintf(qargs, sizeof qargs,
+                 "{\"prompt\":\"Plan\\nwork\",\"mode\":\"plan\","
+                 "\"max_steps\":7,"
+                 "\"policy\":[\"read_file * allow\","
+                 "\"run_command * deny\"],"
+                 "\"allow_tools\":true,\"auto\":true,"
+                 "\"model\":\"/tmp/q.gguf\",\"ctx\":8192,\"npred\":64,"
+                 "\"in\":60,\"attempts\":2,\"timeout\":45}");
+        check(agent_tool_run("queue_add", qargs, &qres) == 0 && qres &&
+              has(qres, "queued task #1 for") &&
+              has(qres, "2 attempts, 45s timeout") &&
+              has(qres, "agent[plan] Plan work"),
+              "queue: add stores agent task with options and label");
+        free(qres); qres = NULL;
+
+        check(agent_tool_run("queue_list", "{}", &qres) == 0 && qres &&
+              has(qres, "#1 pending 0/2 due") &&
+              has(qres, "timeout 45s: agent[plan] Plan work"),
+              "queue: list shows pending agent task and label");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_list", "{\"status\":\"pending\"}",
+              &qres) == 0 && qres && has(qres, "#1 pending"),
+              "queue: list filters by status");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_list", "{\"status\":\"done\"}",
+              &qres) == 0 && qres && has(qres, "(no queued tasks)"),
+              "queue: list with non-matching status is empty");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_list", "{\"limit\":0}", &qres) == -1 &&
+              qres && has(qres, "\"limit\" must be an integer between 1 and 500"),
+              "queue: list rejects zero limit");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_list", "{\"limit\":501}", &qres) == -1 &&
+              qres && has(qres, "\"limit\" must be an integer between 1 and 500"),
+              "queue: list rejects limit above 500");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_list", "{\"status\":\"wat\"}",
+              &qres) == -1 && qres &&
+              has(qres, "unknown task status filter"),
+              "queue: list rejects unknown status filter");
+        free(qres); qres = NULL;
+
+        check(agent_tool_run("queue_cancel", "{}", &qres) == -1 && qres &&
+              has(qres, "needs an \"id\""),
+              "queue: cancel requires an id");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_cancel", "{\"id\":\"x\"}", &qres) == -1 &&
+              qres && has(qres, "\"id\" must be an integer"),
+              "queue: cancel rejects non-integer id");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_cancel", "{\"id\":0}", &qres) == -1 &&
+              qres && has(qres, "\"id\" must be a positive integer"),
+              "queue: cancel rejects non-positive id");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_cancel", "{\"id\":99}", &qres) == -1 &&
+              qres && has(qres, "no queued task #99"),
+              "queue: cancel reports missing task");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_cancel", "{\"id\":1}", &qres) == 0 &&
+              qres && has(qres, "cancelled task #1"),
+              "queue: cancel removes stored task");
+        free(qres); qres = NULL;
+        check(agent_tool_run("queue_list", "{}", &qres) == 0 && qres &&
+              has(qres, "(no queued tasks)"),
+              "queue: list reflects cancellation");
+        free(qres); qres = NULL;
+
+        char *qsum = agent_tool_summary("queue_list",
+            "{\"limit\":5,\"status\":\"pending\"}");
+        check(qsum && !strcmp(qsum, "queue_list(limit 5, status pending)"),
+              "queue: list summary includes limit and status");
+        free(qsum);
+        qsum = agent_tool_summary("queue_list", "{\"status\":\"failed\"}");
+        check(qsum && !strcmp(qsum, "queue_list(status failed)"),
+              "queue: list summary includes status alone");
+        free(qsum);
+        qsum = agent_tool_summary("queue_list", "{}");
+        check(qsum && !strcmp(qsum, "queue_list()"),
+              "queue: list summary with defaults");
+        free(qsum);
+        qsum = agent_tool_summary("queue_add",
+            "{\"mode\":\"plan\",\"prompt\":\"Inspect\\nfiles\"}");
+        check(qsum && !strcmp(qsum, "queue_add(plan, \"Inspect files\")"),
+              "queue: add summary names mode and one-line prompt");
+        free(qsum);
+        qsum = agent_tool_summary("queue_add", "{\"prompt\":\"do it\"}");
+        check(qsum && !strcmp(qsum, "queue_add(agent, \"do it\")"),
+              "queue: add summary defaults to agent mode");
+        free(qsum);
+        qsum = agent_tool_summary("queue_cancel", "{\"id\":7}");
+        check(qsum && !strcmp(qsum, "queue_cancel(#7)"),
+              "queue: cancel summary names the id");
+        free(qsum);
+
+        char *qr = agent_tool_resource("queue_list", "{}");
+        check(qr && !strcmp(qr, "queue"),
+              "queue: list policy resource is queue");
+        free(qr);
+        qr = agent_tool_resource("queue_add", "{\"prompt\":\"x\"}");
+        check(qr && !strcmp(qr, "queue"),
+              "queue: add policy resource is queue");
+        free(qr);
+        qr = agent_tool_resource("queue_cancel", "{\"id\":7}");
+        check(qr && !strcmp(qr, "id:7"),
+              "queue: cancel policy resource is id:N");
+        free(qr);
+
+        if (saved_q) setenv("KEPLER_QUEUE_DIR", saved_q, 1);
+        else unsetenv("KEPLER_QUEUE_DIR");
+        free(saved_q);
+        remove_tree(qdir);
     }
 
     unlink(report); unlink(cyr);

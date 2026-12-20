@@ -169,6 +169,26 @@ int agent_schedule_daemon_lock(char **err);
 #define AGENT_QUEUE_MAX_TIMEOUT 86400LL
 #define AGENT_QUEUE_MAX_OUTPUT (64 * 1024)
 #define AGENT_QUEUE_MAX_DUE (10LL * 365 * 24 * 3600)
+#define AGENT_QUEUE_MAX_PROMPT 4096
+#define AGENT_QUEUE_MAX_STEPS 100
+#define AGENT_QUEUE_DEFAULT_STEPS 20
+#define AGENT_QUEUE_MAX_POLICY 32
+#define AGENT_QUEUE_MAX_POLICY_RULE 511
+#define AGENT_QUEUE_MAX_MODEL 512
+#define AGENT_QUEUE_MAX_TOKEN_LIMIT 1048576
+
+typedef struct {
+    const char *prompt;
+    const char *mode;                   // "agent" (default) or "plan"
+    int max_steps;                      // 0 = default, 1..AGENT_QUEUE_MAX_STEPS
+    const char *const *policy;          // "tool pattern allow|ask|deny" rules
+    int npolicy;
+    int allow_tools;
+    int auto_approve;
+    const char *model;                  // optional explicit model path
+    int ctx;                            // optional context size (0 = default)
+    int npred;                          // optional max new tokens (0 = default)
+} AgentQueueAgentSpec;
 
 typedef struct {
     int ran;            // tasks executed this run
@@ -183,6 +203,9 @@ typedef struct {
 int agent_queue_add(char *const *argv, int argc, long long due,
                     int max_attempts, long long timeout, long long now,
                     long long *id_out, int json, char **out, char **err);
+int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
+                          int max_attempts, long long timeout, long long now,
+                          long long *id_out, int json, char **out, char **err);
 int agent_queue_list(int limit, const char *status_filter, long long now,
                      int json, char **out, char **err);
 int agent_queue_show(long long id, int json, char **out, char **err);

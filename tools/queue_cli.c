@@ -51,6 +51,27 @@ static int parse_ll(const char *s, long long *out) {
     return 0;
 }
 
+static char *join_args(int argc, char **argv) {
+    size_t total = 1;
+    for (int i = 0; i < argc; i++) total += strlen(argv[i]) + 1;
+    char *out = malloc(total);
+    if (!out) return NULL;
+    size_t n = 0;
+    for (int i = 0; i < argc; i++) {
+        if (i) out[n++] = ' ';
+        size_t l = strlen(argv[i]);
+        memcpy(out + n, argv[i], l);
+        n += l;
+    }
+    out[n] = 0;
+    return out;
+}
+
+static void free_strvec(char **v, int n) {
+    for (int i = 0; i < n; i++) free(v[i]);
+    free(v);
+}
+
 static int parse_limit(const char *s, int max, int *out, const char *cmd) {
     long long v = 0;
     if (parse_ll(s, &v) != 0 || v < 1 || v > max) {
@@ -89,32 +110,48 @@ static int parse_duration(const char *s, int allow_zero, long long *out) {
 }
 
 static int cmd_add(int argc, char **argv, int json) {
-    long long in = 0, at = 0, timeout = 60;
+    long long in = 0, at = 0, timeout = 0;
     int attempts = 3;
     int have_in = 0, have_at = 0, have_attempts = 0, have_timeout = 0;
+    int agent = 0;           // 0 = argv task, 1 = agent task
+    int mode_set = 0;        // 0 = default (agent), 1 = explicit --agent/--plan
+    int is_plan = 0;
+    char *prompt = NULL;
+    long long max_steps = 0, ctx = 0, npred = 0;
+    int have_steps = 0, have_ctx = 0, have_npred = 0;
+    char **policy = NULL;
+    int npolicy = 0, allow_tools = 0, auto_approve = 0;
+    char *model = NULL;
+    int rc = 1;
     int i = 0;
     for (; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--")) { i++; break; }
         if (!strcmp(a, "--json")) { json = 1; continue; }
+        if (!strcmp(a, "--agent") || !strcmp(a, "--plan")) {
+            agent = 1;
+            mode_set = 1;
+            is_plan = !strcmp(a, "--plan");
+            continue;
+        }
         if (!strcmp(a, "--in")) {
-            if (++i >= argc) { cli_err("add: --in needs a value"); return 1; }
-            if (have_in) { cli_err("add: --in given twice"); return 1; }
+            if (++i >= argc) { cli_err("add: --in needs a value"); goto done; }
+            if (have_in) { cli_err("add: --in given twice"); goto done; }
             if (parse_duration(argv[i], 1, &in) != 0) {
                 cli_err("add: invalid --in duration: %s "
                         "(use seconds or s/m/h/d/w)", argv[i]);
-                return 1;
+                goto done;
             }
             have_in = 1;
             continue;
         }
         if (!strcmp(a, "--at")) {
-            if (++i >= argc) { cli_err("add: --at needs a value"); return 1; }
-            if (have_at) { cli_err("add: --at given twice"); return 1; }
+            if (++i >= argc) { cli_err("add: --at needs a value"); goto done; }
+            if (have_at) { cli_err("add: --at given twice"); goto done; }
             if (parse_ll(argv[i], &at) != 0 || at <= 0) {
                 cli_err("add: --at must be a positive Unix timestamp: %s",
                         argv[i]);
-                return 1;
+                goto done;
             }
             have_at = 1;
             continue;
@@ -122,18 +159,18 @@ static int cmd_add(int argc, char **argv, int json) {
         if (!strcmp(a, "--attempts")) {
             if (++i >= argc) {
                 cli_err("add: --attempts needs a value");
-                return 1;
+                goto done;
             }
             long long v = 0;
             if (have_attempts) {
                 cli_err("add: --attempts given twice");
-                return 1;
+                goto done;
             }
             if (parse_ll(argv[i], &v) != 0 || v < 1 ||
                 v > AGENT_QUEUE_MAX_ATTEMPTS) {
                 cli_err("add: --attempts must be between 1 and %d: %s",
                         AGENT_QUEUE_MAX_ATTEMPTS, argv[i]);
-                return 1;
+                goto done;
             }
             attempts = (int)v;
             have_attempts = 1;
@@ -142,59 +179,232 @@ static int cmd_add(int argc, char **argv, int json) {
         if (!strcmp(a, "--timeout")) {
             if (++i >= argc) {
                 cli_err("add: --timeout needs a value");
-                return 1;
+                goto done;
             }
             if (have_timeout) {
                 cli_err("add: --timeout given twice");
-                return 1;
+                goto done;
             }
             if (parse_duration(argv[i], 0, &timeout) != 0 || timeout < 1 ||
                 timeout > AGENT_QUEUE_MAX_TIMEOUT) {
                 cli_err("add: --timeout must be between 1s and %llds: %s",
                         AGENT_QUEUE_MAX_TIMEOUT, argv[i]);
-                return 1;
+                goto done;
             }
             have_timeout = 1;
             continue;
         }
+        if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) {
+            if (++i >= argc) {
+                cli_err("add: %s needs a value", a);
+                goto done;
+            }
+            if (prompt) {
+                cli_err("add: prompt given twice");
+                goto done;
+            }
+            prompt = strdup(argv[i]);
+            if (!prompt) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--max-steps")) {
+            if (++i >= argc) {
+                cli_err("add: --max-steps needs a value");
+                goto done;
+            }
+            if (have_steps) {
+                cli_err("add: --max-steps given twice");
+                goto done;
+            }
+            if (parse_ll(argv[i], &max_steps) != 0 || max_steps < 1 ||
+                max_steps > AGENT_QUEUE_MAX_STEPS) {
+                cli_err("add: --max-steps must be between 1 and %d: %s",
+                        AGENT_QUEUE_MAX_STEPS, argv[i]);
+                goto done;
+            }
+            have_steps = 1;
+            continue;
+        }
+        if (!strcmp(a, "--policy")) {
+            if (++i >= argc) {
+                cli_err("add: --policy needs a value");
+                goto done;
+            }
+            if (npolicy >= AGENT_QUEUE_MAX_POLICY) {
+                cli_err("add: --policy can be given at most %d times",
+                        AGENT_QUEUE_MAX_POLICY);
+                goto done;
+            }
+            if (!*argv[i] ||
+                strlen(argv[i]) > AGENT_QUEUE_MAX_POLICY_RULE) {
+                cli_err("add: --policy rule must be between 1 and %d bytes",
+                        AGENT_QUEUE_MAX_POLICY_RULE);
+                goto done;
+            }
+            char **nv = realloc(policy, sizeof *nv * (size_t)(npolicy + 1));
+            if (!nv) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+            policy = nv;
+            policy[npolicy] = strdup(argv[i]);
+            if (!policy[npolicy]) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+            npolicy++;
+            continue;
+        }
+        if (!strcmp(a, "--allow-tools")) { allow_tools = 1; continue; }
+        if (!strcmp(a, "--auto")) { auto_approve = 1; continue; }
+        if (!strcmp(a, "--model")) {
+            if (++i >= argc) {
+                cli_err("add: --model needs a value");
+                goto done;
+            }
+            if (model) {
+                cli_err("add: --model given twice");
+                goto done;
+            }
+            if (!*argv[i] || strlen(argv[i]) > AGENT_QUEUE_MAX_MODEL) {
+                cli_err("add: --model must be between 1 and %d bytes",
+                        AGENT_QUEUE_MAX_MODEL);
+                goto done;
+            }
+            model = strdup(argv[i]);
+            if (!model) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--ctx")) {
+            if (++i >= argc) {
+                cli_err("add: --ctx needs a value");
+                goto done;
+            }
+            if (have_ctx) {
+                cli_err("add: --ctx given twice");
+                goto done;
+            }
+            if (parse_ll(argv[i], &ctx) != 0 || ctx < 1 ||
+                ctx > AGENT_QUEUE_MAX_TOKEN_LIMIT) {
+                cli_err("add: --ctx must be between 1 and %d: %s",
+                        AGENT_QUEUE_MAX_TOKEN_LIMIT, argv[i]);
+                goto done;
+            }
+            have_ctx = 1;
+            continue;
+        }
+        if (!strcmp(a, "-n") || !strcmp(a, "--n-predict")) {
+            if (++i >= argc) {
+                cli_err("add: %s needs a value", a);
+                goto done;
+            }
+            if (have_npred) {
+                cli_err("add: --n-predict given twice");
+                goto done;
+            }
+            if (parse_ll(argv[i], &npred) != 0 || npred < 1 ||
+                npred > AGENT_QUEUE_MAX_TOKEN_LIMIT) {
+                cli_err("add: --n-predict must be between 1 and %d: %s",
+                        AGENT_QUEUE_MAX_TOKEN_LIMIT, argv[i]);
+                goto done;
+            }
+            have_npred = 1;
+            continue;
+        }
         if (a[0] == '-' && a[1]) {
             cli_err("add: unknown option: %s", a);
-            return 1;
+            goto done;
         }
         break;
     }
+    if (!mode_set && (prompt || have_steps || npolicy || allow_tools ||
+                      auto_approve || model || have_ctx || have_npred)) {
+        cli_err("add: --prompt/--max-steps/--policy/--allow-tools/--auto/"
+                "--model/--ctx/--n-predict require --agent or --plan");
+        goto done;
+    }
     if (have_in && have_at) {
         cli_err("add: use either --in or --at, not both");
-        return 1;
+        goto done;
     }
     int arc = argc - i;
-    if (arc <= 0) {
-        cli_err("add needs a COMMAND (use `--` before options that start "
-                "with `-`)");
-        return 1;
+    if (agent) {
+        if (prompt && arc > 0) {
+            cli_err("add: prompt given both with --prompt and positionally");
+            goto done;
+        }
+        if (!prompt && arc <= 0) {
+            cli_err("add: agent task needs a prompt (-p PROMPT or positional)");
+            goto done;
+        }
+        if (!prompt) {
+            prompt = join_args(arc, argv + i);
+            if (!prompt) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+        }
+    } else {
+        if (arc <= 0) {
+            cli_err("add needs a COMMAND (use `--` before options that start "
+                    "with `-`)");
+            goto done;
+        }
     }
+    if (!have_timeout) timeout = agent ? 300 : 60;
     long long now = (long long)time(NULL);
     long long due = now;
     if (have_in) {
         if (in > LLONG_MAX - now) {
             cli_err("add: --in is too large");
-            return 1;
+            goto done;
         }
         due = now + in;
     }
     if (have_at) due = at;
     char *out = NULL, *err = NULL;
     long long id = 0;
-    if (agent_queue_add(argv + i, arc, due, attempts, timeout, now, &id, json,
-                        &out, &err) != 0) {
+    int arc_rc;
+    if (agent) {
+        AgentQueueAgentSpec spec;
+        memset(&spec, 0, sizeof spec);
+        spec.prompt = prompt;
+        spec.mode = is_plan ? "plan" : "agent";
+        spec.max_steps = (int)max_steps;
+        spec.policy = (const char *const *)policy;
+        spec.npolicy = npolicy;
+        spec.allow_tools = allow_tools;
+        spec.auto_approve = auto_approve;
+        spec.model = model;
+        spec.ctx = (int)ctx;
+        spec.npred = (int)npred;
+        arc_rc = agent_queue_add_agent(&spec, due, attempts, timeout, now, &id,
+                                       json, &out, &err);
+    } else {
+        arc_rc = agent_queue_add(argv + i, arc, due, attempts, timeout, now,
+                                 &id, json, &out, &err);
+    }
+    if (arc_rc != 0) {
         api_err(err);
         free(err);
-        return 1;
+        free(out);
+        goto done;
     }
     free(err);
     print_message(out);
     free(out);
-    return 0;
+    rc = 0;
+done:
+    free(prompt);
+    free(model);
+    free_strvec(policy, npolicy);
+    return rc;
 }
 
 static int cmd_list(int argc, char **argv, int json) {
@@ -395,6 +605,10 @@ static void usage(FILE *f) {
         "  list [--limit N] [--status pending|running|done|failed] [--json]\n"
         "  add [--in DURATION | --at UNIX_TIME] [--attempts N]\n"
         "      [--timeout DURATION] [--json] -- COMMAND [ARG...]\n"
+        "  add --agent|--plan -p PROMPT [--max-steps N] [--policy RULE]...\n"
+        "      [--allow-tools] [--auto] [--model PATH] [--ctx N]\n"
+        "      [-n N] [--in DURATION | --at UNIX_TIME] [--attempts N]\n"
+        "      [--timeout DURATION] [--json]\n"
         "  show ID [--json]                  task details and output tail\n"
         "  cancel ID [--json]                remove a task from the queue\n"
         "  clear [--json]                    drop finished tasks\n"
@@ -404,6 +618,11 @@ static void usage(FILE *f) {
         "\n"
         "Tasks run COMMAND directly via execvp (never through a shell), with\n"
         "stdin from /dev/null and stdout+stderr captured to a bounded tail.\n"
+        "Agent tasks run the headless `chat` frontend (sibling of kepler,\n"
+        "KEPLER_CHAT_BIN or PATH) with --format json to answer PROMPT; the\n"
+        "stored output is the final answer and failures carry the JSON error\n"
+        "or exit status. Agent tasks default to a 300s timeout and 20 steps;\n"
+        "--policy rules are \"tool pattern allow|ask|deny\" (repeatable).\n"
         "Defaults: due now, 3 attempts, 60s timeout per attempt. A failed\n"
         "attempt is retried with exponential backoff (5s, 10s, ... up to 1h)\n"
         "until --attempts is exhausted. Durations accept seconds or s/m/h/d/w\n"

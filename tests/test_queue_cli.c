@@ -1202,6 +1202,430 @@ int main(void) {
         free(lerr); lerr = NULL;
     }
 
+    {   // agent queue tasks: CLI surface, headless JSON execution, failures
+        char agentdir[PATH_MAX], argdump[PATH_MAX], chatbin[PATH_MAX];
+        snprintf(agentdir, sizeof agentdir, "%s/agent-cli", root);
+        setenv("KEPLER_QUEUE_DIR", agentdir, 1);
+        snprintf(argdump, sizeof argdump, "%s/argdump.txt", root);
+        snprintf(chatbin, sizeof chatbin, "%s/fake-chat.sh", root);
+        char script[4096];
+        snprintf(script, sizeof script,
+                 "#!/bin/sh\n"
+                 "for a in \"$@\"; do printf 'ARG:%%s\\n' \"$a\"; done > '%s'\n"
+                 "printf 'noise\\n' >&2\n"
+                 "printf '%%s\\n' '%s'\n",
+                 argdump,
+                 "{\"type\":\"response\",\"answer\":\"ANSWER\\nline2 \\u042f\","
+                 "\"ptok\":3,\"gtok\":2,\"error\":null,\"exit_code\":0}");
+        ok(make_script(chatbin, script) == 0,
+           "agent: create fake headless chat script");
+
+        char *aadd1[] = { "add", "--agent", "--plan", "-p",
+                          "Inspect workspace\nand plan", "--max-steps", "7",
+                          "--policy", "read_file * allow", "--policy",
+                          "run_command * deny", "--allow-tools", "--auto",
+                          "--model", "/tmp/model.gguf", "--ctx", "8192",
+                          "-n", "64", "--attempts", "2", "--timeout", "45" };
+        ok(RUN(aadd1, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "queued task #1 (due now; 2 attempts, 45s timeout): "
+                    "agent[plan] Inspect workspace and plan"),
+           "agent cli: add --agent/--plan queues task with summary label");
+        free(out); free(err); out = err = NULL;
+
+        char *alist[] = { "list" };
+        ok(RUN(alist, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "#1 pending") && has(out, "agent[plan] Inspect workspace"),
+           "agent cli: list labels agent task with mode and prompt");
+        free(out); free(err); out = err = NULL;
+
+        char *ashowj[] = { "show", "1", "--json" };
+        ok(RUN(ashowj, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "\"kind\":\"agent\",\"prompt\":\"Inspect workspace\\n"
+                    "and plan\"") &&
+           has(out, "\"mode\":\"plan\",\"max_steps\":7") &&
+           has(out, "\"policy\":[\"read_file * allow\",\"run_command * deny\"]") &&
+           has(out, "\"allow_tools\":true,\"auto\":true") &&
+           has(out, "\"model\":\"/tmp/model.gguf\",\"ctx\":8192,\"npred\":64") &&
+           has(out, "\"attempts\":0,\"max_attempts\":2,\"timeout\":45") &&
+           !has(out, "\"argv\""),
+           "agent cli: JSON show stores agent fields without argv");
+        free(out); free(err); out = err = NULL;
+
+        char *ashow[] = { "show", "1" };
+        ok(RUN(ashow, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "task #1 pending (agent)") &&
+           has(out, "prompt: Inspect workspace\nand plan\n") &&
+           has(out, "mode: plan\nmax steps: 7\n") &&
+           has(out, "policy: read_file * allow\npolicy: run_command * deny\n") &&
+           has(out, "allow tools: yes\nauto: yes\n") &&
+           has(out, "model: /tmp/model.gguf\nctx: 8192\nnpred: 64\n") &&
+           has(out, "timeout: 45s\n"),
+           "agent cli: human show prints agent fields");
+        free(out); free(err); out = err = NULL;
+
+        char *acancel[] = { "cancel", "1", "--json" };
+        ok(RUN(acancel, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "\"action\":\"cancel\",\"id\":1,\"command\":"
+                    "\"agent[plan] Inspect workspace and plan\""),
+           "agent cli: cancel summaries use agent label");
+        free(out); free(err); out = err = NULL;
+
+        char *aadd2[] = { "add", "--agent", "--json", "hello", "world" };
+        ok(RUN(aadd2, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "\"id\":1,\"kind\":\"agent\",\"prompt\":\"hello world\"") &&
+           has(out, "\"mode\":\"agent\",\"max_steps\":20,\"policy\":[]") &&
+           has(out, "\"allow_tools\":false,\"auto\":false") &&
+           has(out, "\"attempts\":0,\"max_attempts\":3,\"timeout\":300"),
+           "agent cli: positional prompt joins words with default options");
+        free(out); free(err); out = err = NULL;
+
+        char *aaddnoprom[] = { "add", "--agent" };
+        ok(RUN(aaddnoprom, 0, rc, out, err) == 0 && rc == 1 && err &&
+           has(err, "agent task needs a prompt"),
+           "agent cli: add --agent without prompt fails");
+        free(out); free(err); out = err = NULL;
+        char *aaddmix[] = { "add", "-p", "x", "--", "/bin/true" };
+        ok(RUN(aaddmix, 0, rc, out, err) == 0 && rc == 1 && err &&
+           has(err, "require --agent or --plan"),
+           "agent cli: agent options require --agent/--plan");
+        free(out); free(err); out = err = NULL;
+        char *aaddsteps[] = { "add", "--agent", "--max-steps", "101", "-p",
+                              "x" };
+        ok(RUN(aaddsteps, 0, rc, out, err) == 0 && rc == 1 && err &&
+           has(err, "--max-steps must be between 1 and 100"),
+           "agent cli: rejects out-of-range --max-steps");
+        free(out); free(err); out = err = NULL;
+        char *aaddpol[] = { "add", "--plan", "--policy", "bad", "-p", "x" };
+        ok(RUN(aaddpol, 0, rc, out, err) == 0 && rc == 1 && err &&
+           has(err, "invalid agent policy rule #1"),
+           "agent cli: rejects malformed policy rule");
+        free(out); free(err); out = err = NULL;
+
+        // API validation for agent tasks
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            long long id = 0, now = 1800000000LL;
+            spec.prompt = "";
+            ok(agent_queue_add_agent(&spec, now, 1, 5, now, &id, 0, &out,
+                                     &err) != 0 &&
+               err && has(err, "prompt must be between 1 and"),
+               "agent api: rejects empty prompt");
+            free(out); free(err); out = err = NULL;
+            spec.prompt = "bad\x01prompt";
+            ok(agent_queue_add_agent(&spec, now, 1, 5, now, &id, 0, &out,
+                                     &err) != 0 &&
+               err && has(err, "prompt must be between 1 and"),
+               "agent api: rejects control characters in prompt");
+            free(out); free(err); out = err = NULL;
+            spec.prompt = "ok";
+            spec.mode = "chat";
+            ok(agent_queue_add_agent(&spec, now, 1, 5, now, &id, 0, &out,
+                                     &err) != 0 &&
+               err && has(err, "mode must be agent or plan"),
+               "agent api: rejects unknown mode");
+            free(out); free(err); out = err = NULL;
+            spec.mode = NULL;
+            spec.max_steps = 101;
+            ok(agent_queue_add_agent(&spec, now, 1, 5, now, &id, 0, &out,
+                                     &err) != 0 &&
+               err && has(err, "max steps must be between"),
+               "agent api: rejects out-of-range max_steps");
+            free(out); free(err); out = err = NULL;
+            spec.max_steps = 0;
+            const char *badpol[] = { "read_file * maybe" };
+            spec.policy = badpol;
+            spec.npolicy = 1;
+            ok(agent_queue_add_agent(&spec, now, 1, 5, now, &id, 0, &out,
+                                     &err) != 0 &&
+               err && has(err, "invalid agent policy rule #1"),
+               "agent api: rejects invalid policy effect");
+            free(out); free(err); out = err = NULL;
+            spec.policy = NULL;
+            spec.npolicy = 0;
+            spec.model = "bad\nmodel";
+            ok(agent_queue_add_agent(&spec, now, 1, 5, now, &id, 0, &out,
+                                     &err) != 0 &&
+               err && has(err, "model path must be between"),
+               "agent api: rejects control characters in model");
+            free(out); free(err); out = err = NULL;
+        }
+
+        // Execution through fake chat, verifying argv and JSON parsing
+        char sendir[PATH_MAX];
+        snprintf(sendir, sizeof sendir, "%s/agent-run", root);
+        setenv("KEPLER_QUEUE_DIR", sendir, 1);
+        setenv("KEPLER_CHAT_BIN", chatbin, 1);
+        unlink(argdump);
+        char *runadd[] = { "add", "--agent", "--plan", "-p",
+                            "Inspect workspace\nand plan", "--max-steps", "7",
+                            "--policy", "read_file * allow", "--policy",
+                            "run_command * deny", "--allow-tools", "--auto",
+                            "--model", "/tmp/model.gguf", "--ctx", "8192",
+                            "-n", "64" };
+        ok(RUN(runadd, 0, rc, out, err) == 0 && rc == 0,
+           "agent run: queue one agent task via CLI");
+        free(out); free(err); out = err = NULL;
+        char *argfile = read_file_all(argdump, NULL);
+        free(argfile);
+        AgentQueueRunStats st;
+        memset(&st, 0, sizeof st);
+        long long now = (long long)time(NULL);
+        ok(agent_queue_run(now, 5, 0, &st, &out, &err) == 0 &&
+           st.ran == 1 && st.succeeded == 1 && st.failed == 0 &&
+           out && has(out, "task #1 done (exit 0): agent[plan] "
+                           "Inspect workspace and plan"),
+           "agent run: executes due task and reports success");
+        free(out); free(err); out = err = NULL;
+        char *arunarg = read_file_all(argdump, NULL);
+        ok(arunarg &&
+           has(arunarg, "ARG:--mode\nARG:plan\nARG:--max-steps\nARG:7\n"
+                        "ARG:--policy\nARG:read_file * allow\n"
+                        "ARG:--policy\nARG:run_command * deny\n"
+                        "ARG:--allow-tools\nARG:--auto\n"
+                        "ARG:--model\nARG:/tmp/model.gguf\n"
+                        "ARG:--ctx\nARG:8192\nARG:-n\nARG:64\n"
+                        "ARG:--format\nARG:json\nARG:-p\n"
+                        "ARG:Inspect workspace\nand plan\n"),
+           "agent run: passes mode/steps/policy/tools/model/ctx/prompt to chat");
+        free(arunarg);
+        char *arunshow[] = { "show", "1", "--json" };
+        ok(RUN(arunshow, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "\"status\":\"done\"") && has(out, "\"exit_code\":0") &&
+           has(out, "\"output\":\"ANSWER\\nline2 Я\"") &&
+           has(out, "\"error\":\"\""),
+           "agent run: stores parsed answer from headless JSON response");
+        free(out); free(err); out = err = NULL;
+        char *arunhuman[] = { "show", "1" };
+        ok(RUN(arunhuman, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "output:\nANSWER\nline2 Я\n"),
+           "agent run: human show displays decoded answer and UTF-8");
+        free(out); free(err); out = err = NULL;
+
+        // JSON error object with non-zero exit_code
+        char jsonerrbin[PATH_MAX], jerdir[PATH_MAX];
+        snprintf(jsonerrbin, sizeof jsonerrbin, "%s/chat-jsonerr.sh", root);
+        snprintf(jerdir, sizeof jerdir, "%s/agent-jsonerr", root);
+        ok(make_script(jsonerrbin,
+                       "#!/bin/sh\nprintf '%s\\n' "
+                       "'{\"type\":\"response\",\"answer\":\"partial\","
+                       "\"ptok\":1,\"gtok\":1,\"error\":\"boom failure\","
+                       "\"exit_code\":1}'\n") == 0,
+           "agent fail: create JSON error fake chat");
+        setenv("KEPLER_QUEUE_DIR", jerdir, 1);
+        setenv("KEPLER_CHAT_BIN", jsonerrbin, 1);
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            spec.prompt = "fail please";
+            long long id = 0, naw = 1800000000LL;
+            ok(agent_queue_add_agent(&spec, naw, 1, 5, naw, &id, 0, &out,
+                                     &err) == 0 && id == 1,
+               "agent fail: queue JSON error task");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw, 5, 0, &st, &out, &err) == 0 &&
+               st.ran == 1 && st.failed == 1 && st.succeeded == 0 &&
+               out && has(out, "task #1 failed after 1 attempt(s) "
+                               "(boom failure)"),
+               "agent fail: JSON error marks task failed");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"failed\"") &&
+               has(out, "\"exit_code\":1") &&
+               has(out, "\"error\":\"boom failure\"") &&
+               has(out, "\"output\":\"{\\\"type\\\":\\\"response\\\"") &&
+               has(out, "partial"),
+               "agent fail: stores JSON error, exit code and raw stdout tail");
+            free(out); free(err); out = err = NULL;
+        }
+
+        // Invalid JSON stdout with exit status 0
+        char badjsonbin[PATH_MAX], bjdir[PATH_MAX];
+        snprintf(badjsonbin, sizeof badjsonbin, "%s/chat-badjson.sh", root);
+        snprintf(bjdir, sizeof bjdir, "%s/agent-badjson", root);
+        ok(make_script(badjsonbin,
+                       "#!/bin/sh\nprintf '%s\\n' 'not json at all'\n") == 0,
+           "agent fail: create invalid JSON fake chat");
+        setenv("KEPLER_QUEUE_DIR", bjdir, 1);
+        setenv("KEPLER_CHAT_BIN", badjsonbin, 1);
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            spec.prompt = "bad json";
+            long long id = 0, naw = 1800000000LL;
+            ok(agent_queue_add_agent(&spec, naw, 1, 5, naw, &id, 0, &out,
+                                     &err) == 0,
+               "agent fail: queue invalid JSON task");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw, 5, 0, &st, &out, &err) == 0 &&
+               st.failed == 1,
+               "agent fail: invalid JSON fails task");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"failed\"") &&
+               has(out, "\"exit_code\":1") &&
+               has(out, "\"error\":\"agent returned invalid JSON\"") &&
+               has(out, "not json at all"),
+               "agent fail: invalid JSON reports error and raw output");
+            free(out); free(err); out = err = NULL;
+        }
+
+        // JSON exit_code 2 with error null
+        char exit2bin[PATH_MAX], e2dir[PATH_MAX];
+        snprintf(exit2bin, sizeof exit2bin, "%s/chat-exit2.sh", root);
+        snprintf(e2dir, sizeof e2dir, "%s/agent-exit2", root);
+        ok(make_script(exit2bin,
+                       "#!/bin/sh\nprintf '%s\\n' "
+                       "'{\"type\":\"response\",\"answer\":\"x\",\"ptok\":0,"
+                       "\"gtok\":0,\"error\":null,\"exit_code\":2}'\n") == 0,
+           "agent fail: create JSON exit_code=2 fake chat");
+        setenv("KEPLER_QUEUE_DIR", e2dir, 1);
+        setenv("KEPLER_CHAT_BIN", exit2bin, 1);
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            spec.prompt = "exit two";
+            long long id = 0, naw = 1800000000LL;
+            ok(agent_queue_add_agent(&spec, naw, 1, 5, naw, &id, 0, &out,
+                                     &err) == 0,
+               "agent fail: queue exit_code=2 task");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw, 5, 0, &st, &out, &err) == 0 &&
+               st.failed == 1,
+               "agent fail: JSON exit_code=2 fails task");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"failed\"") &&
+               has(out, "\"exit_code\":2") &&
+               has(out, "\"error\":\"exited with status 2\""),
+               "agent fail: JSON exit_code becomes task exit code/error");
+            free(out); free(err); out = err = NULL;
+        }
+
+        // Non-zero child with stderr only
+        char stderrbin[PATH_MAX], sedir[PATH_MAX];
+        snprintf(stderrbin, sizeof stderrbin, "%s/chat-stderr.sh", root);
+        snprintf(sedir, sizeof sedir, "%s/agent-stderr", root);
+        ok(make_script(stderrbin,
+                       "#!/bin/sh\nprintf 'oops-stderr\\n' >&2\nexit 3\n") == 0,
+           "agent fail: create stderr/exit 3 fake chat");
+        setenv("KEPLER_QUEUE_DIR", sedir, 1);
+        setenv("KEPLER_CHAT_BIN", stderrbin, 1);
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            spec.prompt = "crash";
+            long long id = 0, naw = 1800000000LL;
+            ok(agent_queue_add_agent(&spec, naw, 1, 5, naw, &id, 0, &out,
+                                     &err) == 0,
+               "agent fail: queue stderr crash task");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw, 5, 0, &st, &out, &err) == 0 &&
+               st.failed == 1,
+               "agent fail: non-zero child fails task");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"failed\"") &&
+               has(out, "\"exit_code\":3") &&
+               has(out, "\"error\":\"exited with status 3\"") &&
+               has(out, "oops-stderr"),
+               "agent fail: non-zero child reports status and stderr tail");
+            free(out); free(err); out = err = NULL;
+        }
+
+        // Retry: first attempt fails with JSON error, second succeeds
+        char retrybin[PATH_MAX], rtdir[PATH_MAX], counter[PATH_MAX];
+        snprintf(retrybin, sizeof retrybin, "%s/chat-retry.sh", root);
+        snprintf(rtdir, sizeof rtdir, "%s/agent-retry", root);
+        snprintf(counter, sizeof counter, "%s/agent-retry-count", root);
+        unlink(counter);
+        snprintf(script, sizeof script,
+                 "#!/bin/sh\n"
+                 "if [ ! -f '%s' ]; then\n"
+                 "  touch '%s'\n"
+                 "  printf '%%s\\n' '{\"type\":\"response\",\"answer\":\"\","
+                 "\"ptok\":0,\"gtok\":0,\"error\":\"first fail\","
+                 "\"exit_code\":1}'\n"
+                 "  exit 0\n"
+                 "fi\n"
+                 "printf '%%s\\n' '{\"type\":\"response\","
+                 "\"answer\":\"second ok\",\"ptok\":1,\"gtok\":1,"
+                 "\"error\":null,\"exit_code\":0}'\n",
+                 counter, counter);
+        ok(make_script(retrybin, script) == 0,
+           "agent retry: create fail-then-succeed fake chat");
+        setenv("KEPLER_QUEUE_DIR", rtdir, 1);
+        setenv("KEPLER_CHAT_BIN", retrybin, 1);
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            spec.prompt = "retry me";
+            long long id = 0, naw = 1800000000LL;
+            ok(agent_queue_add_agent(&spec, naw, 2, 5, naw, &id, 0, &out,
+                                     &err) == 0,
+               "agent retry: queue task with two attempts");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw, 5, 0, &st, &out, &err) == 0 &&
+               st.ran == 1 && st.retried == 1 && st.failed == 0 &&
+               out && has(out, "retry in 5s"),
+               "agent retry: failed attempt is rescheduled with backoff");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"pending\"") &&
+               has(out, "\"attempts\":1,\"max_attempts\":2") &&
+               has(out, "\"error\":\"first fail\""),
+               "agent retry: stores error and keeps task pending");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw + 10, 5, 0, &st, &out, &err) == 0 &&
+               st.ran == 1 && st.succeeded == 1,
+               "agent retry: second attempt runs after backoff");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"done\"") &&
+               has(out, "\"attempts\":2,\"max_attempts\":2") &&
+               has(out, "\"output\":\"second ok\"") &&
+               has(out, "\"error\":\"\""),
+               "agent retry: success overwrites error with answer");
+            free(out); free(err); out = err = NULL;
+        }
+
+        // Timeout per attempt
+        char sleepbin[PATH_MAX], slpdir[PATH_MAX];
+        snprintf(sleepbin, sizeof sleepbin, "%s/chat-sleep.sh", root);
+        snprintf(slpdir, sizeof slpdir, "%s/agent-sleep", root);
+        ok(make_script(sleepbin, "#!/bin/sh\nsleep 5\n") == 0,
+           "agent timeout: create sleeping fake chat");
+        setenv("KEPLER_QUEUE_DIR", slpdir, 1);
+        setenv("KEPLER_CHAT_BIN", sleepbin, 1);
+        {
+            AgentQueueAgentSpec spec;
+            memset(&spec, 0, sizeof spec);
+            spec.prompt = "too slow";
+            long long id = 0, naw = 1800000000LL;
+            ok(agent_queue_add_agent(&spec, naw, 1, 1, naw, &id, 0, &out,
+                                     &err) == 0,
+               "agent timeout: queue task with 1s timeout");
+            free(out); free(err); out = err = NULL;
+            memset(&st, 0, sizeof st);
+            ok(agent_queue_run(naw, 5, 0, &st, &out, &err) == 0 &&
+               st.failed == 1 && st.ran == 1,
+               "agent timeout: slow task fails on timeout");
+            free(out); free(err); out = err = NULL;
+            ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+               has(out, "\"status\":\"failed\"") &&
+               has(out, "\"error\":\"timed out after 1s\""),
+               "agent timeout: error records per-attempt timeout");
+            free(out); free(err); out = err = NULL;
+        }
+        unsetenv("KEPLER_CHAT_BIN");
+    }
+
     remove_tree(root);
     printf("test_queue_cli: %s\n", fails ? "FAILED" : "all checks passed");
     return fails ? 1 : 0;

@@ -42,6 +42,16 @@
 #define Q_MAX_STORE      (4u * 1024u * 1024u)
 #define Q_MAX_ID         1000000000LL
 #define Q_MAX_DUE        AGENT_QUEUE_MAX_DUE
+#define Q_MAX_PROMPT     AGENT_QUEUE_MAX_PROMPT
+#define Q_MAX_STEPS      AGENT_QUEUE_MAX_STEPS
+#define Q_DEFAULT_STEPS  AGENT_QUEUE_DEFAULT_STEPS
+#define Q_MAX_POLICY     32
+#define Q_MAX_MODEL      AGENT_QUEUE_MAX_MODEL
+#define Q_MAX_TOK_LIMIT  AGENT_QUEUE_MAX_TOKEN_LIMIT
+#define Q_AGENT_CAPTURE  (1024 * 1024)
+#define Q_POLICY_SPEC_MAX 512
+#define Q_POLICY_TOOL_MAX 48
+#define Q_POLICY_RES_MAX  192
 #define Q_MARKER         "[...truncated...]\n"
 #define Q_MARKER_LEN     (sizeof(Q_MARKER) - 1)
 #define Q_TAIL_CAP       (Q_MAX_OUTPUT - Q_MARKER_LEN)
@@ -50,8 +60,19 @@
 
 typedef struct {
     long long id;
+    int agent;          // 0 = argv command, 1 = headless chat agent task
     char **argv;
     int argc;
+    char *prompt;
+    char *mode;         // "agent" or "plan"
+    int max_steps;
+    char **policy;      // "tool pattern allow|ask|deny" rules
+    int npolicy;
+    int allow_tools;
+    int auto_approve;
+    char *model;        // optional model path
+    int ctx;            // optional context size (0 = default)
+    int npred;          // optional max new tokens (0 = default)
     long long due;
     int attempts;
     int max_attempts;
@@ -158,6 +179,29 @@ static char *argv_join(char *const *argv, int argc) {
     return b.p;
 }
 
+static char *task_label(const QueueTask *t) {
+    if (!t->agent) return argv_join(t->argv, t->argc);
+    const char *prompt = t->prompt ? t->prompt : "";
+    size_t total = strlen(prompt);
+    size_t shown = total < 160 ? total : 160;
+    char *out = malloc(strlen(prompt) + 96);
+    if (!out) return NULL;
+    int pre = snprintf(out, strlen(prompt) + 96, "agent[%s] ",
+                       t->mode ? t->mode : "agent");
+    if (pre < 0) { free(out); return NULL; }
+    size_t n = (size_t)pre;
+    for (size_t i = 0; i < shown; i++) {
+        char c = prompt[i];
+        out[n++] = (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+    }
+    if (total > shown) {
+        memcpy(out + n, "...", 3);
+        n += 3;
+    }
+    out[n] = 0;
+    return out;
+}
+
 static const char *status_of(const QueueTask *t) {
     return t->status ? t->status : "pending";
 }
@@ -189,6 +233,61 @@ static int valid_output(const char *s) {
 
 static int valid_error(const char *s) {
     return s && strlen(s) <= Q_MAX_ERROR && !has_control(s);
+}
+
+static int valid_prompt(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n == 0 || n > Q_MAX_PROMPT) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == 0x7f) return 0;
+        if (*p < 0x20 && *p != '\n' && *p != '\t') return 0;
+    }
+    return 1;
+}
+
+static int valid_mode(const char *s) {
+    return s && (!strcmp(s, "agent") || !strcmp(s, "plan"));
+}
+
+static int valid_model(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    return n > 0 && n <= Q_MAX_MODEL && !has_control(s);
+}
+
+// Mirror the syntax and limits of tool_policy_add_spec/tool_policy_add so a
+// stored rule is guaranteed to load when chat receives it via --policy.
+static int valid_policy_rule(const char *s) {
+    if (!s || has_control(s)) return 0;
+    size_t len = strlen(s);
+    if (len == 0 || len >= Q_POLICY_SPEC_MAX) return 0;
+    char buf[Q_POLICY_SPEC_MAX];
+    memcpy(buf, s, len + 1);
+    char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t n = strlen(p);
+    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t')) p[--n] = 0;
+    if (!*p) return 0;
+    char *q = p;
+    while (*q && *q != ' ' && *q != '\t') q++;
+    if (!*q) return 0;
+    *q++ = 0;
+    if (strlen(p) >= Q_POLICY_TOOL_MAX) return 0;
+    while (*q == ' ' || *q == '\t') q++;
+    char *eff = q + strlen(q);
+    while (eff > q && eff[-1] != ' ' && eff[-1] != '\t') eff--;
+    if (eff == q) return 0;
+    char *res_end = eff;
+    while (res_end > q && (res_end[-1] == ' ' || res_end[-1] == '\t')) res_end--;
+    if (res_end == q) return 0;
+    char *effect = eff;
+    char *space = effect;
+    while (*space && *space != ' ' && *space != '\t') space++;
+    *space = 0;
+    *res_end = 0;
+    if (strlen(q) >= Q_POLICY_RES_MAX) return 0;
+    return !strcmp(effect, "allow") || !strcmp(effect, "ask") ||
+           !strcmp(effect, "deny");
 }
 
 static int valid_argv(char *const *argv, int argc) {
@@ -559,14 +658,69 @@ fail:
     return -1;
 }
 
+static int get_bool(KlJsonCur obj, const char *key, int def, int *out) {
+    KlJsonCur v;
+    if (!kl_json_member(obj, key, &v)) {
+        *out = def;
+        return 0;
+    }
+    kl_json_ws(&v);
+    size_t n = (size_t)(v.e - v.p);
+    if (n == 4 && !memcmp(v.p, "true", 4)) { *out = 1; return 0; }
+    if (n == 5 && !memcmp(v.p, "false", 5)) { *out = 0; return 0; }
+    return -1;
+}
+
+static int parse_policy(KlJsonCur obj, char ***out, int *n_out) {
+    *out = NULL;
+    *n_out = 0;
+    KlJsonCur v;
+    if (!kl_json_member(obj, "policy", &v)) return 0;
+    kl_json_ws(&v);
+    if (v.p >= v.e || *v.p != '[') return -1;
+    char **av = NULL;
+    int n = 0;
+    KlJsonCur arr = v;
+    for (;;) {
+        KlJsonCur el;
+        int r = kl_json_arr_next(&arr, &el);
+        if (r == 0) break;
+        if (r < 0) goto fail;
+        kl_json_ws(&el);
+        if (el.p >= el.e || *el.p != '"') goto fail;
+        char *s = kl_json_str(&el);
+        if (!s) goto fail;
+        if (n >= Q_MAX_POLICY || !valid_policy_rule(s)) {
+            free(s);
+            goto fail;
+        }
+        char **nv = realloc(av, sizeof *av * (size_t)(n + 1));
+        if (!nv) { free(s); goto fail; }
+        av = nv;
+        av[n++] = s;
+    }
+    *out = av;
+    *n_out = n;
+    return 0;
+fail:
+    for (int i = 0; i < n; i++) free(av[i]);
+    free(av);
+    return -1;
+}
+
 static int parse_task_line(const char *p, size_t len, QueueTask *t) {
     memset(t, 0, sizeof *t);
     if (!line_is_object(p, len)) return -1;
     KlJsonCur obj = { p, p + len };
-    char *status = NULL, *output = NULL, *error = NULL;
+    char *status = NULL, *output = NULL, *error = NULL, *kind = NULL;
     long long id = 0, due = 0, attempts = 0, max_attempts = 0, timeout = 0,
               exit_code = 0, created = 0, updated = 0, last_run = 0;
-    int bad = get_string(obj, "status", 1, &status) != 0 ||
+    long long max_steps = Q_DEFAULT_STEPS, ctx = 0, npred = 0;
+    char **argv = NULL, **policy = NULL;
+    int argc = 0, npolicy = 0, allow_tools = 0, auto_approve = 0;
+    char *prompt = NULL, *mode = NULL, *model = NULL;
+    int bad = get_string(obj, "kind", 0, &kind) != 0 ||
+              get_string(obj, "status", 1, &status) != 0 ||
               get_string(obj, "output", 0, &output) != 0 ||
               get_string(obj, "error", 0, &error) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
@@ -578,11 +732,34 @@ static int parse_task_line(const char *p, size_t len, QueueTask *t) {
               get_ll(obj, "created", 0, &created) != 0 ||
               get_ll(obj, "updated", 0, &updated) != 0 ||
               get_ll(obj, "last_run", 0, &last_run) != 0;
+    int is_agent = kind && !strcmp(kind, "agent");
+    if (kind && !is_agent && strcmp(kind, "argv") != 0) bad = 1;
+    if (!bad && !is_agent) {
+        bad = parse_argv(obj, &argv, &argc) != 0;
+    } else if (!bad) {
+        KlJsonCur av;
+        if (kl_json_member(obj, "argv", &av)) bad = 1;
+        if (!bad && get_string(obj, "prompt", 1, &prompt) != 0) bad = 1;
+        if (!bad && !valid_prompt(prompt)) bad = 1;
+        if (!bad && get_string(obj, "mode", 0, &mode) != 0) bad = 1;
+        if (!bad && !mode) {
+            mode = strdup("agent");
+            if (!mode) bad = 1;
+        }
+        if (!bad && !valid_mode(mode)) bad = 1;
+        if (!bad && (get_ll(obj, "max_steps", Q_DEFAULT_STEPS, &max_steps) != 0 ||
+                     max_steps < 1 || max_steps > Q_MAX_STEPS)) bad = 1;
+        if (!bad && (get_bool(obj, "allow_tools", 0, &allow_tools) != 0 ||
+                     get_bool(obj, "auto", 0, &auto_approve) != 0)) bad = 1;
+        if (!bad && get_string(obj, "model", 0, &model) != 0) bad = 1;
+        if (!bad && model && !valid_model(model)) bad = 1;
+        if (!bad && (get_ll(obj, "ctx", 0, &ctx) != 0 || ctx > Q_MAX_TOK_LIMIT ||
+                     get_ll(obj, "npred", 0, &npred) != 0 ||
+                     npred > Q_MAX_TOK_LIMIT)) bad = 1;
+        if (!bad && parse_policy(obj, &policy, &npolicy) != 0) bad = 1;
+    }
     if (!output) output = strdup("");
     if (!error) error = strdup("");
-    int argc = 0;
-    char **argv = NULL;
-    if (!bad) bad = parse_argv(obj, &argv, &argc) != 0;
     if (!output || !error || !status) bad = 1;
     if (!bad) {
         int pending = status_is(status, "pending") ||
@@ -596,20 +773,37 @@ static int parse_task_line(const char *p, size_t len, QueueTask *t) {
             exit_code < -255 || exit_code > 255 ||
             !valid_output(output) || !valid_error(error))
             bad = 1;
+        if (is_agent && (!prompt || !mode)) bad = 1;
+        if (!is_agent && (!argv || argc < 1)) bad = 1;
     }
     if (bad || id < 1 || id > Q_MAX_ID) {
-        free(status);
-        free(output);
-        free(error);
+        free(status); free(output); free(error); free(kind);
+        free(prompt); free(mode); free(model);
         if (argv) {
             for (int i = 0; i < argc; i++) free(argv[i]);
             free(argv);
         }
+        if (policy) {
+            for (int i = 0; i < npolicy; i++) free(policy[i]);
+            free(policy);
+        }
         return -1;
     }
+    free(kind);
     t->id = id;
+    t->agent = is_agent;
     t->argv = argv;
     t->argc = argc;
+    t->prompt = prompt;
+    t->mode = mode;
+    t->max_steps = (int)max_steps;
+    t->policy = policy;
+    t->npolicy = npolicy;
+    t->allow_tools = allow_tools;
+    t->auto_approve = auto_approve;
+    t->model = model;
+    t->ctx = (int)ctx;
+    t->npred = (int)npred;
     t->due = due;
     t->attempts = (int)attempts;
     t->max_attempts = (int)max_attempts;
@@ -631,6 +825,13 @@ static void task_free(QueueTask *t) {
         for (int i = 0; i < t->argc; i++) free(t->argv[i]);
         free(t->argv);
     }
+    if (t->policy) {
+        for (int i = 0; i < t->npolicy; i++) free(t->policy[i]);
+        free(t->policy);
+    }
+    free(t->prompt);
+    free(t->mode);
+    free(t->model);
     free(t->status);
     free(t->output);
     free(t->error);
@@ -657,15 +858,40 @@ static int tasks_push(TaskList *l, QueueTask *t) {
 }
 
 static int task_json(KlBuf *b, const QueueTask *t) {
-    if (kl_buf_s(b, "{\"id\":") != 0 || kl_buf_addf(b, "%lld", t->id) != 0 ||
-        kl_buf_s(b, ",\"argv\":[") != 0)
-        return -1;
-    for (int i = 0; i < t->argc; i++) {
-        if (i && kl_buf_c(b, ',') != 0) return -1;
-        if (kl_json_quote(b, t->argv[i]) != 0) return -1;
+    if (kl_buf_addf(b, "{\"id\":%lld", t->id) != 0) return -1;
+    if (t->agent) {
+        if (kl_buf_s(b, ",\"kind\":\"agent\",\"prompt\":") != 0 ||
+            kl_json_quote(b, t->prompt ? t->prompt : "") != 0 ||
+            kl_buf_s(b, ",\"mode\":") != 0 ||
+            kl_json_quote(b, t->mode ? t->mode : "agent") != 0 ||
+            kl_buf_addf(b, ",\"max_steps\":%d,\"policy\":[",
+                        t->max_steps) != 0)
+            return -1;
+        for (int i = 0; i < t->npolicy; i++) {
+            if (i && kl_buf_c(b, ',') != 0) return -1;
+            if (kl_json_quote(b, t->policy[i]) != 0) return -1;
+        }
+        if (kl_buf_addf(b, "],\"allow_tools\":%s,\"auto\":%s",
+                        t->allow_tools ? "true" : "false",
+                        t->auto_approve ? "true" : "false") != 0)
+            return -1;
+        if (t->model && *t->model &&
+            (kl_buf_s(b, ",\"model\":") != 0 ||
+             kl_json_quote(b, t->model) != 0))
+            return -1;
+        if (t->ctx > 0 && kl_buf_addf(b, ",\"ctx\":%d", t->ctx) != 0)
+            return -1;
+        if (t->npred > 0 && kl_buf_addf(b, ",\"npred\":%d", t->npred) != 0)
+            return -1;
+    } else {
+        if (kl_buf_s(b, ",\"argv\":[") != 0) return -1;
+        for (int i = 0; i < t->argc; i++) {
+            if (i && kl_buf_c(b, ',') != 0) return -1;
+            if (kl_json_quote(b, t->argv[i]) != 0) return -1;
+        }
+        if (kl_buf_c(b, ']') != 0) return -1;
     }
-    if (kl_buf_s(b, "],\"due\":") != 0 ||
-        kl_buf_addf(b, "%lld", t->due) != 0 ||
+    if (kl_buf_addf(b, ",\"due\":%lld", t->due) != 0 ||
         kl_buf_addf(b, ",\"attempts\":%d,\"max_attempts\":%d,"
                        "\"timeout\":%lld,\"status\":",
                     t->attempts, t->max_attempts, t->timeout) != 0 ||
@@ -769,51 +995,126 @@ static QueueTask *find_task(TaskList *l, long long id) {
 
 // Sanitize captured output bytes: keep printable ASCII, UTF-8 high bytes,
 // newlines and tabs; map other controls (including CR) to spaces.
-static int tail_push(char *ring, size_t *rlen, size_t *rhead, long long *total,
-                     unsigned char c) {
+
+typedef struct {
+    char *buf;
+    long long cap;
+    size_t len, head;
+    long long total;
+} CatchRing;
+
+static int ring_init(CatchRing *r, long long cap) {
+    memset(r, 0, sizeof *r);
+    if (cap < 1) cap = 1;
+    r->buf = malloc((size_t)cap);
+    if (!r->buf) return -1;
+    r->cap = cap;
+    return 0;
+}
+
+static void ring_free(CatchRing *r) {
+    free(r->buf);
+    memset(r, 0, sizeof *r);
+}
+
+static void ring_push(CatchRing *r, unsigned char c) {
     if (c == '\r' || c < 0x20) {
         if (c != '\n' && c != '\t') c = ' ';
     } else if (c == 0x7f) {
         c = ' ';
     }
-    if (*rlen < Q_TAIL_CAP) {
-        ring[(*rhead + *rlen) % Q_TAIL_CAP] = (char)c;
-        (*rlen)++;
+    size_t cap = (size_t)r->cap;
+    if (r->len < cap) {
+        r->buf[(r->head + r->len) % cap] = (char)c;
+        r->len++;
     } else {
-        ring[*rhead] = (char)c;
-        *rhead = (*rhead + 1) % Q_TAIL_CAP;
+        r->buf[r->head] = (char)c;
+        r->head = (r->head + 1) % cap;
     }
-    (*total)++;
-    return 0;
+    r->total++;
 }
 
-// Execute argv without a shell. Returns 0 with *exit_code and *output/*error
-// allocated, or -1 with *error set for an internal setup failure.
-static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
-                  char **output, char **error) {
+static char *ring_build(const CatchRing *r) {
+    KlBuf b = {0};
+    if (r->total > r->cap && kl_buf_s(&b, Q_MARKER) != 0) goto oom;
+    size_t cap = (size_t)r->cap;
+    for (size_t i = 0; i < r->len; i++) {
+        if (kl_buf_c(&b, r->buf[(r->head + i) % cap]) != 0) goto oom;
+    }
+    if (!b.p) return strdup("");
+    return b.p;
+oom:
+    kl_buf_free(&b);
+    return NULL;
+}
+
+// Read everything currently available from *fdp into r. Closes *fdp on EOF.
+// Non-blocking fds return once EAGAIN is reached; returns 1 on EOF/closed.
+static int drain_fd(int *fdp, CatchRing *r) {
+    if (*fdp < 0) return 1;
+    for (;;) {
+        char chunk[4096];
+        ssize_t n = read(*fdp, chunk, sizeof chunk);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; i++)
+                ring_push(r, (unsigned char)chunk[i]);
+            continue;
+        }
+        if (n == 0) {
+            close(*fdp);
+            *fdp = -1;
+            return 1;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        close(*fdp);
+        *fdp = -1;
+        return 1;
+    }
+}
+
+// Execute argv without a shell. When split is set, stderr is captured into a
+// separate ring and returned via stderr_out instead of being merged with
+// stdout. Returns 0 with *exit_code and *output/*error allocated, or -1 with
+// *error (and possibly *output) set for an internal setup failure.
+static int q_exec_impl(char *const *argv, long long timeout_s, int split,
+                       long long out_cap, long long err_cap, int *exit_code,
+                       char **output, char **stderr_out, char **error) {
     *output = NULL;
+    if (stderr_out) *stderr_out = NULL;
     *error = NULL;
     *exit_code = 127;
-    int outp[2] = { -1, -1 }, errp[2] = { -1, -1 };
+    int outp[2] = { -1, -1 }, errp[2] = { -1, -1 },
+        datap[2] = { -1, -1 };
+    CatchRing ro = {0}, re = {0};
+    int rings = 0;
+    if (ring_init(&ro, out_cap) != 0)
+        goto oom;
+    rings = 1;
+    if (split) {
+        if (ring_init(&re, err_cap) != 0) goto oom;
+    }
     if (pipe(outp) != 0) {
         *error = kl_asprintf("pipe failed: %s", strerror(errno));
-        return *error ? 0 : -1;
+        goto fail;
     }
     if (pipe(errp) != 0) {
         *error = kl_asprintf("pipe failed: %s", strerror(errno));
-        close(outp[0]); close(outp[1]);
-        return *error ? 0 : -1;
+        goto fail;
+    }
+    if (split && pipe(datap) != 0) {
+        *error = kl_asprintf("pipe failed: %s", strerror(errno));
+        goto fail;
     }
     for (int i = 0; i < 2; i++) {
         fcntl(outp[i], F_SETFD, FD_CLOEXEC);
         fcntl(errp[i], F_SETFD, FD_CLOEXEC);
+        if (split) fcntl(datap[i], F_SETFD, FD_CLOEXEC);
     }
     pid_t pid = fork();
     if (pid < 0) {
         *error = kl_asprintf("fork failed: %s", strerror(errno));
-        close(outp[0]); close(outp[1]);
-        close(errp[0]); close(errp[1]);
-        return *error ? 0 : -1;
+        goto fail;
     }
     if (pid == 0) {
         setpgid(0, 0);
@@ -823,9 +1124,15 @@ static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
             if (dn > STDERR_FILENO) close(dn);
         }
         dup2(outp[1], STDOUT_FILENO);
-        dup2(outp[1], STDERR_FILENO);
+        if (split) dup2(datap[1], STDERR_FILENO);
+        else dup2(outp[1], STDERR_FILENO);
         close(outp[0]);
+        close(outp[1]);
         close(errp[0]);
+        if (split) {
+            close(datap[0]);
+            close(datap[1]);
+        }
         execvp(argv[0], argv);
         int e = errno;
         ssize_t w = write(errp[1], &e, sizeof e);
@@ -835,27 +1142,20 @@ static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
     setpgid(pid, pid);
     close(outp[1]);
     close(errp[1]);
-    int fl = fcntl(outp[0], F_GETFL, 0);
-    if (fl >= 0) fcntl(outp[0], F_SETFL, fl | O_NONBLOCK);
+    if (split) close(datap[1]);
+    int outfd = outp[0], errfd = split ? datap[0] : -1;
+    int fl = fcntl(outfd, F_GETFL, 0);
+    if (fl >= 0) fcntl(outfd, F_SETFL, fl | O_NONBLOCK);
+    if (errfd >= 0) {
+        fl = fcntl(errfd, F_GETFL, 0);
+        if (fl >= 0) fcntl(errfd, F_SETFL, fl | O_NONBLOCK);
+    }
 
-    char ring[Q_TAIL_CAP];
-    size_t rlen = 0, rhead = 0;
-    long long total = 0;
     long long deadline = kl_mono_ms() + timeout_s * 1000;
     int status = 0, done = 0, timed_out = 0;
     for (;;) {
-        char chunk[4096];
-        for (;;) {
-            ssize_t n = read(outp[0], chunk, sizeof chunk);
-            if (n > 0) {
-                for (ssize_t i = 0; i < n; i++)
-                    tail_push(ring, &rlen, &rhead, &total,
-                              (unsigned char)chunk[i]);
-                continue;
-            }
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
+        drain_fd(&outfd, &ro);
+        if (errfd >= 0) drain_fd(&errfd, &re);
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) { done = 1; break; }
         if (w < 0 && errno != EINTR) { done = 1; break; }
@@ -863,11 +1163,21 @@ static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
         long long rem = deadline - kl_mono_ms();
         if (rem > 50) rem = 50;
         if (rem < 1) rem = 1;
-        struct pollfd pfd;
-        pfd.fd = outp[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        poll(&pfd, 1, (int)rem);
+        struct pollfd pfds[2];
+        int nf = 0;
+        if (outfd >= 0) {
+            pfds[nf].fd = outfd;
+            pfds[nf].events = POLLIN;
+            pfds[nf].revents = 0;
+            nf++;
+        }
+        if (errfd >= 0) {
+            pfds[nf].fd = errfd;
+            pfds[nf].events = POLLIN;
+            pfds[nf].revents = 0;
+            nf++;
+        }
+        poll(nf ? pfds : NULL, (nfds_t)nf, (int)rem);
     }
     if (!done) {
         kill(-pid, SIGTERM);
@@ -885,40 +1195,30 @@ static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
         }
     }
     // Drain whatever the child wrote between our last read and exit.
-    for (;;) {
-        char chunk[4096];
-        ssize_t n = read(outp[0], chunk, sizeof chunk);
-        if (n > 0) {
-            for (ssize_t i = 0; i < n; i++)
-                tail_push(ring, &rlen, &rhead, &total,
-                          (unsigned char)chunk[i]);
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
+    drain_fd(&outfd, &ro);
+    if (errfd >= 0) drain_fd(&errfd, &re);
     int exec_errno = 0;
     ssize_t en;
     do en = read(errp[0], &exec_errno, sizeof exec_errno);
     while (en < 0 && errno == EINTR);
     if (en != (ssize_t)sizeof exec_errno) exec_errno = 0;
-    close(outp[0]);
+    if (outfd >= 0) close(outfd);
+    if (errfd >= 0) close(errfd);
     close(errp[0]);
 
-    KlBuf ob = {0};
-    if (total > (long long)Q_TAIL_CAP &&
-        kl_buf_s(&ob, Q_MARKER) != 0)
+    char *ob = ring_build(&ro);
+    char *eb = split ? ring_build(&re) : NULL;
+    if (!ob || (split && !eb)) {
+        free(ob);
+        free(eb);
         goto oom;
-    for (size_t i = 0; i < rlen; i++) {
-        if (kl_buf_c(&ob, ring[(rhead + i) % Q_TAIL_CAP]) != 0) goto oom;
     }
-    *output = ob.p ? ob.p : strdup("");
-    if (!*output) {
-        kl_buf_free(&ob);
-        *error = strdup("ERROR: out of memory.");
-        return -1;
+    if (split && stderr_out && eb) {
+        *stderr_out = eb;
+        eb = NULL;
     }
-    ob.p = NULL;
+    free(eb);
+    *output = ob;
 
     if (exec_errno > 0) {
         *exit_code = 127;
@@ -938,52 +1238,363 @@ static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
         *exit_code = 127;
         *error = strdup("unexpected wait status");
     }
+    if (rings) ring_free(&ro);
+    if (split) ring_free(&re);
     if (!*error) {
         free(*output);
         *output = NULL;
+        if (stderr_out) { free(*stderr_out); *stderr_out = NULL; }
         return -1;
     }
     return 0;
 oom:
-    kl_buf_free(&ob);
+    if (rings) ring_free(&ro);
+    if (split) ring_free(&re);
+    if (outp[0] >= 0) close(outp[0]);
+    if (outp[1] >= 0) close(outp[1]);
+    if (errp[0] >= 0) close(errp[0]);
+    if (errp[1] >= 0) close(errp[1]);
+    if (datap[0] >= 0) close(datap[0]);
+    if (datap[1] >= 0) close(datap[1]);
+    free(*output);
+    *output = NULL;
+    if (stderr_out) { free(*stderr_out); *stderr_out = NULL; }
+    free(*error);
     *error = strdup("ERROR: out of memory.");
     return -1;
+fail:
+    if (rings) ring_free(&ro);
+    if (split) ring_free(&re);
+    if (outp[0] >= 0) close(outp[0]);
+    if (outp[1] >= 0) close(outp[1]);
+    if (errp[0] >= 0) close(errp[0]);
+    if (errp[1] >= 0) close(errp[1]);
+    if (datap[0] >= 0) close(datap[0]);
+    if (datap[1] >= 0) close(datap[1]);
+    free(*output);
+    *output = NULL;
+    if (stderr_out) { free(*stderr_out); *stderr_out = NULL; }
+    return *error ? 0 : -1;
+}
+
+static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
+                  char **output, char **error) {
+    return q_exec_impl(argv, timeout_s, 0, Q_TAIL_CAP, 0, exit_code, output,
+                       NULL, error);
+}
+
+static char *sanitize_error_text(const char *s) {
+    char *out = malloc(Q_MAX_ERROR);
+    if (!out) return NULL;
+    size_t n = 0;
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s;
+             *p && n + 1 < Q_MAX_ERROR; p++) {
+            unsigned char c = *p;
+            if (c < 0x20 || c == 0x7f) c = ' ';
+            out[n++] = (char)c;
+        }
+    }
+    while (n > 0 && out[n - 1] == ' ') n--;
+    out[n] = 0;
+    return out;
+}
+
+static char *sanitize_output_text(const char *s) {
+    size_t len = s ? strlen(s) : 0;
+    int trunc = len > Q_TAIL_CAP;
+    size_t keep = trunc ? Q_TAIL_CAP : len;
+    size_t off = trunc ? Q_MARKER_LEN : 0;
+    char *out = malloc(keep + off + 1);
+    if (!out) return NULL;
+    if (trunc) memcpy(out, Q_MARKER, Q_MARKER_LEN);
+    const char *src = s ? s + (len - keep) : "";
+    for (size_t i = 0; i < keep; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\r' || c < 0x20) {
+            if (c != '\n' && c != '\t') c = ' ';
+        } else if (c == 0x7f) {
+            c = ' ';
+        }
+        out[off + i] = (char)c;
+    }
+    out[off + keep] = 0;
+    return out;
+}
+
+// Parse the single JSON response document printed by headless chat.
+static int parse_agent_response(const char *s, int *doc_exit, char **answer,
+                                char **doc_error) {
+    *answer = NULL;
+    *doc_error = NULL;
+    *doc_exit = 0;
+    if (!s) return -1;
+    const char *p = s, *end = s + strlen(s);
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+        p++;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' ||
+                       end[-1] == '\n' || end[-1] == '\r'))
+        end--;
+    if (p >= end || *p != '{') return -1;
+    const char *e2 = NULL;
+    if (kl_json_skip(p, end, &e2, 0) != 0 || e2 != end) return -1;
+    KlJsonCur obj = { p, end }, v;
+    if (!kl_json_member(obj, "type", &v)) return -1;
+    char *type = kl_json_str(&v);
+    if (!type || strcmp(type, "response") != 0) { free(type); return -1; }
+    free(type);
+    if (kl_json_member(obj, "answer", &v)) {
+        kl_json_ws(&v);
+        if (v.p >= v.e || *v.p != '"') return -1;
+        *answer = kl_json_str(&v);
+        if (!*answer) return -1;
+    } else {
+        *answer = strdup("");
+        if (!*answer) return -1;
+    }
+    if (kl_json_member(obj, "error", &v)) {
+        kl_json_ws(&v);
+        size_t n = (size_t)(v.e - v.p);
+        if (n == 4 && !memcmp(v.p, "null", 4)) {
+            *doc_error = strdup("");
+        } else if (n >= 2 && *v.p == '"') {
+            *doc_error = kl_json_str(&v);
+        } else {
+            free(*answer);
+            *answer = NULL;
+            return -1;
+        }
+        if (!*doc_error) {
+            free(*answer);
+            *answer = NULL;
+            return -1;
+        }
+    } else {
+        *doc_error = strdup("");
+        if (!*doc_error) {
+            free(*answer);
+            *answer = NULL;
+            return -1;
+        }
+    }
+    if (kl_json_member(obj, "exit_code", &v)) {
+        long long ec = 0;
+        if (json_signed_ll(v, &ec) != 0 || ec < 0 || ec > 255) {
+            free(*answer);
+            free(*doc_error);
+            *answer = *doc_error = NULL;
+            return -1;
+        }
+        *doc_exit = (int)ec;
+    }
+    return 0;
+}
+
+// Execute one background agent task through the sibling `chat` binary in
+// headless JSON mode. The stored output is the final answer (or captured raw
+// output on failure); the stored error is the JSON error or a concrete
+// exec/timeout/parse failure.
+static int q_exec_agent(char *const *argv, long long timeout_s,
+                        int *exit_code, char **output, char **error) {
+    *output = NULL;
+    *error = NULL;
+    *exit_code = 127;
+    int child_exit = 127;
+    char *child_err = NULL, *stdout_tail = NULL, *stderr_tail = NULL;
+    int rc = q_exec_impl(argv, timeout_s, 1, Q_AGENT_CAPTURE, Q_MAX_OUTPUT,
+                         &child_exit, &stdout_tail, &stderr_tail, &child_err);
+    if (rc != 0) {
+        *error = child_err ? child_err : strdup("ERROR: out of memory.");
+        child_err = NULL;
+        free(stdout_tail);
+        free(stderr_tail);
+        return *error ? -1 : -1;
+    }
+    int doc_exit = 0;
+    char *answer = NULL, *doc_err = NULL;
+    int parsed = parse_agent_response(stdout_tail, &doc_exit, &answer,
+                                      &doc_err) == 0;
+    int effective = child_exit;
+    if (parsed && doc_exit > 0 && effective == 0) effective = doc_exit;
+    int success = parsed && child_exit == 0 && doc_exit == 0 &&
+                  (!doc_err || !*doc_err) && (!child_err || !*child_err);
+    if (!success && effective == 0) effective = 1;
+    char *emsg = NULL;
+    if (!success) {
+        if (parsed && doc_err && *doc_err) {
+            emsg = strdup(doc_err);
+        } else if (child_err && *child_err) {
+            emsg = strdup(child_err);
+        } else if (!parsed) {
+            emsg = strdup("agent returned invalid JSON");
+        } else if (effective != 0) {
+            emsg = kl_asprintf("exited with status %d", effective);
+        } else {
+            emsg = strdup("agent failed");
+        }
+    }
+    char *src = success ? strdup("") : emsg;
+    emsg = NULL;
+    char *err_txt = src ? sanitize_error_text(src) : NULL;
+    free(src);
+    if (!success && err_txt && !*err_txt) {
+        free(err_txt);
+        err_txt = strdup("agent task failed");
+    }
+    const char *dbg = "";
+    if (success) dbg = answer ? answer : "";
+    else if (stdout_tail && *stdout_tail) dbg = stdout_tail;
+    else if (stderr_tail && *stderr_tail) dbg = stderr_tail;
+    else if (answer) dbg = answer;
+    char *out_txt = err_txt ? sanitize_output_text(dbg) : NULL;
+    free(answer);
+    free(doc_err);
+    free(child_err);
+    free(stdout_tail);
+    free(stderr_tail);
+    if (!out_txt || !err_txt) {
+        free(out_txt);
+        free(err_txt);
+        *error = strdup("ERROR: out of memory.");
+        return *error ? -1 : -1;
+    }
+    *exit_code = effective;
+    *output = out_txt;
+    *error = err_txt;
+    return 0;
+}
+
+// Locate the headless chat frontend used to run background agent tasks:
+// KEPLER_CHAT_BIN override (tests, custom installs), then `chat` next to the
+// current executable, then PATH lookup via execvp.
+static char *resolve_chat_bin(void) {
+    const char *env = getenv("KEPLER_CHAT_BIN");
+    if (env && *env) return strdup(env);
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            char *cand = kl_asprintf("%s/chat", exe);
+            if (cand && access(cand, X_OK) == 0) return cand;
+            free(cand);
+        }
+    }
+    return strdup("chat");
+}
+
+static int av_add(char ***av, int *n, int *cap, char *s) {
+    if (!s) return -1;
+    if (*n + 1 >= *cap) {
+        int nc = *cap ? *cap * 2 : 24;
+        char **nv = realloc(*av, sizeof *nv * (size_t)nc);
+        if (!nv) { free(s); return -1; }
+        *av = nv;
+        *cap = nc;
+    }
+    (*av)[(*n)++] = s;
+    (*av)[*n] = NULL;
+    return 0;
+}
+
+static char **build_agent_argv(const QueueTask *t, int *out_n) {
+    char **av = NULL;
+    int n = 0, cap = 0;
+    char *bin = resolve_chat_bin();
+    if (!bin) return NULL;
+    if (av_add(&av, &n, &cap, bin) != 0) goto fail;
+    if (av_add(&av, &n, &cap, strdup("--mode")) != 0 ||
+        av_add(&av, &n, &cap, strdup(t->mode ? t->mode : "agent")) != 0 ||
+        av_add(&av, &n, &cap, strdup("--max-steps")) != 0 ||
+        av_add(&av, &n, &cap, kl_asprintf("%d", t->max_steps)) != 0)
+        goto fail;
+    for (int i = 0; i < t->npolicy; i++) {
+        if (av_add(&av, &n, &cap, strdup("--policy")) != 0 ||
+            av_add(&av, &n, &cap, strdup(t->policy[i])) != 0)
+            goto fail;
+    }
+    if (t->allow_tools &&
+        av_add(&av, &n, &cap, strdup("--allow-tools")) != 0)
+        goto fail;
+    if (t->auto_approve && av_add(&av, &n, &cap, strdup("--auto")) != 0)
+        goto fail;
+    if (t->model && *t->model) {
+        if (av_add(&av, &n, &cap, strdup("--model")) != 0 ||
+            av_add(&av, &n, &cap, strdup(t->model)) != 0)
+            goto fail;
+    }
+    if (t->ctx > 0) {
+        if (av_add(&av, &n, &cap, strdup("--ctx")) != 0 ||
+            av_add(&av, &n, &cap, kl_asprintf("%d", t->ctx)) != 0)
+            goto fail;
+    }
+    if (t->npred > 0) {
+        if (av_add(&av, &n, &cap, strdup("-n")) != 0 ||
+            av_add(&av, &n, &cap, kl_asprintf("%d", t->npred)) != 0)
+            goto fail;
+    }
+    if (av_add(&av, &n, &cap, strdup("--format")) != 0 ||
+        av_add(&av, &n, &cap, strdup("json")) != 0 ||
+        av_add(&av, &n, &cap, strdup("-p")) != 0 ||
+        av_add(&av, &n, &cap, strdup(t->prompt ? t->prompt : "")) != 0)
+        goto fail;
+    *out_n = n;
+    return av;
+fail:
+    if (av) {
+        for (int i = 0; i < n; i++) free(av[i]);
+        free(av);
+    }
+    return NULL;
 }
 
 // ---- public API ------------------------------------------------------------
 
-int agent_queue_add(char *const *argv, int argc, long long due,
-                    int max_attempts, long long timeout, long long now,
-                    long long *id_out, int json, char **out, char **err) {
+// Insert a prepared task (argv or agent fields populated) into the store.
+// Takes ownership of *t and frees it on failure.
+static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
+                             long long timeout, long long now,
+                             long long *id_out, int json, char **out,
+                             char **err) {
     if (id_out) *id_out = 0;
     if (out) *out = NULL;
     if (err) *err = NULL;
-    if (now <= 0)
+    if (now <= 0) {
+        task_free(t);
         return q_err(err, "ERROR: invalid current time.");
-    if (!valid_argv(argv, argc))
-        return q_err(err, "ERROR: queue command needs 1..%d argv entries "
-                          "(each up to %d bytes, total up to %d bytes, "
-                          "no control characters).",
-                     Q_MAX_ARGS, Q_MAX_ARG, Q_MAX_CMD);
-    if (max_attempts < 1 || max_attempts > Q_MAX_ATTEMPTS)
+    }
+    if (max_attempts < 1 || max_attempts > Q_MAX_ATTEMPTS) {
+        task_free(t);
         return q_err(err, "ERROR: max attempts must be between 1 and %d.",
                      Q_MAX_ATTEMPTS);
-    if (timeout < 1 || timeout > Q_MAX_TIMEOUT)
+    }
+    if (timeout < 1 || timeout > Q_MAX_TIMEOUT) {
+        task_free(t);
         return q_err(err, "ERROR: task timeout must be between 1 and %lld "
                           "seconds.", Q_MAX_TIMEOUT);
-    if (due <= 0)
+    }
+    if (due <= 0) {
+        task_free(t);
         return q_err(err, "ERROR: task time must be a positive Unix "
                           "timestamp.");
-    if (due > now && due - now > Q_MAX_DUE)
+    }
+    if (due > now && due - now > Q_MAX_DUE) {
+        task_free(t);
         return q_err(err, "ERROR: task time is too far in the future "
                           "(limit 10 years).");
+    }
     char *dir = queue_dir();
-    if (!dir)
+    if (!dir) {
+        task_free(t);
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
+    }
     int lock = q_lock_store(dir, err);
     if (lock < 0) {
         free(dir);
+        task_free(t);
         return -1;
     }
     TaskList list;
@@ -991,50 +1602,40 @@ int agent_queue_add(char *const *argv, int argc, long long due,
     if (load_tasks(dir, &list, err) != 0) {
         close(lock);
         free(dir);
+        task_free(t);
         return -1;
     }
     if (list.n >= Q_MAX_TASKS) {
         q_err(err, "ERROR: queue is full (limit %d tasks); cancel or clear "
                    "finished tasks first.", Q_MAX_TASKS);
-        goto done;
+        goto done_not_pushed;
     }
     long long maxid = 0;
     for (int i = 0; i < list.n; i++)
         if (list.v[i].id > maxid) maxid = list.v[i].id;
     if (maxid >= Q_MAX_ID) {
         q_err(err, "ERROR: queue id space is exhausted.");
-        goto done;
+        goto done_not_pushed;
     }
-    long long id = maxid + 1;
-    QueueTask t;
-    memset(&t, 0, sizeof t);
-    t.id = id;
-    t.argv = argv_clone(argv, argc);
-    t.argc = argc;
-    if (!t.argv) {
+    t->id = maxid + 1;
+    t->due = due;
+    t->attempts = 0;
+    t->max_attempts = max_attempts;
+    t->timeout = timeout;
+    t->status = strdup("pending");
+    t->exit_code = 0;
+    t->output = strdup("");
+    t->error = strdup("");
+    t->created = now;
+    t->updated = now;
+    t->last_run = 0;
+    if (!t->status || !t->output || !t->error) {
         q_err(err, "ERROR: out of memory.");
-        goto done;
+        goto done_not_pushed;
     }
-    t.due = due;
-    t.attempts = 0;
-    t.max_attempts = max_attempts;
-    t.timeout = timeout;
-    t.status = strdup("pending");
-    t.exit_code = 0;
-    t.output = strdup("");
-    t.error = strdup("");
-    t.created = now;
-    t.updated = now;
-    t.last_run = 0;
-    if (!t.status || !t.output || !t.error) {
-        task_free(&t);
+    if (tasks_push(&list, t) != 0) {
         q_err(err, "ERROR: out of memory.");
-        goto done;
-    }
-    if (tasks_push(&list, &t) != 0) {
-        task_free(&t);
-        q_err(err, "ERROR: out of memory.");
-        goto done;
+        goto done_not_pushed;
     }
     if (write_tasks(&list, dir, err) != 0) goto done;
     if (out) {
@@ -1050,7 +1651,7 @@ int agent_queue_add(char *const *argv, int argc, long long due,
             }
             *out = b.p;
         } else {
-            char *cmd = argv_join(nt->argv, nt->argc);
+            char *cmd = task_label(nt);
             if (!cmd) {
                 q_err(err, "ERROR: out of memory.");
                 goto done;
@@ -1062,11 +1663,11 @@ int agent_queue_add(char *const *argv, int argc, long long due,
             if (due > now)
                 *out = kl_asprintf("queued task #%lld for %s (%s; "
                                    "%d attempts, %llds timeout): %s\n",
-                                   id, tb, db, max_attempts, timeout, cmd);
+                                   nt->id, tb, db, max_attempts, timeout, cmd);
             else
                 *out = kl_asprintf("queued task #%lld (due now; "
                                    "%d attempts, %llds timeout): %s\n",
-                                   id, max_attempts, timeout, cmd);
+                                   nt->id, max_attempts, timeout, cmd);
             free(cmd);
             if (!*out) {
                 q_err(err, "ERROR: out of memory.");
@@ -1074,13 +1675,116 @@ int agent_queue_add(char *const *argv, int argc, long long due,
             }
         }
     }
-    if (id_out) *id_out = id;
+    if (id_out) *id_out = list.v[list.n - 1].id;
     rc = 0;
+    goto done;
+done_not_pushed:
+    task_free(t);
 done:
     tasks_free(&list);
     close(lock);
     free(dir);
     return rc;
+}
+
+int agent_queue_add(char *const *argv, int argc, long long due,
+                    int max_attempts, long long timeout, long long now,
+                    long long *id_out, int json, char **out, char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return q_err(err, "ERROR: invalid current time.");
+    if (!valid_argv(argv, argc))
+        return q_err(err, "ERROR: queue command needs 1..%d argv entries "
+                          "(each up to %d bytes, total up to %d bytes, "
+                          "no control characters).",
+                     Q_MAX_ARGS, Q_MAX_ARG, Q_MAX_CMD);
+    QueueTask t;
+    memset(&t, 0, sizeof t);
+    t.argv = argv_clone(argv, argc);
+    t.argc = argc;
+    if (!t.argv) {
+        q_err(err, "ERROR: out of memory.");
+        return -1;
+    }
+    return queue_insert_task(&t, due, max_attempts, timeout, now, id_out,
+                             json, out, err);
+}
+
+int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
+                          int max_attempts, long long timeout, long long now,
+                          long long *id_out, int json, char **out, char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return q_err(err, "ERROR: invalid current time.");
+    if (!spec)
+        return q_err(err, "ERROR: agent task specification is missing.");
+    if (!valid_prompt(spec->prompt))
+        return q_err(err, "ERROR: agent task prompt must be between 1 and %d "
+                          "bytes without control characters (newline and tab "
+                          "are allowed).", Q_MAX_PROMPT);
+    const char *mode = spec->mode && *spec->mode ? spec->mode : "agent";
+    if (!valid_mode(mode))
+        return q_err(err, "ERROR: agent task mode must be agent or plan.");
+    if (spec->max_steps < 0 || spec->max_steps > Q_MAX_STEPS)
+        return q_err(err, "ERROR: agent max steps must be between 1 and %d "
+                          "(or 0 for the default %d).",
+                     Q_MAX_STEPS, Q_DEFAULT_STEPS);
+    int steps = spec->max_steps <= 0 ? Q_DEFAULT_STEPS : spec->max_steps;
+    if (spec->npolicy < 0 || spec->npolicy > Q_MAX_POLICY ||
+        (spec->npolicy > 0 && !spec->policy))
+        return q_err(err, "ERROR: agent policy can hold at most %d rules.",
+                     Q_MAX_POLICY);
+    for (int i = 0; i < spec->npolicy; i++) {
+        if (!valid_policy_rule(spec->policy[i]))
+            return q_err(err, "ERROR: invalid agent policy rule #%d "
+                              "(expected \"tool pattern allow|ask|deny\").",
+                         i + 1);
+    }
+    const char *model = spec->model && *spec->model ? spec->model : NULL;
+    if (model && !valid_model(model))
+        return q_err(err, "ERROR: agent model path must be between 1 and %d "
+                          "bytes without control characters.", Q_MAX_MODEL);
+    if (spec->ctx < 0 || spec->ctx > Q_MAX_TOK_LIMIT)
+        return q_err(err, "ERROR: agent context size must be between 0 and "
+                          "%d.", Q_MAX_TOK_LIMIT);
+    if (spec->npred < 0 || spec->npred > Q_MAX_TOK_LIMIT)
+        return q_err(err, "ERROR: agent max new tokens must be between 0 and "
+                          "%d.", Q_MAX_TOK_LIMIT);
+    QueueTask t;
+    memset(&t, 0, sizeof t);
+    t.agent = 1;
+    t.prompt = strdup(spec->prompt);
+    t.mode = strdup(mode);
+    t.max_steps = steps;
+    t.allow_tools = spec->allow_tools ? 1 : 0;
+    t.auto_approve = spec->auto_approve ? 1 : 0;
+    t.ctx = spec->ctx;
+    t.npred = spec->npred;
+    if (model) t.model = strdup(model);
+    if (spec->npolicy > 0) {
+        t.policy = calloc((size_t)spec->npolicy + 1, sizeof *t.policy);
+        t.npolicy = spec->npolicy;
+        if (t.policy) {
+            for (int i = 0; i < spec->npolicy; i++) {
+                t.policy[i] = strdup(spec->policy[i]);
+                if (!t.policy[i]) break;
+            }
+        }
+    }
+    int ok = t.prompt && t.mode && (!model || t.model);
+    for (int i = 0; ok && i < t.npolicy; i++)
+        if (!t.policy || !t.policy[i]) ok = 0;
+    if (!ok) {
+        task_free(&t);
+        q_err(err, "ERROR: out of memory.");
+        return -1;
+    }
+    return queue_insert_task(&t, due, max_attempts, timeout, now, id_out,
+                             json, out, err);
 }
 
 typedef struct {
@@ -1152,7 +1856,7 @@ int agent_queue_list(int limit, const char *status_filter, long long now,
         }
         for (int i = 0; i < shown; i++) {
             const QueueTask *t = sorted[i];
-            char *cmd = argv_join(t->argv, t->argc);
+            char *cmd = task_label(t);
             if (!cmd) goto oom;
             int bad;
             if (status_is(t->status, "pending") ||
@@ -1227,7 +1931,7 @@ int agent_queue_cancel(long long id, int json, char **out, char **err) {
         tasks_free(&list);
         goto done;
     }
-    char *cmd = argv_join(list.v[idx].argv, list.v[idx].argc);
+    char *cmd = task_label(&list.v[idx]);
     if (!cmd) {
         tasks_free(&list);
         q_err(err, "ERROR: out of memory.");
@@ -1306,11 +2010,6 @@ int agent_queue_show(long long id, int json, char **out, char **err) {
         }
         *out = b.p;
     } else {
-        char *cmd = argv_join(t->argv, t->argc);
-        if (!cmd) {
-            q_err(err, "ERROR: out of memory.");
-            goto done;
-        }
         char tb[40], cb[40], ub[40], lb[40];
         fmt_time(t->due, tb, sizeof tb);
         fmt_time(t->created, cb, sizeof cb);
@@ -1318,7 +2017,39 @@ int agent_queue_show(long long id, int json, char **out, char **err) {
         if (t->last_run > 0) fmt_time(t->last_run, lb, sizeof lb);
         else snprintf(lb, sizeof lb, "never");
         KlBuf b = {0};
-        int bad = kl_buf_addf(&b, "task #%lld %s\ncommand: %s\n"
+        int bad = 0;
+        if (t->agent) {
+            bad = kl_buf_addf(&b, "task #%lld %s (agent)\nprompt: %s\n",
+                              t->id, status_of(t), t->prompt ? t->prompt : "") != 0 ||
+                  kl_buf_addf(&b, "mode: %s\nmax steps: %d\n",
+                              t->mode ? t->mode : "agent", t->max_steps) != 0;
+            for (int i = 0; !bad && i < t->npolicy; i++)
+                bad = kl_buf_addf(&b, "policy: %s\n", t->policy[i]) != 0;
+            if (!bad)
+                bad = kl_buf_addf(&b, "allow tools: %s\nauto: %s\n",
+                                  t->allow_tools ? "yes" : "no",
+                                  t->auto_approve ? "yes" : "no") != 0;
+            if (!bad && t->model && *t->model)
+                bad = kl_buf_addf(&b, "model: %s\n", t->model) != 0;
+            if (!bad && t->ctx > 0)
+                bad = kl_buf_addf(&b, "ctx: %d\n", t->ctx) != 0;
+            if (!bad && t->npred > 0)
+                bad = kl_buf_addf(&b, "npred: %d\n", t->npred) != 0;
+            if (!bad)
+                bad = kl_buf_addf(&b, "due: %s\nattempts: %d/%d\n"
+                                      "timeout: %llds\nexit code: %d\n"
+                                      "created: %s\nupdated: %s\n"
+                                      "last run: %s\n",
+                                  t->due ? tb : "-", t->attempts,
+                                  t->max_attempts, t->timeout, t->exit_code,
+                                  cb, ub, lb) != 0;
+        } else {
+            char *cmd = task_label(t);
+            if (!cmd) {
+                q_err(err, "ERROR: out of memory.");
+                goto done;
+            }
+            bad = kl_buf_addf(&b, "task #%lld %s\ncommand: %s\n"
                                   "due: %s\nattempts: %d/%d\n"
                                   "timeout: %llds\nexit code: %d\n"
                                   "created: %s\nupdated: %s\n"
@@ -1327,7 +2058,8 @@ int agent_queue_show(long long id, int json, char **out, char **err) {
                                t->due ? tb : "-", t->attempts,
                                t->max_attempts, t->timeout, t->exit_code,
                                cb, ub, lb) != 0;
-        free(cmd);
+            free(cmd);
+        }
         if (!bad && t->error && *t->error)
             bad = kl_buf_addf(&b, "error: %s\n", t->error) != 0;
         if (!bad && t->output && *t->output) {
@@ -1485,7 +2217,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             QueueTask *t = &list.v[i];
             if (!status_is(t->status, "running")) continue;
             st.recovered++;
-            char *cmd = argv_join(t->argv, t->argc);
+            char *cmd = task_label(t);
             char *ns = NULL;
             if (!cmd) {
                 free(cmd);
@@ -1550,7 +2282,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             close(lock);
             break;
         }
-        char *cmd = argv_join(pick->argv, pick->argc);
+        char *cmd = task_label(pick);
         if (!cmd) {
             tasks_free(&list);
             close(lock);
@@ -1579,10 +2311,18 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             close(lock);
             goto done;
         }
-        // Keep a private copy of argv for the child: the list is freed while
-        // the command runs and the store may be edited concurrently.
-        int argn = pick->argc;
-        char **argv_run = argv_clone(pick->argv, argn);
+        // Keep a private copy of the command/agent arguments for the child:
+        // the list is freed while the task runs and the store may be edited
+        // concurrently.
+        int is_agent = pick->agent;
+        int argn = 0;
+        char **argv_run = NULL;
+        if (is_agent) {
+            argv_run = build_agent_argv(pick, &argn);
+        } else {
+            argn = pick->argc;
+            argv_run = argv_clone(pick->argv, argn);
+        }
         if (!argv_run) {
             set_str(&pick->status, strdup("pending"));
             pick->attempts--;
@@ -1600,7 +2340,10 @@ static int queue_run_impl(long long now, int max_tasks, int json,
 
         int exit_code = 127;
         char *output = NULL, *error = NULL;
-        int rr = q_exec(argv_run, timeout, &exit_code, &output, &error);
+        int rr = is_agent
+                     ? q_exec_agent(argv_run, timeout, &exit_code, &output,
+                                    &error)
+                     : q_exec(argv_run, timeout, &exit_code, &output, &error);
         if (rr != 0 || !output || !error) {
             exit_code = 127;
             if (!error) error = strdup("ERROR: out of memory.");

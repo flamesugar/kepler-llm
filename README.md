@@ -298,7 +298,8 @@ kepler chat model.gguf --ctx auto
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
 `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`,
 `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`,
-`schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`,
+`schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`,
+`write_file`, `write_doc`, `write_report`, `run_command`,
 `check_command`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
@@ -307,9 +308,9 @@ kepler chat model.gguf --ctx auto
 `plan` — только
 чтение: `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`,
 `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`,
-`check_command`, `system_info`, `list_processes`, `list_windows`,
-`active_window` и `clipboard_read` (запись, команды и управление рабочим
-столом недоступны). `check_command` выполняет одну read-only проверку без
+`queue_list`, `check_command`, `system_info`, `list_processes`,
+`list_windows`, `active_window` и `clipboard_read` (запись, команды и
+управление рабочим столом недоступны). `check_command` выполняет одну read-only проверку без
 shell: `git status/log/diff/show` (плюс списочные `branch`/`tag`/`remote`/
 `stash list|show`/`worktree list`/`reflog show` и другие читающие
 подкоманды), `ls`, `pwd`, `stat`, `file`, `wc`, `du`, `df`, `uname`, `id`,
@@ -485,29 +486,39 @@ DURATION]` доставляют созревшие напоминания чер
 `kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.
 `docs/kepler-cli.md`.
 
-Локальная очередь команд — `kepler queue list|add|show|cancel|clear|run|path`:
+Локальная очередь — `kepler queue list|add|show|cancel|clear|run|path`:
 JSONL-хранилище `$KEPLER_QUEUE_DIR/queue.jsonl` (по умолчанию
 `$XDG_DATA_HOME/kepler/queue` или `~/.local/share/kepler/queue`; каталог
-`0700`, файлы `0600`, атомарная запись, до 500 задач и 4 МиБ). Задача хранит
-argv (1..64 аргумента, запуск через `execvp` без shell, stdin из
-`/dev/null`), время `due`, счётчики `attempts`/`max_attempts` (1..20),
-таймаут попытки `timeout` (1 с..24 ч) и статус
-`pending|running|done|failed`; stdout+stderr захватываются в ограниченный
-хвост (64 КиБ, при переполнении маркер `[...truncated...]`). `queue add`
-принимает `--in DURATION` или `--at UNIX_TIME` (по умолчанию — сразу),
-`--attempts` (по умолчанию 3), `--timeout` (по умолчанию 60 с) и команду
-после `--` (или с первого не-опционного аргумента). `queue run` выполняет
-созревшие задачи по одной в отдельной процессной группе: ненулевой выход,
-сигнал или таймаут (SIGTERM, затем SIGKILL) планируют повтор с
-экспоненциальной задержкой 5 с, 10 с, … до 1 ч, пока не кончатся попытки;
-одновременно работает один воркер на хранилище (блокировка `worker.lock`).
-Задача, оставшаяся `running` после падения воркера, восстанавливается на
-следующем `run`: повторно ставится в очередь или помечается `failed` с
-ошибкой `interrupted before completion`. `kepler daemon` удерживает
-`worker.lock` и на каждом тике обрабатывает очередь вместе с напоминаниями;
-если лок уже занят другим воркером, демон пишет предупреждение и продолжает
-доставлять напоминания. Очередь сохраняется на диске и переживает
-перезапуск демона. `open`
+`0700`, файлы `0600`, атомарная запись, до 500 задач и 4 МиБ). Задача бывает
+двух видов. `argv`-задача хранит argv (1..64 аргумента, запуск через
+`execvp` без shell, stdin из `/dev/null`), stdout+stderr объединяются в
+ограниченный хвост (64 КиБ, при переполнении маркер
+`[...truncated...]`). Агентная задача (`add --agent|--plan`) хранит prompt
+(1..4096 байт), режим, бюджет шагов `--max-steps` (1..100, по умолчанию
+20), до 32 правил `--policy`, флаги `--allow-tools`/`--auto`, опционально
+`--model`, `--ctx`, `-n`; воркер запускает headless `chat --format json` и
+сохраняет финальный `answer` либо ошибку JSON/парсинга/процесса. Обе
+хранят время `due`, счётчики `attempts`/`max_attempts` (1..20), таймаут
+попытки `timeout` (1 с..24 ч; по умолчанию 60 с для argv и 300 с для
+агента) и статус `pending|running|done|failed`. `queue add` принимает
+`--in DURATION` или `--at UNIX_TIME` (по умолчанию — сразу), `--attempts`
+(по умолчанию 3), `--timeout` и команду после `--` (или с первого
+не-опционного аргумента); для агентной задачи `-p/--prompt` или
+позиционные слова. `queue run` выполняет созревшие задачи по одной в
+отдельной процессной группе: ненулевой выход, сигнал, невалидный JSON или
+таймаут (SIGTERM, затем SIGKILL) планируют повтор с экспоненциальной
+задержкой 5 с, 10 с, … до 1 ч, пока не кончатся попытки; одновременно
+работает один воркер на хранилище (блокировка `worker.lock`). Задача,
+оставшаяся `running` после падения воркера, восстанавливается на следующем
+`run`: повторно ставится в очередь или помечается `failed` с ошибкой
+`interrupted before completion`. `kepler daemon` удерживает `worker.lock` и
+на каждом тике обрабатывает очередь вместе с напоминаниями; если лок уже
+занят другим воркером, демон пишет предупреждение и продолжает доставлять
+напоминания. Очередь сохраняется на диске и переживает перезапуск демона.
+Инструменты агента для очереди: `queue_list` (только чтение, `limit` до
+500, фильтр `status`, доступен в `plan`), `queue_add` (промпт/режим/
+шаги/политика/повторы/таймаут, с подтверждением и политикой `queue`) и
+`queue_cancel` (подтверждение, политика `id:<N>`). `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -532,10 +543,10 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `check_command`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `write_report`,
 `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`,
-`schedule_cancel`, буфер обмена, ввод, запуск
+`schedule_cancel`, `queue_add`, `queue_cancel`, буфер обмена, ввод, запуск
 `open`, `volume`, `player`, `brightness`, `notify`, `kill_process` и
 `window` требуют подтверждения, как запись и команды. Для действий используются уже
 установленные консольные помощники (`xdg-open`/`gio`, `wpctl`/`pactl`,
@@ -801,7 +812,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными

@@ -287,9 +287,10 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 
 - `plan` — модель только читает (`read_file`, `list_dir`, `find_files`,
   `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`,
-  `schedule_list`, `check_command`, `system_info`, `list_processes`,
-  `list_windows`, `active_window`, `clipboard_read`, а с vision-проектором
-  ещё `view_image`) и предлагает план. `check_command` запускает одну
+  `schedule_list`, `queue_list`, `check_command`, `system_info`,
+  `list_processes`, `list_windows`, `active_window`, `clipboard_read`, а с
+  vision-проектором ещё `view_image`) и предлагает план. `check_command`
+  запускает одну
   read-only проверку без shell (`git status/log/diff/show`, `ls`, `stat`,
   `df` и т.п., без пишущих флагов и пайпов). Ничего не записывается,
   команды изменения не запускаются, рабочий стол не управляется.
@@ -323,7 +324,14 @@ cancel ID`, удалить завершённые — `kepler queue clear`. `kep
 выполняет созревшие задачи без shell (argv напрямую, stdin из
 `/dev/null`), захватывает хвост stdout+stderr, повторяет неудачные попытки с
 задержкой 5 с, 10 с, ... до лимита `--attempts` (по умолчанию 3) и
-убивает зависшие по `--timeout` (по умолчанию 60 с). Задача переживает
+убивает зависшие по `--timeout` (по умолчанию 60 с). В очередь можно
+ставить и фоновую агентную задачу: `kepler queue add --agent -p "..."` или
+`--plan` (режим только чтения) с `--max-steps N`, `--policy RULE`,
+`--allow-tools`/`--auto` и опциональными `--model`/`--ctx`/`-n`; воркер
+запустит headless `chat --format json` и сохранит ответ или ошибку (по
+умолчанию таймаут 300 с). Агенту доступны инструменты `queue_list`
+(только чтение, в том числе в `plan`), `queue_add` и `queue_cancel`
+(с подтверждением и политикой). Задача переживает
 перезапуск, а `kepler daemon` из юнита выше обрабатывает очередь на каждом
 тике; если воркер уже запущен, демон предупреждает и продолжает работать с
 напоминаниями. Хранилище — `~/.local/share/kepler/queue/queue.jsonl`

@@ -278,6 +278,45 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{"
       "\"id\":{\"type\":\"integer\",\"description\":\"Reminder id to cancel.\"}},"
       "\"required\":[\"id\"]}" },
+    { "queue_list",
+      "List persistent background tasks in the local queue: argv commands and "
+      "headless agent tasks, sorted with pending/running first. Shows id, "
+      "status, attempts, due time, timeout and the command or agent prompt, "
+      "plus the last exit code/error for finished tasks. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum tasks to show (default 20, max 500).\"},"
+      "\"status\":{\"type\":\"string\",\"description\":\"Optional status filter: pending, running, done or failed.\"}},"
+      "\"required\":[]}" },
+    { "queue_add",
+      "Queue a background headless agent task that runs the local `chat` "
+      "frontend later (worker `kepler daemon` or `kepler queue run`). The task "
+      "answers prompt in agent or plan mode up to max_steps tool steps; "
+      "results are stored as bounded output/error in the queue. Use in "
+      "(seconds from now) or at (Unix timestamp); default due now, 3 attempts "
+      "and 300s timeout. policy is an array of \"tool pattern allow|ask|deny\" "
+      "rules; allow_tools allows read-only tools, auto approves tools "
+      "automatically. Needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt for the background agent (1..4096 bytes).\"},"
+      "\"mode\":{\"type\":\"string\",\"description\":\"Optional agent mode: agent (default) or plan (read-only).\"},"
+      "\"in\":{\"type\":\"integer\",\"description\":\"Optional delay in seconds from now (non-negative).\"},"
+      "\"at\":{\"type\":\"integer\",\"description\":\"Optional absolute Unix timestamp in seconds.\"},"
+      "\"max_steps\":{\"type\":\"integer\",\"description\":\"Maximum tool steps (default 20, max 100).\"},"
+      "\"attempts\":{\"type\":\"integer\",\"description\":\"Maximum attempts on failure (default 3, max 20).\"},"
+      "\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in seconds per attempt (default 300).\"},"
+      "\"policy\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of policy rules: \\\"tool pattern allow|ask|deny\\\".\"},"
+      "\"allow_tools\":{\"type\":\"boolean\",\"description\":\"Allow tool use in the background agent run (default false).\"},"
+      "\"auto\":{\"type\":\"boolean\",\"description\":\"Auto-approve tool calls without prompting (default false).\"},"
+      "\"model\":{\"type\":\"string\",\"description\":\"Optional explicit model path.\"},"
+      "\"ctx\":{\"type\":\"integer\",\"description\":\"Optional context size override.\"},"
+      "\"npred\":{\"type\":\"integer\",\"description\":\"Optional maximum new tokens per reply.\"}},"
+      "\"required\":[\"prompt\"]}" },
+    { "queue_cancel",
+      "Cancel (remove) one queued or finished background task by its numeric "
+      "id (see queue_list). Needs approval.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"id\":{\"type\":\"integer\",\"description\":\"Queue task id to cancel.\"}},"
+      "\"required\":[\"id\"]}" },
     { "write_file",
       "Create or replace a UTF-8 file (preferred for file creation). Path may start with ~ or Desktop/; the Desktop directory is the user's configured desktop folder. Refuses to overwrite existing images.",
       "{\"type\":\"object\",\"properties\":{"
@@ -453,8 +492,9 @@ static int tool_read_only(const char *name) {
     static const char *const names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "check_command", "system_info", "list_processes",
-        "list_windows", "active_window", "clipboard_read",
+        "schedule_list", "queue_list", "check_command", "system_info",
+        "list_processes", "list_windows", "active_window",
+        "clipboard_read",
     };
     if (!name) return 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -494,7 +534,9 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "memory_save") ||
                     !strcmp(name, "memory_forget") ||
                     !strcmp(name, "schedule_add") ||
-                    !strcmp(name, "schedule_cancel"));
+                    !strcmp(name, "schedule_cancel") ||
+                    !strcmp(name, "queue_add") ||
+                    !strcmp(name, "queue_cancel"));
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -801,6 +843,67 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (tool_arg_ll(args, "id", &id) == 0)
             return kl_asprintf("schedule_cancel(#%lld)", id);
         return strdup("schedule_cancel(?)");
+    } else if (!strcmp(name, "queue_list")) {
+        long long limit = 0;
+        int hl = tool_arg_ll(args, "limit", &limit);
+        char *status = tool_arg_trimmed_dup(args, "status");
+        if (status)
+            for (char *p = status; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        if (!status || !*status) {
+            free(status);
+            status = NULL;
+        }
+        char *r;
+        if (hl == 0 && limit > 0 && status)
+            r = kl_asprintf("queue_list(limit %lld, status %s)", limit, status);
+        else if (hl == 0 && limit > 0)
+            r = kl_asprintf("queue_list(limit %lld)", limit);
+        else if (status)
+            r = kl_asprintf("queue_list(status %s)", status);
+        else
+            r = strdup("queue_list()");
+        free(status);
+        return r;
+    } else if (!strcmp(name, "queue_add")) {
+        char *mode = tool_arg_trimmed_dup(args, "mode");
+        if (!mode || !*mode) {
+            free(mode);
+            mode = strdup("agent");
+        }
+        char *prompt = agent_arg_dup(args, "prompt");
+        if (!prompt) prompt = strdup("");
+        size_t n = prompt ? strlen(prompt) : 0;
+        size_t shown = n < 80 ? n : 80;
+        char *clean = malloc(shown + 4);
+        if (clean && mode) {
+            size_t k = 0;
+            for (size_t i = 0; i < shown; i++) {
+                char c = prompt[i];
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                clean[k++] = c;
+            }
+            if (n > shown) {
+                memcpy(clean + k, "...", 3);
+                k += 3;
+            }
+            clean[k] = 0;
+            char *r = kl_asprintf("queue_add(%s, \"%s\")",
+                                  mode ? mode : "agent", clean);
+            free(clean);
+            free(mode);
+            free(prompt);
+            return r;
+        }
+        free(clean);
+        free(mode);
+        free(prompt);
+        return strdup("queue_add(?)");
+    } else if (!strcmp(name, "queue_cancel")) {
+        long long id = 0;
+        if (tool_arg_ll(args, "id", &id) == 0)
+            return kl_asprintf("queue_cancel(#%lld)", id);
+        return strdup("queue_cancel(?)");
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -966,6 +1069,14 @@ char *agent_tool_resource(const char *name, const char *args) {
     }
     if (!strcmp(name, "schedule_list")) return strdup("schedule");
     if (!strcmp(name, "schedule_cancel")) {
+        long long id = 0;
+        if (tool_arg_ll(args, "id", &id) == 0)
+            return kl_asprintf("id:%lld", id);
+        return strdup("");
+    }
+    if (!strcmp(name, "queue_list") || !strcmp(name, "queue_add"))
+        return strdup("queue");
+    if (!strcmp(name, "queue_cancel")) {
         long long id = 0;
         if (tool_arg_ll(args, "id", &id) == 0)
             return kl_asprintf("id:%lld", id);
@@ -1824,6 +1935,252 @@ static int tool_schedule_cancel(const char *args, char **out) {
     return 0;
 }
 
+static int tool_queue_policy(const char *args, char ***out, int *n_out,
+                             char **err) {
+    *out = NULL;
+    *n_out = 0;
+    *err = NULL;
+    if (!find_key(args, "policy")) return 0;
+    char *raw = tool_arg_raw(args, "policy");
+    if (!raw) {
+        *err = strdup("ERROR: queue_add \"policy\" must be a JSON array of "
+                      "strings.");
+        return -1;
+    }
+    const char *p = raw;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '[') {
+        free(raw);
+        *err = strdup("ERROR: queue_add \"policy\" must be a JSON array of "
+                      "strings.");
+        return -1;
+    }
+    KlJsonCur cur = { raw, raw + strlen(raw) };
+    char **v = NULL;
+    int n = 0, bad = 0;
+    for (;;) {
+        KlJsonCur el;
+        int r = kl_json_arr_next(&cur, &el);
+        if (r == 0) break;
+        if (r < 0) { bad = 1; break; }
+        kl_json_ws(&el);
+        if (el.p >= el.e || *el.p != '"') { bad = 1; break; }
+        char *s = kl_json_str(&el);
+        if (!s) { bad = 1; break; }
+        kl_json_ws(&el);
+        if (el.p != el.e || n >= AGENT_QUEUE_MAX_POLICY) {
+            free(s);
+            bad = 1;
+            break;
+        }
+        char **nv = realloc(v, sizeof *nv * (size_t)(n + 1));
+        if (!nv) {
+            free(s);
+            bad = 1;
+            break;
+        }
+        v = nv;
+        v[n++] = s;
+    }
+    free(raw);
+    if (bad) {
+        for (int i = 0; i < n; i++) free(v[i]);
+        free(v);
+        *err = strdup("ERROR: queue_add \"policy\" must be an array of at "
+                      "most 32 string rules.");
+        return -1;
+    }
+    *out = v;
+    *n_out = n;
+    return 0;
+}
+
+static int tool_queue_add(const char *args, char **out) {
+    char *prompt = agent_arg_dup(args, "prompt");
+    if (!prompt || !*prompt) {
+        free(prompt);
+        *out = strdup("ERROR: queue_add needs a non-empty \"prompt\".");
+        return -1;
+    }
+    char *mode = tool_arg_trimmed_dup(args, "mode");
+    if (!mode || !*mode) {
+        free(mode);
+        mode = strdup("agent");
+        if (!mode) {
+            free(prompt);
+            *out = strdup("ERROR: out of memory.");
+            return -1;
+        }
+    }
+    long long max_steps = AGENT_QUEUE_DEFAULT_STEPS, attempts = 3;
+    long long timeout = 300, in = 0, at = 0, ctx = 0, npred = 0;
+    int hsteps = tool_arg_ll(args, "max_steps", &max_steps);
+    int hatt = tool_arg_ll(args, "attempts", &attempts);
+    int hto = tool_arg_ll(args, "timeout", &timeout);
+    int hin = tool_arg_ll(args, "in", &in);
+    int hat = tool_arg_ll(args, "at", &at);
+    int hctx = tool_arg_ll(args, "ctx", &ctx);
+    int hnp = tool_arg_ll(args, "npred", &npred);
+    char *model = agent_arg_dup(args, "model");
+    if (model && !*model) {
+        free(model);
+        model = NULL;
+    }
+    int allow_tools = tool_arg_bool(args, "allow_tools", 0);
+    int auto_approve = tool_arg_bool(args, "auto", 0);
+    char **policy = NULL;
+    int npolicy = 0;
+    char *err = NULL;
+    int rc = -1;
+    if (hsteps == -1 || (hsteps == 0 &&
+                         (max_steps < 1 ||
+                          max_steps > AGENT_QUEUE_MAX_STEPS))) {
+        *out = kl_asprintf("ERROR: queue_add \"max_steps\" must be between 1 "
+                           "and %d.", AGENT_QUEUE_MAX_STEPS);
+        goto done;
+    }
+    if (hatt == -1 || (hatt == 0 &&
+                       (attempts < 1 || attempts > AGENT_QUEUE_MAX_ATTEMPTS))) {
+        *out = kl_asprintf("ERROR: queue_add \"attempts\" must be between 1 "
+                           "and %d.", AGENT_QUEUE_MAX_ATTEMPTS);
+        goto done;
+    }
+    if (hto == -1 || (hto == 0 &&
+                      (timeout < 1 || timeout > AGENT_QUEUE_MAX_TIMEOUT))) {
+        *out = kl_asprintf("ERROR: queue_add \"timeout\" must be between 1 "
+                           "and %lld seconds.", AGENT_QUEUE_MAX_TIMEOUT);
+        goto done;
+    }
+    if (hin == -1 || (hin == 0 && in < 0)) {
+        *out = strdup("ERROR: queue_add \"in\" must be a non-negative "
+                      "integer.");
+        goto done;
+    }
+    if (hat == -1 || (hat == 0 && at <= 0)) {
+        *out = strdup("ERROR: queue_add \"at\" must be a positive Unix "
+                      "timestamp.");
+        goto done;
+    }
+    if (hin == 0 && hat == 0) {
+        *out = strdup("ERROR: queue_add needs either \"in\" or \"at\", not "
+                      "both.");
+        goto done;
+    }
+    if (hctx == -1 || (hctx == 0 &&
+                       (ctx < 0 || ctx > AGENT_QUEUE_MAX_TOKEN_LIMIT))) {
+        *out = kl_asprintf("ERROR: queue_add \"ctx\" must be between 0 and "
+                           "%d.", AGENT_QUEUE_MAX_TOKEN_LIMIT);
+        goto done;
+    }
+    if (hnp == -1 || (hnp == 0 &&
+                      (npred < 0 || npred > AGENT_QUEUE_MAX_TOKEN_LIMIT))) {
+        *out = kl_asprintf("ERROR: queue_add \"npred\" must be between 0 and "
+                           "%d.", AGENT_QUEUE_MAX_TOKEN_LIMIT);
+        goto done;
+    }
+    if (tool_queue_policy(args, &policy, &npolicy, &err) != 0) {
+        *out = err ? err : strdup("ERROR: queue_add \"policy\" is invalid.");
+        err = NULL;
+        goto done;
+    }
+    long long now = (long long)time(NULL);
+    long long due = now;
+    if (hin == 0) {
+        if (in > LLONG_MAX - now) {
+            *out = strdup("ERROR: queue_add \"in\" is too large.");
+            goto done;
+        }
+        due = now + in;
+    }
+    if (hat == 0) due = at;
+    AgentQueueAgentSpec spec;
+    memset(&spec, 0, sizeof spec);
+    spec.prompt = prompt;
+    spec.mode = mode;
+    spec.max_steps = (int)max_steps;
+    spec.policy = (const char *const *)policy;
+    spec.npolicy = npolicy;
+    spec.allow_tools = allow_tools;
+    spec.auto_approve = auto_approve;
+    spec.model = model;
+    spec.ctx = (int)ctx;
+    spec.npred = (int)npred;
+    if (agent_queue_add_agent(&spec, due, (int)attempts, timeout, now, NULL,
+                              0, out, &err) != 0) {
+        if (err) {
+            free(*out);
+            *out = err;
+            err = NULL;
+        } else if (!*out) {
+            *out = strdup("ERROR: queue_add failed.");
+        }
+        goto done;
+    }
+    free(err);
+    err = NULL;
+    rc = 0;
+done:
+    free(err);
+    free(prompt);
+    free(mode);
+    free(model);
+    for (int i = 0; i < npolicy; i++) free(policy[i]);
+    free(policy);
+    if (rc != 0 && !*out) *out = strdup("ERROR: queue_add failed.");
+    return rc;
+}
+
+static int tool_queue_list(const char *args, char **out) {
+    long long limit = 20;
+    int hl = tool_arg_ll(args, "limit", &limit);
+    if (hl == -1 || (hl == 0 && (limit < 1 || limit > 500))) {
+        *out = strdup("ERROR: queue_list \"limit\" must be an integer between "
+                      "1 and 500.");
+        return -1;
+    }
+    if (hl == 1) limit = 20;
+    char *status = tool_arg_trimmed_dup(args, "status");
+    if (status && !*status) {
+        free(status);
+        status = NULL;
+    }
+    char *err = NULL;
+    if (agent_queue_list((int)limit, status, (long long)time(NULL), 0, out,
+                         &err) != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: queue_list failed.");
+        free(status);
+        return -1;
+    }
+    free(err);
+    free(status);
+    return 0;
+}
+
+static int tool_queue_cancel(const char *args, char **out) {
+    long long id = 0;
+    int hid = tool_arg_ll(args, "id", &id);
+    if (hid != 0) {
+        *out = strdup(hid == 1 ? "ERROR: queue_cancel needs an \"id\"."
+                               : "ERROR: queue_cancel \"id\" must be an "
+                                 "integer.");
+        return -1;
+    }
+    if (id < 1) {
+        *out = strdup("ERROR: queue_cancel \"id\" must be a positive "
+                      "integer.");
+        return -1;
+    }
+    char *err = NULL;
+    if (agent_queue_cancel(id, 0, out, &err) != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: queue_cancel failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
 // ---- run_command -----------------------------------------------------------
 
 // Models frequently write `cd /home/user/My Pictures && ...` without quoting
@@ -2344,6 +2701,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "schedule_add")) return tool_schedule_add(args, out);
     if (!strcmp(name, "schedule_list")) return tool_schedule_list(args, out);
     if (!strcmp(name, "schedule_cancel")) return tool_schedule_cancel(args, out);
+    if (!strcmp(name, "queue_add")) return tool_queue_add(args, out);
+    if (!strcmp(name, "queue_list")) return tool_queue_list(args, out);
+    if (!strcmp(name, "queue_cancel")) return tool_queue_cancel(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "write_report")) return tool_write_report(args, out);
@@ -2370,6 +2730,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_forget, "
                        "schedule_add, schedule_list, schedule_cancel, "
+                       "queue_add, queue_list, queue_cancel, "
                        "write_file, write_doc, write_report, run_command, "
                        "check_command, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "

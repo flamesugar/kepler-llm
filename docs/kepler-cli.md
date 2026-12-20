@@ -236,8 +236,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`, `check_command`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, напоминания, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
   `chat.conf`. `/model [путь]`, `/models`, `/ctx [N]` — смена модели/ctx
@@ -249,14 +249,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML.
 - `write_file`/`write_doc`/`write_report`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
-  а также `read_page`, `memory_save`/`memory_forget` и
-  `schedule_add`/`schedule_cancel` (`open`, `volume`,
-  `player`, `brightness`, `notify`, `kill_process`, `window`,
+  а также `read_page`, `memory_save`/`memory_forget`,
+  `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel` (`open`,
+  `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `web_search`, `memory_recall`, `schedule_list`,
+  `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes` и
   `check_command` (только разрешённые read-only проверки) читают и
   разрешены без вопроса, как и `screenshot`. Ресурс политики для
@@ -266,7 +266,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `scope:<scope>` или `*`), для `memory_recall` — запрос, иначе
   `scope:<scope>`/`*`; для `schedule_add` — заголовок напоминания
   (по умолчанию `Reminder`), для `schedule_list` — `schedule`, для
-  `schedule_cancel` — `id:<N>`, для `check_command` — командная строка.
+  `schedule_cancel` — `id:<N>`, для `queue_list`/`queue_add` — `queue`,
+  для `queue_cancel` — `id:<N>`, для `check_command` — командная строка.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -775,12 +776,31 @@ web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и
 `schedule_add(TITLE, web URL)`. `plan` содержит весь read-only набор
 (включая `schedule_list`, но без изменения напоминаний).
 
+Инструменты агента для очереди: `queue_list` (только чтение; `limit`
+1..500, по умолчанию 20, `status` — `pending`/`running`/`done`/`failed`),
+`queue_add` (требует подтверждения; `prompt` обязателен, до 4096 байт с
+`\n`/`\t`; `mode` — `agent` (по умолчанию) или `plan`; `max_steps` 1..100,
+по умолчанию 20; `in`/`at` — задержка в секундах или Unix timestamp;
+`attempts` 1..20, по умолчанию 3; `timeout` 1..86400 с, по умолчанию 300;
+`policy` — JSON-массив до 32 правил `"tool pattern allow|ask|deny"`;
+`allow_tools`, `auto`; опционально `model`, `ctx` и `npred` 0..максимума
+токенов) и `queue_cancel` (требует подтверждения; `id`). Сводки —
+`queue_list(limit N, status S)`, `queue_add(mode, "prompt-oneline")`
+(длинный промпт обрезается с `...`), `queue_cancel(#N)`. `queue_add`
+создаёт фоновую headless-задачу, которую позже выполняет `kepler queue
+run` или `kepler daemon`. `plan` содержит `queue_list`, но не добавление
+и отмену задач.
+
 ### Очередь задач
 
 ```sh
 kepler queue list [--limit N] [--status pending|running|done|failed] [--json]
 kepler queue add [--in DURATION | --at UNIX_TIME] [--attempts N] \
     [--timeout DURATION] [--json] -- COMMAND [ARG...]
+kepler queue add --agent|--plan -p PROMPT [--max-steps N] \
+    [--policy RULE]... [--allow-tools] [--auto] [--model PATH] \
+    [--ctx N] [-n N] [--in DURATION | --at UNIX_TIME] \
+    [--attempts N] [--timeout DURATION] [--json]
 kepler queue show ID [--json]             # детали и хвост вывода
 kepler queue cancel ID [--json]           # убрать задачу из очереди
 kepler queue clear [--json]               # удалить завершённые (done/failed)
@@ -789,17 +809,41 @@ kepler queue path [--json]                # путь к queue.jsonl
 ```
 
 `queue add` по умолчанию ставит задачу на сейчас, с 3 попытками и таймаутом
-60 с на попытку; `--in` — задержка от текущего момента (секунды или суффикс
-`s/m/h/d/w`, `0` — сразу), `--at` — положительный Unix timestamp;
-`--attempts` — 1..20, `--timeout` — 1 с..24 ч (86400 с). Опции разбираются
-только до `--` или до первого не-опционного аргумента: всё остальное —
-argv команды как есть (включая аргументы, начинающиеся с `-`). Команда
-запускается напрямую через `execvp`, без shell, stdin — `/dev/null`;
-stdout и stderr объединяются и захватываются в хвост до 64 КиБ (при
-переполнении начало отбрасывается и добавляется маркер
+60 с на попытку (300 с для агентной задачи); `--in` — задержка от текущего
+момента (секунды или суффикс `s/m/h/d/w`, `0` — сразу), `--at` —
+положительный Unix timestamp; `--attempts` — 1..20, `--timeout` — 1 с..24 ч
+(86400 с). Опции разбираются только до `--` или до первого не-опционного
+аргумента: всё остальное — argv команды как есть (включая аргументы,
+начинающиеся с `-`). Команда запускается напрямую через `execvp`, без
+shell, stdin — `/dev/null`; stdout и stderr объединяются и захватываются в
+хвост до 64 КиБ (при переполнении начало отбрасывается и добавляется маркер
 `[...truncated...]`). Лимиты: 1..64 аргумента, каждый до 4096 байт, суммарно
 до 16384 байт, без управляющих символов, первый аргумент непустой; `due`
 положительный и не дальше 10 лет вперёд.
+
+Агентная задача вместо argv хранит промпт и параметры запуска:
+`--agent` (по умолчанию) или `--plan` выбирает режим, `-p/--prompt`
+(или все позиционные аргументы после опций, склеенные пробелами) задаёт
+prompt 1..4096 байт (`\n`/`\t` разрешены, прочие управляющие символы
+нет), `--max-steps` — 1..100 (по умолчанию 20), `--policy RULE`
+повторяется до 32 раз (правило `"tool pattern allow|ask|deny"`, до 511
+байт, проверяется локально), `--allow-tools` и `--auto` включают
+одноимённые флаги `chat`, `--model PATH` (до 512 байт без управляющих),
+`--ctx N` и `-n/--n-predict N` (0 — по умолчанию). Агентные опции без
+`--agent`/`--plan` отклоняются; `--agent` и `--plan` можно указывать
+повторно (побеждает последний). Воркер запускает headless-фронтенд
+`sibling chat` (или `$KEPLER_CHAT_BIN`, иначе `chat` из `PATH`) как
+`chat --mode MODE --max-steps N [--policy RULE]... [--allow-tools]
+[--auto] [--model PATH] [--ctx N] [-n N] --format json -p PROMPT` с
+раздельным захватом stdout (до 1 МиБ) и stderr (до 64 КиБ). Успех —
+выход 0, JSON-документ `{"type":"response",...}` с `exit_code:0` и пустым
+`error`; сохранённый `output` — финальный `answer`, `error` пуст.
+Невалидный JSON, ненулевой `exit_code`/статус процесса или JSON-ошибка
+считаются неудачной попыткой: `error` — текст JSON-ошибки, `exited with
+status N`, `agent returned invalid JSON` или ошибка exec/таймаута, а
+`output` — безопасно очищенный хвост stdout (или stderr) для отладки.
+Ретраи, backoff и восстановление после падения работают так же, как для
+argv-задач.
 
 Хранилище — `$KEPLER_QUEUE_DIR/queue.jsonl`, иначе абсолютный
 `$XDG_DATA_HOME/kepler/queue/queue.jsonl`, иначе
@@ -807,14 +851,22 @@ stdout и stderr объединяются и захватываются в хв�
 атомарная запись temp+rename, до 500 задач и 4 МиБ). Мутации сериализуются
 `queue.lock`, а выполнение — эксклюзивным `worker.lock` (второй `queue run`
 или воркер получает ошибку `another kepler queue worker is already
-running`). Задача хранит `id`, `argv`, `due`, `attempts`, `max_attempts`,
-`timeout`, `status` (`pending`, `running`, `done`, `failed`), `exit_code`,
-`output`, `error`, `created`, `updated`, `last_run`. `list` сортирует
-активные (`pending`/`running`) по `due` и `id`, завершённые — по времени
-обновления; `show` печатает команду в shell-подобном виде (только для
-чтения), счётчики, коды и хвост вывода; `cancel` удаляет задачу (если она
-выполнялась, результат будет отброшен, а в сводке `run` увеличится
-`cancelled`); `clear` оставляет только активные.
+running`). Задача хранит `id`, `kind` (`argv` или `agent`), для argv —
+`argv`, для агента — `prompt`, `mode`, `max_steps`, `policy`,
+`allow_tools`, `auto`, опционально `model`, `ctx`, `npred`, а также общие
+`due`, `attempts`, `max_attempts`, `timeout`, `status` (`pending`,
+`running`, `done`, `failed`), `exit_code`, `output`, `error`, `created`,
+`updated`, `last_run`. Старые строки без `kind` считаются argv-задачами;
+неизвестный `kind` отклоняется. `list` сортирует активные
+(`pending`/`running`) по `due` и `id`, завершённые — по времени обновления;
+для агентной задачи в человекочитаемом выводе метка —
+`agent[режим] <однострочный prompt до 160 байт>` (переводы строк и
+табуляция заменяются пробелами, при обрезке добавляется `...`). `show`
+печатает команду в shell-подобном виде или поля агентной задачи (prompt,
+mode, max steps, policy, allow tools, auto, model/ctx/npred при наличии)
+только для чтения, счётчики, коды и хвост вывода; `cancel` удаляет задачу
+(если она выполнялась, результат будет отброшен, а в сводке `run`
+увеличится `cancelled`); `clear` оставляет только активные.
 
 `queue run` (и `kepler daemon`, удерживающий `worker.lock` на всё время
 работы) выполняет созревшие задачи (`due <= now`) по одной в собственной
@@ -840,15 +892,19 @@ CLI `queue run` без `--json` печатает `(no tasks due)`, если ни
 JSON-формы: `add` — `{"format":"kepler-queue","version":1,"action":"add",
 "task":{...}}`; `list` — `{"format":"kepler-queue","version":1,"now":T,
 "total":N,"tasks":[...]}`; `show` — `{"format":"kepler-queue","version":1,
-"task":{...}}`; `cancel` — `action:"cancel"` с `id` и `command`; `clear` —
-`{"format":"kepler-queue","version":1,"action":"clear","removed":N,
-"remaining":M}`; `run` — `{"format":"kepler-queue-run","version":1,
-"ran":N,"succeeded":N,"retried":N,"failed":N,"cancelled":N,"recovered":N,
-"next_due":T}`; `path` — `{"path":"..."}`. Повреждённая строка JSONL,
+"task":{...}}`; `cancel` — `action:"cancel"` с `id` и `command`
+(метка задачи); `clear` — `{"format":"kepler-queue","version":1,
+"action":"clear","removed":N,"remaining":M}`; `run` —
+`{"format":"kepler-queue-run","version":1,"ran":N,"succeeded":N,
+"retried":N,"failed":N,"cancelled":N,"recovered":N,"next_due":T}`; `path` —
+`{"path":"..."}`. У агентной задачи в JSON есть `"kind":"agent"`, `prompt`,
+`mode`, `max_steps`, `policy`, `allow_tools`, `auto` (и опциональные
+`model`, `ctx`, `npred`) вместо `argv`. Повреждённая строка JSONL,
 неизвестный статус, дубликат `id`, превышение размера/числа задач или
 символическая ссылка вместо `queue.jsonl` отклоняются конкретной ошибкой
-без перезаписи хранилища. Инструментов агента для очереди пока нет — она
-управляется из CLI и демона.
+без перезаписи хранилища. Агентные задачи для очереди — `queue_list`
+(только чтение, в том числе в `plan`), `queue_add` и `queue_cancel`
+(с подтверждением/политикой).
 
 ### MCP-серверы
 
