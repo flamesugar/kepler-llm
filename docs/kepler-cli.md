@@ -29,6 +29,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler list                 # модели в [model].dir
 ./tools/kepler pull qwen3.5-0.8b    # скачать GGUF
 ./tools/kepler pull --list          # встроенный список
+./tools/kepler voice status|list|check|pull   # ASR/TTS пакеты и готовность
 ./tools/kepler run [model]          # меню/сервер (занятый порт -> следующий)
 ./tools/kepler chat [model]         # интерактивный чат
 ./tools/kepler ps                   # запущенные инстансы и слоты
@@ -65,6 +66,40 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
   `qwen3.5-0.8b/2b/4b` дополнительно тянут парный `mmproj-F16.gguf` из того
   же репозитория как `mmproj-Qwen3.5-<size>-F16.gguf` рядом с моделью;
   `--dry-run`/`--json` показывают его URL, путь и размер.
+
+## Голос: `kepler voice`
+
+`kepler voice` не загружает модели и работает без GPU/Python: он смотрит те
+же пути, что `chat --mic` и озвучка, проверяет файлы и скачивает готовые
+пакеты в `~/.local/share/kepler/{asr,tts}/`.
+
+```sh
+kepler voice status [--json]       # что найдено и готово ли (ASR и TTS)
+kepler voice list [--json]         # пакеты, размеры/статус и установленные каталоги
+kepler voice check [asr|tts] [--json]  # 0 — готово, 1 — нет (причина в problem)
+kepler voice pull gigaam-v4-ctc    # GigaAM-v4 CTC int8 + словарь (ASR, ~250 МБ)
+kepler voice pull ru-vits          # русский VITS, два голоса (TTS, ~51 МБ)
+kepler voice pull all [--dry-run] [--force] [--mirror URL]
+```
+
+Пакеты закреплены на ревизиях Hugging Face: `gigaam-v4-ctc` —
+`istupakov/gigaam-v4-onnx` (`ca06ac6f…`, `v4_ctc.int8.onnx` →
+`model.onnx`, словарь `v4_ctc_e2e_vocab.txt`), `ru-vits` —
+`utrobinmv/tts_ru_free_hf_vits_low_multispeaker` (`0e9a3958…`,
+`model.onnx`, `vocab.json`, `config.json`). `pull` пишет `kepler.json`
+(`kind`, `family`, `graph`, `vocab`, `rate`/`text_profile`) и качает каждый
+файл в `<name>.part` с докачкой (`curl -C -` / `wget -c`), проверяет точный
+размер и атомарно переименовывает; при ошибке `.part` удаляется, а годный
+файл остаётся. `--dry-run` печатает URL и ничего не создаёт, `--force`
+перекачивает и перезаписывает; уже установленные файлы (в том числе после
+`pull gigaam-v4-ctc`) повторно не скачиваются. Зеркало — `--mirror URL` или
+`KEPLER_VOICE_MIRROR` (по умолчанию `https://huggingface.co`); в тестах
+поддерживается `file:///каталог`. Для ASR `mel` не нужен: встроенная
+матрица 64-mel (161×64) компилируется в бинарник, а `KEPLER_ASR_MEL` или
+`~/.local/share/kepler/asr/gigaam_v4_mel.f32` перекрывают её, если заданы.
+`kepler voice check` проверяет `model.onnx`, словарь, `config.json` и
+манифест, но не запускает инференс; готовность бэкендов (`KEPLER_ASR_GPU`,
+`KEPLER_TTS_GPU`) смотрите в `kepler debug`/`tools/onnx_probe`.
 
 ## Диагностика: `kepler debug`
 
@@ -1100,11 +1135,15 @@ seed        1234
   текст только после распознавания.
 - Нативный ASR: `src/onnx_exec.c` + 64-mel GigaAM-v4 CTC, без onnxruntime
   и Python. Нужны `KEPLER_ASR_ONNX` (по умолчанию `v4_ctc.int8.onnx` из
-  кэша HF), `KEPLER_ASR_VOCAB`, `KEPLER_ASR_MEL`
-  (`~/.local/share/kepler/asr/gigaam_v4_mel.f32`; `python3
-  tools/asr_export.py`). Каталог может содержать `kepler.json` (`graph`,
-  `vocab`, `mel`, `audio_input`, `length_input`, `logits_output`;
+  кэша HF) и словарь `KEPLER_ASR_VOCAB`; матрица мел-фильтров встроена в
+  бинарник (`src/asr_mel_data.h`), поэтому установка не требует
+  Python/numpy. Явный `KEPLER_ASR_MEL` (или `mel` в манифесте) и
+  существующий `~/.local/share/kepler/asr/gigaam_v4_mel.f32` имеют
+  приоритет над встроенной; `python3 tools/asr_export.py` нужен только
+  чтобы пересобрать/подменить файл. Каталог может содержать `kepler.json`
+  (`graph`, `vocab`, `mel`, `audio_input`, `length_input`, `logits_output`;
   `KEPLER_ASR_MANIFEST`); без него — исторические имена и поиск в HF-кэше.
+  `kepler voice status|check` проверяет этот набор до запуска движка.
   `tools/asr_native FILE.wav [--stream]`, `ASR_STREAM_SHOW=1`;
   `KEPLER_ASR_GPU=1/0` (иначе `KEPLER_ONNX_GPU`), `OX_PROF=1`. На GT 740M
   фраза 4.5 с — ~1 с GPU / ~5 с CPU (было ~173 с).

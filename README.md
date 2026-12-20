@@ -240,6 +240,15 @@ embedding текстовой модели и её архитектурой (`qwe
 (`audio_load`/`audio_encode` и `rt_feed_audio`): `mmproj*.gguf` с аудио-башней
 берётся по `KEPLER_AUDIO_MMPROJ` или из `~/.local/share/kepler/audio` по
 `kepler.json`; WAV обязан быть 16 кГц PCM16 (моно или стерео).
+Голосовые пакеты ставит и проверяет `kepler voice`: `status [--json]`
+показывает найденные ASR/TTS и готовность (без загрузки движков), `list` —
+каталог пакетов и установленные каталоги, `check [asr|tts]` возвращает
+exit code 0/1, а `pull gigaam-v4-ctc|ru-vits|all [--dry-run] [--force]
+[--mirror URL]` скачивает закреплённые ревизии с Hugging Face (резюмируемо,
+через `.part` и `rename`, с проверкой размера и `kepler.json`) в
+`~/.local/share/kepler/{asr,tts}/`. Для ASR матрица 64-mel встроена в
+бинарник, поэтому Python/numpy и `asr_export.py` для установки не нужны;
+файл `KEPLER_ASR_MEL`/`gigaam_v4_mel.f32` по-прежнему имеет приоритет.
 Проверить найденные пайплайны: `tools/model_info --scan
 ~/.local/share/kepler`; пошагово — [docs/kepler-cli.md](docs/kepler-cli.md)
 и [docs/model-manifest.md](docs/model-manifest.md).
@@ -807,9 +816,10 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (в дереве
   исходников). Новый голос добавляется манифестом `kepler.json` —
   [docs/model-manifest.md](docs/model-manifest.md).
-- Распознавание: нативный GigaAM-v4 CTC со своим 64-mel фронтендом; на этой
-  карте фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с), без
-  onnxruntime. `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
+- Распознавание: нативный GigaAM-v4 CTC со своим 64-mel фронтендом;
+  матрица мел-фильтров встроена в бинарник, сторонние Python/numpy не
+  нужны; на этой карте фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с),
+  без onnxruntime. `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
   режим без рук `--hands-free` (`/hands-free`, слово вызова `--wake-word`),
   `/v1/audio/transcriptions` и `input_audio` в `/v1/chat/completions`,
   `tools/asr_native` (в дереве исходников).

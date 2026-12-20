@@ -74,7 +74,7 @@ TTS возвращает найденный каталог, поэтому гр�
 | `graph` | tts, asr | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx` |
 | `mmproj` | vision, audio | файл проектора в каталоге | `mmproj.gguf` |
 | `vocab` | asr | словарь CTC | кэш Hugging Face |
-| `mel` | asr | матрица мел-фильтров | `~/.local/share/kepler/asr/gigaam_v4_mel.f32` |
+| `mel` | asr | матрица мел-фильтров | встроенная 161×64; иначе файл `~/.local/share/kepler/asr/gigaam_v4_mel.f32` или `KEPLER_ASR_MEL` |
 | `audio_input` | asr | вход мел-признаков | `features` |
 | `length_input` | asr | вход длин | `feature_lengths` |
 | `logits_output` | asr | выход логитов | `e2e_log_probs` |

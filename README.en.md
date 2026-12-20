@@ -251,6 +251,15 @@ Check discovered pipelines
 with `tools/model_info --scan ~/.local/share/kepler`; step-by-step notes are
 in [docs/kepler-cli.md](docs/kepler-cli.md) and
 [docs/model-manifest.md](docs/model-manifest.md).
+Voice packages are installed and verified with `kepler voice`: `status
+[--json]` reports discovered ASR/TTS engines and readiness without loading
+them, `list` shows the package catalogue and installed directories, `check
+[asr|tts]` returns exit code 0/1, and `pull gigaam-v4-ctc|ru-vits|all
+[--dry-run] [--force] [--mirror URL]` fetches pinned Hugging Face revisions
+(resumable, via `.part` and `rename`, with size checks and `kepler.json`) into
+`~/.local/share/kepler/{asr,tts}/`. The ASR 64-mel matrix is embedded in the
+binary, so Python/numpy and `asr_export.py` are not needed for installation;
+an explicit `KEPLER_ASR_MEL` or `gigaam_v4_mel.f32` file still wins.
 
 The same file can be fetched with the Hugging Face CLI:
 
@@ -792,8 +801,10 @@ same machine).
   `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (in the source
   tree). A new voice is added with a `kepler.json` manifest —
   [docs/model-manifest.md](docs/model-manifest.md).
-- Recognition: native GigaAM-v4 CTC with its own 64-mel frontend; on this
-  card a 4.5 s phrase transcribes in about 1 s (CPU ~5 s), no onnxruntime.
+- Recognition: native GigaAM-v4 CTC with its own 64-mel frontend; the mel
+  filterbank is embedded in the binary, so no Python/numpy side files are
+  needed; on this card a 4.5 s phrase transcribes in about 1 s (CPU ~5 s), no
+  onnxruntime.
   `Ctrl+G` in chat (streamed dictation), `--mic`/`--mic-file`, hands-free
   `--hands-free` (`/hands-free`, optional `--wake-word`),
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,

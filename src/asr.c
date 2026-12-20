@@ -5,6 +5,7 @@
 // graph on src/onnx_exec.c -> greedy CTC decode with the model vocabulary.
 // No onnxruntime, no Python in the working path.
 #include "asr.h"
+#include "asr_mel_data.h"
 #include "wav_util.h"
 #include "manifest.h"
 #include "families.h"
@@ -146,7 +147,8 @@ static int load_mel(AsrEngine *a, const char *path, char *err, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) {
         snprintf(err, cap,
-                 "asr: cannot open mel matrix %s (run tools/asr_export.py)", path);
+                 "asr: cannot open mel matrix %s (run tools/asr_export.py, or "
+                 "leave KEPLER_ASR_MEL unset for the built-in matrix)", path);
         return -1;
     }
     size_t want = (size_t)ASR_NBINS * ASR_NMEL;
@@ -158,6 +160,32 @@ static int load_mel(AsrEngine *a, const char *path, char *err, size_t cap) {
         return -1;
     }
     fclose(f);
+    return 0;
+}
+
+// The GigaAM-v4 64-mel filterbank is embedded (src/asr_mel_data.h), so a
+// model directory with only the graph and vocabulary is installable without
+// Python or a generated side file. An existing file still wins.
+static int load_mel_builtin(AsrEngine *a, char *err, size_t cap) {
+    size_t want = (size_t)ASR_NBINS * ASR_NMEL;
+    a->mel = calloc(want, sizeof(float));
+    if (!a->mel) { snprintf(err, cap, "asr: oom mel"); return -1; }
+    size_t idx = 0;
+    for (int m = 0; m < ASR_NMEL; m++) {
+        int base = k_asr_mel_base[m];
+        int cnt = k_asr_mel_count[m];
+        for (int j = 0; j < cnt; j++, idx++) {
+            if (idx >= sizeof k_asr_mel_bits / sizeof k_asr_mel_bits[0]) {
+                snprintf(err, cap, "asr: built-in mel table is truncated");
+                return -1;
+            }
+            uint32_t bits = k_asr_mel_bits[idx];
+            float f;
+            memcpy(&f, &bits, sizeof f);
+            int k = base + j;
+            if (k >= 0 && k < ASR_NBINS) a->mel[k * ASR_NMEL + m] = f;
+        }
+    }
     return 0;
 }
 
@@ -343,9 +371,22 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         model_side_path(a->pipe.root, melp, melpath, sizeof melpath);
         melp = melpath;
     }
-    if (!melp || !*melp) melp = asr_default_mel();
+    int builtin_mel = 0;
+    if (!melp || !*melp) {
+        const char *dm = asr_default_mel();
+        const char *em = getenv("KEPLER_ASR_MEL");
+        if (dm && *dm && !model_exists(dm) && !(em && *em)) {
+            builtin_mel = 1;
+            melp = NULL;
+        } else {
+            melp = dm;
+        }
+    }
     if (!v) { snprintf(err, cap, "asr: no vocab (set KEPLER_ASR_VOCAB)"); goto bad; }
-    if (!melp) { snprintf(err, cap, "asr: no mel matrix (set KEPLER_ASR_MEL)"); goto bad; }
+    if (!melp && !builtin_mel) {
+        snprintf(err, cap, "asr: no mel matrix (set KEPLER_ASR_MEL)");
+        goto bad;
+    }
 
     if (pipeline_open_kind(&a->pipe, "asr", err, cap)) goto bad;
     // A manifest that names an edge the graph does not have must fail here,
@@ -364,7 +405,8 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         goto bad;
     }
     if (load_vocab(a, v, err, cap)) goto bad;
-    if (load_mel(a, melp, err, cap)) goto bad;
+    if (builtin_mel ? load_mel_builtin(a, err, cap)
+                    : load_mel(a, melp, err, cap)) goto bad;
     if (build_dft(a, err, cap)) goto bad;
     {
         Slot s;

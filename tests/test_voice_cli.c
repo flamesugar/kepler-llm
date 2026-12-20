@@ -1,0 +1,516 @@
+// test_voice_cli — `kepler voice status|list|check|pull` against the built
+// manager binary. No model is loaded: discovery and file checks only, with
+// isolated HOME directories and a local file:// mirror for pull.
+#define _GNU_SOURCE
+#include <ftw.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static int fails;
+static void ok(int cond, const char *what) {
+    printf("%-64s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) fails++;
+}
+
+#pragma GCC diagnostic ignored "-Wunused-result"
+static char *run(const char *fmt, ...) {
+    char cmd[8192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cmd, sizeof cmd, fmt, ap);
+    va_end(ap);
+    char full[9000];
+    snprintf(full, sizeof full, "%s 2>&1", cmd);
+    FILE *p = popen(full, "r");
+    if (!p) return NULL;
+    char *buf = NULL;
+    size_t cap = 0, len = 0;
+    char chunk[2048];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, p)) > 0) {
+        if (len + n + 1 > cap) {
+            size_t nc = cap ? cap * 2 : 4096;
+            while (nc < len + n + 1) nc *= 2;
+            char *nb = realloc(buf, nc);
+            if (!nb) break;
+            buf = nb;
+            cap = nc;
+        }
+        memcpy(buf + len, chunk, n);
+        len += n;
+    }
+    int st = pclose(p);
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    if (!buf) { buf = malloc(1); if (!buf) return NULL; }
+    buf[len] = 0;
+    // Prefix the exit code as "N:" so callers can check both output and code.
+    char *out = malloc(len + 16);
+    if (!out) { free(buf); return NULL; }
+    snprintf(out, len + 16, "%d:%s", rc, buf);
+    free(buf);
+    return out;
+}
+
+static int out_rc(const char *out) {
+    return out ? atoi(out) : -1;
+}
+
+static const char *out_body(const char *out) {
+    if (!out) return "";
+    const char *c = strchr(out, ':');
+    return c ? c + 1 : out;
+}
+
+static int mkdir_p(const char *path) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0755) != 0 && access(tmp, F_OK) != 0) return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0755) != 0 && access(tmp, F_OK) != 0) return -1;
+    return 0;
+}
+
+static int write_file(const char *path, const char *data) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(data);
+    int ok = fwrite(data, 1, n, f) == n;
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+// tmpfs rejects truncate(2) creation of a missing file in some kernels; create
+// the file normally and size it with ftruncate so the mirror stays sparse.
+static int make_sparse(const char *path, unsigned long long bytes) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = ftruncate(fileno(f), (off_t)bytes) == 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static unsigned long long file_size(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return ~0ULL;
+    return (unsigned long long)st.st_size;
+}
+
+static int rm_cb(const char *p, const struct stat *st, int flag, struct FTW *f) {
+    (void)st; (void)flag; (void)f;
+    return remove(p);
+}
+
+static void rm_tree(const char *path) {
+    nftw(path, rm_cb, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+int main(void) {
+    const char *bin = getenv("KLLM_KEPLER_BIN");
+    if (!bin) bin = "./tools/kepler";
+    char root[] = "/tmp/kvoice-XXXXXX";
+    if (!mkdtemp(root)) { fprintf(stderr, "test_voice_cli: mkdtemp failed\n"); return 1; }
+    char empty_home[PATH_MAX], fix_home[PATH_MAX], pull_home[PATH_MAX];
+    char mirror[PATH_MAX], badmirror[PATH_MAX];
+    snprintf(empty_home, sizeof empty_home, "%s/empty", root);
+    snprintf(fix_home, sizeof fix_home, "%s/fix", root);
+    snprintf(pull_home, sizeof pull_home, "%s/pull", root);
+    snprintf(mirror, sizeof mirror, "%s/mirror", root);
+    snprintf(badmirror, sizeof badmirror, "%s/badmirror", root);
+    mkdir_p(empty_home);
+    mkdir_p(fix_home);
+    mkdir_p(pull_home);
+
+    // Keep the user's voice environment out of the isolated homes.
+    unsetenv("KEPLER_TTS_ONNX");
+    unsetenv("KEPLER_TTS_VOCAB");
+    unsetenv("KEPLER_TTS_CONFIG");
+    unsetenv("KEPLER_TTS_MANIFEST");
+    unsetenv("KEPLER_TTS_SPEAKER");
+    unsetenv("KEPLER_ASR_ONNX");
+    unsetenv("KEPLER_ASR_VOCAB");
+    unsetenv("KEPLER_ASR_MEL");
+    unsetenv("KEPLER_ASR_MANIFEST");
+    unsetenv("KEPLER_VOICE_MIRROR");
+
+    // ---- empty HOME: honest not-installed status, check fails, dry-run ----
+    setenv("HOME", empty_home, 1);
+    char *out = run("%s voice status --json", bin);
+    ok(out && out_rc(out) == 0, "empty: voice status exits 0");
+    ok(out && strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "\"installed\":false") &&
+       strstr(out_body(out), "\"tts\":{\"ready\":false"),
+       "empty: status --json reports both engines missing");
+    ok(out && strstr(out_body(out), "gigaam-v4-ctc") &&
+       strstr(out_body(out), "ru-vits"),
+       "empty: status JSON carries install hints");
+    free(out);
+
+    out = run("%s voice", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "ASR (native GigaAM CTC): not installed") &&
+       strstr(out_body(out), "TTS (native VITS): not installed"),
+       "empty: bare voice defaults to human status");
+    free(out);
+
+    out = run("%s voice check", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "asr: not ready") &&
+       strstr(out_body(out), "tts: not ready"),
+       "empty: check reports both engines not ready with rc 1");
+    free(out);
+
+    out = run("%s voice check asr", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "asr: not ready") &&
+       !strstr(out_body(out), "tts:"),
+       "empty: check asr filters to one engine");
+    free(out);
+
+    out = run("%s voice check --json", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "\"tts\":{\"ready\":false"),
+       "empty: check --json is machine-readable");
+    free(out);
+
+    out = run("%s voice check bogus", bin);
+    ok(out && out_rc(out) == 1, "empty: unknown check target is rejected");
+    free(out);
+
+    out = run("%s voice list", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "gigaam-v4-ctc") &&
+       strstr(out_body(out), "ru-vits") &&
+       strstr(out_body(out), "missing") &&
+       strstr(out_body(out), "asr: (none)") &&
+       strstr(out_body(out), "tts: (none)"),
+       "empty: list shows packages missing and no installed dirs");
+    free(out);
+
+    out = run("%s voice list --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"packages\":[") &&
+       strstr(out_body(out), "\"installed\":false") &&
+       strstr(out_body(out), "\"installed\":{\"asr\":[]"),
+       "empty: list --json is valid catalogue shape");
+    free(out);
+
+    out = run("%s voice pull all --dry-run", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "would fetch https://huggingface.co/"
+                             "istupakov/gigaam-v4-onnx/resolve/"
+                             "ca06ac6f19de8e321a12e6a7804fc0975a04d293/"
+                             "v4_ctc.int8.onnx") &&
+       strstr(out_body(out), "would fetch https://huggingface.co/"
+                             "utrobinmv/tts_ru_free_hf_vits_low_multispeaker/"
+                             "resolve/0e9a39581aac24f21487004f7e4f6c4c8c441de2/"
+                             "model.onnx") &&
+       strstr(out_body(out), "would write manifest") &&
+       !strstr(out_body(out), "would be"),
+       "empty: pull --dry-run maps pinned URLs and manifests");
+    free(out);
+
+    out = run("%s voice pull gigaam-v4-ctc --dry-run", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "gigaam-v4-ctc") &&
+       !strstr(out_body(out), "ru-vits"),
+       "empty: pull dry-run accepts one package");
+    free(out);
+    char probe[PATH_MAX];
+    snprintf(probe, sizeof probe, "%s/.local/share/kepler/asr", empty_home);
+    ok(access(probe, F_OK) != 0, "empty: dry-run creates no directories");
+
+    out = run("%s voice pull nosuch", bin);
+    ok(out && out_rc(out) == 1, "empty: unknown package is rejected");
+    free(out);
+    out = run("%s voice pull --bogus all", bin);
+    ok(out && out_rc(out) == 1, "empty: unknown pull option is rejected");
+    free(out);
+    out = run("%s voice nope", bin);
+    ok(out && out_rc(out) == 1, "empty: unknown subcommand is rejected");
+    free(out);
+    out = run("%s voice --nope", bin);
+    ok(out && out_rc(out) == 1, "empty: unknown voice option is rejected");
+    free(out);
+    out = run("%s voice help", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "kepler voice [status|list|check|pull]"),
+       "help text lists the subcommands");
+    free(out);
+
+    // ---- fixture HOME: discovery, manifest, built-in mel, config.json ----
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/.local/share/kepler/asr/gigaam-v4-ctc", fix_home);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/.local/share/kepler/asr/gigaam-v4-ctc/model.onnx",
+             fix_home);
+    write_file(p, "graph");
+    snprintf(p, sizeof p, "%s/.local/share/kepler/asr/gigaam-v4-ctc/words.txt",
+             fix_home);
+    write_file(p, "a 0\n");
+    snprintf(p, sizeof p, "%s/.local/share/kepler/asr/gigaam-v4-ctc/kepler.json",
+             fix_home);
+    write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
+                  "\"vocab\":\"words.txt\"}\n");
+    snprintf(p, sizeof p, "%s/.local/share/kepler/tts/ru_vits", fix_home);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/.local/share/kepler/tts/ru_vits/model.onnx",
+             fix_home);
+    write_file(p, "graph");
+    snprintf(p, sizeof p, "%s/.local/share/kepler/tts/ru_vits/vocab.json",
+             fix_home);
+    write_file(p, "{\"а\":1}\n");
+    snprintf(p, sizeof p, "%s/.local/share/kepler/tts/ru_vits/config.json",
+             fix_home);
+    write_file(p, "{\n  \"sampling_rate\": 24000,\n  \"num_speakers\": 3\n}\n");
+
+    setenv("HOME", fix_home, 1);
+    out = run("%s voice status --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":true") &&
+       strstr(out_body(out), "\"mel_builtin\":true") &&
+       strstr(out_body(out), "\"tts\":{\"ready\":true") &&
+       strstr(out_body(out), "\"rate\":24000") &&
+       strstr(out_body(out), "\"speakers\":3"),
+       "fixture: status finds manifest ASR (builtin mel) and legacy TTS");
+    free(out);
+
+    out = run("%s voice status", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "mel:    built-in (161x64)") &&
+       strstr(out_body(out), "rate:   24000 Hz") &&
+       strstr(out_body(out), "voices: 3 (speaker 0"),
+       "fixture: human status shows builtin mel and parsed voices");
+    free(out);
+
+    out = run("%s voice check", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "asr: ready") &&
+       strstr(out_body(out), "tts: ready"),
+       "fixture: check passes for both engines");
+    free(out);
+
+    out = run("%s voice check tts --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"tts\":{\"ready\":true") &&
+       !strstr(out_body(out), "\"asr\""),
+       "fixture: check tts --json reports only tts");
+    free(out);
+
+    // A named manifest mel that is missing is an explicit error, not builtin.
+    snprintf(p, sizeof p, "%s/.local/share/kepler/asr/gigaam-v4-ctc/kepler.json",
+             fix_home);
+    write_file(p, "{\"kind\":\"asr\",\"graph\":\"model.onnx\","
+                  "\"vocab\":\"words.txt\",\"mel\":\"absent.f32\"}\n");
+    out = run("%s voice status --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "\"mel_builtin\":false") &&
+       strstr(out_body(out), "mel matrix missing"),
+       "fixture: manifest mel that is missing fails readiness");
+    free(out);
+    write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
+                  "\"vocab\":\"words.txt\"}\n");
+
+    // Malformed manifest is reported as not ready when pointed at explicitly
+    // (unattended discovery skips directories whose kepler.json is broken).
+    write_file(p, "{ not json");
+    {
+        char asr_dir_fix[PATH_MAX];
+        snprintf(asr_dir_fix, sizeof asr_dir_fix,
+                 "%s/.local/share/kepler/asr/gigaam-v4-ctc", fix_home);
+        out = run("KEPLER_ASR_ONNX=%s %s voice status --json", asr_dir_fix, bin);
+    }
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "bad manifest"),
+       "fixture: malformed kepler.json is reported");
+    free(out);
+    write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
+                  "\"vocab\":\"words.txt\"}\n");
+
+    // ---- pull from a local file:// mirror (sparse files, hardlinked) -----
+    const char *asr_repo = "istupakov/gigaam-v4-onnx";
+    const char *asr_rev = "ca06ac6f19de8e321a12e6a7804fc0975a04d293";
+    const char *tts_repo = "utrobinmv/tts_ru_free_hf_vits_low_multispeaker";
+    const char *tts_rev = "0e9a39581aac24f21487004f7e4f6c4c8c441de2";
+    const unsigned long long asr_model_b = 250327515ULL;
+    const unsigned long long asr_vocab_b = 843ULL;
+    const unsigned long long tts_model_b = 50849741ULL;
+    const unsigned long long tts_vocab_b = 507ULL;
+    const unsigned long long tts_cfg_b = 1741ULL;
+    snprintf(p, sizeof p, "%s/%s/resolve/%s", mirror, asr_repo, asr_rev);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_ctc.int8.onnx", mirror, asr_repo,
+             asr_rev);
+    ok(make_sparse(p, asr_model_b) == 0, "mirror: create sparse asr graph");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_ctc_e2e_vocab.txt", mirror,
+             asr_repo, asr_rev);
+    ok(make_sparse(p, asr_vocab_b) == 0, "mirror: create sparse asr vocab");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s", mirror, tts_repo, tts_rev);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/model.onnx", mirror, tts_repo,
+             tts_rev);
+    ok(make_sparse(p, tts_model_b) == 0, "mirror: create sparse tts graph");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/vocab.json", mirror, tts_repo,
+             tts_rev);
+    ok(make_sparse(p, tts_vocab_b) == 0, "mirror: create sparse tts vocab");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/config.json", mirror, tts_repo,
+             tts_rev);
+    ok(make_sparse(p, tts_cfg_b) == 0, "mirror: create sparse tts config");
+
+    setenv("HOME", pull_home, 1);
+    char mirror_url[PATH_MAX + 16];
+    snprintf(mirror_url, sizeof mirror_url, "file://%s", mirror);
+    out = run("%s voice pull all --mirror %s", bin, mirror_url);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "gigaam-v4-ctc: ready") &&
+       strstr(out_body(out), "ru-vits: ready"),
+       "pull: all packages install and report ready");
+    free(out);
+
+    char asr_dir[PATH_MAX], tts_dir[PATH_MAX];
+    snprintf(asr_dir, sizeof asr_dir,
+             "%s/.local/share/kepler/asr/gigaam-v4-ctc", pull_home);
+    snprintf(tts_dir, sizeof tts_dir,
+             "%s/.local/share/kepler/tts/ru_vits", pull_home);
+    snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
+    unsigned long long got_asr_model = file_size(p);
+    snprintf(p, sizeof p, "%s/v4_ctc_e2e_vocab.txt", asr_dir);
+    unsigned long long got_asr_vocab = file_size(p);
+    snprintf(p, sizeof p, "%s/model.onnx", tts_dir);
+    unsigned long long got_tts_model = file_size(p);
+    snprintf(p, sizeof p, "%s/vocab.json", tts_dir);
+    unsigned long long got_tts_vocab = file_size(p);
+    snprintf(p, sizeof p, "%s/config.json", tts_dir);
+    unsigned long long got_tts_cfg = file_size(p);
+    ok(got_asr_model == asr_model_b && got_asr_vocab == asr_vocab_b &&
+       got_tts_model == tts_model_b && got_tts_vocab == tts_vocab_b &&
+       got_tts_cfg == tts_cfg_b,
+       "pull: installed files have the exact expected sizes");
+    snprintf(p, sizeof p, "%s/kepler.json", asr_dir);
+    char *mf = NULL;
+    {
+        FILE *f = fopen(p, "rb");
+        if (f) {
+            char b[1024];
+            size_t n = fread(b, 1, sizeof b - 1, f);
+            b[n] = 0;
+            mf = strdup(b);
+            fclose(f);
+        }
+    }
+    ok(mf && strstr(mf, "\"kind\": \"asr\"") &&
+       strstr(mf, "\"graph\": \"model.onnx\"") &&
+       strstr(mf, "\"vocab\": \"v4_ctc_e2e_vocab.txt\""),
+       "pull: ASR kepler.json is written with graph and vocab");
+    free(mf);
+    snprintf(p, sizeof p, "%s/kepler.json", tts_dir);
+    mf = NULL;
+    {
+        FILE *f = fopen(p, "rb");
+        if (f) {
+            char b[1024];
+            size_t n = fread(b, 1, sizeof b - 1, f);
+            b[n] = 0;
+            mf = strdup(b);
+            fclose(f);
+        }
+    }
+    ok(mf && strstr(mf, "\"kind\": \"tts\"") &&
+       strstr(mf, "\"text_profile\": \"grapheme\"") &&
+       strstr(mf, "\"rate\": 16000"),
+       "pull: TTS kepler.json is written with kind and profile");
+    free(mf);
+    snprintf(p, sizeof p, "%s/kepler.json.part", asr_dir);
+    ok(access(p, F_OK) != 0, "pull: no .part files remain");
+
+    out = run("%s voice check", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "asr: ready") &&
+       strstr(out_body(out), "tts: ready"),
+       "pull: check passes on the pulled install");
+    free(out);
+    out = run("%s voice status --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":true") &&
+       strstr(out_body(out), "\"mel_builtin\":true") &&
+       strstr(out_body(out), "\"tts\":{\"ready\":true"),
+       "pull: status sees the pulled ASR (builtin mel) and TTS");
+    free(out);
+
+    out = run("%s voice pull all --mirror %s", bin, mirror_url);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "already installed") &&
+       strstr(out_body(out), "kept existing"),
+       "pull: second run skips present files and keeps kepler.json");
+    free(out);
+
+    // Partial install: remove one file, pull only that package.
+    snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
+    unlink(p);
+    out = run("%s voice pull asr --mirror %s", bin, mirror_url);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "model.onnx") &&
+       strstr(out_body(out), "v4_ctc_e2e_vocab.txt") &&
+       strstr(out_body(out), "already installed"),
+       "pull: missing file is refetched, present file is kept");
+    free(out);
+
+    // Missing mirror file fails cleanly and leaves no .part behind.
+    out = run("%s voice pull gigaam-v4-ctc --force --mirror file://%s",
+              bin, badmirror);
+    ok(out && out_rc(out) == 1 && strstr(out_body(out), "cannot open"),
+       "pull: missing mirror file fails with a clear error");
+    free(out);
+    snprintf(p, sizeof p, "%s/model.onnx.part", asr_dir);
+    ok(access(p, F_OK) != 0, "pull: failed fetch leaves no .part file");
+    snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
+    ok(file_size(p) == asr_model_b, "pull: failed --force keeps the good file");
+
+    // Wrong size is rejected; a wrong-size mirror must not overwrite.
+    snprintf(p, sizeof p, "%s/%s/resolve/%s", badmirror, asr_repo, asr_rev);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_ctc.int8.onnx", badmirror,
+             asr_repo, asr_rev);
+    write_file(p, "short");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_ctc_e2e_vocab.txt", badmirror,
+             asr_repo, asr_rev);
+    ok(make_sparse(p, asr_vocab_b) == 0, "mirror: create sparse asr vocab");
+    out = run("%s voice pull gigaam-v4-ctc --force --mirror file://%s",
+              bin, badmirror);
+    ok(out && out_rc(out) == 1 && strstr(out_body(out), "size mismatch"),
+       "pull: wrong-size file is rejected with a size mismatch");
+    free(out);
+    snprintf(p, sizeof p, "%s/model.onnx.part", asr_dir);
+    ok(access(p, F_OK) != 0, "pull: size mismatch removes the .part file");
+    snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
+    ok(file_size(p) == asr_model_b, "pull: size mismatch keeps the old file");
+
+    // KEPLER_VOICE_MIRROR works when --mirror is omitted.
+    char fresh_home[PATH_MAX];
+    snprintf(fresh_home, sizeof fresh_home, "%s/envmirror", root);
+    mkdir_p(fresh_home);
+    setenv("HOME", fresh_home, 1);
+    setenv("KEPLER_VOICE_MIRROR", mirror_url, 1);
+    out = run("%s voice pull tts", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "ru-vits: ready"),
+       "pull: KEPLER_VOICE_MIRROR is used when --mirror is absent");
+    free(out);
+
+    rm_tree(root);
+    if (fails) printf("test_voice_cli: %d failure(s)\n", fails);
+    else printf("test_voice_cli: all checks passed\n");
+    return fails ? 1 : 0;
+}

@@ -204,6 +204,24 @@ ls -lh ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 
 Должно быть написано что-то вроде `508M`.
 
+### Голос (необязательно)
+
+Распознавание речи и озвучку можно поставить одной командой — модели
+голоса отдельные, в архив не входят:
+
+```sh
+kepler voice pull all       # GigaAM-v4 CTC (~250 МБ) + русский VITS (~51 МБ)
+kepler voice status         # что найдено и готово ли
+kepler voice check          # код возврата 0, если ASR и TTS готовы
+```
+
+`kepler voice list` показывает пакеты и уже установленные каталоги в
+`~/.local/share/kepler/asr` и `tts`. Python, numpy и onnxruntime не нужны:
+`pull` докачивает файлы после обрыва, проверяет размер и кладёт рядом
+`kepler.json`; в `kepler chat` голос включается флагами `--mic`,
+`--mic-file FILE.wav`, `--hands-free` и `/speak`. Подробнее —
+в [kepler-cli.md](kepler-cli.md), раздел «Голос: `kepler voice`».
+
 ---
 
 ## 6. Проверьте, что движок видит GPU

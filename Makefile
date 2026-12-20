@@ -268,7 +268,7 @@ tools/schedule_speak.o: tools/schedule_speak.c tools/schedule_speak.h include/au
 tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -404,7 +404,8 @@ tools/fuzz_jstr: tools/fuzz_jstr.c tools/serve_http.c
 MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
                   tests/test_agent_tools tests/test_mcp tests/test_think tests/test_jsongram \
                   tests/test_sampler tests/test_jstr tests/test_ngram tests/test_audio tests/test_front \
-                  tests/test_memory_cli tests/test_schedule_cli tests/test_queue_cli
+                  tests/test_memory_cli tests/test_schedule_cli tests/test_queue_cli \
+                  tests/test_voice_cli
 memcheck: $(MEMCHECK_TESTS)
 	@command -v valgrind >/dev/null || { \
 	    echo "memcheck: valgrind is not installed"; exit 1; }
@@ -532,7 +533,7 @@ $(TEST_LIB): $(TEST_LIB_OBJ) Makefile
 	rm -f $@
 	$(AR) rcs $@ $(TEST_LIB_OBJ)
 
-tests/test_debug_cli: tools/kepler
+tests/test_debug_cli tests/test_voice_cli: tools/kepler
 tests/test_engine_proc tests/test_engine_server: tools/engine_worker
 
 build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile
