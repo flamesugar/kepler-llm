@@ -38,6 +38,71 @@ static void check(int ok, const char *what) {
     else     printf("ok   %s\n", what);
 }
 
+// Runtime load-plan probe shared by the environment-priority cases.
+typedef struct {
+    int ok;
+    int stream_from;
+    int gpu_active;
+    int ntok;
+    int tokens[8];
+} RtRun;
+
+static void clear_plan_env(void) {
+    const char *names[] = {
+        "KLLM_CPU", "KLLM_DEVICES", "KLLM_SPLIT", "KLLM_GPU_LAYERS",
+        "KLLM_STREAM", "KLLM_NO_STREAM", "KLLM_GPU_CORE_OFF",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        unsetenv(names[i]);
+}
+
+static RtRun rt_run_plan(const char *path, int ntok) {
+    RtRun out;
+    memset(&out, 0, sizeof out);
+    out.stream_from = -1;
+    RtModel *m = rt_model_load(path, 128);
+    if (!m) {
+        printf("FAIL runtime load: %s\n", rt_last_error());
+        return out;
+    }
+    out.stream_from = rt_model_stream_from(m);
+    out.gpu_active = rt_model_gpu_active(m);
+    Runtime *r = rt_session_new_ctx(m, 128);
+    if (!r) {
+        printf("FAIL runtime session: %s\n", rt_last_error());
+        rt_model_free(m);
+        return out;
+    }
+    int ids[64];
+    int nids = rt_encode(r, "The capital of France is", ids, 64);
+    int ok = nids > 0 && rt_prefill(r, ids, nids) == 0;
+    if (!ok) printf("FAIL runtime prefill: %s\n", rt_last_error());
+    out.ntok = ntok;
+    for (int i = 0; ok && i < ntok; i++) {
+        int tok = rt_greedy(r);
+        if (tok < 0) {
+            printf("FAIL runtime greedy: %s\n", rt_last_error());
+            ok = 0;
+            break;
+        }
+        out.tokens[i] = tok;
+        if (i + 1 < ntok && rt_feed(r, tok)) {
+            printf("FAIL runtime feed: %s\n", rt_last_error());
+            ok = 0;
+            break;
+        }
+    }
+    rt_session_free(r);
+    rt_model_free(m);
+    out.ok = ok;
+    return out;
+}
+
+static int same_tokens(const RtRun *a, const RtRun *b) {
+    return a->ok && b->ok && a->ntok == b->ntok &&
+           memcmp(a->tokens, b->tokens, (size_t)a->ntok * sizeof a->tokens[0]) == 0;
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
@@ -152,42 +217,80 @@ int main(int argc, char **argv) {
     for (int i = 0; i < tail; i++) free(ref[i]);
     qw_free(&m);
 
-    // 3) End to end through the runtime: KLLM_STREAM selects the streamed
-    //    handle and a greedy continuation must match the resident runtime.
+    // 3) End to end through the runtime: load-plan environment priority and
+    //    the streamed handle's greedy continuation vs the resident run.
     {
-        Runtime *r = rt_new(path, 128);
-        if (!r) {
-            printf("SKIP runtime phase: %s\n", rt_last_error());
-        } else {
-            int ids[64];
-            int nids = rt_encode(r, "The capital of France is", ids, 64);
-            int plain[6];
-            check(nids > 0 && rt_prefill(r, ids, nids) == 0, "runtime baseline prefill");
-            for (int i = 0; i < 6; i++) {
-                plain[i] = rt_greedy(r);
-                if (rt_feed(r, plain[i])) break;
-            }
-            rt_free(r);
-            setenv("KLLM_STREAM", "12", 1);
-            r = rt_new(path, 128);
-            unsetenv("KLLM_STREAM");
-            if (!r) {
-                printf("FAIL runtime streamed load: %s\n", rt_last_error());
-                fails++;
-            } else {
-                int nids2 = rt_encode(r, "The capital of France is", ids, 64);
-                int streamed[6];
-                check(nids2 == nids && rt_prefill(r, ids, nids2) == 0,
-                      "runtime streamed prefill");
-                for (int i = 0; i < 6; i++) {
-                    streamed[i] = rt_greedy(r);
-                    if (rt_feed(r, streamed[i])) break;
-                }
-                check(memcmp(plain, streamed, sizeof plain) == 0,
-                      "runtime streamed greedy tokens match the resident run");
-                rt_free(r);
-            }
-        }
+        const int want_res = 12 < nl ? 12 : nl;
+        clear_plan_env();
+        RtRun base = rt_run_plan(path, 4);
+        check(base.ok, "runtime resident baseline prefill and decode");
+        check(base.stream_from == -1, "runtime baseline is not streamed");
+
+        setenv("KLLM_STREAM", "12", 1);
+        RtRun st = rt_run_plan(path, 4);
+        check(st.ok && st.stream_from == want_res,
+              "KLLM_STREAM selects the streamed runtime plan");
+        check(same_tokens(&st, &base),
+              "runtime streamed greedy tokens match the resident run");
+
+        // Explicit KLLM_STREAM outranks KLLM_GPU_LAYERS.
+        clear_plan_env();
+        setenv("KLLM_STREAM", "12", 1);
+        setenv("KLLM_GPU_LAYERS", "4", 1);
+        RtRun prio = rt_run_plan(path, 4);
+        check(prio.ok && prio.stream_from == want_res,
+              "KLLM_STREAM wins over KLLM_GPU_LAYERS at runtime");
+        check(same_tokens(&prio, &base),
+              "priority streamed tokens match the resident run");
+
+        // KLLM_NO_STREAM only disables the automatic path: an explicit
+        // stream plan still runs.
+        clear_plan_env();
+        setenv("KLLM_STREAM", "12", 1);
+        setenv("KLLM_NO_STREAM", "1", 1);
+        RtRun ns = rt_run_plan(path, 4);
+        check(ns.ok && ns.stream_from == want_res,
+              "KLLM_NO_STREAM does not disable explicit KLLM_STREAM");
+        check(same_tokens(&ns, &base),
+              "explicit stream with KLLM_NO_STREAM matches resident tokens");
+
+        // KLLM_GPU_LAYERS=0 disables the GPU path even with KLLM_STREAM set.
+        clear_plan_env();
+        setenv("KLLM_STREAM", "12", 1);
+        setenv("KLLM_GPU_LAYERS", "0", 1);
+        RtRun zero = rt_run_plan(path, 0);
+        check(zero.ok && !zero.gpu_active && zero.stream_from == -1,
+              "KLLM_GPU_LAYERS=0 wins over KLLM_STREAM and runs on CPU");
+
+        // KLLM_CPU wins over every GPU selector.
+        clear_plan_env();
+        setenv("KLLM_CPU", "1", 1);
+        setenv("KLLM_STREAM", "12", 1);
+        setenv("KLLM_GPU_LAYERS", "4", 1);
+        RtRun cpu = rt_run_plan(path, 0);
+        check(cpu.ok && !cpu.gpu_active && cpu.stream_from == -1,
+              "KLLM_CPU=1 wins over KLLM_STREAM and KLLM_GPU_LAYERS");
+
+        // Explicit partial offload and device-split plans stay selectable.
+        clear_plan_env();
+        setenv("KLLM_GPU_LAYERS", "4", 1);
+        RtRun part = rt_run_plan(path, 2);
+        check(part.ok && part.gpu_active && part.stream_from == -1,
+              "KLLM_GPU_LAYERS=4 selects partial offload");
+
+        clear_plan_env();
+        char cutenv[32];
+        snprintf(cutenv, sizeof cutenv, "%d", nl / 2 > 0 ? nl / 2 : 1);
+        setenv("KLLM_DEVICES", "0,0", 1);
+        setenv("KLLM_SPLIT", cutenv, 1);
+        setenv("KLLM_STREAM", "12", 1);
+        setenv("KLLM_GPU_LAYERS", "4", 1);
+        RtRun split = rt_run_plan(path, 4);
+        check(split.ok && split.stream_from == -1,
+              "KLLM_DEVICES wins over KLLM_STREAM and KLLM_GPU_LAYERS");
+        check(split.ok && same_tokens(&split, &base),
+              "priority layer-split tokens match the resident run");
+        clear_plan_env();
     }
     printf(fails ? "test_stream: %d FAILED\n" : "test_stream: all checks passed\n", fails);
     return fails ? 1 : 0;

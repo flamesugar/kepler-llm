@@ -942,9 +942,10 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KLLM_SPEC=ngram` | жадный speculative-декод с n-граммными черновиками (`1` — то же самое): `rt_greedy`/`rt_feed` проверяют черновик одним батчем (опционально `KLLM_SPEC_CTX=N`, по умолчанию 4; `KLLM_SPEC_K=N`, по умолчанию 8; токены бит-в-бит как без speculation) |
 | `KLLM_SM_PACK=N` | форсировать `kernels/sm_<N>` вместо SM карты |
 | `KLLM_KERNELS=DIR` | явный каталог ядер (отключает выбор SM-пакета) |
+| `KLLM_CPU=1` | только CPU (с учётом планировщика; главнее остальных планов) |
 | `KLLM_GPU_LAYERS=N` | сколько слоёв держать на GPU (`0` = только CPU) |
-| `KLLM_STREAM=N` | host-RAM streaming: N слоёв резидентно в VRAM, остальные грузятся по слою из pinned RAM в два VRAM-слота (все слои считает GPU) |
-| `KLLM_NO_STREAM=1` | выключить авто-выбор streaming, когда модель не влезает в VRAM (остаётся CPU/GPU-сплит) |
+| `KLLM_STREAM=N` | host-RAM streaming: N слоёв резидентно в VRAM, остальные грузятся по слою из pinned RAM в два VRAM-слота (все слои считает GPU); главнее `KLLM_GPU_LAYERS` |
+| `KLLM_NO_STREAM=1` | выключить авто-выбор streaming, когда модель не влезает в VRAM (остаётся CPU/GPU-сплит); явный `KLLM_STREAM=N` не отменяет |
 | `KLLM_HOST_RESERVE_MB=N` | сколько RAM оставлять системе в планировщике streaming (по умолчанию 128) |
 | `KLLM_HOST_BUDGET_MB=N` | подменить чтение `MemAvailable` для планировщика streaming |
 | `KLLM_PREFILL_B=N` | размер CPU-чанка prefill (1..16) |

@@ -65,4 +65,40 @@ int  host_budget_stream_plan(const HostBudget *b,
                              unsigned long long *host_bytes_out,
                              unsigned long long *vram_bytes_out);
 
+// ---- model load plan priority ---------------------------------------------
+//
+// The environment variables below pick which load plan wins before any GPU
+// allocation is attempted. This is a pure parser so the precedence can be
+// tested without a model or a card. Priority:
+//   KLLM_CPU (set, even empty) or KLLM_GPU_LAYERS=0 -> CPU
+//   KLLM_DEVICES (Qwen models)                      -> layer split
+//   KLLM_STREAM (non-empty)                         -> explicit streaming
+//   KLLM_GPU_LAYERS (positive, clamped)             -> partial/whole GPU
+//   otherwise                                       -> automatic
+// KLLM_NO_STREAM disables only the automatic streaming fallback; an explicit
+// KLLM_STREAM still wins. "0" (or an empty value) does not disable it.
+enum HostPlanKind {
+    HOST_PLAN_CPU = 0,
+    HOST_PLAN_SPLIT,
+    HOST_PLAN_STREAM,
+    HOST_PLAN_GPU_LAYERS,
+    HOST_PLAN_AUTO
+};
+
+typedef struct {
+    enum HostPlanKind kind;
+    int layers;       // STREAM: resident layer count; GPU_LAYERS: count
+    int auto_stream;  // AUTO: 1 when host-RAM streaming fallback is allowed
+} HostPlanChoice;
+
+// Pure form: pass the exact environment values (NULL when unset).
+void host_plan_choose(int qwen_arch, int n_layer,
+                      const char *cpu_env, const char *devices_env,
+                      const char *gpu_layers_env, const char *stream_env,
+                      const char *no_stream_env, HostPlanChoice *out);
+
+// Convenience wrapper reading KLLM_CPU, KLLM_DEVICES, KLLM_GPU_LAYERS,
+// KLLM_STREAM and KLLM_NO_STREAM from the process environment.
+void host_plan_from_env(int qwen_arch, int n_layer, HostPlanChoice *out);
+
 #endif

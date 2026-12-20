@@ -926,9 +926,10 @@ the split path.
 | `KLLM_SPEC=ngram` | greedy speculative decoding with n-gram drafts (`1` is an alias): `rt_greedy`/`rt_feed` verify a draft in one batch (optional `KLLM_SPEC_CTX=N`, default 4; `KLLM_SPEC_K=N`, default 8; tokens are bit-identical to non-speculative decoding) |
 | `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
 | `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
+| `KLLM_CPU=1` | CPU only (planner-aware; outranks every other plan) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
-| `KLLM_STREAM=N` | host-RAM streaming: N layers resident in VRAM, the rest copied layer by layer from pinned RAM into two VRAM slots (all layers still run on the GPU) |
-| `KLLM_NO_STREAM=1` | disable the automatic streaming plan when the model does not fit VRAM (falls back to the CPU/GPU split) |
+| `KLLM_STREAM=N` | host-RAM streaming: N layers resident in VRAM, the rest copied layer by layer from pinned RAM into two VRAM slots (all layers still run on the GPU); outranks `KLLM_GPU_LAYERS` |
+| `KLLM_NO_STREAM=1` | disable the automatic streaming plan when the model does not fit VRAM (falls back to the CPU/GPU split); an explicit `KLLM_STREAM=N` still runs |
 | `KLLM_HOST_RESERVE_MB=N` | host RAM kept free by the streaming planner (default 128) |
 | `KLLM_HOST_BUDGET_MB=N` | override the `MemAvailable` reading used by the streaming planner |
 | `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..16) |

@@ -36,6 +36,9 @@ int      rt_model_n_layer(RtModel *m);
 int      rt_model_n_ctx(RtModel *m);
 int      rt_model_n_vocab(RtModel *m);
 int      rt_model_gpu_active(RtModel *m);
+// Number of leading layers kept resident when the model uses host-RAM
+// streaming (KLLM_STREAM or the automatic fallback); -1 otherwise.
+int      rt_model_stream_from(const RtModel *m);
 // Host and device megabytes the model claims, as reported to the slot
 // registry; 0 when the model is not loaded. Used by admission control.
 long long rt_model_ram_mb(const RtModel *m);

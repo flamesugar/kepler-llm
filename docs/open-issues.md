@@ -29,8 +29,12 @@
   целиком, ctx 16k занимает ~5–6 ГБ; когда свободной VRAM мало, работает
   авто-выбор host-RAM streaming (`KLLM_STREAM`/`HostBudget`: 4B ctx 512 —
   12 резидентных слоёв и 20 streamed) с откатом на partial/core offload.
-  Остаётся закрыть тестом приоритеты `KLLM_STREAM`/`KLLM_GPU_LAYERS`/
-  `KLLM_NO_STREAM`/`KLLM_CPU` и снимки streamed/split/partial-сессий.
+  Приоритет `KLLM_CPU`/`KLLM_GPU_LAYERS=0` > `KLLM_DEVICES` >
+  `KLLM_STREAM` > `KLLM_GPU_LAYERS` > авто закрыт чистой функцией
+  `host_plan_choose`/`host_plan_from_env` (`test_host_budget`, включая
+  `KLLM_NO_STREAM`), а живой `test_stream` проверяет те же комбинации на
+  модели (включая бит-в-бит токены stream→partial/split) и `rt_model_stream_from`.
+  Остаётся закрыть тестами снимки streamed/split/partial-сессий.
   Идеи FreeToken (кэш активных экспертов, double-buffered подкачка,
   динамическое перераспределение VRAM между KV и весами, anchor-снимки)
   учитываем как ориентир для будущих MoE-архитектур, не как зависимость.

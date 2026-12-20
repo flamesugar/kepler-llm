@@ -77,6 +77,103 @@ static void plan_case(void) {
     check(k == -1, "zero VRAM cap is rejected");
 }
 
+static void plan_policy_case(void) {
+    HostPlanChoice p;
+
+    // Default: automatic plan, automatic host-RAM streaming allowed.
+    host_plan_choose(1, 32, NULL, NULL, NULL, NULL, NULL, &p);
+    check(p.kind == HOST_PLAN_AUTO && p.layers == -1 && p.auto_stream,
+          "policy: default environment chooses automatic load with streaming");
+
+    // KLLM_CPU wins over every other selector, even when its value is empty
+    // (the loader historically treats mere presence as set).
+    host_plan_choose(1, 32, "1", "0,1", "8", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_CPU && p.layers == 0,
+          "policy: KLLM_CPU beats devices, stream and GPU layers");
+    host_plan_choose(1, 32, "", "0,1", "8", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_CPU,
+          "policy: an empty KLLM_CPU value still selects the CPU path");
+
+    // KLLM_GPU_LAYERS=0 disables the GPU path even with KLLM_STREAM set.
+    host_plan_choose(1, 32, NULL, NULL, "0", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_CPU && p.layers == 0,
+          "policy: KLLM_GPU_LAYERS=0 beats KLLM_STREAM and selects CPU");
+    host_plan_choose(1, 32, NULL, NULL, "00", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_CPU,
+          "policy: parsed zero GPU layers disables the GPU path");
+
+    // Explicit clipping/parsing mirrors the loader.
+    host_plan_choose(1, 32, NULL, NULL, "4", NULL, NULL, &p);
+    check(p.kind == HOST_PLAN_GPU_LAYERS && p.layers == 4,
+          "policy: explicit GPU layer count is selected");
+    host_plan_choose(1, 32, NULL, NULL, "64", NULL, NULL, &p);
+    check(p.kind == HOST_PLAN_GPU_LAYERS && p.layers == 32,
+          "policy: GPU layer count is clamped to the model depth");
+    host_plan_choose(1, 32, NULL, NULL, "-1", NULL, NULL, &p);
+    check(p.kind == HOST_PLAN_AUTO,
+          "policy: a negative GPU layer count keeps automatic mode");
+
+    // Explicit streaming beats KLLM_GPU_LAYERS, and its value is clamped.
+    host_plan_choose(1, 32, NULL, NULL, "4", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 12,
+          "policy: explicit KLLM_STREAM beats KLLM_GPU_LAYERS");
+    host_plan_choose(1, 32, NULL, NULL, NULL, "99", NULL, &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 32,
+          "policy: stream resident count is clamped to the model depth");
+    host_plan_choose(1, 32, NULL, NULL, NULL, "-5", NULL, &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 0,
+          "policy: negative stream count means every layer is streamed");
+    host_plan_choose(1, 32, NULL, NULL, NULL, "abc", NULL, &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 0,
+          "policy: stream count parses like atoi");
+
+    // KLLM_DEVICES splits only Qwen models, and outranks stream/GPU layers.
+    host_plan_choose(1, 32, NULL, "0,1", "4", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_SPLIT,
+          "policy: KLLM_DEVICES selects layer split before stream/GPU layers");
+    host_plan_choose(0, 32, NULL, "0,1", "4", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 12,
+          "policy: KLLM_DEVICES is ignored for non-Qwen architectures");
+    host_plan_choose(1, 32, NULL, "0,1", "0", "12", NULL, &p);
+    check(p.kind == HOST_PLAN_CPU,
+          "policy: GPU layer zero wins over KLLM_DEVICES");
+
+    // KLLM_NO_STREAM only turns off the automatic fallback; explicit
+    // streaming ignores it. "0" and empty keep the automatic fallback on.
+    host_plan_choose(1, 32, NULL, NULL, NULL, NULL, "1", &p);
+    check(p.kind == HOST_PLAN_AUTO && !p.auto_stream,
+          "policy: KLLM_NO_STREAM=1 disables automatic host-RAM streaming");
+    host_plan_choose(1, 32, NULL, NULL, NULL, NULL, "0", &p);
+    check(p.kind == HOST_PLAN_AUTO && p.auto_stream,
+          "policy: KLLM_NO_STREAM=0 keeps automatic streaming");
+    host_plan_choose(1, 32, NULL, NULL, NULL, NULL, "0x", &p);
+    check(p.kind == HOST_PLAN_AUTO && p.auto_stream,
+          "policy: only a leading non-zero disables automatic streaming");
+    host_plan_choose(1, 32, NULL, NULL, NULL, NULL, "", &p);
+    check(p.kind == HOST_PLAN_AUTO && p.auto_stream,
+          "policy: empty KLLM_NO_STREAM keeps automatic streaming");
+    host_plan_choose(1, 32, NULL, NULL, NULL, "12", "1", &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 12,
+          "policy: KLLM_NO_STREAM does not cancel explicit KLLM_STREAM");
+
+    // The wrapper reads the real environment variables.
+    unsetenv("KLLM_CPU");
+    unsetenv("KLLM_DEVICES");
+    unsetenv("KLLM_NO_STREAM");
+    setenv("KLLM_GPU_LAYERS", "5", 1);
+    setenv("KLLM_STREAM", "7", 1);
+    host_plan_from_env(1, 32, &p);
+    check(p.kind == HOST_PLAN_STREAM && p.layers == 7,
+          "policy: from_env reads KLLM_STREAM before KLLM_GPU_LAYERS");
+    unsetenv("KLLM_GPU_LAYERS");
+    unsetenv("KLLM_STREAM");
+    setenv("KLLM_NO_STREAM", "1", 1);
+    host_plan_from_env(1, 32, &p);
+    check(p.kind == HOST_PLAN_AUTO && !p.auto_stream,
+          "policy: from_env reads KLLM_NO_STREAM");
+    unsetenv("KLLM_NO_STREAM");
+}
+
 int main(void) {
     long long total = -1, avail = -1;
     const char *sample =
@@ -141,6 +238,7 @@ int main(void) {
           "negative reservations are ignored");
 
     plan_case();
+    plan_policy_case();
 
     printf(fails ? "test_host_budget: %d FAILED\n" : "test_host_budget: all checks passed\n",
            fails);

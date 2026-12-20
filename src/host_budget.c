@@ -143,3 +143,52 @@ int host_budget_stream_plan(const HostBudget *b,
     free(host_suffix); free(slot_suffix); free(resident_sum);
     return best;
 }
+
+void host_plan_choose(int qwen_arch, int n_layer,
+                      const char *cpu_env, const char *devices_env,
+                      const char *gpu_layers_env, const char *stream_env,
+                      const char *no_stream_env, HostPlanChoice *out) {
+    if (!out) return;
+    HostPlanChoice p;
+    memset(&p, 0, sizeof p);
+    p.layers = -1;
+    p.auto_stream = 1;
+    if (n_layer < 0) n_layer = 0;
+
+    // KLLM_GPU_LAYERS is parsed the way the loader always did: only a
+    // non-empty value counts, atoi never fails, and values above the layer
+    // count clamp. Negative values keep the automatic mode.
+    int want = -1;
+    if (gpu_layers_env && *gpu_layers_env) want = atoi(gpu_layers_env);
+    if (want > n_layer) want = n_layer;
+
+    if (cpu_env) {
+        p.kind = HOST_PLAN_CPU;
+        p.layers = 0;
+    } else if (want == 0) {
+        p.kind = HOST_PLAN_CPU;
+        p.layers = 0;
+    } else if (qwen_arch && devices_env && *devices_env) {
+        p.kind = HOST_PLAN_SPLIT;
+    } else if (stream_env && *stream_env) {
+        int resident = atoi(stream_env);
+        if (resident < 0) resident = 0;
+        if (resident > n_layer) resident = n_layer;
+        p.kind = HOST_PLAN_STREAM;
+        p.layers = resident;
+    } else if (want > 0) {
+        p.kind = HOST_PLAN_GPU_LAYERS;
+        p.layers = want;
+    } else {
+        p.kind = HOST_PLAN_AUTO;
+        p.auto_stream = !(no_stream_env && *no_stream_env &&
+                          *no_stream_env != '0');
+    }
+    *out = p;
+}
+
+void host_plan_from_env(int qwen_arch, int n_layer, HostPlanChoice *out) {
+    host_plan_choose(qwen_arch, n_layer, getenv("KLLM_CPU"),
+                     getenv("KLLM_DEVICES"), getenv("KLLM_GPU_LAYERS"),
+                     getenv("KLLM_STREAM"), getenv("KLLM_NO_STREAM"), out);
+}

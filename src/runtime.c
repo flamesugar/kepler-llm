@@ -126,17 +126,19 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     }
     rt_clamp_ctx(r, r->m.hp.ctx_train);
 
+    int n_layer = r->m.hp.n_layer;
     int want = -1;
     {
         const char *ge = getenv("KLLM_GPU_LAYERS");
         if (ge && *ge) want = atoi(ge);
-        if (want > r->m.hp.n_layer) want = r->m.hp.n_layer;
+        if (want > n_layer) want = n_layer;
     }
-    int n_layer = r->m.hp.n_layer;
+    HostPlanChoice hp;
+    host_plan_from_env(r->arch == RT_ARCH_QWEN, n_layer, &hp);
     int il0 = 0;
-    if (!getenv("KLLM_CPU") && want != 0) {
+    if (hp.kind != HOST_PLAN_CPU) {
       const char *dev_env = getenv("KLLM_DEVICES");
-      if (dev_env && *dev_env && r->arch == RT_ARCH_QWEN) {
+      if (hp.kind == HOST_PLAN_SPLIT) {
         if (rt_gpu_new_split(r, dev_env)) {
             rt_set_error("layer split across KLLM_DEVICES=%s failed", dev_env);
             qw_free(&r->m);
@@ -154,11 +156,9 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             // Opt-in host-RAM streaming (KLLM_STREAM=resident layer count):
             // all layers run on the GPU, the non-resident ones are prefetched
             // layer by layer from pinned host slabs into two VRAM slots.
-            const char *se = getenv("KLLM_STREAM");
-            if (se && *se && !getenv("KLLM_CPU")) {
-                int resident = atoi(se);
-                if (resident < 0) resident = 0;
-                if (resident > n_layer) resident = n_layer;
+            if (hp.kind == HOST_PLAN_STREAM) {
+                const char *se = getenv("KLLM_STREAM");
+                int resident = hp.layers;
                 r->g = rt_gpu_new_stream(&r->m, r->n_ctx, resident);
                 if (r->g) {
                     il0 = 0;
@@ -171,7 +171,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                                 r->g->stream_slot_bytes / 1048576.0);
                 } else {
                     fprintf(stderr, "runtime: KLLM_STREAM=%s failed (%s); using the normal plan\n",
-                            se, gpu_last_error());
+                            se ? se : "", gpu_last_error());
                 }
             }
             if (!r->g) {
@@ -180,7 +180,8 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                 r->g = rt_gpu_new_layers(&r->m, r->n_ctx, il0);
                 if (!r->g) il0 = 0;
             }
-            if (gin && !r->g && want < 0) {
+            if (gin && !r->g && want < 0 && hp.kind == HOST_PLAN_AUTO &&
+                hp.auto_stream) {
                 // The model does not fit fully. Before dropping layers to the
                 // CPU, try keeping every layer on the GPU with the overflow in
                 // pinned host RAM: streaming was measured slightly faster than
@@ -469,6 +470,9 @@ int rt_model_n_layer(RtModel *m) { return m ? rt_m_layer(m) : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
 int rt_model_n_vocab(RtModel *m) { return m ? rt_m_vocab(m) : 0; }
 int rt_model_gpu_active(RtModel *m) { return m && m->g; }
+int rt_model_stream_from(const RtModel *m) {
+    return m && m->streamed ? m->stream_from : -1;
+}
 long long rt_model_ram_mb(const RtModel *m) { return m ? m->slot_ram_mb : 0; }
 long long rt_model_vram_mb(const RtModel *m) { return m ? m->slot_vram_mb : 0; }
 long long rt_ram_mb(const Runtime *rt) { return rt && rt->mdl ? rt->mdl->slot_ram_mb : 0; }
