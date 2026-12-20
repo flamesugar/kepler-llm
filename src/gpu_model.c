@@ -189,7 +189,7 @@ size_t qw_gpu_stream_layer_bytes(const QwModel *m, int il) {
         srcs[nm++] = &L->wo;
     }
     // Same alignment and packing order as qw_gpu_stream_pack_layer(): a
-    // streamed slab is one contiguous pinned buffer read by the kernels.
+    // streamed layer is copied into one contiguous VRAM slot read by kernels.
     size_t off = 0;
     for (int i = 0; i < nm; i++) {
         size_t sb = gpu_tensor_sbytes(srcs[i]);
@@ -504,19 +504,23 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int il1,
         const char *off = getenv("KLLM_CFG_SHAPE");
         if (!off || strcmp(off, "off")) install_launch_plan();
     }
-    // Whole layers that now live on the device need no second copy in host
-    // RAM. On the 4B model the GPU suffix is ~1.2 GB of repacked weights.
-    // Core mode is excluded: there an individual layer's FFN may still run on
-    // the CPU (gpu_ffn_cpu reads the host matrices). KLLM_KEEP_HOST=1 keeps
-    // the copies for debugging tests that compare a GPU run with a CPU
-    // reference on the same model handle.
-    if (!core_mode && !getenv("KLLM_KEEP_HOST")) {
-        for (int il = g->il0; il < g->il1; il++) qw_layer_drop_host(m, il);
-    }
     return g;
 fail:
     qw_gpu_free(g);
     return NULL;
+}
+
+// Called by the runtime after the handle and one state allocation have both
+// succeeded. Dropping host weights earlier would leave the model unusable if
+// the state probe failed and the runtime fell back to another plan. Resident
+// layers need no host copy once uploaded; streamed layers keep theirs because
+// that is where the copy engine reads them. Core mode keeps the host copy for
+// its CPU FFN. KLLM_KEEP_HOST=1 keeps all copies for A/B tests.
+void qw_gpu_release_host(QwModel *m, const QwGpu *g) {
+    if (!m || !g || g->core_mode || getenv("KLLM_KEEP_HOST")) return;
+    int end = g->streamed && g->stream_from < g->il1 ? g->stream_from : g->il1;
+    for (int il = g->il0; il < end && il < m->hp.n_layer; il++)
+        qw_layer_drop_host(m, il);
 }
 
 // ---- state vs weights -----------------------------------------------------

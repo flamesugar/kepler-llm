@@ -27,17 +27,24 @@
   спекультивный decode измерен и на этой карте не окупается.
 - **Память и оффлоад:** на 8 ГБ VRAM Qwen3.5-4B Q4_K_M (2.74 ГБ) влезает
   целиком, ctx 16k занимает ~5–6 ГБ; когда свободной VRAM мало, работает
-  авто-выбор host-RAM streaming (`KLLM_STREAM`/`HostBudget`: 4B ctx 512 —
-  12 резидентных слоёв и 20 streamed) с откатом на partial/core offload.
+  авто-выбор host-RAM streaming (`KLLM_STREAM`/`HostBudget`) с откатом на
+  partial/core offload. На текущей карте (GT 740M 2 ГБ, 8 ГБ RAM) 4B ctx 512
+  по умолчанию идёт partial offload (5 слоёв GPU / 27 CPU, ~5 tok/s):
+  streaming больше не дублирует веса в pinned-слэбах, а копирует их из уже
+  занятых host-буферов модели; авто-режим выбирает его только если в VRAM
+  помещается хотя бы половина слоёв (при 3/32 — 2.4 ГБ/токен по PCIe,
+  ~1.2 tok/s, медленнее CPU). Явный `KLLM_STREAM` доступен всегда и после
+  успешной проверки состояния освобождает host-копии резидентных слоёв.
   Приоритет `KLLM_CPU`/`KLLM_GPU_LAYERS=0` > `KLLM_DEVICES` >
   `KLLM_STREAM` > `KLLM_GPU_LAYERS` > авто закрыт чистой функцией
   `host_plan_choose`/`host_plan_from_env` (`test_host_budget`, включая
   `KLLM_NO_STREAM`), а живой `test_stream` проверяет те же комбинации на
-  модели (включая бит-в-бит токены stream→partial/split) и `rt_model_stream_from`.
-  Остаётся закрыть тестами снимки streamed/split/partial-сессий.
-  Идеи FreeToken (кэш активных экспертов, double-buffered подкачка,
-  динамическое перераспределение VRAM между KV и весами, anchor-снимки)
-  учитываем как ориентир для будущих MoE-архитектур, не как зависимость.
+  модели (включая бит-в-бит токены stream→partial/split), повторное
+  использование host-весов и `rt_model_stream_from`. Остаётся закрыть
+  тестами снимки streamed/split/partial-сессий. Идеи FreeToken (кэш активных
+  экспертов, double-buffered подкачка, динамическое перераспределение VRAM
+  между KV и весами, anchor-снимки) учитываем как ориентир для будущих
+  MoE-архитектур, не как зависимость.
 - **Общие операции:** `BackendOps` расширять только при реальном дублировании
   между адаптерами. Attention/rope/conv не тащить в таблицу ради полноты:
   в vision attention — это два GEMM, в ONNX — граф.

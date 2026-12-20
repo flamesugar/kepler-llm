@@ -2,11 +2,12 @@
 //
 // The resident weights handle produces reference logits for a short sequence.
 // A second handle keeps only the first half of the layers in VRAM and streams
-// the rest from pinned host slabs into two VRAM slots; after batched prefill
-// and per-token decode its logits must match the resident reference bit for
-// bit (same kernels, same bytes, only the copy timing differs). A third handle
-// streams every layer (no resident prefix). Also checks that the streaming
-// path actually copied bytes and kept the per-layer slabs in host memory.
+// the rest from the model's host weight buffers into two VRAM slots; after
+// batched prefill and per-token decode its logits must match the resident
+// reference bit for bit (same kernels, same bytes, only the copy timing
+// differs). A third handle streams every layer (no resident prefix). Also
+// checks that the streaming path actually copied bytes and kept the per-layer
+// host sources in place (no duplicate slabs).
 #include "forward.h"
 #include "runtime.h"
 #include "gpu_model.h"
@@ -107,8 +108,8 @@ int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
-    // Both handles need the host copies of the weights: the resident one to
-    // upload everything, the streamed one to pack its pinned slabs.
+    // Both handles use the same model handle: the resident one uploads from
+    // the host copies, the streamed one reuses them as its copy source.
     setenv("KLLM_KEEP_HOST", "1", 1);
     setenv("KLLM_VISION", "0", 1);
 
@@ -178,12 +179,12 @@ int main(int argc, char **argv) {
             double slab_mb = 0;
             for (int il = g->stream_from; il < g->n_layer; il++)
                 slab_mb += (double)g->stream_host_bytes[il] / 1048576.0;
-            printf("     [%s] stream_from=%d slot=%.1f MB slabs=%.1f MB copies=%llu moved=%.1f MB maxdiff=%.3g\n",
+            printf("     [%s] stream_from=%d slot=%.1f MB streamed=%.1f MB copies=%llu moved=%.1f MB maxdiff=%.3g\n",
                    label, g->stream_from, g->stream_slot_bytes / 1048576.0,
                    slab_mb,
                    g->stream_copies, g->stream_bytes_moved / 1048576.0, worst);
-            // The planner's per-layer slab estimate must mirror the packer
-            // exactly; a loader decides host RAM from it before allocating.
+            // The planner's per-layer slot estimate must mirror the packer
+            // exactly; the loader sizes the VRAM slots from it.
             {
                 size_t planned = 0, actual = 0;
                 int plan_ok = 1;
@@ -195,9 +196,9 @@ int main(int argc, char **argv) {
                         actual += g->stream_host_bytes[il];
                     }
                 }
-                check(plan_ok, "every layer reports a streamable host slab size");
+                check(plan_ok, "every layer reports a streamable slot size");
                 check(planned == actual,
-                      "planned host slab bytes match the packed slabs");
+                      "planned slot bytes match the streamed layer layout");
             }
             check(g->streamed && g->stream_from == resident, "handle is in streaming mode");
             check(g->max_k >= (m.hp.n_ff > m.hp.n_embd ? m.hp.n_ff : m.hp.n_embd) &&
@@ -207,7 +208,8 @@ int main(int argc, char **argv) {
                   "streamed layers were copied through the VRAM slots");
             check(g->stream_bytes_moved >= g->stream_slot_bytes, "copy traffic covers a slot pack");
             if (resident < nl)
-                check(g->stream_host[resident] != NULL, "streamed layer has a host slab");
+                check(g->stream_items_n[resident] > 0,
+                      "streamed layer reads its host weights directly");
         }
         if (st) qw_state_free(st, &m);
         if (s) qw_gpu_state_free(s);

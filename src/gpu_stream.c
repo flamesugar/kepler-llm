@@ -2,8 +2,9 @@
 //
 // Large models do not always fit in VRAM even when every layer fits alone.
 // Instead of dropping layers to the CPU, layers [stream_from, n_layer) keep
-// their big matrices in a pinned host slab (in the exact byte layout the
-// kernels read) and copy them into one of two VRAM slots:
+// their big matrices in the model's existing host weight buffers (plus a
+// small packed-scales buffer for (scale,min) formats) and copy them into one
+// of two VRAM slots:
 //
 //   pass_begin       prefetch the first streamed layer into slot 0
 //   layer_begin il   compute waits for slot ready; patch the layer's tensor
@@ -25,73 +26,110 @@
 
 static size_t up256(size_t v) { return (v + 255u) & ~(size_t)255u; }
 
+static void stream_layer_clear_items(QwGpu *g, int il) {
+    if (!g || il < 0 || il >= QW_MAX_LAYER) return;
+    for (int i = 0; i < g->stream_items_n[il]; i++) {
+        QwStreamItem *it = &g->stream_items[il][i];
+        if (it->owned_s) {
+            if (it->s_pinned) gpu_host_free(it->owned_s);
+            else free(it->owned_s);
+        }
+        memset(it, 0, sizeof *it);
+    }
+    g->stream_items_n[il] = 0;
+    g->stream_host_bytes[il] = 0;
+}
+
 int qw_gpu_stream_pack_layer(QwGpu *g, int il, GpuTensor **mats,
                              QTensor **srcs, const char **names, int n) {
     if (!g || il < g->il0 || il >= g->il1 || il >= QW_MAX_LAYER || n <= 0 ||
         n > QW_STREAM_MAX_ITEMS)
         return -1;
-    if (g->stream_host[il]) {   // a layer is packed once
+    if (g->stream_items_n[il]) {   // a layer is packed once
         fprintf(stderr, "stream layer %d packed twice\n", il);
         return -1;
     }
-    size_t soff[QW_STREAM_MAX_ITEMS] = {0}, qoff[QW_STREAM_MAX_ITEMS] = {0};
-    size_t sb[QW_STREAM_MAX_ITEMS] = {0}, qb[QW_STREAM_MAX_ITEMS] = {0};
     size_t off = 0;
     for (int i = 0; i < n; i++) {
-        if (!mats[i] || !srcs[i]) return -1;
-        sb[i] = gpu_tensor_sbytes(srcs[i]);
-        qb[i] = gpu_tensor_qbytes(srcs[i]);
-        if (!qb[i]) {
+        if (!mats[i] || !srcs[i]) {
+            stream_layer_clear_items(g, il);
+            return -1;
+        }
+        QTensor *t = srcs[i];
+        size_t sb = gpu_tensor_sbytes(t);
+        size_t qb = gpu_tensor_qbytes(t);
+        if (!qb) {
             fprintf(stderr, "stream %s: no packed data\n",
                     names && names[i] ? names[i] : "?");
+            stream_layer_clear_items(g, il);
             return -1;
         }
-        if (sb[i]) { off = up256(off); soff[i] = off; off += up256(sb[i]); }
+        const void *s_host = NULL, *q_host = NULL;
+        int pack_s = 0;
+        if (gpu_tensor_host_src(t, &s_host, &q_host, &pack_s)) {
+            fprintf(stderr, "stream %s: no host source\n",
+                    names && names[i] ? names[i] : "?");
+            stream_layer_clear_items(g, il);
+            return -1;
+        }
+        void *owned_s = NULL;
+        int pinned = 0;
+        if (sb && pack_s) {
+            if (gpu_host_alloc(sb, &owned_s)) {
+                owned_s = malloc(sb);
+                pinned = 0;
+                if (!owned_s) {
+                    fprintf(stderr, "stream layer %d: %zu bytes scales: %s\n",
+                            il, sb, gpu_last_error());
+                    stream_layer_clear_items(g, il);
+                    return -1;
+                }
+            } else {
+                pinned = 1;
+            }
+            if (gpu_tensor_pack_scales(t, owned_s)) {
+                if (pinned) gpu_host_free(owned_s); else free(owned_s);
+                stream_layer_clear_items(g, il);
+                return -1;
+            }
+            s_host = owned_s;
+        } else if (sb && !s_host) {
+            stream_layer_clear_items(g, il);
+            return -1;
+        }
+        size_t soff = 0, qoff = 0;
+        if (sb) {
+            off = up256(off);
+            soff = off;
+            off += up256(sb);
+        }
         off = up256(off);
-        qoff[i] = off;
-        off += qb[i];
-    }
-    void *slab = NULL;
-    int pinned = 1;
-    if (gpu_host_alloc(off, &slab)) {
-        slab = malloc(off);
-        pinned = 0;
-        if (!slab) {
-            fprintf(stderr, "stream layer %d: %zu bytes: %s\n", il, off, gpu_last_error());
-            return -1;
-        }
-        fprintf(stderr, "stream layer %d: %zu bytes: pinned alloc failed (%s); "
-                        "using pageable memory (slower copies)\n",
-                il, off, gpu_last_error());
-    }
-    for (int i = 0; i < n; i++) {
-        char *base = (char *)slab;
-        if (gpu_tensor_pack_host(srcs[i], sb[i] ? base + soff[i] : NULL,
-                                 base + qoff[i])) {
-            fprintf(stderr, "stream %s: cannot pack %s\n",
-                    names && names[i] ? names[i] : "?", qf_name(srcs[i]->fmt));
-            if (pinned) gpu_host_free(slab); else free(slab);
-            return -1;
-        }
+        qoff = off;
+        off += qb;
+
+        QwStreamItem *it = &g->stream_items[il][i];
+        it->t = mats[i];
+        it->s_host = s_host;
+        it->q_host = q_host;
+        it->owned_s = owned_s;
+        it->s_pinned = (unsigned char)pinned;
+        it->soff = soff;
+        it->qoff = qoff;
+        it->sbytes = sb;
+        it->qbytes = qb;
+        it->has_s = sb != 0;
+        g->stream_items_n[il] = i + 1;
+
         GpuTensor *d = mats[i];
-        QTensor *t = srcs[i];
         d->fmt = t->fmt;
         d->M = t->Mp;
         d->Mlog = t->M;
         d->K = t->K;
         d->s = d->mn = d->q = 0;
         d->ready = 0;
-        QwStreamItem *it = &g->stream_items[il][i];
-        it->t = d;
-        it->soff = soff[i]; it->qoff = qoff[i];
-        it->sbytes = sb[i]; it->qbytes = qb[i];
-        it->has_s = sb[i] != 0;
     }
-    g->stream_host[il] = slab;
-    g->stream_host_bytes[il] = off;
-    g->stream_host_pinned[il] = (unsigned char)pinned;
-    g->stream_items_n[il] = n;
     if (off > g->stream_slot_bytes) g->stream_slot_bytes = off;
+    g->stream_host_bytes[il] = off;
     g->streamed = 1;
     return 0;
 }
@@ -139,18 +177,31 @@ void qw_gpu_stream_free(QwGpu *g) {
         g->stream_used_valid[i] = 0;
     }
     if (g->stream_copy) { gpu_stream_destroy(g->stream_copy); g->stream_copy = NULL; }
-    for (int il = g->il0; il < g->il1 && il < QW_MAX_LAYER; il++) {
-        if (g->stream_host[il]) {
-            if (g->stream_host_pinned[il]) gpu_host_free(g->stream_host[il]);
-            else free(g->stream_host[il]);
-            g->stream_host[il] = NULL;
-        }
-        g->stream_host_bytes[il] = 0;
-        g->stream_host_pinned[il] = 0;
-        g->stream_items_n[il] = 0;
-    }
+    for (int il = g->il0; il < g->il1 && il < QW_MAX_LAYER; il++)
+        stream_layer_clear_items(g, il);
     g->stream_prefetch_il = -1;
     g->stream_prefetch_slot = -1;
+}
+
+// Copy every matrix of layer `il` into the VRAM slot. `sync` uses blocking
+// copies for the fallback path; otherwise the copies run on `stream`.
+static int stream_copy_layer(QwGpu *g, int il, int slot, int sync, void *stream) {
+    unsigned long long base = g->d_stream_slot[slot];
+    int n = g->stream_items_n[il];
+    for (int i = 0; i < n; i++) {
+        QwStreamItem *it = &g->stream_items[il][i];
+        if (it->has_s) {
+            int r = sync ? gpu_mem_h2d(base + it->soff, it->s_host, it->sbytes)
+                         : gpu_mem_h2d_on(base + it->soff, it->s_host,
+                                          it->sbytes, stream);
+            if (r) return -1;
+        }
+        int r = sync ? gpu_mem_h2d(base + it->qoff, it->q_host, it->qbytes)
+                     : gpu_mem_h2d_on(base + it->qoff, it->q_host,
+                                      it->qbytes, stream);
+        if (r) return -1;
+    }
+    return 0;
 }
 
 // Queue the copy of layer `il` into `slot` on the copy stream. The copy waits
@@ -167,8 +218,7 @@ static int stream_prefetch(QwGpu *g, int il, int slot) {
             return -1;
         }
     }
-    if (gpu_mem_h2d_on(g->d_stream_slot[slot], g->stream_host[il],
-                       g->stream_host_bytes[il], g->stream_copy)) {
+    if (stream_copy_layer(g, il, slot, 0, g->stream_copy)) {
         fprintf(stderr, "stream copy layer %d: %s\n", il, gpu_last_error());
         return -1;
     }
@@ -187,7 +237,7 @@ void qw_gpu_stream_pass_begin(QwGpu *g) {
     if (!g || !g->streamed) return;
     g->stream_prefetch_il = -1;
     g->stream_prefetch_slot = -1;
-    if (g->stream_from < g->il1 && g->stream_host[g->stream_from])
+    if (g->stream_from < g->il1 && g->stream_items_n[g->stream_from])
         stream_prefetch(g, g->stream_from, 0);
 }
 
@@ -196,8 +246,7 @@ void qw_gpu_stream_pass_begin(QwGpu *g) {
 static void stream_load_sync(QwGpu *g, int il, int slot) {
     if (g->stream_used_valid[slot] && gpu_compute_stream())
         gpu_stream_wait_event(gpu_compute_stream(), g->stream_used[slot]);
-    if (gpu_mem_h2d(g->d_stream_slot[slot], g->stream_host[il],
-                    g->stream_host_bytes[il])) {
+    if (stream_copy_layer(g, il, slot, 1, NULL)) {
         fprintf(stderr, "stream sync copy layer %d: %s\n", il, gpu_last_error());
         return;
     }
@@ -234,7 +283,7 @@ void qw_gpu_stream_layer_begin(QwGpu *g, int il) {
     // layer's compute because the copy stream only waits for the event that
     // freed that other slot.
     int next = il + 1;
-    if (next < g->il1 && g->stream_host[next]) {
+    if (next < g->il1 && g->stream_items_n[next]) {
         int nslot = (next - g->stream_from) % QW_STREAM_SLOTS;
         // On failure layer_begin(next) falls back to stream_load_sync.
         (void)stream_prefetch(g, next, nslot);

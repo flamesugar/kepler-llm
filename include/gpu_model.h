@@ -9,11 +9,16 @@
 #define QW_STREAM_SLOTS 2
 #define QW_STREAM_MAX_ITEMS 8
 
-// One big matrix of a streamed layer: its bytes live in a pinned host slab at
-// [soff, soff+sbytes) + [qoff, qoff+qbytes) and are copied into the same
-// offsets of whichever VRAM slot is active for the layer.
+// One big matrix of a streamed layer: host pointers refer to the model's
+// existing weight buffers (plus a small packed-scales buffer for (scale,min)
+// formats), and are copied into [soff, soff+sbytes) + [qoff, qoff+qbytes) of
+// whichever VRAM slot is active for the layer.
 typedef struct {
     GpuTensor *t;
+    const void *s_host;
+    const void *q_host;
+    void *owned_s;                 // packed (scale,min) pairs, or NULL
+    unsigned char s_pinned;
     size_t soff, qoff;
     size_t sbytes, qbytes;
     int has_s;
@@ -32,7 +37,7 @@ typedef struct {
     unsigned long long d_q_norm, d_k_norm;
     int ready;                          // attention/GDN part is resident
     int ffn_ready;                      // FFN matrices are resident too
-    int streamed;                       // matrices live in a host slab + VRAM slot
+    int streamed;                       // matrices live in host weights + VRAM slot
 } QwGpuLayer;
 
 // Uploaded once per model and shared by every session. Holds no per-sequence
@@ -60,18 +65,17 @@ typedef struct {
     int full_ready;                    // set when the whole chain is resident
 
     // ---- host-RAM layer streaming (qw_gpu_new_stream) ---------------------
-    // Layers [stream_from, n_layer) keep their big matrices in a pinned host
-    // slab and copy them into one of QW_STREAM_SLOTS VRAM slots before use;
-    // norms and other small f32 vectors stay resident. One forward pass at a
-    // time may use a weights handle (all sessions are serialized by the
-    // process), so the double-buffer state lives here.
+    // Layers [stream_from, n_layer) keep their big matrices in the model's
+    // host weight buffers and copy them from there into one of
+    // QW_STREAM_SLOTS VRAM slots before use; norms and other small f32
+    // vectors stay resident. One forward pass at a time may use a weights
+    // handle (all sessions are serialized by the process), so the
+    // double-buffer state lives here.
     int stream_from;                   // == n_layer when nothing is streamed
     int streamed;                      // 1 when at least one layer is streamed
     size_t stream_slot_bytes;          // largest layer pack copied into a slot
     unsigned long long d_stream_slot[QW_STREAM_SLOTS];
-    void *stream_host[QW_MAX_LAYER];   // pinned (or plain) host slab per layer
-    size_t stream_host_bytes[QW_MAX_LAYER];
-    unsigned char stream_host_pinned[QW_MAX_LAYER];
+    size_t stream_host_bytes[QW_MAX_LAYER];   // logical slot bytes per layer
     int stream_items_n[QW_MAX_LAYER];
     QwStreamItem stream_items[QW_MAX_LAYER][QW_STREAM_MAX_ITEMS];
     void *stream_copy;                 // non-blocking H2D prefetch stream
@@ -142,11 +146,15 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0);
 // whole suffix of layers to one oversized FFN.
 QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu);
 // Host-RAM streaming: layers [0, resident_layers) live fully in VRAM, layers
-// [resident_layers, n_layer) run on the GPU too but their big matrices are
-// kept in pinned host RAM and prefetched layer-by-layer into two VRAM slots
-// (double buffering: the next layer copies while the current one computes).
-// resident_layers >= n_layer is equivalent to qw_gpu_new().
+// [resident_layers, n_layer) run on the GPU too but their big matrices stay in
+// the model's host weight buffers and are prefetched layer-by-layer into two
+// VRAM slots (double buffering: the next layer copies while the current one
+// computes). resident_layers >= n_layer is equivalent to qw_gpu_new().
 QwGpu *qw_gpu_new_stream(QwModel *m, int max_t, int resident_layers);
+// Release the host copies of layers whose weights now live only on the GPU
+// (all resident layers; streamed layers keep their host source). Call after
+// the state probe succeeds so a failed GPU plan can still fall back to CPU.
+void qw_gpu_release_host(QwModel *m, const QwGpu *g);
 // Layer split: layers [il0, il1) live on device slot `dev_slot`. Only the
 // stage that owns the LM head uploads token_embd/output/output_norm; every
 // stage uploads its own layer weights, norms and the RoPE table.
@@ -162,9 +170,9 @@ void   qw_gpu_stream_layer_begin(QwGpu *g, int il);
 void   qw_gpu_stream_layer_end(QwGpu *g, int il);
 int    qw_gpu_stream_pack_layer(QwGpu *g, int il, GpuTensor **mats,
                                 QTensor **srcs, const char **names, int n);
-// Exact pinned host bytes a streamed layer needs (the packed big matrices,
-// without KV/state/norms). Mirrors qw_gpu_stream_pack_layer() and lets the
-// loader plan host RAM before any slab is allocated.
+// Exact slot bytes a streamed layer needs (the packed big matrices, without
+// KV/state/norms). Mirrors qw_gpu_stream_pack_layer() so the planner sizes
+// the VRAM slots from the same layout.
 size_t qw_gpu_stream_layer_bytes(const QwModel *m, int il);
 int    qw_gpu_stream_init(QwGpu *g);
 void   qw_gpu_stream_free(QwGpu *g);

@@ -167,7 +167,9 @@ void gpu_stream_destroy(void *stream) {
 
 int gpu_mem_h2d_on(unsigned long long dst, const void *src, size_t n, void *stream) {
     int r = GD->h2d_async(&g_drv, dst, src, n, stream ? stream : GS->stream);
-    if (r == -1) r = GD->h2d(&g_drv, dst, src, n);
+    // Pageable host sources can be rejected by the async entry point; a
+    // blocking copy still works (streaming uses existing model weights).
+    if (r) r = GD->h2d(&g_drv, dst, src, n);
     if (r) { snprintf(errbuf, sizeof errbuf, "H2D_on(%zu)=%d", n, r); return -1; }
     return 0;
 }
@@ -189,8 +191,8 @@ int gpu_stream_wait_event(void *stream, void *ev) {
 }
 
 // Exact quantities gpu_upload() transfers for a tensor and a host packer that
-// fills the same byte layout. Host-RAM streaming copies from such a pinned
-// slab into a VRAM slot without going through per-tensor upload logic.
+// fills the same byte layout. Host-RAM streaming copies the same layout from
+// the model's host buffers into a VRAM slot without per-tensor upload logic.
 size_t gpu_tensor_sbytes(const QTensor *t) {
     if (!t || t->M <= 0 || t->K <= 0 || t->fmt == QF_F32) return 0;
     return (size_t)t->Mp * (size_t)t->nb * (t->mn ? 4 : 2);
@@ -224,6 +226,41 @@ static void tensor_src(const QTensor *t, TensorSrc *s) {
         s->mn = t->mn ? (const uint16_t *)((const char *)t->raw_il + scb) : NULL;
         s->q = (const uint8_t *)t->raw_il + scb * (t->mn ? 2 : 1);
     }
+}
+
+// Expose where the existing model buffers hold the device layout. Streaming
+// copies straight from these pointers into its VRAM slot instead of allocating
+// a second host slab, so the model's resident host weights are reused.
+int gpu_tensor_host_src(const QTensor *t, const void **s, const void **q,
+                        int *pack_s) {
+    if (pack_s) *pack_s = 0;
+    if (!t || !s || !q) return -1;
+    *s = NULL;
+    *q = NULL;
+    if (t->fmt == QF_F32) {
+        *q = t->f32_il ? t->f32_il : t->f32;
+        return *q ? 0 : -1;
+    }
+    TensorSrc src;
+    tensor_src(t, &src);
+    *s = src.sc;
+    *q = src.q;
+    if (pack_s) *pack_s = t->mn != NULL;
+    if (!src.q) return -1;
+    if (gpu_tensor_sbytes(t) && !src.sc) return -1;
+    return 0;
+}
+
+int gpu_tensor_pack_scales(const QTensor *t, void *dst_s) {
+    if (!t || !dst_s || t->fmt == QF_F32 || !t->mn) return -1;
+    TensorSrc src;
+    tensor_src(t, &src);
+    if (!src.sc || !src.mn) return -1;
+    size_t n = (size_t)t->Mp * src.nb;
+    uint32_t *sm = (uint32_t *)dst_s;
+    for (size_t i = 0; i < n; i++)
+        sm[i] = (uint32_t)src.sc[i] | ((uint32_t)src.mn[i] << 16);
+    return 0;
 }
 
 int gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q) {

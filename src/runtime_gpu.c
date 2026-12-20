@@ -194,6 +194,7 @@ QwGpu *rt_gpu_new_layers(QwModel *m, int max_t, int il0) {
     QwGpuState *s = qw_gpu_state_new(m, g, max_t);
     if (!s) { qw_gpu_free(g); return NULL; }
     qw_gpu_state_free(s);
+    qw_gpu_release_host(m, g);
     return g;
 }
 
@@ -203,6 +204,7 @@ QwGpu *rt_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu) {
     QwGpuState *s = qw_gpu_state_new(m, g, max_t);
     if (!s) { qw_gpu_free(g); return NULL; }
     qw_gpu_state_free(s);
+    qw_gpu_release_host(m, g);
     return g;
 }
 
@@ -212,6 +214,7 @@ QwGpu *rt_gpu_new_stream(QwModel *m, int max_t, int resident_layers) {
     QwGpuState *s = qw_gpu_state_new(m, g, max_t);
     if (!s) { qw_gpu_free(g); return NULL; }
     qw_gpu_state_free(s);
+    qw_gpu_release_host(m, g);
     return g;
 }
 
@@ -265,6 +268,17 @@ QwGpu *rt_try_auto_stream(RtModel *r, const char *path,
 
     HostBudget hb;
     if (host_budget_from_system(&hb)) host_budget_init(&hb, 0, -1, 0);
+    // Streaming copies from the model's existing host weights instead of
+    // allocating a second pinned slab for every streamed layer. Those bytes
+    // are already resident and part of MemAvailable's drop, so add them back
+    // when testing whether the suffix is affordable; only the small packed
+    // (scale,min) buffers are new host memory.
+    if (streamable && hb.available_mb >= 0) {
+        long long already_mb = 0;
+        for (int il = 0; il < n; il++)
+            already_mb += (long long)((host[il] + ((1ULL << 20) - 1)) >> 20);
+        hb.available_mb += already_mb;
+    }
     unsigned long long host_b = 0, vram_b = 0;
     int k = streamable
         ? host_budget_stream_plan(&hb, vram, host, n,
@@ -286,6 +300,17 @@ QwGpu *rt_try_auto_stream(RtModel *r, const char *path,
                 (unsigned long long)qw_gpu_shared_bytes(&r->m, r->n_ctx) >> 20);
     }
     // k == n would mean the resident plan fits; the caller already tried it.
+    // If less than half the layers fit in VRAM, copying the whole rest over
+    // PCIe every token is slower than computing those FFNs on the CPU from
+    // RAM (measured on the 4B model: 1.2 vs 4.8 tok/s). Leave automatic mode
+    // to partial/core offload there; KLLM_STREAM still selects it explicitly.
+    if (k >= 0 && k < n && k * 2 < n) {
+        if (getenv("KLLM_DBG_PLAN"))
+            fprintf(stderr, "[plan] auto streaming skipped: %d/%d layers resident "
+                            "(streamed %llu MB per token)\n",
+                    k, n, host_suffix[k] >> 20);
+        k = -1;
+    }
     if (k < 0 || k >= n) { free(vram); free(host); free(host_suffix); return NULL; }
 
     QwGpu *g = NULL;
@@ -490,6 +515,7 @@ int rt_gpu_new_split(RtModel *r, const char *dev_env) {
                     i, devs[i], il0[i], il1[i]);
     }
     r->g = r->sg[0];
+    for (int i = 0; i < nd; i++) qw_gpu_release_host(&r->m, r->sg[i]);
     // Leave the calling thread on stage 0; per-call entry points switch slots.
     if (gpu_slot_select(r->sg[0]->dev_slot)) return -1;
     return 0;

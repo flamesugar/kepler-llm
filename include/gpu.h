@@ -137,10 +137,16 @@ int  gpu_mem_h2d_on(unsigned long long dst, const void *src, size_t n, void *str
 int  gpu_event_record_on(void *ev, void *stream);
 int  gpu_stream_wait_event(void *stream, void *ev);
 // Exact device byte layout of a tensor (what gpu_upload transfers) and a host
-// packer that produces it; used by the streaming path for pinned slabs.
+// packer that produces it; used by the streaming path.
 size_t gpu_tensor_sbytes(const QTensor *t);
 size_t gpu_tensor_qbytes(const QTensor *t);
 int  gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q);
+// Host pointers holding the bytes the GPU layout needs: *s/*q point into the
+// model's existing copies when possible (no duplicate slab). When *pack_s is
+// set the caller packs the (scale,min) pairs with gpu_tensor_pack_scales().
+int  gpu_tensor_host_src(const QTensor *t, const void **s, const void **q,
+                         int *pack_s);
+int  gpu_tensor_pack_scales(const QTensor *t, void *dst_s);
 
 // Page-locked host memory (cuMemAllocHost).
 int  gpu_host_alloc(size_t bytes, void **out);

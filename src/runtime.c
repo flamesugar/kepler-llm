@@ -155,7 +155,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         if (gin) {
             // Opt-in host-RAM streaming (KLLM_STREAM=resident layer count):
             // all layers run on the GPU, the non-resident ones are prefetched
-            // layer by layer from pinned host slabs into two VRAM slots.
+            // layer by layer from the model's host weights into two VRAM slots.
             if (hp.kind == HOST_PLAN_STREAM) {
                 const char *se = getenv("KLLM_STREAM");
                 int resident = hp.layers;
@@ -182,10 +182,10 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             }
             if (gin && !r->g && want < 0 && hp.kind == HOST_PLAN_AUTO &&
                 hp.auto_stream) {
-                // The model does not fit fully. Before dropping layers to the
-                // CPU, try keeping every layer on the GPU with the overflow in
-                // pinned host RAM: streaming was measured slightly faster than
-                // a CPU FFN split on the 4B model and keeps the same tokens.
+                // The model does not fit fully. When most layers fit, keep
+                // every layer on the GPU and stream the small overflow from
+                // its existing host weights; if too little fits, the PCIe
+                // traffic loses to CPU FFNs, so the planner rejects it.
                 int resident = 0;
                 unsigned long long host_need = 0;
                 r->g = rt_try_auto_stream(r, path, dev_free, dev_total,
@@ -195,8 +195,8 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                     r->streamed = 1;
                     r->stream_from = resident;
                     fprintf(stderr, "runtime: auto host-RAM streaming: %d layers resident "
-                                    "on GPU, %d streamed from host RAM (slot %.1f MB, "
-                                    "%.1f GB pinned; KLLM_NO_STREAM=1 disables)\n",
+                                    "on GPU, %d streamed from host weights (slot %.1f MB, "
+                                    "%.1f GB reused; KLLM_NO_STREAM=1 disables)\n",
                             resident, n_layer - resident,
                             r->g->stream_slot_bytes / 1048576.0,
                             host_need / 1073741824.0);

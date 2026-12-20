@@ -944,7 +944,7 @@ the split path.
 | `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
 | `KLLM_CPU=1` | CPU only (planner-aware; outranks every other plan) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
-| `KLLM_STREAM=N` | host-RAM streaming: N layers resident in VRAM, the rest copied layer by layer from pinned RAM into two VRAM slots (all layers still run on the GPU); outranks `KLLM_GPU_LAYERS` |
+| `KLLM_STREAM=N` | host-RAM streaming: N layers resident in VRAM, the rest copied layer by layer from the model's existing host weight copies into two VRAM slots (all layers still run on the GPU); outranks `KLLM_GPU_LAYERS` |
 | `KLLM_NO_STREAM=1` | disable the automatic streaming plan when the model does not fit VRAM (falls back to the CPU/GPU split); an explicit `KLLM_STREAM=N` still runs |
 | `KLLM_HOST_RESERVE_MB=N` | host RAM kept free by the streaming planner (default 128) |
 | `KLLM_HOST_BUDGET_MB=N` | override the `MemAvailable` reading used by the streaming planner |
