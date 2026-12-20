@@ -1,11 +1,14 @@
 // chat_voice_loop.c — hands-free Jarvis loop for the interactive chat.
 //
-// Half-duplex on purpose: listen with the existing VAD capture, run one normal
+// Half-duplex by default: listen with the existing VAD capture, run one normal
 // turn, wait for the background TTS to finish, then listen again. The
 // microphone is closed while the answer is generated and spoken, so the model
-// never records its own voice. Ctrl+C leaves hands-free listening and returns
-// to the ordinary prompt; push-to-talk (Ctrl+G) and Ctrl+T keep working there.
-// Spoken controls also include "повтори"/"repeat" to replay the last answer.
+// never records its own voice. With cfg.barge_in and a wake word (opt-in,
+// --barge-in) the microphone stays open during playback: saying the wake word
+// interrupts TTS and starts the next turn; a phrase without it is ignored.
+// Ctrl+C leaves hands-free listening and returns to the ordinary prompt;
+// push-to-talk (Ctrl+G) and Ctrl+T keep working there. Spoken controls also
+// include "повтори"/"repeat" to replay the last answer.
 #include "chat_internal.h"
 #include "speech_text.h"
 #include "kl_util.h"
@@ -24,18 +27,86 @@ static int hf_stop(void *ctx) {
     return g_intr != 0;
 }
 
+// Test seams: the voice loop tests include this file and replace playback
+// with a fake while exercising the barge-in handshake.
+static int (*hf_speak_busy_fn)(void) = chat_speak_busy;
+static int (*hf_speak_stop_fn)(void) = chat_speak_stop;
+
+static int hf_barge_active(const Chat *c) {
+    return c && c->cfg.barge_in && c->cfg.wake_word[0];
+}
+
+typedef struct {
+    int woken;
+} HfBarge;
+
+static int hf_barge_stop(void *ctx) {
+    HfBarge *b = ctx;
+    return g_intr || (!b->woken && !hf_speak_busy_fn());
+}
+
+static void hf_barge_wake(void *ctx) {
+    HfBarge *b = ctx;
+    if (!b || b->woken) return;
+    b->woken = 1;
+    hf_speak_stop_fn();
+}
+
 // Wait for queued speech to finish. Ctrl+C stops playback and leaves the
-// loop; returning 1 tells the caller to stop listening.
-static int hf_wait_speech(void) {
+// loop; returning 1 tells the caller to stop listening. With barge-in
+// enabled the microphone stays open during playback: a phrase starting with
+// the wake word interrupts TTS and is returned in *barge_heard for the loop
+// to process as the next request. The wake callback stops audio as soon as
+// the streaming partial matches; without streaming ASR it stops once the
+// phrase has been transcribed. A capture failure during playback falls back
+// to silent waiting for the rest of this reply.
+static int hf_wait_speech(Chat *c, char **barge_heard) {
+    if (barge_heard) *barge_heard = NULL;
     struct timespec ts = { 0, 50 * 1000 * 1000 };
-    while (chat_speak_busy()) {
+    int use_barge = hf_barge_active(c);
+    int ru = hf_ru(c);
+    for (;;) {
         if (g_intr) {
-            chat_speak_stop();
+            hf_speak_stop_fn();
             return 1;
         }
-        nanosleep(&ts, NULL);
+        if (!hf_speak_busy_fn()) return 0;
+        if (!use_barge) {
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        HfBarge b = {0};
+        int failed = 0, wake_missed = 0;
+        char *heard = chat_voice_listen_wake_ex(20000, &c->cfg, hf_barge_stop,
+                                                &b, &failed, &wake_missed,
+                                                hf_barge_wake, &b);
+        if (g_intr) {
+            free(heard);
+            hf_speak_stop_fn();
+            return 1;
+        }
+        if (heard) {
+            if (!speech_wake_match(heard, c->cfg.wake_word)) {
+                free(heard);
+            } else {
+                hf_speak_stop_fn();
+                if (barge_heard) *barge_heard = heard;
+                else free(heard);
+                return 0;
+            }
+        }
+        if (failed) {
+            // stop_poll ends capture with a failure code when playback
+            // finishes on its own: that is not a microphone error.
+            if (!hf_speak_busy_fn()) return 0;
+            chat_log(ru ? "[hands-free: микрофон недоступен во время озвучки; "
+                          "barge-in выключен до конца ответа]\n"
+                        : "[hands-free: microphone unavailable during playback; "
+                          "barge-in off for the rest of this reply]\n");
+            use_barge = 0;
+        }
+        (void)wake_missed;
     }
-    return g_intr ? 1 : 0;
 }
 
 // ---- spoken scheduler commands --------------------------------------------
@@ -342,26 +413,47 @@ int chat_hands_free_loop(Chat *c) {
     else
         chat_log(ru ? "[hands-free: можно говорить без обращения]\n"
                     : "[hands-free: no wake word, any speech is a request]\n");
+    if (c->cfg.barge_in) {
+        if (!c->cfg.wake_word[0])
+            chat_log(ru ? "[hands-free: barge-in требует слово вызова; выключен]\n"
+                        : "[hands-free: barge-in needs a wake word; disabled]\n");
+        else
+            chat_log(ru ? "[hands-free: barge-in по слову «%s»]\n"
+                        : "[hands-free: barge-in on wake word \"%s\"]\n",
+                     c->cfg.wake_word);
+    }
 
     while (!g_intr) {
-        if (hf_wait_speech()) break;
+        char *barged = NULL;
+        if (hf_wait_speech(c, &barged)) break;
         int failed = 0, wake_missed = 0;
-        char *heard = chat_voice_listen_wake(20000, &c->cfg, hf_stop, NULL,
-                                             &failed, &wake_missed);
-        if (g_intr) break;
-        if (failed) {
-            chat_log(ru ? "[hands-free: микрофон или распознаватель недоступен; "
-                          "режим выключен]\n"
-                        : "[hands-free: microphone or recogniser unavailable; "
-                          "mode off]\n");
-            c->cfg.hands_free = 0;
-            return 0;
+        char *heard = barged;
+        if (heard) {
+            chat_log(ru ? "[hands-free: перебиваю]\n"
+                        : "[hands-free: barge-in]\n");
+        } else {
+            heard = chat_voice_listen_wake(20000, &c->cfg, hf_stop, NULL,
+                                           &failed, &wake_missed);
         }
-        if (wake_missed) {
-            if (c->cfg.wake_word[0])
-                chat_log(ru ? "[hands-free: не услышал wake word]\n"
-                            : "[hands-free: wake word not heard]\n");
-            continue;
+        if (g_intr) {
+            free(heard);
+            break;
+        }
+        if (!barged) {
+            if (failed) {
+                chat_log(ru ? "[hands-free: микрофон или распознаватель недоступен; "
+                              "режим выключен]\n"
+                            : "[hands-free: microphone or recogniser unavailable; "
+                              "mode off]\n");
+                c->cfg.hands_free = 0;
+                return 0;
+            }
+            if (wake_missed) {
+                if (c->cfg.wake_word[0])
+                    chat_log(ru ? "[hands-free: не услышал wake word]\n"
+                                : "[hands-free: wake word not heard]\n");
+                continue;
+            }
         }
         if (!heard) continue;
 
@@ -416,11 +508,10 @@ int chat_hands_free_loop(Chat *c) {
         run_turn(c, request);
         free(request);
         if (g_intr) break;
-        if (hf_wait_speech()) break;
     }
     if (g_intr) {
         g_intr = 0;
-        chat_speak_stop();
+        hf_speak_stop_fn();
         chat_log(ru ? "[hands-free: выключено]\n" : "[hands-free: off]\n");
     }
     c->cfg.hands_free = 0;

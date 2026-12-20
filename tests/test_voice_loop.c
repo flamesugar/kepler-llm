@@ -37,6 +37,12 @@ const char *last_answer(const Chat *c) {
 // the chat frontend (run_turn is stubbed above).
 #include "../tools/chat_voice_loop.c"
 
+// Fake playback for the barge-in test: the reply stays "playing" until the
+// loop stops it through the voice-loop seams.
+static int fake_busy, fake_stop_calls;
+static int fake_speak_busy(void) { return fake_busy; }
+static int fake_speak_stop(void) { fake_stop_calls++; fake_busy = 0; return 1; }
+
 static int fails;
 static void check(int cond, const char *what) {
     printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
@@ -181,6 +187,39 @@ int main(void) {
     ex = chat_hands_free_loop(&c);
     check(ex == 1 && run_turn_calls == 1 && !strcmp(run_turn_last, "сделай это"),
           "loop: built-in wake word and spoken goodbye exits session");
+
+    // Barge-in (opt-in, needs a wake word): while a reply is playing, a
+    // phrase without the wake word is discarded and TTS keeps going; a phrase
+    // starting with the wake word stops TTS and becomes the next request.
+    memset(&c, 0, sizeof c);
+    c.cfg = cfg;
+    c.cfg.hands_free = 1;
+    snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
+    check(!hf_barge_active(&c), "barge: off by default");
+    c.cfg.barge_in = 1;
+    check(hf_barge_active(&c), "barge: active with barge_in and wake word");
+    c.cfg.wake_word[0] = 0;
+    check(!hf_barge_active(&c), "barge: requires a wake word");
+    snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
+    run_turn_calls = 0;
+    run_turn_last[0] = 0;
+    g_intr = 0;
+    hf_speak_busy_fn = fake_speak_busy;
+    hf_speak_stop_fn = fake_speak_stop;
+    fake_busy = 1;
+    fake_stop_calls = 0;
+    put_text(queue,
+             "просто болтовня\n"
+             "Кеплер, открой браузер\n"
+             "Кеплер, стоп\n");
+    ex = chat_hands_free_loop(&c);
+    check(ex == 0 && run_turn_calls == 1 &&
+          !strcmp(run_turn_last, "открой браузер") && fake_stop_calls == 1 &&
+          !fake_busy,
+          "barge: wake word interrupts TTS, other speech is ignored");
+    hf_speak_busy_fn = chat_speak_busy;
+    hf_speak_stop_fn = chat_speak_stop;
+    fake_busy = 0;
 
     // Capture unavailable inside the loop turns hands-free off cleanly.
     run_turn_calls = 0;

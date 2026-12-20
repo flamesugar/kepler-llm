@@ -283,6 +283,13 @@ static void voice_stream_mark_wake(VoiceStream *v, const char *text) {
     if (speech_wake_match(text, v->wake)) v->wake_heard = 1;
 }
 
+static int voice_stream_wake_seen(VoiceStream *v) {
+    pthread_mutex_lock(&v->mu);
+    int seen = v->wake_heard;
+    pthread_mutex_unlock(&v->mu);
+    return seen;
+}
+
 static void *voice_stream_worker(void *arg) {
     VoiceStream *v = arg;
     gpu_bind_thread();
@@ -468,12 +475,21 @@ static void voice_stream_feed(void *ctx, const short *pcm, int n) {
 typedef struct {
     VoiceEarlyVad *early;
     VoiceStream *vs;
+    ChatVoiceWakeFn on_wake;
+    void *wake_ctx;
+    int wake_fired;
 } VoiceProbeCtx;
 
 static int voice_probe_block(void *ctx, const short *pcm, int n,
                              int speech, int silence_ms) {
     VoiceProbeCtx *p = ctx;
-    if (p->vs) voice_stream_feed(p->vs, pcm, n);
+    if (p->vs) {
+        voice_stream_feed(p->vs, pcm, n);
+        if (!p->wake_fired && p->on_wake && voice_stream_wake_seen(p->vs)) {
+            p->wake_fired = 1;
+            p->on_wake(p->wake_ctx);
+        }
+    }
     if (p->early && p->early->stream)
         return voice_early_vad_block(p->early, pcm, n, speech, silence_ms);
     return 0;
@@ -491,7 +507,8 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                                int push_to_talk,
                                void (*on_partial)(void *, const char *),
                                void *pctx, int *failed,
-                               const char *wake_gate, int *wake_missed) {
+                               const char *wake_gate, int *wake_missed,
+                               ChatVoiceWakeFn on_wake, void *wake_ctx) {
     if (failed) *failed = 0;
     if (wake_missed) *wake_missed = 0;
     AudioCapture *cap = audio_capture_open(16000);
@@ -560,7 +577,8 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                             : "[voice: streaming VAD unavailable: %s]\n",
                          verr);
         }
-        VoiceProbeCtx probe = { &early, wake_gated ? &vs : NULL };
+        VoiceProbeCtx probe = { &early, wake_gated ? &vs : NULL,
+                                on_wake, wake_ctx, 0 };
         if (early.stream || wake_gated)
             rc = audio_record_until_silence_probe(cap, 16000, max_ms, hang,
                                                   &clip, stop_poll, ctx,
@@ -574,9 +592,14 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     int wake_heard = 0, stream_failed = 0;
     char stream_err[512] = {0};
     if (wake_gated) {
-        if (voice_stream_finish(&vs, &stream_text, &wake_heard,
-                                stream_err, sizeof stream_err) != 0)
+        if (rc || clip.n == 0) {
+            // Capture stopped by stop_poll (e.g. TTS finished during a
+            // barge-in listen) before any speech: do not spend a model flush.
+            voice_stream_stop(&vs);
+        } else if (voice_stream_finish(&vs, &stream_text, &wake_heard,
+                                       stream_err, sizeof stream_err) != 0) {
             stream_failed = 1;
+        }
     } else if (streaming) {
         voice_stream_stop(&vs);
     }
@@ -635,7 +658,7 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
                                void (*on_partial)(void *, const char *),
                                void *pctx) {
     return record_transcribe(max_ms, cfg, stop_poll, ctx, 1,
-                             on_partial, pctx, NULL, NULL, NULL);
+                             on_partial, pctx, NULL, NULL, NULL, NULL, NULL);
 }
 
 // Hands-free: one silence-terminated turn, no push-to-talk timing. `failed`
@@ -644,15 +667,23 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
 char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
                         int (*stop_poll)(void *), void *ctx, int *failed) {
     return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
-                             failed, NULL, NULL);
+                             failed, NULL, NULL, NULL, NULL);
+}
+
+char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
+                                int (*stop_poll)(void *), void *ctx,
+                                int *failed, int *wake_missed,
+                                ChatVoiceWakeFn on_wake, void *wake_ctx) {
+    const char *wake = cfg && cfg->wake_word[0] ? cfg->wake_word : NULL;
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
+                             failed, wake, wake_missed, on_wake, wake_ctx);
 }
 
 char *chat_voice_listen_wake(int max_ms, const ChatConfig *cfg,
                              int (*stop_poll)(void *), void *ctx,
                              int *failed, int *wake_missed) {
-    const char *wake = cfg && cfg->wake_word[0] ? cfg->wake_word : NULL;
-    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
-                             failed, wake, wake_missed);
+    return chat_voice_listen_wake_ex(max_ms, cfg, stop_poll, ctx,
+                                     failed, wake_missed, NULL, NULL);
 }
 
 char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,

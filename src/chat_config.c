@@ -67,6 +67,7 @@ void chatc_defaults(ChatConfig *c) {
     c->dict_silence = 0;
     c->hands_free = 0;
     c->wake_word[0] = 0;
+    c->barge_in = 0;
     // Speaking costs seconds of CPU/GPU, so it is opt-in: the button works,
     // the automatic mode does not surprise anyone.
     c->speak = 0;
@@ -204,6 +205,8 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         }
         if (strlen(val) >= sizeof c->wake_word) return 1;
         snprintf(c->wake_word, sizeof c->wake_word, "%s", val);
+    } else if (!strcmp(key, "barge_in")) {
+        return parse_bool(val, &c->barge_in);
     } else if (!strcmp(key, "speak")) {
         return parse_bool(val, &c->speak);
     } else if (!strcmp(key, "speak_auto")) {
@@ -338,6 +341,7 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "dict_silence %d\n", c->dict_silence) < 0;
     bad |= fprintf(f, "hands_free %s\n", c->hands_free ? "on" : "off") < 0;
     if (c->wake_word[0]) bad |= fprintf(f, "wake_word %s\n", c->wake_word) < 0;
+    if (c->barge_in) bad |= fprintf(f, "barge_in on\n") < 0;
     for (int i = 0; i < c->policy.n; i++) {
         const ToolPolicyRule *r = &c->policy.v[i];
         bad |= fprintf(f, "policy %s %s %s\n", r->tool, r->resource,
@@ -364,7 +368,7 @@ void chatc_print(FILE *f, const ChatConfig *c) {
                "mouse %s\nupdate_check %s\nlang %s\nasr_model %s\nasr_cmd %s\nasr_auto_pull %s\n"
                "speak %s\nspeak_auto %s\nspeak_model %s\nspeak_max %d\n"
                "place %s\ndict_hold %s\ndict_silence %d\n"
-               "hands_free %s\nwake_word %s\n",
+               "hands_free %s\nwake_word %s\nbarge_in %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
@@ -381,7 +385,8 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off",
             c->dict_silence,
             c->hands_free ? "on" : "off",
-            c->wake_word[0] ? c->wake_word : "any");
+            c->wake_word[0] ? c->wake_word : "any",
+            c->barge_in ? "on" : "off");
     for (int i = 0; i < c->policy.n; i++) {
         const ToolPolicyRule *r = &c->policy.v[i];
         fprintf(f, "policy %s %s %s\n", r->tool, r->resource,

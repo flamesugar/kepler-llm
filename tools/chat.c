@@ -86,6 +86,8 @@ static void usage(const char *a0) {
         "                       listen again (Ctrl+C returns to the prompt)\n"
         "      --wake-word W    require this word at the start of a hands-free\n"
         "                       request (off/any = accept any speech)\n"
+        "      --barge-in       hands-free: interrupt spoken replies when the\n"
+        "                       wake word is heard during playback (opt-in)\n"
         "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
         "      --loopback       record system output (speakers) instead of the mic\n"
         "      --audio-src DEV  capture source for --mic: arecord -D or parec --device\n"
@@ -235,6 +237,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
         else if (!strcmp(a, "--hands-free"))                    { c.cfg.hands_free = 1; }
+        else if (!strcmp(a, "--barge-in"))                      { c.cfg.barge_in = 1; }
         else if (!strcmp(a, "--wake-word"))                     {
             if (strlen(v) >= sizeof c.cfg.wake_word) {
                 fprintf(stderr, "chat: --wake-word too long\n");

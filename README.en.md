@@ -666,7 +666,14 @@ installed it also stops earlier from streaming probabilities and refines the
 clip boundaries before ASR), answers, waits for
 speech playback to finish and listens again
 (half-duplex: the microphone is closed while the reply is generated and
-spoken). Tool approval in this mode is spoken too: say "yes", "no" or
+spoken). Opt-in `--barge-in` (`barge_in on`, `/set barge_in on`) keeps the
+microphone open during playback when a wake word is configured: a phrase
+starting with the wake word stops TTS and becomes the next request (as soon
+as the streaming partial matches with streaming ASR, otherwise after the
+phrase is transcribed); speech without the wake word is ignored. This is
+opt-in without echo cancellation: barge-in needs a wake word, and the
+speaker's own voice may trigger it falsely. Tool approval in this mode is
+spoken too: say "yes", "no" or
 "always" instead of pressing a key (an unclear answer counts as no). Say
 `стоп`/`stop` or press `Ctrl+C` to return to the prompt, `выход`/`exit`
 leaves the session, and `повтори`/`repeat` replays the last answer without a
@@ -853,7 +860,8 @@ same machine).
   `feature_lengths` (steady CPU step ~0.5 s per 640 ms chunk, first chunk
   ~0.7 s while the weight cache is packed; 2.35 s phrase ~2.3–2.4 s). `Ctrl+G` in chat
   (streamed dictation), `--mic`/`--mic-file`, hands-free
-  `--hands-free` (`/hands-free`, optional `--wake-word`),
+  `--hands-free` (`/hands-free`, optional `--wake-word`, barge-in
+  `--barge-in`),
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,
   `tools/asr_native` (in the source tree). Native GigaAM-v4 VAD
   (`src/vad.c`, package `gigaam-vad`, `tools/vad_probe`) shares the 64-mel

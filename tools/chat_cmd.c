@@ -466,7 +466,8 @@ int handle_cmd(Chat *c, char *line) {
                    "max_steps policy compact compact_pct mcp log snap snap_every "
                    "keep_days keep_mb keep_auto mouse update_check model ctx seed lang "
                    "speak speak_auto speak_model speak_max hands_free wake_word "
-                   "asr_model asr_cmd asr_auto_pull dict_hold dict_silence place\n");
+                   "barge_in asr_model asr_cmd asr_auto_pull dict_hold "
+                   "dict_silence place\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying

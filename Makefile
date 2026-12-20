@@ -549,6 +549,9 @@ build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itools -Dmain=kl_test_$*_main -c -o $@ $<
 
+# test_voice_loop includes the loop implementation directly.
+build/tests/test_voice_loop.o: tools/chat_voice_loop.c
+
 build/tests/dispatch.c: tests/gen_suite.py $(wildcard tests/test_*.c) Makefile
 	@mkdir -p $(dir $@)
 	$(PY) tests/gen_suite.py $@

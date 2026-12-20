@@ -48,6 +48,7 @@ static const SRow g_srows[] = {
     { "speak_auto",  "auto-speak replies",   "озвучивать автоматически", 3, 0, 0, 0, 0, 0, 0 },
     { "hands_free",  "hands-free voice",     "голосовой режим",   3, 0, 0, 0, 0, 0, 0 },
     { "wake_word",   "wake word",            "слово вызова",      8, 0, 0, 0, 0, 0, 0 },
+    { "barge_in",    "barge-in by wake word", "перебивать по слову", 3, 0, 0, 0, 0, 0, 0 },
     { "place",       "device layout",        "раскладка",         7, 0, 0, 0, 0, 0, 0 },
     { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
     { "top_k",       "top_k",                "top_k",             2, 0, 0, 0, 0, 1000, 1 },
@@ -102,6 +103,7 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "speak")) return &c->speak;
     if (!strcmp(k, "speak_auto")) return &c->speak_auto;
     if (!strcmp(k, "hands_free")) return &c->hands_free;
+    if (!strcmp(k, "barge_in")) return &c->barge_in;
     return NULL;
 }
 

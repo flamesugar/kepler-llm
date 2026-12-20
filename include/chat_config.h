@@ -44,6 +44,7 @@ typedef struct {
     int  dict_silence;    // ms of silence that ends a dictation turn (0 = 700)
     int  hands_free;      // continuous listen -> answer -> speak loop
     char wake_word[64];   // required leading word; empty = any speech
+    int  barge_in;        // hands-free: interrupt TTS on wake word while speaking
     char place[16];       // auto | voice_gpu | voice_cpu | llm_cpu | sequential
 
     // Spoken replies (native VITS on the ONNX executor).
