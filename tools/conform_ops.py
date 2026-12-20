@@ -407,6 +407,30 @@ def build_cases(h, np, rng):
         {"a": m23, "b": np.array([2.0, -1.0, 0.5], dtype=np.float32)}, ["y"])
     add("matmul_1d_1d", [h.make_node("MatMul", ["a", "b"], ["y"])],
         {"a": v3, "b": np.array([0.5, -1.0, 2.0], dtype=np.float32)}, ["y"])
+
+    # com.microsoft::DynamicQuantizeLSTM, the decoder of GigaAM-v4 RNN-T:
+    # transposed quantized weights, per-column scales, partial sequence_lens,
+    # optional empty inputs for P/sequence_lens.
+    H = 2
+    dl_inits = {
+        "X": rng.standard_normal((2, 2, 3)).astype(np.float32),
+        "Wq": rng.integers(-40, 40, size=(1, 3, 4 * H)).astype(np.int8),
+        "Rq": rng.integers(-40, 40, size=(1, H, 4 * H)).astype(np.int8),
+        "B": (rng.standard_normal((1, 8 * H)) * 0.1).astype(np.float32),
+        "lens": np.array([2, 1], dtype=np.int32),
+        "h0": (rng.standard_normal((1, 2, H)) * 0.1).astype(np.float32),
+        "c0": (rng.standard_normal((1, 2, H)) * 0.1).astype(np.float32),
+        "ws": (rng.random((1, 4 * H)) * 0.02 + 0.005).astype(np.float32),
+        "wz": np.zeros((1, 4 * H), dtype=np.int8),
+        "rs": (rng.random((1, 4 * H)) * 0.02 + 0.005).astype(np.float32),
+        "rz": np.zeros((1, 4 * H), dtype=np.int8),
+    }
+    add("dynamic_quantize_lstm", [h.make_node(
+        "DynamicQuantizeLSTM",
+        ["X", "Wq", "Rq", "B", "lens", "h0", "c0", "", "ws", "wz",
+         "rs", "rz"], ["Y", "Yh", "Yc"], domain="com.microsoft",
+        direction="forward", hidden_size=H,
+        input_forget=0)], dl_inits, ["Y", "Yh", "Yc"])
     return cases
 
 
@@ -443,8 +467,9 @@ def main():
         graph = h.make_graph(
             nodes, name, [], [onnx.ValueInfoProto(name=o) for o in outs],
             initializer=inits)
-        model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)],
-                             producer_name="kepler-conform-ops")
+        model = h.make_model(graph, opset_imports=[
+            h.make_opsetid("", 17), h.make_opsetid("com.microsoft", 1)],
+            producer_name="kepler-conform-ops")
         model.ir_version = 8          # accepted by ORT 1.x and all tooling
         d = os.path.join(tmp, name)
         os.makedirs(d, exist_ok=True)

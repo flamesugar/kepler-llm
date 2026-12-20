@@ -768,6 +768,146 @@ static void check_math_regressions(void) {
     (void)sc;
 }
 
+
+// DynamicQuantizeLSTM (com.microsoft): forward transposed int8 weights with
+// per-column scales/zero points, dynamic uint8 activations, partial
+// sequence_lens. Expected outputs were produced by onnxruntime for exactly
+// these initializers and inputs (conform_ops.py has the randomized case).
+static Buf node_dqlstm(const char *const *in, int nin, const char *out0,
+                       const char *out1, const char *out2, int hidden) {
+    Buf n = {0}, a = {0};
+    for (int i = 0; i < nin; i++) fld_str(&n, 1, in[i]);
+    fld_str(&n, 2, out0);
+    fld_str(&n, 2, out1);
+    fld_str(&n, 2, out2);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, "DynamicQuantizeLSTM");
+    fld_str(&n, 7, "com.microsoft");
+    // direction = "forward"
+    fld_str(&a, 1, "direction");
+    fld_bytes(&a, 4, "forward", 7);
+    fld_varint(&a, 20, 3);                 // AttributeType.STRING
+    fld_msg(&n, 5, &a);
+    free(a.p); a = (Buf){0};
+    // hidden_size = H
+    fld_str(&a, 1, "hidden_size");
+    fld_varint(&a, 3, (uint64_t)hidden);
+    fld_varint(&a, 20, 2);                 // AttributeType.INT
+    fld_msg(&n, 5, &a);
+    free(a.p); a = (Buf){0};
+    // input_forget = 0
+    fld_str(&a, 1, "input_forget");
+    fld_varint(&a, 3, 0);
+    fld_varint(&a, 20, 2);
+    fld_msg(&n, 5, &a);
+    free(a.p);
+    return n;
+}
+
+static void check_dqlstm(void) {
+    const int H = 2;
+    Shape sx = {{2, 2, 3}, 3}, sw = {{1, 3, 4 * 2}, 3};
+    Shape sr = {{1, 2, 4 * 2}, 3}, sb = {{1, 8 * 2}, 2};
+    Shape sl = {{2}, 1}, shc = {{1, 2, 2}, 3}, ssc = {{1, 8}, 2};
+    Shape sy = {{2, 1, 2, 2}, 4}, syh = {{1, 2, 2}, 3};
+
+    static const float xd[12] = {
+        0.1f, -0.2f, 0.3f, -0.4f, 0.5f, -0.6f,
+        0.7f, -0.8f, 0.9f, 1.0f, 0.0f, -1.0f
+    };
+    static int8_t wq[24], rq[16];
+    for (int i = 0; i < 24; i++) wq[i] = (int8_t)(i - 20);
+    for (int i = 0; i < 16; i++) rq[i] = (int8_t)(i - 8);
+    static const float ws[8] = { 0.02f, 0.03f, 0.04f, 0.05f,
+                                 0.06f, 0.07f, 0.08f, 0.09f };
+    static const float rs[8] = { 0.01f, 0.015f, 0.02f, 0.025f,
+                                 0.03f, 0.035f, 0.04f, 0.045f };
+    float bb[16];
+    for (int i = 0; i < 16; i++) bb[i] = ((float)i - 7.5f) * 0.02f;
+    static const int32_t lens[2] = { 2, 1 };
+    static const float h0[4] = { 0.05f, -0.1f, 0.15f, 0.2f };
+    static const float c0[4] = { -0.05f, 0.12f, 0.08f, -0.03f };
+    static const int8_t z8[8] = { 0 };
+
+    Buf tx = tensor_proto("X", ONNX_FLOAT, &sx, xd, sizeof xd);
+    Buf tw = tensor_proto("Wq", ONNX_INT8, &sw, wq, sizeof wq);
+    Buf tr = tensor_proto("Rq", ONNX_INT8, &sr, rq, sizeof rq);
+    Buf tb = tensor_proto("B", ONNX_FLOAT, &sb, bb, sizeof bb);
+    Buf tl = tensor_proto("lens", ONNX_INT32, &sl, lens, sizeof lens);
+    Buf th = tensor_proto("h0", ONNX_FLOAT, &shc, h0, sizeof h0);
+    Buf tc = tensor_proto("c0", ONNX_FLOAT, &shc, c0, sizeof c0);
+    Buf tws = tensor_proto("ws", ONNX_FLOAT, &ssc, ws, sizeof ws);
+    Buf twz = tensor_proto("wz", ONNX_INT8, &ssc, z8, sizeof z8);
+    Buf trs = tensor_proto("rs", ONNX_FLOAT, &ssc, rs, sizeof rs);
+    Buf trz = tensor_proto("rz", ONNX_INT8, &ssc, z8, sizeof z8);
+
+    Buf in_x = value_info("X", ONNX_FLOAT, &sx);
+    Buf in_h = value_info("h0", ONNX_FLOAT, &shc);
+    Buf in_c = value_info("c0", ONNX_FLOAT, &shc);
+    Buf out_y = value_info("Y", ONNX_FLOAT, &sy);
+    Buf out_h = value_info("Yh", ONNX_FLOAT, &syh);
+    Buf out_c = value_info("Yc", ONNX_FLOAT, &syh);
+
+    const char *ins[12] = { "X", "Wq", "Rq", "B", "lens", "h0", "c0", "",
+                            "ws", "wz", "rs", "rz" };
+    Buf node = node_dqlstm(ins, 12, "Y", "Yh", "Yc", H);
+    Buf graph = {0}, model = {0}, opset = {0}, opset2 = {0};
+    fld_msg(&graph, 1, &node);
+    Buf inits[11] = { tx, tw, tr, tb, tl, th, tc, tws, twz, trs, trz };
+    for (int i = 0; i < 11; i++) fld_msg(&graph, 5, &inits[i]);
+    Buf gins[3] = { in_x, in_h, in_c };
+    for (int i = 0; i < 3; i++) fld_msg(&graph, 11, &gins[i]);
+    Buf gouts[3] = { out_y, out_h, out_c };
+    for (int i = 0; i < 3; i++) fld_msg(&graph, 12, &gouts[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 17);
+    fld_msg(&model, 8, &opset);
+    fld_str(&opset2, 1, "com.microsoft");
+    fld_varint(&opset2, 2, 1);
+    fld_msg(&model, 8, &opset2);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "dqlstm: temp file");
+    if (!path) return;
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    check(g != NULL, "dqlstm: model loads");
+    OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+    check(ex != NULL, "dqlstm: exec create");
+    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    int64_t dx[3] = { 2, 2, 3 }, dh[3] = { 1, 2, 2 };
+    check(ox_set_input(ex, "X", ONNX_FLOAT, dx, 3, xd) == 0, "dqlstm: input X");
+    check(ox_set_input(ex, "h0", ONNX_FLOAT, dh, 3, h0) == 0, "dqlstm: input h0");
+    check(ox_set_input(ex, "c0", ONNX_FLOAT, dh, 3, c0) == 0, "dqlstm: input c0");
+    check(ox_run(ex, err, sizeof err) == 0, "dqlstm: run");
+
+    static const float want_y[8] = {
+        0.0098703578f, 0.064902999f, 0.082312457f, 0.062725887f,
+        -0.020949755f, 0.016014863f, 0.0f, 0.0f
+    };
+    static const float want_h[4] = {
+        -0.020949755f, 0.016014863f, 0.082312457f, 0.062725887f
+    };
+    static const float want_c[4] = {
+        -0.049649499f, 0.037538268f, 0.16082284f, 0.11890508f
+    };
+    const OtTensor *y = ox_get(ex, "Y"), *oh = ox_get(ex, "Yh");
+    const OtTensor *oc = ox_get(ex, "Yc");
+    check(y && y->ndim == 4 && y->dim[0] == 2 && y->dim[1] == 1 &&
+          y->dim[2] == 2 && y->dim[3] == 2 && y->nelem == 8,
+          "dqlstm: Y shape");
+    check(y && close_enough(y->data, want_y, 8), "dqlstm: Y values");
+    check(oh && oh->ndim == 3 && oh->dim[0] == 1 && oh->dim[1] == 2 &&
+          oh->dim[2] == 2 && close_enough(oh->data, want_h, 4),
+          "dqlstm: Y_h values");
+    check(oc && close_enough(oc->data, want_c, 4), "dqlstm: Y_c values");
+    ox_free(ex);
+    onnx_free(g);
+    unlink(path);
+    free(path);
+}
+
 int main(void) {
     mi_fill();
     Buf m = build_model();
@@ -1170,6 +1310,7 @@ int main(void) {
     free(path);
     check_regressions();
     check_math_regressions();
+    check_dqlstm();
     printf(fails ? "test_onnx_exec: %d failure(s)\n" : "test_onnx_exec: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

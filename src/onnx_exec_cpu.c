@@ -966,6 +966,354 @@ int ox_exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+// ---- DynamicQuantizeLSTM --------------------------------------------------
+//
+// com.microsoft::DynamicQuantizeLSTM with forward direction. The weights are
+// transposed relative to the standard LSTM: W is [1,input,4H], R is
+// [1,hidden,4H], both quantized per output column (or per tensor), while the
+// activations are dynamically quantized to uint8 per GEMM. Matching that
+// arithmetic (including the global per-step hidden-state quantization) is what
+// keeps the native decoder within rounding distance of onnxruntime.
+
+typedef struct {
+    const OtTensor *scale;
+    const OtTensor *zp;
+    int64_t ndir, ncol;
+    int per_channel;
+} DqlQParams;
+
+static int dql_qparams(const OtTensor *scale, const OtTensor *zp,
+                       int64_t ndir, int64_t ncol, const char *what,
+                       DqlQParams *q, char *err, size_t cap) {
+    if (!scale || scale->dtype != ONNX_FLOAT)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: %s scale must be float", what);
+    if (!zp || (zp->dtype != ONNX_INT8 && zp->dtype != ONNX_UINT8))
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: %s zero point must be int8/uint8", what);
+    int per = 0;
+    if (scale->ndim == 2) {
+        if (scale->dim[0] != ndir || scale->dim[1] != ncol)
+            return ox_fail(err, cap, "DynamicQuantizeLSTM: %s scale shape mismatch", what);
+        per = 1;
+    } else if (scale->ndim == 1) {
+        if (scale->dim[0] != ndir)
+            return ox_fail(err, cap, "DynamicQuantizeLSTM: %s scale shape mismatch", what);
+    } else {
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: %s scale rank %d unsupported",
+                       what, scale->ndim);
+    }
+    if (zp->ndim != scale->ndim)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: %s zero point shape mismatch", what);
+    for (int i = 0; i < scale->ndim; i++)
+        if (zp->dim[i] != scale->dim[i])
+            return ox_fail(err, cap, "DynamicQuantizeLSTM: %s zero point shape mismatch", what);
+    q->scale = scale;
+    q->zp = zp;
+    q->ndir = ndir;
+    q->ncol = ncol;
+    q->per_channel = per;
+    return 0;
+}
+
+static void dql_params_row(const DqlQParams *q, int64_t dir,
+                           float *scale, int32_t *zp, int64_t ncol) {
+    const float *sc = q->scale->data;
+    for (int64_t j = 0; j < ncol; j++) {
+        size_t ix = q->per_channel ? (size_t)(dir * q->ncol + j) : (size_t)dir;
+        scale[j] = sc[ix];
+        zp[j] = ox_zp_at(q->zp, ix);
+    }
+}
+
+// Dynamically quantize the activation block to uint8 the way ORT does for a
+// quantized GEMM: min/max over the whole block, zero included, round-half-even
+// zero point and per-element rounding.
+static void dql_quant_u8(const float *a, size_t n, uint8_t *q,
+                         float *scale_out, int *zp_out) {
+    if (n == 0) { *scale_out = 1.0f; *zp_out = 0; return; }
+    float mn = INFINITY, mx = -INFINITY;
+    for (size_t i = 0; i < n; i++) {
+        float v = a[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    if (mn > 0) mn = 0;
+    if (mx < 0) mx = 0;
+    float scale = mx == mn ? 1.0f : (mx - mn) / 255.0f;
+    float zf = nearbyintf(-mn / scale);
+    if (zf < 0) zf = 0;
+    if (zf > 255) zf = 255;
+    int zp = (int)zf;
+    for (size_t i = 0; i < n; i++) {
+        float v = nearbyintf(a[i] / scale) + (float)zp;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        q[i] = (uint8_t)v;
+    }
+    *scale_out = scale;
+    *zp_out = zp;
+}
+
+// out[j] (+)= (sum_k (qa[k]-azp)*(w[k,j]-wzp[j])) * ascale * wscale[j].
+// The integer accumulation is exact, matching a quantized GEMM kernel.
+static void dql_gemm_row(const uint8_t *qrow, int azp, float ascale,
+                         const OtTensor *w, int64_t K, int64_t N,
+                         const float *wscale, const int32_t *wzp,
+                         int32_t *acc, float *out, int add) {
+    memset(acc, 0, (size_t)N * sizeof *acc);
+    if (w->dtype == ONNX_INT8) {
+        const int8_t *wd = w->data;
+        for (int64_t k = 0; k < K; k++) {
+            int a = (int)qrow[k] - azp;
+            if (!a) continue;
+            const int8_t *wr = wd + (size_t)k * (size_t)N;
+            for (int64_t j = 0; j < N; j++)
+                acc[j] += a * ((int32_t)wr[j] - wzp[j]);
+        }
+    } else {
+        const uint8_t *wd = w->data;
+        for (int64_t k = 0; k < K; k++) {
+            int a = (int)qrow[k] - azp;
+            if (!a) continue;
+            const uint8_t *wr = wd + (size_t)k * (size_t)N;
+            for (int64_t j = 0; j < N; j++)
+                acc[j] += a * ((int32_t)wr[j] - wzp[j]);
+        }
+    }
+    for (int64_t j = 0; j < N; j++) {
+        float v = (float)acc[j] * (ascale * wscale[j]);
+        out[j] = add ? out[j] + v : v;
+    }
+}
+
+static const OtTensor *dql_input(OnnxExec *x, const OnnxNode *n, int idx) {
+    if (idx < 0 || idx >= n->n_inputs || !n->inputs[idx] || !n->inputs[idx][0])
+        return NULL;
+    Entry *e = ox_map_find(x, n->inputs[idx]);
+    return e ? e->t : NULL;
+}
+
+static void dql_emit(OnnxExec *x, const OnnxNode *n, int idx, OtTensor **t,
+                     int *failed) {
+    const char *name = idx < n->n_outputs ? n->outputs[idx] : NULL;
+    if (!name || !*name) { ox_ot_release(*t); *t = NULL; return; }
+    if (ox_map_put(x, name, *t)) { ox_ot_release(*t); *t = NULL; *failed = 1; return; }
+    *t = NULL;
+}
+
+int ox_exec_dynamic_quantize_lstm(OnnxExec *x, const OnnxNode *n,
+                                  char *err, size_t cap) {
+    const OtTensor *X = dql_input(x, n, 0);
+    const OtTensor *W = dql_input(x, n, 1);
+    const OtTensor *R = dql_input(x, n, 2);
+    const OtTensor *B = dql_input(x, n, 3);
+    const OtTensor *lens_t = dql_input(x, n, 4);
+    const OtTensor *ih_t = dql_input(x, n, 5);
+    const OtTensor *ic_t = dql_input(x, n, 6);
+    const OtTensor *P = dql_input(x, n, 7);
+    const OtTensor *ws_t = dql_input(x, n, 8);
+    const OtTensor *wz_t = dql_input(x, n, 9);
+    const OtTensor *rs_t = dql_input(x, n, 10);
+    const OtTensor *rz_t = dql_input(x, n, 11);
+
+    if (!X || !W || !R || !ws_t || !wz_t || !rs_t || !rz_t)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: missing required input");
+    if (X->dtype != ONNX_FLOAT || X->ndim != 3)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: X must be float32 rank 3");
+    if (W->ndim != 3 || R->ndim != 3 ||
+        (W->dtype != ONNX_INT8 && W->dtype != ONNX_UINT8) ||
+        (R->dtype != ONNX_INT8 && R->dtype != ONNX_UINT8))
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: W/R must be quantized rank 3");
+    const OnnxAttr *dir = onnx_attr(n, "direction");
+    if (dir && dir->s && *dir->s && strcmp(dir->s, "forward"))
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: direction '%s' unsupported",
+                       dir->s);
+    int64_t layout = 0;
+    ox_attr_i(n, "layout", &layout);
+    if (layout != 0)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: layout %lld unsupported",
+                       (long long)layout);
+    if (P)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: peephole P unsupported");
+
+    int64_t hidden = 0;
+    if (!ox_attr_i(n, "hidden_size", &hidden) || hidden <= 0)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: hidden_size missing");
+    int64_t input_forget = 0, clip = 0;
+    ox_attr_i(n, "input_forget", &input_forget);
+    ox_attr_i(n, "clip", &clip);
+
+    int64_t ndir = W->dim[0];
+    int64_t N = 4 * hidden;
+    if (ndir != 1 || R->dim[0] != 1)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: only forward single-direction is implemented");
+    int64_t seq = X->dim[0], batch = X->dim[1], input = X->dim[2];
+    if (W->dim[1] != input || W->dim[2] != N ||
+        R->dim[1] != hidden || R->dim[2] != N)
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: W/R shape does not match X/hidden_size");
+    if (B && (B->dtype != ONNX_FLOAT || B->ndim != 2 ||
+              B->dim[0] != ndir || B->dim[1] != 2 * N))
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: B must be float32 [1,8H]");
+    if (ih_t && (ih_t->dtype != ONNX_FLOAT || ih_t->ndim != 3 ||
+                 ih_t->dim[0] != ndir || ih_t->dim[1] != batch ||
+                 ih_t->dim[2] != hidden))
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: initial_h shape mismatch");
+    if (ic_t && (ic_t->dtype != ONNX_FLOAT || ic_t->ndim != 3 ||
+                 ic_t->dim[0] != ndir || ic_t->dim[1] != batch ||
+                 ic_t->dim[2] != hidden))
+        return ox_fail(err, cap, "DynamicQuantizeLSTM: initial_c shape mismatch");
+
+    DqlQParams wp, rp;
+    if (dql_qparams(ws_t, wz_t, ndir, N, "W", &wp, err, cap) ||
+        dql_qparams(rs_t, rz_t, ndir, N, "R", &rp, err, cap))
+        return -1;
+
+    int64_t y4[4] = { seq, 1, batch, hidden };
+    int64_t y3[3] = { 1, batch, hidden };
+    OtTensor *oy = ox_ot_new(ONNX_FLOAT, 4, y4);
+    OtTensor *oh = ox_ot_new(ONNX_FLOAT, 3, y3);
+    OtTensor *oc = ox_ot_new(ONNX_FLOAT, 3, y3);
+    if (!oy || !oh || !oc) {
+        ox_ot_release(oy); ox_ot_release(oh); ox_ot_release(oc);
+        return ox_fail(err, cap, "out of memory");
+    }
+
+    int *lens = NULL, *maxseq = NULL;
+    float *h = NULL, *c = NULL, *fh = NULL, *fc = NULL;
+    float *bias = NULL, *wscale = NULL, *rscale = NULL, *pre = NULL;
+    int32_t *wzp = NULL, *rzp = NULL, *acc = NULL;
+    uint8_t *qa = NULL, *qh = NULL;
+    int rc = -1;
+    int failed_emit = 0;
+
+    if (batch > 0) {
+        lens = malloc((size_t)batch * sizeof *lens);
+        h = calloc((size_t)batch * (size_t)hidden, sizeof *h);
+        c = calloc((size_t)batch * (size_t)hidden, sizeof *c);
+        fh = calloc((size_t)batch * (size_t)hidden, sizeof *fh);
+        fc = calloc((size_t)batch * (size_t)hidden, sizeof *fc);
+        qh = malloc((size_t)batch * (size_t)hidden);
+        if (!lens || !h || !c || !fh || !fc || !qh) goto oom;
+        if (ih_t) memcpy(h, ih_t->data, (size_t)batch * (size_t)hidden * sizeof(float));
+        if (ic_t) memcpy(c, ic_t->data, (size_t)batch * (size_t)hidden * sizeof(float));
+        int64_t max_len = 0;
+        for (int64_t b = 0; b < batch; b++) {
+            int64_t l = seq;
+            if (lens_t) {
+                if ((lens_t->dtype != ONNX_INT32 && lens_t->dtype != ONNX_INT64) ||
+                    lens_t->ndim != 1 || lens_t->dim[0] != batch) {
+                    ox_fail(err, cap, "DynamicQuantizeLSTM: sequence_lens shape mismatch");
+                    goto done;
+                }
+                l = ox_i64_at(lens_t, (size_t)b);
+            }
+            if (l < 0 || l > seq) {
+                ox_fail(err, cap, "DynamicQuantizeLSTM: sequence_lens out of range");
+                goto done;
+            }
+            lens[b] = (int)l;
+            if (l > max_len) max_len = l;
+        }
+        if (max_len == 0) { rc = 0; goto done; }
+        maxseq = malloc(sizeof *maxseq);
+        if (!maxseq) goto oom;
+        *maxseq = (int)max_len;
+
+        bias = calloc((size_t)N, sizeof *bias);
+        wscale = malloc((size_t)N * sizeof *wscale);
+        rscale = malloc((size_t)N * sizeof *rscale);
+        wzp = malloc((size_t)N * sizeof *wzp);
+        rzp = malloc((size_t)N * sizeof *rzp);
+        pre = malloc((size_t)N * sizeof *pre);
+        acc = malloc((size_t)N * sizeof *acc);
+        size_t total_rows = (size_t)max_len * (size_t)batch;
+        qa = malloc(total_rows * (size_t)input);
+        if (!bias || !wscale || !rscale || !wzp || !rzp || !pre || !acc || !qa)
+            goto oom;
+        if (B) {
+            const float *bd = B->data;
+            for (int64_t j = 0; j < N; j++) bias[j] = bd[j] + bd[N + j];
+        }
+        dql_params_row(&wp, 0, wscale, wzp, N);
+        dql_params_row(&rp, 0, rscale, rzp, N);
+
+        float xscale;
+        int xzp;
+        dql_quant_u8(X->data, total_rows * (size_t)input, qa, &xscale, &xzp);
+
+        for (int64_t step = 0; step < max_len; step++) {
+            float hscale;
+            int hzp;
+            dql_quant_u8(h, (size_t)batch * (size_t)hidden, qh, &hscale, &hzp);
+            for (int64_t b = 0; b < batch; b++) {
+                if (step >= lens[b]) {
+                    memset(h + (size_t)b * (size_t)hidden, 0,
+                           (size_t)hidden * sizeof(float));
+                    continue;
+                }
+                const uint8_t *qxr = qa + ((size_t)step * (size_t)batch + (size_t)b) *
+                                          (size_t)input;
+                dql_gemm_row(qxr, xzp, xscale, W, input, N, wscale, wzp,
+                             acc, pre, 0);
+                dql_gemm_row(qh + (size_t)b * (size_t)hidden, hzp, hscale,
+                             R, hidden, N, rscale, rzp, acc, pre, 1);
+                for (int64_t j = 0; j < N; j++) pre[j] += bias[j];
+
+                float *cprev = c + (size_t)b * (size_t)hidden;
+                float *hrow = h + (size_t)b * (size_t)hidden;
+                for (int64_t i = 0; i < hidden; i++) {
+                    float pi = pre[i], po = pre[hidden + i];
+                    float pf = pre[2 * hidden + i], pc = pre[3 * hidden + i];
+                    if (clip > 0) {
+                        float cl = (float)clip;
+                        if (pi < -cl) pi = -cl; else if (pi > cl) pi = cl;
+                        if (po < -cl) po = -cl; else if (po > cl) po = cl;
+                        if (pf < -cl) pf = -cl; else if (pf > cl) pf = cl;
+                        if (pc < -cl) pc = -cl; else if (pc > cl) pc = cl;
+                    }
+                    float gi = 1.0f / (1.0f + expf(-pi));
+                    float go = 1.0f / (1.0f + expf(-po));
+                    float gf = input_forget ? (1.0f - gi)
+                                            : 1.0f / (1.0f + expf(-pf));
+                    float gg = tanhf(pc);
+                    float cv = gf * cprev[i] + gi * gg;
+                    float hv = go * tanhf(cv);
+                    cprev[i] = cv;
+                    hrow[i] = hv;
+                }
+                float *yrow = (float *)oy->data +
+                    (((size_t)step * (size_t)batch + (size_t)b) * (size_t)hidden);
+                memcpy(yrow, hrow, (size_t)hidden * sizeof(float));
+                if (step + 1 == lens[b]) {
+                    memcpy(fh + (size_t)b * (size_t)hidden, hrow,
+                           (size_t)hidden * sizeof(float));
+                    memcpy(fc + (size_t)b * (size_t)hidden, cprev,
+                           (size_t)hidden * sizeof(float));
+                }
+            }
+        }
+        memcpy(oh->data, fh, (size_t)batch * (size_t)hidden * sizeof(float));
+        memcpy(oc->data, fc, (size_t)batch * (size_t)hidden * sizeof(float));
+    }
+    rc = 0;
+
+done:
+    free(lens); free(maxseq); free(h); free(c); free(fh); free(fc);
+    free(bias); free(wscale); free(rscale); free(pre);
+    free(wzp); free(rzp); free(acc); free(qa); free(qh);
+    if (rc != 0) {
+        ox_ot_release(oy); ox_ot_release(oh); ox_ot_release(oc);
+        return -1;
+    }
+    dql_emit(x, n, 0, &oy, &failed_emit);
+    dql_emit(x, n, 1, &oh, &failed_emit);
+    dql_emit(x, n, 2, &oc, &failed_emit);
+    if (failed_emit) return ox_fail(err, cap, "out of memory");
+    return 0;
+oom:
+    ox_fail(err, cap, "out of memory");
+    goto done;
+}
+
 // ---- conv -----------------------------------------------------------------
 
 // Shared Conv/ConvTranspose 1-D attributes with their ONNX defaults.

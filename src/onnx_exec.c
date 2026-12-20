@@ -892,6 +892,7 @@ static const OxSimpleOp cpu_simple_ops[] = {
     { "Range", ox_exec_range }, { "Clip", ox_exec_clip }, { "Mod", ox_exec_mod },
     { "MatMul", ox_exec_matmul }, { "MatMulInteger", ox_exec_matmulinteger },
     { "DynamicQuantizeLinear", ox_exec_dynquant },
+    { "DynamicQuantizeLSTM", ox_exec_dynamic_quantize_lstm },
     { "Conv", ox_exec_conv }, { "ConvTranspose", ox_exec_convt },
     { "Constant", ox_exec_constant },
     { "ConstantOfShape", ox_exec_constant_of_shape },
