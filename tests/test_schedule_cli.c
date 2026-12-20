@@ -2757,16 +2757,28 @@ int main(void) {
                has(jline, "\"format\":\"kepler-planner-serve\"") &&
                has(jline, "\"url\":\"http://127.0.0.1:") && sport > 0,
                "planner serve: planner_serve_run prints startup JSON with port");
-            char rbuf[2048];
+            char rbuf[4096];
+            size_t rlen = 0;
             int got_ok = 0;
             if (sport > 0) {
-                int cs = socket(AF_INET, SOCK_STREAM, 0);
+                int cs = -1, connected = 0;
                 struct sockaddr_in sa;
                 memset(&sa, 0, sizeof sa);
                 sa.sin_family = AF_INET;
                 sa.sin_port = htons((uint16_t)sport);
                 sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                if (cs >= 0 && connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0) {
+                for (int i = 0; i < 50 && !connected; i++) {
+                    cs = socket(AF_INET, SOCK_STREAM, 0);
+                    if (cs < 0) break;
+                    if (connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0) {
+                        connected = 1;
+                        break;
+                    }
+                    close(cs);
+                    cs = -1;
+                    sleep_ms(20);
+                }
+                if (connected) {
                     const char *hreq = "GET /api/revision HTTP/1.0\r\n"
                                        "Host: localhost\r\n\r\n";
                     size_t hlen = strlen(hreq), hoff = 0;
@@ -2775,15 +2787,21 @@ int main(void) {
                         if (w <= 0) break;
                         hoff += (size_t)w;
                     }
-                    struct pollfd cp = { cs, POLLIN, 0 };
-                    if (poll(&cp, 1, 3000) > 0) {
-                        ssize_t rn = read(cs, rbuf, sizeof rbuf - 1);
-                        if (rn > 0) {
-                            rbuf[rn] = 0;
-                            got_ok = has(rbuf, "HTTP/1.1 200 OK") &&
-                                     has(rbuf, "\"revision\":");
-                        }
+                    // Headers and body are separate writes; read until the
+                    // body arrives, the peer closes or the deadline expires.
+                    for (int i = 0; i < 100 && rlen < sizeof(rbuf) - 1; i++) {
+                        struct pollfd cp = { cs, POLLIN, 0 };
+                        if (poll(&cp, 1, 100) <= 0) continue;
+                        ssize_t rn = read(cs, rbuf + rlen,
+                                          sizeof(rbuf) - 1 - rlen);
+                        if (rn <= 0) break;
+                        rlen += (size_t)rn;
+                        rbuf[rlen] = 0;
+                        if (strstr(rbuf, "\"revision\":")) break;
                     }
+                    rbuf[rlen] = 0;
+                    got_ok = strstr(rbuf, "HTTP/1.1 200 OK") &&
+                             strstr(rbuf, "\"revision\":");
                 }
                 if (cs >= 0) close(cs);
             }
