@@ -1546,12 +1546,13 @@ int main(void) {
            est.fired == 0,
            "event: stopped process does not refire");
         free(eout); free(eerr); eout = eerr = NULL;
-        for (long long cid = 1; cid <= 3; cid++)
+        for (long long cid = 1; cid <= 3; cid++) {
             ok(agent_schedule_cancel(cid, 0, &eout, &eerr) == 0,
                cid == 1 ? "event: cancel proc trigger"
                         : cid == 2 ? "event: cancel power trigger"
                                    : "event: cancel link trigger");
-        free(eout); free(eerr); eout = eerr = NULL;
+            free(eout); free(eerr); eout = eerr = NULL;
+        }
 
         // malformed stored event fixtures
         ok(mkdir(evbad, 0700) == 0, "event: malformed fixture directory");
