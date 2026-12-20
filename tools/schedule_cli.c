@@ -99,10 +99,11 @@ static int parse_duration(const char *s, int allow_zero, long long *out) {
 }
 
 static int cmd_add(int argc, char **argv, int json) {
-    const char *title = NULL, *message = NULL, *cron = NULL, *watch = NULL;
+    const char *title = NULL, *message = NULL, *cron = NULL, *watch = NULL,
+               *web = NULL;
     long long in = 0, at = 0, every = 0;
     int have_in = 0, have_at = 0, have_every = 0, have_cron = 0,
-        have_watch = 0, endopts = 0;
+        have_watch = 0, have_web = 0, endopts = 0;
     KlBuf pos = {0};
     int rc = 1;
 
@@ -133,6 +134,13 @@ static int cmd_add(int argc, char **argv, int json) {
             if (have_watch) { cli_err("add: --watch given twice"); goto done; }
             watch = argv[i];
             have_watch = 1;
+            continue;
+        }
+        if (!endopts && !strcmp(a, "--web")) {
+            if (++i >= argc) { cli_err("add: --web needs a value"); goto done; }
+            if (have_web) { cli_err("add: --web given twice"); goto done; }
+            web = argv[i];
+            have_web = 1;
             continue;
         }
         if (!endopts && !strcmp(a, "--in")) {
@@ -200,13 +208,21 @@ static int cmd_add(int argc, char **argv, int json) {
         cli_err("add: use either --cron or --every, not both");
         goto done;
     }
+    if (have_watch && have_web) {
+        cli_err("add: use either --watch or --web, not both");
+        goto done;
+    }
     if (have_watch && (have_in || have_at || have_cron || have_every)) {
         cli_err("add: use either --watch or --in/--at/--cron/--every, not both");
         goto done;
     }
-    if (!have_in && !have_at && !have_cron && !have_watch) {
+    if (have_web && (have_in || have_at || have_cron || have_every)) {
+        cli_err("add: use either --web or --in/--at/--cron/--every, not both");
+        goto done;
+    }
+    if (!have_in && !have_at && !have_cron && !have_watch && !have_web) {
         cli_err("add needs --in SECONDS or --at TIMESTAMP "
-                "(or --cron EXPR or --watch PATH)");
+                "(or --cron EXPR or --watch PATH or --web URL)");
         goto done;
     }
     long long now = (long long)time(NULL);
@@ -223,11 +239,14 @@ static int cmd_add(int argc, char **argv, int json) {
     int arc = have_watch
         ? agent_schedule_add_watch(title, msg, watch, now, &id, json, &out,
                                    &err)
-        : have_cron
-          ? agent_schedule_add_cron(title, msg, cron, now, &id, json, &out,
-                                    &err)
-          : agent_schedule_add(title, msg, due, every, now, &id, json, &out,
-                               &err);
+        : have_web
+          ? agent_schedule_add_web(title, msg, web, now, &id, json, &out,
+                                   &err)
+          : have_cron
+            ? agent_schedule_add_cron(title, msg, cron, now, &id, json, &out,
+                                      &err)
+            : agent_schedule_add(title, msg, due, every, now, &id, json, &out,
+                                 &err);
     if (arc != 0) {
         api_err(err);
         free(err);
@@ -427,7 +446,8 @@ static void usage(FILE *f) {
         "usage: kepler schedule <command> [options]\n"
         "  list [--limit N] [--history] [--json]\n"
         "  add MESSAGE|--message TEXT\n"
-        "      (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH)\n"
+        "      (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH |\n"
+        "       --web URL)\n"
         "      [--title TITLE] [--every DURATION] [--json]\n"
         "  cancel ID [--json]\n"
         "  run [--json]                       fire due reminders once\n"
@@ -442,7 +462,9 @@ static void usage(FILE *f) {
         "local time (or @hourly/@daily/@weekly/@monthly/@yearly) and cannot\n"
         "be combined with --in/--at/--every. --watch PATH arms a reminder on\n"
         "file metadata changes (cannot be combined with --in/--at/--cron/\n"
-        "--every). Reminders are stored in local JSONL (default\n"
+        "--every). --web URL polls a page and fires when its readable text\n"
+        "changes (cannot be combined with --in/--at/--cron/--watch/--every).\n"
+        "Reminders are stored in local JSONL (default\n"
         "~/.local/share/kepler/schedule/, override KEPLER_SCHEDULE_DIR).\n"
         "`run` and `daemon` deliver due reminders with notify-send and log\n"
         "them to history; missed repeats collapse into one firing.\n",

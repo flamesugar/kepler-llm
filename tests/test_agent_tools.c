@@ -3719,6 +3719,134 @@ int main(void) {
             unlink(schedfile);
         }
 
+        {   // web-change watches through the tool
+            char webbin[512], webcurl[512];
+            snprintf(webbin, sizeof webbin, "%s/webbin", dir);
+            snprintf(webcurl, sizeof webcurl, "%s/curl", webbin);
+            check(mkdir(webbin, 0700) == 0,
+                  "schedule: create fake curl directory for web tests");
+            const char *fake_curl =
+                "#!/bin/sh\n"
+                "out=\"\"\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  case \"$1\" in\n"
+                "    --output) out=\"$2\"; shift 2 ;;\n"
+                "    *) shift ;;\n"
+                "  esac\n"
+                "done\n"
+                "if [ \"$KEPLER_WEB_FAIL\" = \"1\" ]; then\n"
+                "  echo 'curl: (7) Failed to connect' >&2\n"
+                "  exit 7\n"
+                "fi\n"
+                "printf '%s' \"$KEPLER_WEB_CONTENT\" > \"$out\"\n"
+                "printf '200\\ttext/html\\t\\n'\n";
+            FILE *cf = fopen(webcurl, "w");
+            int cok = cf != NULL;
+            if (cf) { fputs(fake_curl, cf); fclose(cf); }
+            if (cok) cok = chmod(webcurl, 0755) == 0;
+            check(cok, "schedule: install fake curl for web tests");
+
+            const char *old_path = getenv("PATH");
+            char *saved_path = old_path ? strdup(old_path) : NULL;
+            const char *old_wcont = getenv("KEPLER_WEB_CONTENT");
+            char *saved_wcont = old_wcont ? strdup(old_wcont) : NULL;
+            const char *old_wcache = getenv("KEPLER_WEB_CACHE");
+            char *saved_wcache = old_wcache ? strdup(old_wcache) : NULL;
+            const char *old_wfail = getenv("KEPLER_WEB_FAIL");
+            char *saved_wfail = old_wfail ? strdup(old_wfail) : NULL;
+            const char *weburl = "http://93.184.216.34/feed";
+            setenv("KEPLER_WEB_CACHE", "0", 1);
+            setenv("KEPLER_WEB_CONTENT",
+                   "<html><head><title>Feed</title></head>"
+                   "<body>one</body></html>", 1);
+            unsetenv("KEPLER_WEB_FAIL");
+            setenv("PATH", webbin, 1);
+
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"web\":\"%s\",\"in\":5}", weburl);
+            check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+                  has(sres, "cannot be combined with \"in\", \"at\", \"every\" "
+                            "or \"cron\""),
+                  "schedule: add rejects web combined with in");
+            free(sres); sres = NULL;
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"web\":\"%s\",\"cron\":\"@daily\"}",
+                     weburl);
+            check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+                  has(sres, "cannot be combined"),
+                  "schedule: add rejects web combined with cron");
+            free(sres); sres = NULL;
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"web\":\"%s\",\"every\":60}",
+                     weburl);
+            check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+                  has(sres, "cannot be combined"),
+                  "schedule: add rejects web combined with every");
+            free(sres); sres = NULL;
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"web\":\"%s\",\"watch\":\"%s\"}",
+                     weburl, scheddir);
+            check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+                  has(sres, "cannot be combined with \"web\""),
+                  "schedule: add rejects web combined with watch");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"web\":\"\"}", &sres) == -1 &&
+                  has(sres, "needs a non-empty \"web\" URL"),
+                  "schedule: add rejects an empty web URL");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"web\":\"ftp://93.184.216.34/x\"}",
+                  &sres) == -1 &&
+                  has(sres, "valid http:// or https:// URL"),
+                  "schedule: add rejects a non-http web URL");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"web\":\"example.com/feed\"}",
+                  &sres) == -1 &&
+                  has(sres, "valid http:// or https:// URL"),
+                  "schedule: add rejects a web URL without a scheme");
+            free(sres); sres = NULL;
+            setenv("KEPLER_WEB_FAIL", "1", 1);
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"web\":\"%s\"}", weburl);
+            check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+                  has(sres, "cannot watch URL") &&
+                  has(sres, "Failed to connect"),
+                  "schedule: add reports a failed initial web fetch");
+            free(sres); sres = NULL;
+            unsetenv("KEPLER_WEB_FAIL");
+
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"watch page\",\"title\":\"Site\","
+                     "\"web\":\"%s\"}", weburl);
+            check(agent_tool_run("schedule_add", sargs, &sres) == 0 &&
+                  has(sres, "scheduled reminder #1 \"Site\" monitoring ") &&
+                  has(sres, weburl),
+                  "schedule: add stores a web page reminder");
+            free(sres); sres = NULL;
+            snprintf(sargs, sizeof sargs, "web %s [Site]", weburl);
+            check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+                  has(sres, sargs) && has(sres, "watch page"),
+                  "schedule: list shows the web URL and message");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_cancel", "{\"id\":1}", &sres) == 0 &&
+                  has(sres, "cancelled reminder #1 \"Site\""),
+                  "schedule: cancel removes the web reminder");
+            free(sres); sres = NULL;
+
+            if (saved_path) setenv("PATH", saved_path, 1);
+            else unsetenv("PATH");
+            if (saved_wcont) setenv("KEPLER_WEB_CONTENT", saved_wcont, 1);
+            else unsetenv("KEPLER_WEB_CONTENT");
+            if (saved_wcache) setenv("KEPLER_WEB_CACHE", saved_wcache, 1);
+            else unsetenv("KEPLER_WEB_CACHE");
+            if (saved_wfail) setenv("KEPLER_WEB_FAIL", saved_wfail, 1);
+            else unsetenv("KEPLER_WEB_FAIL");
+            free(saved_path); free(saved_wcont);
+            free(saved_wcache); free(saved_wfail);
+        }
+
         char *ssum = agent_tool_summary("schedule_add",
             "{\"title\":\"Tea\\nTime\",\"message\":\"x\",\"in\":5,"
             "\"every\":10}");
@@ -3750,6 +3878,19 @@ int main(void) {
             "{\"message\":\"x\",\"watch\":\"/tmp/a\"}");
         check(ssum && !strcmp(ssum, "schedule_add(Reminder, watch /tmp/a)"),
               "schedule: watch summary defaults the title");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"title\":\"Feed\",\"message\":\"x\","
+            "\"web\":\"http://93.184.216.34/feed\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Feed, web "
+                                    "http://93.184.216.34/feed)"),
+              "schedule: add summary names the web URL");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"message\":\"x\",\"web\":\"http://93.184.216.34/feed\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Reminder, web "
+                                    "http://93.184.216.34/feed)"),
+              "schedule: web summary defaults the title");
         free(ssum);
         ssum = agent_tool_summary("schedule_list",
             "{\"limit\":5,\"history\":true}");

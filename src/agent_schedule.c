@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,9 @@
 #define SCHED_MAX_CRON_MISSED 10000LL
 #define SCHED_MAX_WATCH      AGENT_SCHEDULE_MAX_WATCH
 #define SCHED_WATCH_SIG_MAX  128
+#define SCHED_MAX_WEB        AGENT_SCHEDULE_MAX_WEB
+#define SCHED_WEB_SIG_LEN    16
+#define SCHED_WEB_FETCH_CHARS 48000
 #define SCHED_MAX_STORE      (4u * 1024u * 1024u)
 #define SCHED_MAX_HISTORY    500
 #define SCHED_MAX_HIST_FILE  (2u * 1024u * 1024u)
@@ -52,6 +56,8 @@ typedef struct {
     char *cron;         // optional 5-field cron expression (local time)
     char *watch;        // optional absolute path watched for changes
     char *watch_sig;    // stat signature observed when last armed/fired
+    char *web;          // optional URL watched for content changes
+    char *web_sig;      // FNV-1a content signature observed at last check
     long long created;
     long long updated;
     long long last_fired;
@@ -73,6 +79,7 @@ typedef struct {
     long long next;
     long long missed;
     char *watch;        // optional watched path for file-change triggers
+    char *web;          // optional watched URL for web-change triggers
     char notify[16];    // sent | unavailable | failed
     char *error;
 } HistEvent;
@@ -488,12 +495,80 @@ static int job_is_watch(const SchedJob *j) {
     return j->watch && *j->watch;
 }
 
+static int web_is_valid_url(const char *u) {
+    if (!u || !*u || strlen(u) > SCHED_MAX_WEB || has_control(u)) return 0;
+    if (strncmp(u, "http://", 7) != 0 && strncmp(u, "https://", 8) != 0)
+        return 0;
+    for (const char *p = u; *p; p++)
+        if (*p == ' ' || *p == '\t') return 0;
+    return 1;
+}
+
+static int web_sig_is_valid(const char *s) {
+    if (!s || strlen(s) != SCHED_WEB_SIG_LEN) return 0;
+    for (int i = 0; i < SCHED_WEB_SIG_LEN; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static void web_hash(const char *s, char out[SCHED_WEB_SIG_LEN + 1]) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p;
+         p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    snprintf(out, SCHED_WEB_SIG_LEN + 1, "%016llx",
+             (unsigned long long)h);
+}
+
+// Fetch the page and hash its extracted text. Returns 0 on success, -1 with
+// a short reason (without the leading "ERROR: ") on network/tool failure.
+static int web_fetch_hash(const char *url, char out[SCHED_WEB_SIG_LEN + 1],
+                          char **reason) {
+    if (reason) *reason = NULL;
+    char *body = NULL;
+    int rc = agent_web_fetch(url, SCHED_WEB_FETCH_CHARS, 0, &body);
+    if (rc != 0) {
+        if (reason) {
+            const char *msg = body ? body : "fetch failed";
+            if (!strncmp(msg, "ERROR: ", 7)) msg += 7;
+            *reason = strdup(msg);
+        }
+        free(body);
+        return -1;
+    }
+    web_hash(body ? body : "", out);
+    free(body);
+    return 0;
+}
+
+static int job_is_web(const SchedJob *j) {
+    return j->web && *j->web;
+}
+
+// Re-check a web watcher: returns 1 when content changed (and stores the new
+// signature in j->web_sig), 0 when unchanged or the fetch failed, -1 on OOM.
+static int web_refresh_due(SchedJob *j) {
+    char sig[SCHED_WEB_SIG_LEN + 1];
+    if (web_fetch_hash(j->web, sig, NULL) != 0) return 0;
+    if (j->web_sig && !strcmp(j->web_sig, sig)) return 0;
+    char *ns = strdup(sig);
+    if (!ns) return -1;
+    free(j->web_sig);
+    j->web_sig = ns;
+    return 1;
+}
+
 static int job_is_due_now(const SchedJob *j, long long now) {
     if (job_is_watch(j)) {
         char sig[SCHED_WATCH_SIG_MAX];
         if (watch_sig_of(j->watch, sig, sizeof sig) != 0) return 0;
         return strcmp(sig, j->watch_sig ? j->watch_sig : "") != 0;
     }
+    if (job_is_web(j)) return 0;   // handled in web_refresh_due
     return j->due <= now;
 }
 
@@ -818,7 +893,7 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
     if (!line_is_object(p, len)) return -1;
     KlJsonCur obj = { p, p + len };
     char *title = NULL, *message = NULL, *cron = NULL, *watch = NULL,
-         *watch_sig = NULL;
+         *watch_sig = NULL, *web = NULL, *web_sig = NULL;
     long long id = 0, due = 0, every = 0, created = 0, updated = 0,
               last_fired = 0, fired = 0;
     int bad = get_string(obj, "title", 1, &title) != 0 ||
@@ -826,6 +901,8 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
               get_string(obj, "cron", 0, &cron) != 0 ||
               get_string(obj, "watch", 0, &watch) != 0 ||
               get_string(obj, "watch_sig", 0, &watch_sig) != 0 ||
+              get_string(obj, "web", 0, &web) != 0 ||
+              get_string(obj, "web_sig", 0, &web_sig) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
               get_ll(obj, "due", 0, &due) != 0 ||
               get_ll(obj, "every", 0, &every) != 0 ||
@@ -846,12 +923,19 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
         }
     }
     if (!bad) {
-        if (watch) {
+        if (watch && web) {
+            bad = 1;
+        } else if (watch) {
             if (!watch_is_valid_path(watch) || !watch_sig || !*watch_sig ||
                 strlen(watch_sig) >= SCHED_WATCH_SIG_MAX ||
-                has_control(watch_sig) || due != 0 || every != 0 || cron)
+                has_control(watch_sig) || due != 0 || every != 0 || cron ||
+                web_sig)
                 bad = 1;
-        } else if (watch_sig || due < 1) {
+        } else if (web) {
+            if (!web_is_valid_url(web) || !web_sig_is_valid(web_sig) ||
+                due != 0 || every != 0 || cron || watch_sig)
+                bad = 1;
+        } else if (watch_sig || web_sig || due < 1) {
             bad = 1;
         }
     }
@@ -863,6 +947,8 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
         free(cron);
         free(watch);
         free(watch_sig);
+        free(web);
+        free(web_sig);
         return -1;
     }
     j->id = id;
@@ -873,6 +959,8 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
     j->cron = cron;
     j->watch = watch;
     j->watch_sig = watch_sig;
+    j->web = web;
+    j->web_sig = web_sig;
     j->created = created;
     j->updated = updated;
     j->last_fired = last_fired;
@@ -886,13 +974,14 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
     if (!line_is_object(p, len)) return -1;
     KlJsonCur obj = { p, p + len };
     char *title = NULL, *message = NULL, *notify = NULL, *error = NULL,
-         *watch = NULL;
+         *watch = NULL, *web = NULL;
     long long at = 0, id = 0, due = 0, next = 0, missed = 0;
     int bad = get_string(obj, "title", 1, &title) != 0 ||
               get_string(obj, "message", 1, &message) != 0 ||
               get_string(obj, "notify", 1, &notify) != 0 ||
               get_string(obj, "error", 0, &error) != 0 ||
               get_string(obj, "watch", 0, &watch) != 0 ||
+              get_string(obj, "web", 0, &web) != 0 ||
               get_ll(obj, "at", 0, &at) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
               get_ll(obj, "due", 0, &due) != 0 ||
@@ -904,9 +993,11 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
                                !strcmp(notify, "failed"));
     if (bad || !error || at < 1 || id < 1 || id > SCHED_MAX_ID || due < 1 ||
         (watch && !watch_is_valid_path(watch)) ||
+        (web && !web_is_valid_url(web)) || (watch && web) ||
         !ok_notify || !valid_title(title) || !valid_message(message) ||
         strlen(error) > SCHED_MAX_ERROR || has_control(error)) {
         free(title); free(message); free(notify); free(error); free(watch);
+        free(web);
         return -1;
     }
     h->at = at;
@@ -917,6 +1008,7 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
     h->next = next;
     h->missed = missed;
     h->watch = watch;
+    h->web = web;
     snprintf(h->notify, sizeof h->notify, "%s", notify);
     h->error = error;
     free(notify);
@@ -931,6 +1023,8 @@ static void job_free(SchedJob *j) {
     free(j->cron);
     free(j->watch);
     free(j->watch_sig);
+    free(j->web);
+    free(j->web_sig);
     memset(j, 0, sizeof *j);
 }
 
@@ -945,6 +1039,7 @@ static void hist_free_one(HistEvent *h) {
     free(h->message);
     free(h->error);
     free(h->watch);
+    free(h->web);
     memset(h, 0, sizeof *h);
 }
 
@@ -1103,6 +1198,11 @@ static int job_json(KlBuf *b, const SchedJob *j) {
          kl_buf_s(b, ",\"watch_sig\":") ||
          kl_json_quote(b, j->watch_sig ? j->watch_sig : "")))
         return -1;
+    if (j->web && *j->web &&
+        (kl_buf_s(b, ",\"web\":") || kl_json_quote(b, j->web) ||
+         kl_buf_s(b, ",\"web_sig\":") ||
+         kl_json_quote(b, j->web_sig ? j->web_sig : "")))
+        return -1;
     if (kl_buf_addf(b, ",\"created\":%lld,\"updated\":%lld,"
                        "\"last_fired\":%lld,\"fired\":%lld}",
                     j->created, j->updated, j->last_fired, j->fired))
@@ -1119,6 +1219,8 @@ static int hist_json(KlBuf *b, const HistEvent *h) {
                     h->due, h->next, h->missed) ||
         (h->watch && *h->watch &&
          (kl_buf_s(b, ",\"watch\":") || kl_json_quote(b, h->watch))) ||
+        (h->web && *h->web &&
+         (kl_buf_s(b, ",\"web\":") || kl_json_quote(b, h->web))) ||
         kl_buf_s(b, ",\"notify\":") || kl_json_quote(b, h->notify) ||
         kl_buf_s(b, ",\"error\":") || kl_json_quote(b, h->error ? h->error : "") ||
         kl_buf_c(b, '}'))
@@ -1293,6 +1395,9 @@ static int append_history_human(KlBuf *b, const HistEvent *h) {
     if (h->watch && *h->watch &&
         kl_buf_addf(b, "; watch %s", h->watch) != 0)
         return -1;
+    if (h->web && *h->web &&
+        kl_buf_addf(b, "; web %s", h->web) != 0)
+        return -1;
     if (h->next > 0) {
         fmt_time(h->next, nextb, sizeof nextb);
         if (kl_buf_addf(b, "; next %s", nextb) != 0) return -1;
@@ -1321,7 +1426,8 @@ static int job_cmp(const void *a, const void *b) {
 static long long jobs_next_due(const JobList *l) {
     long long next = 0;
     for (int i = 0; i < l->n; i++) {
-        if (l->v[i].drop || job_is_watch(&l->v[i])) continue;
+        if (l->v[i].drop || job_is_watch(&l->v[i]) ||
+            job_is_web(&l->v[i])) continue;
         if (l->v[i].due > 0 && (next == 0 || l->v[i].due < next))
             next = l->v[i].due;
     }
@@ -1370,21 +1476,22 @@ static int prep_job_text(const char *title_in, const char *message_in,
     return 0;
 }
 
-// Insert a validated job. Takes ownership of title/message/cron/watch/watch_sig.
+// Insert a validated job. Takes ownership of text and trigger fields.
 static int store_new_job(char *title, char *message, char *cron, char *watch,
-                         char *watch_sig, long long due, long long every,
-                         long long now, long long *id_out, int json,
-                         char **out, char **err) {
+                         char *watch_sig, char *web, char *web_sig,
+                         long long due, long long every, long long now,
+                         long long *id_out, int json, char **out, char **err) {
     char *dir = sched_dir();
     if (!dir) {
         free(title); free(message); free(cron); free(watch); free(watch_sig);
+        free(web); free(web_sig);
         return sched_err(err, "ERROR: cannot locate schedule directory "
                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
     }
     int lock = sched_lock_store(dir, err);
     if (lock < 0) {
         free(dir); free(title); free(message); free(cron); free(watch);
-        free(watch_sig);
+        free(watch_sig); free(web); free(web_sig);
         return -1;
     }
     JobList list;
@@ -1415,6 +1522,8 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
     j.cron = cron;
     j.watch = watch;
     j.watch_sig = watch_sig;
+    j.web = web;
+    j.web_sig = web_sig;
     j.created = now;
     j.updated = now;
     if (jobs_push(&list, &j) != 0) {
@@ -1427,6 +1536,8 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
     cron = NULL;
     watch = NULL;
     watch_sig = NULL;
+    web = NULL;
+    web_sig = NULL;
     if (write_jobs(&list, dir, err) != 0) {
         jobs_free(&list);
         goto done;
@@ -1453,6 +1564,10 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
                 *out = kl_asprintf("scheduled reminder #%lld \"%s\" "
                                    "watching %s\n",
                                    id, nj->title, nj->watch);
+            else if (nj->web && *nj->web)
+                *out = kl_asprintf("scheduled reminder #%lld \"%s\" "
+                                   "monitoring %s\n",
+                                   id, nj->title, nj->web);
             else if (nj->cron && *nj->cron)
                 *out = kl_asprintf("scheduled reminder #%lld \"%s\" for %s "
                                    "(%s; cron \"%s\")\n",
@@ -1484,6 +1599,8 @@ done:
     free(cron);
     free(watch);
     free(watch_sig);
+    free(web);
+    free(web_sig);
     return rc;
 }
 
@@ -1513,8 +1630,8 @@ int agent_schedule_add(const char *title_in, const char *message_in,
         return sched_err(err, "ERROR: reminder time is too far in the future "
                              "(limit 10 years).");
     }
-    return store_new_job(title, message, NULL, NULL, NULL, due, every, now,
-                         id_out, json, out, err);
+    return store_new_job(title, message, NULL, NULL, NULL, NULL, NULL, due,
+                         every, now, id_out, json, out, err);
 }
 
 int agent_schedule_add_cron(const char *title_in, const char *message_in,
@@ -1555,8 +1672,8 @@ int agent_schedule_add_cron(const char *title_in, const char *message_in,
         free(title); free(message);
         return sched_err(err, "ERROR: out of memory.");
     }
-    return store_new_job(title, message, cron, NULL, NULL, due, 0, now,
-                         id_out, json, out, err);
+    return store_new_job(title, message, cron, NULL, NULL, NULL, NULL, due,
+                         0, now, id_out, json, out, err);
 }
 
 int agent_schedule_add_watch(const char *title_in, const char *message_in,
@@ -1593,8 +1710,58 @@ int agent_schedule_add_watch(const char *title_in, const char *message_in,
         free(title); free(message); free(path);
         return sched_err(err, "ERROR: out of memory.");
     }
-    return store_new_job(title, message, NULL, path, wsig, 0, 0, now,
-                         id_out, json, out, err);
+    return store_new_job(title, message, NULL, path, wsig, NULL, NULL, 0, 0,
+                         now, id_out, json, out, err);
+}
+
+int agent_schedule_add_web(const char *title_in, const char *message_in,
+                           const char *url_in, long long now,
+                           long long *id_out, int json, char **out,
+                           char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return sched_err(err, "ERROR: invalid current time.");
+    char *title = NULL, *message = NULL;
+    if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
+        return -1;
+    if (!url_in || !*url_in) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: schedule_add needs a non-empty "
+                             "\"web\" URL.");
+    }
+    if (has_control(url_in)) {
+        free(title); free(message);
+        return sched_err(err, "ERROR: web URL contains control characters.");
+    }
+    char *canon = NULL;
+    if (agent_web_canonical_url(url_in, &canon) != 0 || !canon) {
+        free(title); free(message); free(canon);
+        return sched_err(err, "ERROR: schedule_add \"web\" needs a valid "
+                             "http:// or https:// URL.");
+    }
+    if (strlen(canon) > SCHED_MAX_WEB) {
+        free(title); free(message); free(canon);
+        return sched_err(err, "ERROR: web URL is too long (limit %d bytes).",
+                         SCHED_MAX_WEB);
+    }
+    char sig[SCHED_WEB_SIG_LEN + 1], *reason = NULL;
+    if (web_fetch_hash(canon, sig, &reason) != 0) {
+        sched_err(err, "ERROR: cannot watch URL %s: %s", canon,
+                  reason ? reason : "fetch failed.");
+        free(reason);
+        free(title); free(message); free(canon);
+        return -1;
+    }
+    free(reason);
+    char *wsig = strdup(sig);
+    if (!wsig) {
+        free(title); free(message); free(canon);
+        return sched_err(err, "ERROR: out of memory.");
+    }
+    return store_new_job(title, message, NULL, NULL, NULL, canon, wsig, 0, 0,
+                         now, id_out, json, out, err);
 }
 
 int agent_schedule_cancel(long long id, int json, char **out, char **err) {
@@ -1732,6 +1899,9 @@ int agent_schedule_list(long long now, int limit, int history, int json,
             if (job_is_watch(j)) {
                 bad = kl_buf_addf(&b, "#%lld watch %s [%s]\n", j->id,
                                   j->watch, j->title) != 0;
+            } else if (job_is_web(j)) {
+                bad = kl_buf_addf(&b, "#%lld web %s [%s]\n", j->id,
+                                  j->web, j->title) != 0;
             } else if (j->cron && *j->cron) {
                 bad = kl_buf_addf(&b, "#%lld %s (%s, cron \"%s\") [%s]\n",
                                   j->id, tb, db, j->cron, j->title) != 0;
@@ -1855,15 +2025,28 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             goto done;
         }
         int n = 0;
-        for (int i = 0; i < list.n; i++)
-            if (job_is_due_now(&list.v[i], now)) due[n++] = &list.v[i];
+        for (int i = 0; i < list.n; i++) {
+            SchedJob *j = &list.v[i];
+            int isdue;
+            if (job_is_web(j)) {
+                isdue = web_refresh_due(j);
+                if (isdue < 0) {
+                    sched_err(err, "ERROR: out of memory.");
+                    goto run_fail;
+                }
+            } else {
+                isdue = job_is_due_now(j, now);
+            }
+            if (isdue) due[n++] = j;
+        }
         ndue = n;
     }
     if (ndue > 1) qsort(due, (size_t)ndue, sizeof *due, job_cmp);
     for (int k = 0; k < ndue; k++) {
             SchedJob *j = due[k];
             int is_watch = job_is_watch(j);
-            int is_cron = !is_watch && j->cron && *j->cron;
+            int is_web = job_is_web(j);
+            int is_cron = !is_watch && !is_web && j->cron && *j->cron;
             long long missed = 0, next = 0;
             if (is_watch) {
                 char sig[SCHED_WATCH_SIG_MAX];
@@ -1919,15 +2102,16 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             he.id = j->id;
             he.title = strdup(j->title);
             he.message = strdup(j->message);
-            he.due = is_watch ? now : j->due;
+            he.due = (is_watch || is_web) ? now : j->due;
             he.next = next;
             he.missed = missed;
             he.watch = is_watch ? strdup(j->watch) : NULL;
+            he.web = is_web ? strdup(j->web) : NULL;
             snprintf(he.notify, sizeof he.notify, "%s",
                      nr == 0 ? "sent" : nr == 1 ? "unavailable" : "failed");
             he.error = strdup(nerr);
             if (!he.title || !he.message || !he.error ||
-                (is_watch && !he.watch)) {
+                (is_watch && !he.watch) || (is_web && !he.web)) {
                 hist_free_one(&he);
                 sched_err(err, "ERROR: out of memory.");
                 goto run_fail;
@@ -1976,7 +2160,7 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             st.missed += missed;
             if (nr == 0) st.notified++;
             else st.notify_failed++;
-            if (is_watch) {
+            if (is_watch || is_web) {
                 j->last_fired = now;
                 if (j->fired < SCHED_MAX_ID) j->fired++;
                 j->updated = now;

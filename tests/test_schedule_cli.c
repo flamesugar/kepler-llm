@@ -959,7 +959,278 @@ int main(void) {
            has(werr, "schedule store is malformed on line 1"),
            "watch: stored signature without a path is rejected");
         free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"web\":\"http://93.184.216.34/x\","
+            "\"web_sig\":\"abc\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with a malformed web signature");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: malformed web signature is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"web\":\"ftp://93.184.216.34/x\","
+            "\"web_sig\":\"0123456789abcdef\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with a non-http web URL");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: non-http web URL is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":1800000000,"
+            "\"every\":0,\"web\":\"http://93.184.216.34/x\","
+            "\"web_sig\":\"0123456789abcdef\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with a timed web reminder");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored web reminder with a timed due is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":60,\"web\":\"http://93.184.216.34/x\","
+            "\"web_sig\":\"0123456789abcdef\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with every on a web reminder");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored web reminder with every is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"watch\":\"/tmp/x\",\"watch_sig\":\"1\","
+            "\"web\":\"http://93.184.216.34/x\","
+            "\"web_sig\":\"0123456789abcdef\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with both watch and web");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored reminder with both watch and web is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"web_sig\":\"0123456789abcdef\",\"created\":1,"
+            "\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with web_sig but no web URL");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored web signature without a URL is rejected");
+        free(wout); free(werr); wout = werr = NULL;
 
+        // web-change watches
+        char webbin[PATH_MAX], webstore[PATH_MAX], webcli[PATH_MAX],
+             webcurl[PATH_MAX], wpath[PATH_MAX * 2 + 2];
+        snprintf(webbin, sizeof webbin, "%s/webbin", dir);
+        snprintf(webstore, sizeof webstore, "%s/webstore", dir);
+        snprintf(webcli, sizeof webcli, "%s/webcli", dir);
+        snprintf(webcurl, sizeof webcurl, "%s/curl", webbin);
+        ok(mkdir(webbin, 0700) == 0,
+           "web: fake curl directory created");
+        ok(make_script(webcurl,
+               "#!/bin/sh\n"
+               "out=\"\"\n"
+               "while [ $# -gt 0 ]; do\n"
+               "  case \"$1\" in\n"
+               "    --output) out=\"$2\"; shift 2 ;;\n"
+               "    *) shift ;;\n"
+               "  esac\n"
+               "done\n"
+               "if [ \"$KEPLER_WEB_FAIL\" = \"1\" ]; then\n"
+               "  echo 'curl: (7) Failed to connect' >&2\n"
+               "  exit 7\n"
+               "fi\n"
+               "printf '%s' \"$KEPLER_WEB_CONTENT\" > \"$out\"\n"
+               "printf '200\\ttext/html\\t\\n'\n") == 0,
+           "web: fake curl helper installed");
+        char weburl[] = "http://93.184.216.34/feed";
+        const char *v1 = "<html><head><title>Feed</title></head>"
+                         "<body>one</body></html>";
+        const char *v2 = "<html><head><title>Feed</title></head>"
+                         "<body>two changed</body></html>";
+        const char *v3 = "<html><head><title>Feed</title></head>"
+                         "<body>three final</body></html>";
+        setenv("KEPLER_WEB_CACHE", "0", 1);
+        setenv("KEPLER_WEB_CONTENT", v1, 1);
+        unsetenv("KEPLER_WEB_FAIL");
+        snprintf(wpath, sizeof wpath, "%s:%s", db, webbin);
+        setenv("PATH", wpath, 1);
+        setenv("KEPLER_SCHEDULE_DIR", webstore, 1);
+
+        ok(agent_schedule_add_web("T", "m", "", now, &wid, 0, &wout,
+                                  &werr) == -1 &&
+           has(werr, "needs a non-empty \"web\" URL"),
+           "web: add rejects an empty URL");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_add_web("T", "m", "ftp://93.184.216.34/x", now,
+                                  &wid, 0, &wout, &werr) == -1 &&
+           has(werr, "valid http:// or https:// URL"),
+           "web: add rejects a non-http URL");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_add_web("T", "m", "example.com/feed", now, &wid, 0,
+                                  &wout, &werr) == -1 &&
+           has(werr, "valid http:// or https:// URL"),
+           "web: add rejects a URL without a scheme");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_add_web("T", "m", "http://93.184.216.34/a\nb", now,
+                                  &wid, 0, &wout, &werr) == -1 &&
+           has(werr, "control characters"),
+           "web: add rejects control characters in the URL");
+        free(wout); free(werr); wout = werr = NULL;
+        setenv("KEPLER_WEB_FAIL", "1", 1);
+        ok(agent_schedule_add_web("T", "m", weburl, now, &wid, 0, &wout,
+                                  &werr) == -1 &&
+           has(werr, "cannot watch URL") && has(werr, "Failed to connect"),
+           "web: add reports an initial fetch failure");
+        free(wout); free(werr); wout = werr = NULL;
+        unsetenv("KEPLER_WEB_FAIL");
+
+        ok(agent_schedule_add_web("Site", "watch page", weburl, now, &wid, 0,
+                                  &wout, &werr) == 0 && wid == 1 && wout &&
+           has(wout, "scheduled reminder #1 \"Site\" monitoring ") &&
+           has(wout, weburl),
+           "web: add prints a human confirmation");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_list(now, 0, 0, 1, &wout, &werr) == 0 && wout &&
+           has(wout, "\"due\":0,\"every\":0,\"web\":\"http://93.184.216.34/"
+                     "feed\",\"web_sig\":\"") &&
+           has(wout, "\"created\":1800000000"),
+           "web: JSON list includes URL, signature and due 0");
+        const char *sigp = wout ? strstr(wout, "\"web_sig\":\"") : NULL;
+        int sigok = 1;
+        if (sigp) {
+            sigp += strlen("\"web_sig\":\"");
+            for (int i = 0; i < 16; i++)
+                if (!isxdigit((unsigned char)sigp[i])) sigok = 0;
+            if (sigp[16] != '"') sigok = 0;
+        }
+        ok(sigp && sigok, "web: stored signature is 16 hex digits");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == 0 && wout &&
+           has(wout, "#1 web http://93.184.216.34/feed [Site]") &&
+           has(wout, "  watch page\n"),
+           "web: human list names the watched URL");
+        free(wout); free(werr); wout = werr = NULL;
+        long long wnext = -1;
+        ok(agent_schedule_next(&wnext, &werr) == 0 && wnext == 0,
+           "web: next ignores web watchers");
+        free(werr); werr = NULL;
+
+        ok(agent_schedule_run(now + 5, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 0 && wst.next_due == 0 && wout && !*wout,
+           "web: unchanged page fires nothing");
+        free(wout); free(werr); wout = werr = NULL;
+        setenv("KEPLER_WEB_CONTENT", v2, 1);
+        ok(agent_schedule_run(now + 10, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 1 && wst.notified == 1 && wst.missed == 0 &&
+           wst.next_due == 0 && wout &&
+           has(wout, "reminder #1 \"Site\": watch page (notified)"),
+           "web: run fires once when the page text changes");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_log(0, 0, &wout, &werr) == 0 && wout &&
+           has(wout, "#1 Site (notified; web ") && has(wout, weburl),
+           "web: history records the watched URL");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_log(0, 1, &wout, &werr) == 0 && wout &&
+           has(wout, "\"web\":\"") && has(wout, weburl),
+           "web: JSON history includes the watched URL");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_list(now + 10, 0, 0, 1, &wout, &werr) == 0 &&
+           wout && has(wout, "\"fired\":1") &&
+           has(wout, "\"last_fired\":1800000010"),
+           "web: firing updates counters and stays armed");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_run(now + 20, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 0,
+           "web: unchanged page does not fire again");
+        free(wout); free(werr); wout = werr = NULL;
+        setenv("KEPLER_WEB_FAIL", "1", 1);
+        setenv("KEPLER_WEB_CONTENT", v3, 1);
+        ok(agent_schedule_run(now + 25, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 0 && wout && !*wout,
+           "web: fetch failure does not fire or update the signature");
+        free(wout); free(werr); wout = werr = NULL;
+        unsetenv("KEPLER_WEB_FAIL");
+        ok(agent_schedule_run(now + 30, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 1 && wout &&
+           has(wout, "reminder #1 \"Site\""),
+           "web: recovery fires on the pending content change");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_cancel(1, 0, &wout, &werr) == 0,
+           "web: cancel removes the web reminder");
+        free(wout); free(werr); wout = werr = NULL;
+
+        // web through the CLI
+        setenv("KEPLER_SCHEDULE_DIR", webcli, 1);
+        char *wh2[] = { "help" };
+        ok(RUN(wh2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "--web URL") && has(out, "readable text"),
+           "cli: help documents --web URLs");
+        free(out); free(err); out = err = NULL;
+        char *wc1[] = { "add", "Changed", "--web", weburl, "--json" };
+        ok(RUN(wc1, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"action\":\"add\"") && has(out, "\"due\":0") &&
+           has(out, "\"web\":\"http://93.184.216.34/feed\""),
+           "cli: add --web stores a web reminder in JSON");
+        free(out); free(err); out = err = NULL;
+        char *wc2[] = { "add", "Page", "--web", weburl, "--title", "Feed" };
+        ok(RUN(wc2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "scheduled reminder #2 \"Feed\" monitoring ") &&
+           has(out, weburl),
+           "cli: add --web prints a human confirmation");
+        free(out); free(err); out = err = NULL;
+        char *wl2[] = { "list" };
+        ok(RUN(wl2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "web http://93.184.216.34/feed [Feed]"),
+           "cli: list shows web reminders");
+        free(out); free(err); out = err = NULL;
+        char *wcb1[] = { "add", "x", "--web", weburl, "--in", "1m" };
+        ok(RUN(wcb1, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --web or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --web with --in");
+        free(out); free(err); out = err = NULL;
+        char *wcb2[] = { "add", "x", "--web", weburl, "--cron", "@daily" };
+        ok(RUN(wcb2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --web or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --web with --cron");
+        free(out); free(err); out = err = NULL;
+        char *wcb3[] = { "add", "x", "--web", weburl, "--every", "1h" };
+        ok(RUN(wcb3, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --web or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --web with --every");
+        free(out); free(err); out = err = NULL;
+        char *wcb4[] = { "add", "x", "--web", weburl, "--watch", "/tmp" };
+        ok(RUN(wcb4, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --watch or --web, not both"),
+           "cli: add rejects --web with --watch");
+        free(out); free(err); out = err = NULL;
+        char *wcb5[] = { "add", "x", "--web" };
+        ok(RUN(wcb5, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --web needs a value"),
+           "cli: add rejects a missing --web value");
+        free(out); free(err); out = err = NULL;
+        char *wcb6[] = { "add", "x", "--web", weburl, "--web", weburl };
+        ok(RUN(wcb6, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --web given twice"),
+           "cli: add rejects a repeated --web");
+        free(out); free(err); out = err = NULL;
+        char *wcb7[] = { "add", "x", "--web", "ftp://93.184.216.34/x" };
+        ok(RUN(wcb7, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "valid http:// or https:// URL"),
+           "cli: add rejects an invalid --web URL");
+        free(out); free(err); out = err = NULL;
+        setenv("KEPLER_WEB_FAIL", "1", 1);
+        char *wcb8[] = { "add", "x", "--web", weburl };
+        ok(RUN(wcb8, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cannot watch URL"),
+           "cli: add reports a failed initial web fetch");
+        free(out); free(err); out = err = NULL;
+        unsetenv("KEPLER_WEB_FAIL");
+        unsetenv("KEPLER_WEB_CONTENT");
+        unsetenv("KEPLER_WEB_CACHE");
+        setenv("PATH", db, 1);
         // watch through the CLI
         setenv("KEPLER_SCHEDULE_DIR", watchcli, 1);
         char *wh[] = { "help" };

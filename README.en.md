@@ -460,9 +460,13 @@ names; macros `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`,
 `every`), optional file-change trigger `watch` (path made absolute at add
 time; `~/...` and relative paths are resolved; metadata snapshot
 `watch_sig` covers mtime/ctime/size; cannot be combined with
-`in`/`at`/`cron`/`every`) and counters; `schedule_add` takes `message`,
+`in`/`at`/`cron`/`every`), optional web-page trigger `web` on the readable
+text of a page (canonical `http://`/`https://` URL; the page is fetched when
+the reminder is added and its text hash `web_sig` is 16 hex digits; cannot
+be combined with `in`/`at`/`cron`/`every`/`watch`) and counters; `schedule_add` takes `message`,
 `title` and exactly one of `in` (seconds from now), `at` (Unix timestamp),
-`cron` (the next match after now) or `watch` (file or directory),
+`cron` (the next match after now), `watch` (file or directory) or `web`
+(page URL),
 `schedule_list` is read-only (`limit` up to 100, `history=true`), and
 `schedule_cancel` removes by `id`. `kepler schedule run` or the foreground
 daemon `kepler daemon [--interval DURATION]` delivers due reminders through
@@ -472,7 +476,11 @@ repeat occurrences (and missed cron matches) collapse into one firing with
 a `missed` count and the `due` time advanced beyond now (for cron, to the
 next match after `now`). A watch reminder fires when `watch_sig` no longer
 matches (change, removal or reappearance of the path) and re-arms with the
-new snapshot; history events carry the watched `watch` path. `schedule_add`
+new snapshot; history events carry the watched `watch` path. A web
+reminder polls the page on every `run`/daemon tick: a change in the readable
+text hash (`web_sig`) fires the reminder and re-arms it with the new
+signature; a fetch failure neither fires nor changes the signature; history
+events carry `; web URL`. `schedule_add`
 and `schedule_cancel` need approval (policy resources are the title and
 `id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see

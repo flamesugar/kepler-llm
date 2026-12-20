@@ -640,7 +640,7 @@ stdin), `forget` удаляет ключ, область (`--all --scope S`) и�
 ```sh
 kepler schedule list [--limit N] [--history] [--json]
 kepler schedule add MESSAGE|--message TEXT \
-    (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH) \
+    (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH | --web URL) \
     [--title TITLE] [--every DURATION] [--json]
 kepler schedule cancel ID [--json]
 kepler schedule run [--json]                 # разово обработать созревшие
@@ -652,8 +652,9 @@ kepler daemon [--interval DURATION] [--json] # foreground-цикл достав�
 
 `add` принимает сообщение позиционно или через `--message`, триггер — ровно
 один из `--in` (задержка от текущего момента, `0` — сразу), `--at`
-(положительный Unix timestamp), `--cron` (календарное выражение) или
-`--watch` (путь к файлу/каталогу). `DURATION` — секунды или число с
+(положительный Unix timestamp), `--cron` (календарное выражение),
+`--watch` (путь к файлу/каталогу) или `--web` (`http://`/`https://` URL
+страницы). `DURATION` — секунды или число с
 суффиксом `s`/`m`/`h`/`d`/`w` (`30m`,
 `2h`, `1d`); `--every` задаёт повтор, `0` или отсутствие — одноразовое
 напоминание. Заголовок необязателен (по умолчанию `Reminder`), сообщение до
@@ -682,7 +683,19 @@ day-of-week` в локальном времени: `*`, списки через 
 уведомление, после чего напоминание остаётся активным и перевзводится с
 новым снимком (`"missing"`, если пути нет). `--watch` нельзя сочетать с
 `--in`, `--at`, `--cron` или `--every`; в истории событие хранит путь
-`watch`. Хранилище:
+`watch`.
+
+`--web URL` создаёт напоминание-триггер по изменению читаемого текста
+веб-страницы: URL канонизируется (`http://`/`https://`, до 2048 байт, без
+управляющих символов, пробелов и табуляции), при добавлении страница
+обязательно загружается (ошибка фетча отклоняет добавление), а хеш её
+извлечённого текста (FNV-1a 64, 16 hex-цифр) хранится как `web_sig` вместе
+с `"due":0,"every":0`. `run` и каждый тик `daemon` опрашивают страницу:
+изменение текста (новый `web_sig`) запускает уведомление, после чего
+напоминание перевзводится с новым отпечатком; ошибка фетча не вызывает
+срабатывания и не меняет сигнатуру. `--web` нельзя сочетать с `--in`,
+`--at`, `--cron`, `--every` или `--watch`; в истории событие хранит
+`; web URL`. Хранилище:
 `$KEPLER_SCHEDULE_DIR/schedule.jsonl`, иначе абсолютный
 `$XDG_DATA_HOME/kepler/schedule/schedule.jsonl`, иначе
 `~/.local/share/kepler/schedule/schedule.jsonl` (каталог `0700`, файлы
@@ -702,7 +715,8 @@ day-of-week` в локальном времени: `*`, списки через 
 сворачиваются в одно с `missed`, лимит подсчёта 10000), одноразовое
 удаляется после срабатывания. Watch-напоминание при срабатывании не
 удаляется и не имеет `next`; его событие в истории получает `due = now` и
-поле `watch`.
+поле `watch`. Web-напоминание тоже не удаляется после срабатывания и не
+имеет `next`; его событие получает `due = now` и поле `web`.
 `daemon` — foreground-цикл с интервалом 30 с по умолчанию (`--interval`
 от 1 с до 24 ч), эксклюзивный `daemon.lock` (второй экземпляр получает
 ошибку), остановка по `Ctrl-C`/`SIGTERM`. `daemon` в human-режиме печатает
@@ -714,7 +728,10 @@ JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"ad
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;
 у cron-напоминания в `job` (в `add` и `list`) добавляется `"cron":"EXPR"`
 после `"every":0`, у watch-напоминания — `"watch":"ABS_PATH"` и
-`"watch_sig":"..."` (при этом `due` и `every` равны 0); `cancel` —
+`"watch_sig":"..."` (при этом `due` и `every` равны 0), у
+web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и `every`
+тоже 0); события истории получают `"watch":"ABS_PATH"` или `"web":"URL"`;
+`cancel` —
 `action:"cancel"` с `id` и `title`; `list` —
 `jobs` (и `history` при `--history`); `log` — `{"format":"kepler-schedule-log",
 "version":1,"history":[...]}`; `run` — `{"format":"kepler-schedule-run",
@@ -725,13 +742,15 @@ JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"ad
 затем JSON-сводки `run` при срабатываниях.
 
 Инструменты агента: `schedule_add` (требует подтверждения; `message`
-обязателен, `title`, ровно одно из `in`/`at`/`cron`/`watch`, `every`;
+обязателен, `title`, ровно одно из `in`/`at`/`cron`/`watch`/`web`, `every`;
 `cron` и `watch` нельзя сочетать с `in`/`at`/`every`, а `watch` — ещё и с
-`cron`; сообщение — как в CLI), `schedule_list` (только чтение; `limit`
+`cron`, `web` — с `in`/`at`/`cron`/`every`/`watch`; сообщение — как в CLI),
+`schedule_list` (только чтение; `limit`
 1..100, по умолчанию 20, `history=true` добавляет историю) и
 `schedule_cancel` (требует подтверждения; `id`). Сводка `schedule_add` при
 `cron` — `schedule_add(TITLE, cron EXPR)`, при `watch` —
-`schedule_add(TITLE, watch PATH)`. `plan` содержит весь read-only набор
+`schedule_add(TITLE, watch PATH)`, при `web` —
+`schedule_add(TITLE, web URL)`. `plan` содержит весь read-only набор
 (включая `schedule_list`, но без изменения напоминаний).
 
 ### MCP-серверы
