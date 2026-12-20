@@ -1,15 +1,22 @@
 // engine.c — resident HTTP front-end that loads a model on demand.
 //
-// `kepler start` runs this in the background. It owns the public port and
-// stays idle until an Ollama-style request arrives; then it picks the model
-// out of the JSON body, starts tools/serve for it, and proxies the request
-// through. One model is resident at a time (the GPU is 2 GB), the previous
-// one is unloaded before the next load, and an idle model is dropped after
-// --idle seconds.
+// `kepler serve start` runs this in the background. It owns the public port
+// and stays idle until an Ollama-style request arrives; then it picks the
+// model out of the JSON body, starts tools/serve for it, and proxies the
+// request through. One model is resident at a time (the GPU is 2 GB), the
+// previous one is unloaded before the next load, and an idle model is dropped
+// after --idle seconds.
 //
 //   engine [--host H] [--port N] [--ctx N] [--idle SEC] [--config F]
 //
-// Control-plane endpoints are answered here: /api/version, /api/tags, /api/ps.
+// Control-plane endpoints are answered here: /api/version, /api/tags,
+// /api/ps and the local management API under /api/kepler/:
+//   GET  /api/kepler/status                  engine/model state snapshot
+//   POST /api/kepler/load     {"model":...}  load (or switch to) a model
+//   POST /api/kepler/unload   [{"model":...}] unload the model, keep engine
+//   POST /api/kepler/default  {"model":...}  change the default model
+// Every connection runs in its own detached thread, so status and control
+// requests stay responsive while a model is loading or generating.
 #include "clocksub.h"
 #include "kl_util.h"
 #include "net_util.h"
@@ -22,7 +29,9 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,16 +47,31 @@ static KeplerConfig g_kc;
 static int g_srv = -1;
 static volatile sig_atomic_t g_done;
 
+// g_ctl_mtx serialises model lifecycle (load/unload/idle stop). The status
+// snapshot is under g_state_mtx and is never held across a load or a proxy
+// request, so /api/kepler/status answers while the GPU is busy.
+static pthread_mutex_t g_ctl_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_state_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_models_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+enum { ENG_IDLE = 0, ENG_LOADING, ENG_READY };
+
 static pid_t g_child;
 static int   g_child_port;
 static char  g_child_path[1024];
 static time_t g_child_expire;   // 0 = never unload
 static int g_idle = 300;
+static int g_state = ENG_IDLE;
+static int g_active;            // proxied requests in flight
+static time_t g_loaded_at;
+static uint64_t g_load_t0;
+static long long g_last_load_ms;
+static char g_default_model[512];
+static volatile int g_cancel_load;
 
 static char g_host[64];
 static char g_reg[600];
 static char g_runs[600];
-
 
 static void run_file_of(const char *model_path, char *out, size_t cap) {
     char name[256];
@@ -57,20 +81,33 @@ static void run_file_of(const char *model_path, char *out, size_t cap) {
 
 static void child_registry_write(void) {
     if (!g_runs[0]) return;
+    char model[1024];
+    int child, port;
+    pthread_mutex_lock(&g_state_mtx);
+    snprintf(model, sizeof model, "%s", g_child_path);
+    child = g_child;
+    port = g_child_port;
+    pthread_mutex_unlock(&g_state_mtx);
+    if (!model[0] || child <= 0) return;
     char path[1200], name[256];
-    run_file_of(g_child_path, path, sizeof path);
-    model_name_of_path(g_child_path, name, sizeof name);
+    run_file_of(model, path, sizeof path);
+    model_name_of_path(model, name, sizeof name);
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "name=%s\nmodel=%s\nlog=%s/engine.log\npid=%d\nport=%d\nstarted=%lld\nowner=engine\n",
-            name, g_child_path, g_runs, (int)g_child, g_child_port, (long long)time(NULL));
+            name, model, g_runs, child, port, (long long)time(NULL));
     fclose(f);
 }
 
 static void child_registry_remove(void) {
-    if (!g_runs[0] || !g_child_path[0]) return;
+    if (!g_runs[0]) return;
+    char model[1024];
+    pthread_mutex_lock(&g_state_mtx);
+    snprintf(model, sizeof model, "%s", g_child_path);
+    pthread_mutex_unlock(&g_state_mtx);
+    if (!model[0]) return;
     char path[1200];
-    run_file_of(g_child_path, path, sizeof path);
+    run_file_of(model, path, sizeof path);
     unlink(path);
 }
 
@@ -83,6 +120,18 @@ static uint64_t now_ms(void) {
 }
 
 // --------------------------------------------------------------- utilities
+
+static void bprintf(char *b, size_t cap, size_t *n, const char *fmt, ...) {
+    if (*n >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(b + *n, cap - *n, fmt, ap);
+    va_end(ap);
+    if (r > 0) {
+        *n += (size_t)r;
+        if (*n >= cap) *n = cap - 1;
+    }
+}
 
 static int send_all(int fd, const char *p, size_t n) {
     while (n) {
@@ -112,6 +161,21 @@ static void json_esc(char *dst, size_t cap, const char *src) {
         else dst[n++] = (char)*p;
     }
     dst[n] = 0;
+}
+
+// Escaped quoted JSON string, or `null` when s is empty/NULL.
+static void jstr(char *dst, size_t cap, const char *s) {
+    if (!s || !*s) { snprintf(dst, cap, "null"); return; }
+    char e[2200];
+    json_esc(e, sizeof e, s);
+    snprintf(dst, cap, "\"%s\"", e);
+}
+
+static void reply_error_json(int fd, int code, const char *status, const char *msg) {
+    char e[1200], b[1400];
+    json_esc(e, sizeof e, msg);
+    snprintf(b, sizeof b, "{\"error\":\"%s\"}\n", e);
+    http_reply(fd, code, status, b);
 }
 
 static int wait_readable(int fd, long long deadline) {
@@ -216,7 +280,7 @@ static int read_body(int fd, char **out, size_t *outlen, long len) {
 }
 
 static int connect_local(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct sockaddr_in a; memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -254,25 +318,39 @@ static int path_under_model_dir(const char *path, char *out, size_t cap) {
 static int resolve_model(const char *want, char *out, size_t cap) {
     if (want && strchr(want, '/'))
         return path_under_model_dir(want, out, cap);
+    char def[512];
+    pthread_mutex_lock(&g_state_mtx);
+    snprintf(def, sizeof def, "%s", g_default_model);
+    pthread_mutex_unlock(&g_state_mtx);
+
+    pthread_mutex_lock(&g_models_mtx);
     scan_models();
+    int rc = -1;
     if (want && *want) {
         // Entries come from readdir, but a symlink inside model_dir can still
         // point outside it, so re-check the resolved path.
         for (int i = 0; i < g_nent; i++)
-            if (!strcmp(g_ent[i].name, want))
-                return path_under_model_dir(g_ent[i].path, out, cap);
+            if (!strcmp(g_ent[i].name, want)) {
+                rc = path_under_model_dir(g_ent[i].path, out, cap);
+                goto done;
+            }
         int hits = 0, first = -1;
         for (int i = 0; i < g_nent; i++)
             if (kl_ci_contains(g_ent[i].name, want)) { hits++; if (first < 0) first = i; }
-        if (hits == 1) return path_under_model_dir(g_ent[first].path, out, cap);
-        return -1;
+        if (hits == 1) rc = path_under_model_dir(g_ent[first].path, out, cap);
+        goto done;
     }
-    if (g_kc.model[0]) {
-        if (access(g_kc.model, R_OK) == 0) { snprintf(out, cap, "%s", g_kc.model); return 0; }
+    if (def[0]) {
+        if (access(def, R_OK) == 0) { snprintf(out, cap, "%s", def); rc = 0; goto done; }
         for (int i = 0; i < g_nent; i++)
-            if (!strcmp(g_ent[i].name, g_kc.model)) { snprintf(out, cap, "%s", g_ent[i].path); return 0; }
+            if (!strcmp(g_ent[i].name, def)) {
+                rc = path_under_model_dir(g_ent[i].path, out, cap);
+                goto done;
+            }
     }
-    return -1;
+done:
+    pthread_mutex_unlock(&g_models_mtx);
+    return rc;
 }
 
 // Extract "model": "..." from a JSON body (first occurrence).
@@ -336,23 +414,68 @@ static int json_keep_alive(const char *body, size_t len, long *out) {
 
 // --------------------------------------------------------------- backend
 
-static int backend_alive(void) {
-    if (g_child <= 0) return 0;
-    int st;
-    pid_t r = waitpid(g_child, &st, WNOHANG);
-    if (r == 0) return 1;
+typedef struct {
+    int state;
+    int active;
+    int child;
+    int port;
+    time_t expire;
+    time_t loaded_at;
+    uint64_t load_t0;
+    long long last_load_ms;
+    char path[1024];
+    char default_model[512];
+} EngSnap;
+
+static void snap_get(EngSnap *s) {
+    pthread_mutex_lock(&g_state_mtx);
+    s->state = g_state;
+    s->active = g_active;
+    s->child = (int)g_child;
+    s->port = g_child_port;
+    s->expire = g_child_expire;
+    s->loaded_at = g_loaded_at;
+    s->load_t0 = g_load_t0;
+    s->last_load_ms = g_last_load_ms;
+    snprintf(s->path, sizeof s->path, "%s", g_child_path);
+    snprintf(s->default_model, sizeof s->default_model, "%s", g_default_model);
+    pthread_mutex_unlock(&g_state_mtx);
+}
+
+// Clear the live-model fields. Caller holds g_state_mtx.
+static void state_clear_locked(void) {
     g_child = 0;
-    return 0;
+    g_child_port = 0;
+    g_child_path[0] = 0;
+    g_child_expire = 0;
+    g_state = ENG_IDLE;
+    g_loaded_at = 0;
+    g_load_t0 = 0;
 }
 
 static void backend_stop(void) {
-    if (g_child <= 0) return;
+    // Caller holds g_ctl_mtx.
     child_registry_remove();
-    kill(g_child, SIGTERM);
-    for (int i = 0; i < 30 && backend_alive(); i++) usleep(100 * 1000);
-    if (g_child > 0) { kill(g_child, SIGKILL); waitpid(g_child, NULL, 0); g_child = 0; }
-    g_child_path[0] = 0;
-    g_child_port = 0;
+    pthread_mutex_lock(&g_state_mtx);
+    pid_t pid = g_child;
+    pthread_mutex_unlock(&g_state_mtx);
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        int reaped = 0;
+        for (int i = 0; i < 30; i++) {
+            int st;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) { reaped = 1; break; }
+            usleep(100 * 1000);
+        }
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+        }
+    }
+    pthread_mutex_lock(&g_state_mtx);
+    state_clear_locked();
+    pthread_mutex_unlock(&g_state_mtx);
 }
 
 static int child_ready(int port) {
@@ -365,6 +488,7 @@ static int child_ready(int port) {
 static char g_self_dir[1024];
 
 // Starts tools/serve for `path`; returns 0 when it answers, -1 otherwise.
+// Caller holds g_ctl_mtx.
 static int backend_start(const char *path, int ctx) {
     int port = ku_pick_port(g_kc.port + 1);
     if (port < 0) return -1;
@@ -377,50 +501,103 @@ static int backend_start(const char *path, int ctx) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        // The engine serves each client in its own thread, so another thread
+        // may hold an accepted socket (e.g. the /api/kepler/load request).
+        // Do not leak any of those fds into the backend: otherwise the client
+        // waits for EOF until the model is unloaded.
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
+        for (int fd = 3; fd < maxfd; fd++) close(fd);
         if (kc_backend_cpu(&g_kc)) setenv("KLLM_CPU", "1", 1);
         char *args[] = { bin, "--model", (char *)path, "--port", port_s, "--ctx", ctx_s, NULL };
         execv(bin, args);
         _exit(127);
     }
+    pthread_mutex_lock(&g_state_mtx);
     g_child = pid;
     g_child_port = port;
     snprintf(g_child_path, sizeof g_child_path, "%s", path);
-    g_child_expire = g_idle > 0 ? time(NULL) + g_idle : 0;
+    g_child_expire = 0;
+    g_state = ENG_LOADING;
+    g_loaded_at = 0;
+    g_load_t0 = now_ms();
+    pthread_mutex_unlock(&g_state_mtx);
 
+    fprintf(stderr, "engine: loading %s (%d ctx) on :%d (pid %d)\n",
+            path, ctx, port, (int)pid);
     uint64_t t0 = now_ms();
+    int cancelled = 0;
     while (now_ms() - t0 < 180000) {
-        if (!backend_alive()) {
+        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED) || g_done) { cancelled = 1; break; }
+        int st;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) {
             fprintf(stderr, "engine: serve for %s exited during load\n", path);
-            g_child_path[0] = 0;
+            pthread_mutex_lock(&g_state_mtx);
+            state_clear_locked();
+            pthread_mutex_unlock(&g_state_mtx);
             return -1;
         }
         if (child_ready(port)) {
+            long long ms = (long long)(now_ms() - t0);
+            pthread_mutex_lock(&g_state_mtx);
+            g_state = ENG_READY;
+            g_loaded_at = time(NULL);
+            g_last_load_ms = ms;
+            g_child_expire = g_idle > 0 ? time(NULL) + g_idle : 0;
+            pthread_mutex_unlock(&g_state_mtx);
             fprintf(stderr, "engine: loaded %s on :%d (pid %d, %.1fs)\n",
-                    path, port, (int)pid, (double)kllm_dt_ms(t0) / 1000.0);
+                    path, port, (int)pid, (double)ms / 1000.0);
             child_registry_write();
             return 0;
         }
         usleep(100 * 1000);
-        if (g_done) break;
     }
+    if (cancelled) fprintf(stderr, "engine: load cancelled for %s\n", path);
     backend_stop();
     return -1;
 }
 
+// Caller holds g_ctl_mtx.
 static int ensure_model(const char *path, char *err, size_t errcap) {
-    if (g_child > 0 && !strcmp(g_child_path, path)) { if (g_idle > 0) g_child_expire = time(NULL) + g_idle; return 0; }
+    pthread_mutex_lock(&g_state_mtx);
+    int ready = g_state == ENG_READY && g_child > 0 && !strcmp(g_child_path, path);
+    if (ready) {
+        if (g_idle > 0) g_child_expire = time(NULL) + g_idle;
+        pthread_mutex_unlock(&g_state_mtx);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_state_mtx);
     backend_stop();
     if (backend_start(path, g_kc.ctx)) {
-        snprintf(err, errcap, "failed to load %s", path);
+        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED))
+            snprintf(err, errcap, "load cancelled");
+        else
+            snprintf(err, errcap, "failed to load %s", path);
         return -1;
     }
     return 0;
 }
 
+static void set_expire_for(const char *path, int have_ka, long ka) {
+    pthread_mutex_lock(&g_state_mtx);
+    if (g_state == ENG_READY && !strcmp(g_child_path, path)) {
+        if (have_ka) {
+            if (ka < 0) g_child_expire = 0;
+            else if (ka == 0) g_child_expire = time(NULL);
+            else g_child_expire = time(NULL) + ka;
+        } else if (g_idle > 0) {
+            g_child_expire = time(NULL) + g_idle;
+        }
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+}
+
 // --------------------------------------------------------------- proxying
 
-static int proxy(int cfd, int method, const char *target, const char *body, size_t blen) {
-    int bfd = connect_local(g_child_port);
+static int proxy(int cfd, int method, const char *target, const char *body,
+                 size_t blen, int bport) {
+    int bfd = connect_local(bport);
     if (bfd < 0) return http_reply(cfd, 502, "Bad Gateway", "{\"error\":\"backend down\"}\n");
     char head[4096];
     int n = snprintf(head, sizeof head,
@@ -454,31 +631,195 @@ static int proxy(int cfd, int method, const char *target, const char *body, size
 // --------------------------------------------------------------- control API
 
 static void tags_json(int fd) {
+    pthread_mutex_lock(&g_models_mtx);
     scan_models();
     size_t cap = 256 + (size_t)g_nent * 512, n = 0;
     char *b = malloc(cap);
-    if (!b) { http_reply(fd, 500, "Error", "{\"error\":\"oom\"}\n"); return; }
-    n += (size_t)snprintf(b + n, cap - n, "{\"models\":[");
+    if (!b) {
+        pthread_mutex_unlock(&g_models_mtx);
+        http_reply(fd, 500, "Error", "{\"error\":\"oom\"}\n");
+        return;
+    }
+    bprintf(b, cap, &n, "{\"models\":[");
     for (int i = 0; i < g_nent; i++) {
         char nm[600];
         json_esc(nm, sizeof nm, g_ent[i].name);
-        n += (size_t)snprintf(b + n, cap - n, "%s{\"name\":\"%s\",\"model\":\"%s\",\"size\":%llu}",
-                              i ? "," : "", nm, nm, g_ent[i].size);
+        bprintf(b, cap, &n, "%s{\"name\":\"%s\",\"model\":\"%s\",\"size\":%llu}",
+                i ? "," : "", nm, nm, g_ent[i].size);
     }
-    snprintf(b + n, cap - n, "]}\n");
+    bprintf(b, cap, &n, "]}\n");
+    pthread_mutex_unlock(&g_models_mtx);
     http_reply(fd, 200, "OK", b);
     free(b);
 }
 
 static void ps_json(int fd) {
+    EngSnap s;
+    snap_get(&s);
+    char b[2048];
     char name[300] = "";
-    if (g_child > 0) model_name_of_path(g_child_path, name, sizeof name);
-    char b[512];
-    if (name[0])
-        snprintf(b, sizeof b, "{\"models\":[{\"name\":\"%s\",\"size_vram\":0,\"expires_at\":\"never\"}]}\n", name);
-    else
+    if (s.state != ENG_IDLE && s.path[0]) model_name_of_path(s.path, name, sizeof name);
+    if (name[0]) {
+        char nm[700], exp[64] = "never";
+        json_esc(nm, sizeof nm, name);
+        if (s.state == ENG_READY && s.expire > 0) {
+            struct tm tmv;
+            gmtime_r(&s.expire, &tmv);
+            strftime(exp, sizeof exp, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+        }
+        snprintf(b, sizeof b,
+                 "{\"models\":[{\"name\":\"%s\",\"model\":\"%s\",\"size_vram\":0,"
+                 "\"expires_at\":\"%s\",\"state\":\"%s\"}]}\n",
+                 nm, nm, s.state == ENG_READY ? exp : "loading",
+                 s.state == ENG_LOADING ? "loading" : "ready");
+    } else {
         snprintf(b, sizeof b, "{\"models\":[]}\n");
+    }
     http_reply(fd, 200, "OK", b);
+}
+
+static void status_json(int fd) {
+    EngSnap s;
+    snap_get(&s);
+    const char *st = s.state == ENG_LOADING ? "loading" :
+                     s.state == ENG_READY ? "ready" : "idle";
+    char name[300] = "";
+    if (s.path[0]) model_name_of_path(s.path, name, sizeof name);
+    char dname[300] = "";
+    if (s.default_model[0]) model_name_of_path(s.default_model, dname, sizeof dname);
+
+    char mj[2300], pj[2300], dj[1200], dnj[700], hj[300];
+    jstr(mj, sizeof mj, name);
+    jstr(pj, sizeof pj, s.path);
+    jstr(dj, sizeof dj, s.default_model);
+    jstr(dnj, sizeof dnj, dname);
+    jstr(hj, sizeof hj, g_host);
+
+    size_t cap = 16384, n = 0;
+    char *b = malloc(cap);
+    if (!b) { http_reply(fd, 500, "Error", "{\"error\":\"oom\"}\n"); return; }
+    long long elapsed = 0;
+    if (s.state == ENG_LOADING && s.load_t0) elapsed = (long long)(now_ms() - s.load_t0);
+    char exp[32] = "null", loaded[32] = "null";
+    if (s.state == ENG_READY && s.expire > 0) snprintf(exp, sizeof exp, "%lld", (long long)s.expire);
+    if (s.state == ENG_READY && s.loaded_at > 0) snprintf(loaded, sizeof loaded, "%lld", (long long)s.loaded_at);
+    bprintf(b, cap, &n,
+        "{\"engine\":\"running\",\"pid\":%d,\"port\":%d,\"host\":%s,"
+        "\"state\":\"%s\",\"model\":%s,\"model_path\":%s,"
+        "\"default_model\":%s,\"default_name\":%s,"
+        "\"ctx\":%d,\"idle_sec\":%d,\"expires_at\":%s,\"loaded_at\":%s,"
+        "\"load_elapsed_ms\":%lld,\"last_load_ms\":%lld,\"active_requests\":%d,"
+        "\"backend_pid\":%d,\"backend_port\":%d}\n",
+        (int)getpid(), g_kc.port, hj, st, mj, pj, dj, dnj,
+        g_kc.ctx, g_idle, exp, loaded, elapsed, s.last_load_ms, s.active,
+        s.child, s.port);
+    http_reply(fd, 200, "OK", b);
+    free(b);
+}
+
+// POST /api/kepler/load — load a model now (switching from the current one).
+static void handle_kepler_load(int c, const char *body, size_t blen) {
+    char want[512] = "", resolved[1024] = "";
+    if (!json_model(body, blen, want, sizeof want)) {
+        reply_error_json(c, 400, "Bad Request", "model is required");
+        return;
+    }
+    if (resolve_model(want, resolved, sizeof resolved)) {
+        char msg[700];
+        snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
+        reply_error_json(c, 404, "Not Found", msg);
+        return;
+    }
+    // A new explicit load cancels an older load still in progress.
+    __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_ctl_mtx);
+    __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+    char err[1024] = "";
+    if (ensure_model(resolved, err, sizeof err)) {
+        pthread_mutex_unlock(&g_ctl_mtx);
+        reply_error_json(c, 500, "Error", err);
+        return;
+    }
+    EngSnap s;
+    snap_get(&s);
+    pthread_mutex_unlock(&g_ctl_mtx);
+    char name[300];
+    model_name_of_path(s.path, name, sizeof name);
+    char nj[700], pj[2200], b[4096];
+    json_esc(nj, sizeof nj, name);
+    json_esc(pj, sizeof pj, s.path);
+    snprintf(b, sizeof b,
+             "{\"status\":\"loaded\",\"model\":\"%s\",\"name\":\"%s\",\"path\":\"%s\",\"load_ms\":%lld}\n",
+             nj, nj, pj, s.last_load_ms);
+    http_reply(c, 200, "OK", b);
+}
+
+// POST /api/kepler/unload — drop the resident model but keep the engine up.
+static void handle_kepler_unload(int c, const char *body, size_t blen) {
+    char want[512] = "", resolved[1024] = "";
+    if (json_model(body, blen, want, sizeof want) &&
+        resolve_model(want, resolved, sizeof resolved)) {
+        char msg[700];
+        snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
+        reply_error_json(c, 404, "Not Found", msg);
+        return;
+    }
+    // Cancel an in-progress load instead of waiting for it to finish first.
+    __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_ctl_mtx);
+    __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+    EngSnap s;
+    snap_get(&s);
+    if (s.state == ENG_IDLE) {
+        pthread_mutex_unlock(&g_ctl_mtx);
+        http_reply(c, 200, "OK", "{\"status\":\"not_loaded\",\"model\":null}\n");
+        return;
+    }
+    if (want[0] && strcmp(s.path, resolved)) {
+        char loaded[300], e1[700], e2[600], b[1500];
+        model_name_of_path(s.path, loaded, sizeof loaded);
+        json_esc(e1, sizeof e1, want);
+        json_esc(e2, sizeof e2, loaded);
+        snprintf(b, sizeof b, "{\"error\":\"model '%s' is not loaded (loaded: '%s')\"}\n",
+                 e1, e2);
+        pthread_mutex_unlock(&g_ctl_mtx);
+        http_reply(c, 409, "Conflict", b);
+        return;
+    }
+    char name[300], nj[700], pj[2200], b[4096];
+    model_name_of_path(s.path, name, sizeof name);
+    json_esc(nj, sizeof nj, name);
+    json_esc(pj, sizeof pj, s.path);
+    fprintf(stderr, "engine: unloading %s on request\n", s.path);
+    backend_stop();
+    pthread_mutex_unlock(&g_ctl_mtx);
+    snprintf(b, sizeof b, "{\"status\":\"unloaded\",\"model\":\"%s\",\"name\":\"%s\",\"path\":\"%s\"}\n",
+             nj, nj, pj);
+    http_reply(c, 200, "OK", b);
+}
+
+// POST /api/kepler/default — switch what an empty model field resolves to.
+static void handle_kepler_default(int c, const char *body, size_t blen) {
+    char want[512] = "", resolved[1024] = "";
+    if (!json_model(body, blen, want, sizeof want)) {
+        reply_error_json(c, 400, "Bad Request", "model is required");
+        return;
+    }
+    if (resolve_model(want, resolved, sizeof resolved)) {
+        char msg[700];
+        snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
+        reply_error_json(c, 404, "Not Found", msg);
+        return;
+    }
+    pthread_mutex_lock(&g_state_mtx);
+    snprintf(g_default_model, sizeof g_default_model, "%s", resolved);
+    pthread_mutex_unlock(&g_state_mtx);
+    char name[300], nj[700], pj[2200], b[4096];
+    model_name_of_path(resolved, name, sizeof name);
+    json_esc(nj, sizeof nj, name);
+    json_esc(pj, sizeof pj, resolved);
+    snprintf(b, sizeof b, "{\"status\":\"ok\",\"default\":\"%s\",\"name\":\"%s\"}\n", pj, nj);
+    http_reply(c, 200, "OK", b);
 }
 
 // --------------------------------------------------------------- registry
@@ -492,10 +833,126 @@ static void write_registry(void) {
     fclose(f);
 }
 
+// --------------------------------------------------------------- clients
+
+typedef struct { int fd; } ClientArg;
+
+static void *client_thread(void *arg) {
+    ClientArg *ca = arg;
+    int c = ca->fd;
+    free(ca);
+    ku_sock_timeouts(c);
+
+    char head[8192], target[1024];
+    if (read_header(c, head, sizeof head) < 0) { close(c); return NULL; }
+    int method;
+    if (parse_req_line(head, &method, target, sizeof target) < 0) { close(c); return NULL; }
+    long cl = content_length(head);
+    char *body = NULL; size_t blen = 0;
+    if (read_body(c, &body, &blen, cl) < 0) { close(c); return NULL; }
+
+    char *q = strchr(target, '?');
+    char path[1024];
+    snprintf(path, sizeof path, "%s", target);
+    if (q) path[q - target] = 0;
+
+    if (!strcmp(path, "/api/version") && method == 0) {
+        http_reply(c, 200, "OK", "{\"version\":\"0.0.1\"}\n");
+    } else if (!strcmp(path, "/api/tags") && method == 0) {
+        tags_json(c);
+    } else if (!strcmp(path, "/api/ps") && method == 0) {
+        ps_json(c);
+    } else if (!strcmp(path, "/api/kepler/status") && method == 0) {
+        status_json(c);
+    } else if (!strcmp(path, "/api/kepler/load") && method == 1) {
+        handle_kepler_load(c, body, blen);
+    } else if (!strcmp(path, "/api/kepler/unload") && method == 1) {
+        handle_kepler_unload(c, body, blen);
+    } else if (!strcmp(path, "/api/kepler/default") && method == 1) {
+        handle_kepler_default(c, body, blen);
+    } else if (!strcmp(path, "/api/show")) {
+        char want[512] = "", resolved[1024] = "";
+        json_model(body, blen, want, sizeof want);
+        if (resolve_model(want, resolved, sizeof resolved)) {
+            char msg[700];
+            snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
+            reply_error_json(c, 404, "Not Found", msg);
+        } else {
+            KcPlan pl;
+            if (kc_plan_meta(resolved, &g_kc, &pl)) {
+                http_reply(c, 500, "Error", "{\"error\":\"cannot read the GGUF header\"}\n");
+            } else {
+                char b[1024];
+                snprintf(b, sizeof b,
+                    "{\"model\":\"%s\",\"details\":{\"format\":\"gguf\",\"family\":\"%s\","
+                    "\"families\":[\"%s\"]},\"model_info\":{\"general.architecture\":\"%s\","
+                    "\"context_length\":%d,\"block_count\":%d,\"embedding_length\":%d},"
+                    "\"size\":%llu,\"kepler\":{\"weights_bytes\":%llu,\"kv_bytes\":%llu,"
+                    "\"state_bytes\":%llu,\"weights_mb\":%llu}}\n",
+                    pl.path, pl.arch, pl.arch, pl.arch, g_kc.ctx, pl.n_layer, pl.n_embd,
+                    pl.file_bytes, pl.weight_bytes, pl.kv_bytes, pl.state_bytes,
+                    pl.weight_bytes >> 20);
+                http_reply(c, 200, "OK", b);
+            }
+        }
+    } else if ((!strcmp(path, "/api/generate") || !strcmp(path, "/api/chat") ||
+                !strcmp(path, "/api/embed") || !strcmp(path, "/api/embeddings") ||
+                !strcmp(path, "/v1/embeddings")) && method >= 0) {
+        char want[512] = "", resolved[1024] = "";
+        json_model(body, blen, want, sizeof want);
+        if (resolve_model(want, resolved, sizeof resolved)) {
+            char msg[700];
+            snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
+            reply_error_json(c, 404, "Not Found", msg);
+        } else {
+            int need_cancel = 0;
+            pthread_mutex_lock(&g_state_mtx);
+            if (g_state == ENG_LOADING && strcmp(g_child_path, resolved)) need_cancel = 1;
+            pthread_mutex_unlock(&g_state_mtx);
+            if (need_cancel) __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&g_ctl_mtx);
+            __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+            char err[1024] = "";
+            int fail = ensure_model(resolved, err, sizeof err);
+            int bport = 0;
+            if (!fail) {
+                pthread_mutex_lock(&g_state_mtx);
+                if (g_state == ENG_READY && !strcmp(g_child_path, resolved)) {
+                    bport = g_child_port;
+                    g_active++;
+                } else {
+                    fail = 1;
+                    snprintf(err, sizeof err, "model is not ready");
+                }
+                pthread_mutex_unlock(&g_state_mtx);
+            }
+            pthread_mutex_unlock(&g_ctl_mtx);
+            if (fail) {
+                reply_error_json(c, 500, "Error", err);
+            } else {
+                proxy(c, method, target, body, blen, bport);
+                pthread_mutex_lock(&g_state_mtx);
+                if (g_active > 0) g_active--;
+                pthread_mutex_unlock(&g_state_mtx);
+                long ka = 0;
+                if (json_keep_alive(body, blen, &ka))
+                    set_expire_for(resolved, 1, ka);
+                else
+                    set_expire_for(resolved, 0, 0);
+            }
+        }
+    } else {
+        http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
+    }
+    free(body);
+    close(c);
+    return NULL;
+}
+
 // --------------------------------------------------------------- main
 
 static int listen_on(const char *host, int port) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0) return -1;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -508,12 +965,35 @@ static int listen_on(const char *host, int port) {
     return s;
 }
 
+static int try_idle_unload(void) {
+    EngSnap s;
+    snap_get(&s);
+    if (s.state != ENG_READY || s.active > 0 || !s.expire || time(NULL) < s.expire) return 0;
+    if (pthread_mutex_trylock(&g_ctl_mtx)) return 0;
+    int yes = 0;
+    char path[1024] = "";
+    pthread_mutex_lock(&g_state_mtx);
+    if (g_state == ENG_READY && g_active == 0 && g_child_expire &&
+        time(NULL) >= g_child_expire) {
+        yes = 1;
+        snprintf(path, sizeof path, "%s", g_child_path);
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+    if (yes) {
+        fprintf(stderr, "engine: idle, unloading %s\n", path);
+        backend_stop();
+    }
+    pthread_mutex_unlock(&g_ctl_mtx);
+    return yes;
+}
+
 int main(int argc, char **argv) {
     kc_defaults(&g_kc);
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--config") && i + 1 < argc) setenv("KEPLER_CONFIG", argv[++i], 1);
     kc_load_default(&g_kc);
     kc_export_kv(&g_kc);
+    snprintf(g_default_model, sizeof g_default_model, "%s", g_kc.model);
 
     snprintf(g_host, sizeof g_host, "%s", g_kc.host);
     for (int i = 1; i < argc; i++) {
@@ -554,105 +1034,28 @@ int main(int argc, char **argv) {
         int pr = poll(&pfd, 1, 500);
         if (pr < 0 && errno != EINTR) break;
         if (g_done) break;
-        if (pr == 0) {
-            if (g_child > 0 && g_child_expire && time(NULL) >= g_child_expire) {
-                fprintf(stderr, "engine: idle, unloading %s\n", g_child_path);
-                backend_stop();
-            }
-            continue;
-        }
+        if (pr == 0) { try_idle_unload(); continue; }
         if (!(pfd.revents & POLLIN)) continue;
         int c = accept(g_srv, NULL, NULL);
         if (c < 0) continue;
-        ku_sock_timeouts(c);
-
-        char head[8192], target[1024], ctype[128];
-        if (read_header(c, head, sizeof head) < 0) { close(c); continue; }
-        int method;
-        if (parse_req_line(head, &method, target, sizeof target) < 0) { close(c); continue; }
-        long cl = content_length(head);
-        char *body = NULL; size_t blen = 0;
-        if (read_body(c, &body, &blen, cl) < 0) { close(c); continue; }
-        (void)ctype;
-
-        char *q = strchr(target, '?');
-        char path[1024];
-        snprintf(path, sizeof path, "%s", target);
-        if (q) path[q - target] = 0;
-
-        if (!strcmp(path, "/api/version") && method == 0) {
-            http_reply(c, 200, "OK", "{\"version\":\"0.0.1\"}\n");
-        } else if (!strcmp(path, "/api/tags") && method == 0) {
-            tags_json(c);
-        } else if (!strcmp(path, "/api/ps") && method == 0) {
-            ps_json(c);
-        } else if (!strcmp(path, "/api/show")) {
-            char want[256] = "", resolved[1024] = "";
-            json_model(body, blen, want, sizeof want);
-            if (resolve_model(want, resolved, sizeof resolved)) {
-                char e[700], b[800];
-                json_esc(e, sizeof e, want);
-                snprintf(b, sizeof b, "{\"error\":\"model '%s' not found in %s\"}\n", e, g_kc.model_dir);
-                http_reply(c, 404, "Not Found", b);
-            } else {
-                KcPlan pl;
-                if (kc_plan_meta(resolved, &g_kc, &pl)) {
-                    http_reply(c, 500, "Error", "{\"error\":\"cannot read the GGUF header\"}\n");
-                } else {
-                    char b[1024];
-                    snprintf(b, sizeof b,
-                        "{\"model\":\"%s\",\"details\":{\"format\":\"gguf\",\"family\":\"%s\","
-                        "\"families\":[\"%s\"]},\"model_info\":{\"general.architecture\":\"%s\","
-                        "\"context_length\":%d,\"block_count\":%d,\"embedding_length\":%d},"
-                        "\"size\":%llu,\"kepler\":{\"weights_bytes\":%llu,\"kv_bytes\":%llu,"
-                        "\"state_bytes\":%llu,\"weights_mb\":%llu}}\n",
-                        pl.path, pl.arch, pl.arch, pl.arch, g_kc.ctx, pl.n_layer, pl.n_embd,
-                        pl.file_bytes, pl.weight_bytes, pl.kv_bytes, pl.state_bytes,
-                        pl.weight_bytes >> 20);
-                    http_reply(c, 200, "OK", b);
-                }
-            }
-        } else if ((!strcmp(path, "/api/generate") || !strcmp(path, "/api/chat") ||
-                    !strcmp(path, "/api/embed") || !strcmp(path, "/api/embeddings") ||
-                    !strcmp(path, "/v1/embeddings")) && method >= 0) {
-            char want[256] = "", resolved[1024] = "", name[300];
-            json_model(body, blen, want, sizeof want);
-            if (resolve_model(want, resolved, sizeof resolved)) {
-                char e[700];
-                json_esc(e, sizeof e, want);
-                char b[800];
-                snprintf(b, sizeof b, "{\"error\":\"model '%s' not found in %s\"}\n", e, g_kc.model_dir);
-                http_reply(c, 404, "Not Found", b);
-            } else {
-                char err[1024] = "";
-                if (ensure_model(resolved, err, sizeof err)) {
-                    char e[1200], b[1400];
-                    json_esc(e, sizeof e, err);
-                    snprintf(b, sizeof b, "{\"error\":\"%s\"}\n", e);
-                    http_reply(c, 500, "Error", b);
-                } else {
-                    proxy(c, method, target, body, blen);
-                    long ka = 0;
-                    if (json_keep_alive(body, blen, &ka)) {
-                        if (ka < 0) g_child_expire = 0;
-                        else if (ka == 0) g_child_expire = time(NULL);   // unload now
-                        else g_child_expire = time(NULL) + ka;
-                    } else if (g_idle > 0) {
-                        g_child_expire = time(NULL) + g_idle;
-                    }
-                }
-            }
-            (void)name;
-        } else {
-            http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
+        fcntl(c, F_SETFD, FD_CLOEXEC);
+        ClientArg *ca = malloc(sizeof *ca);
+        if (!ca) { close(c); continue; }
+        ca->fd = c;
+        pthread_t th;
+        if (pthread_create(&th, NULL, client_thread, ca)) {
+            free(ca);
+            close(c);
+            continue;
         }
-        free(body);
-        close(c);
+        pthread_detach(th);
     }
 
-    backend_stop();
     if (g_reg[0]) unlink(g_reg);
     close(g_srv);
+    pthread_mutex_lock(&g_ctl_mtx);
+    backend_stop();
+    pthread_mutex_unlock(&g_ctl_mtx);
     fprintf(stderr, "engine: stopped\n");
     return 0;
 }
