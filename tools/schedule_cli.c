@@ -16,8 +16,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -464,6 +466,203 @@ static int cmd_path(int argc, char **argv, int json) {
     return 0;
 }
 
+// `kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]`:
+// render a self-contained HTML dashboard from the schedule and queue stores.
+static int mkdir_parents(const char *path) {
+    if (!path || !strchr(path, '/')) return 0;
+    char *dir = strdup(path);
+    if (!dir) return -1;
+    char *slash = strrchr(dir, '/');
+    if (slash == dir) { free(dir); return 0; }
+    *slash = 0;
+    for (char *p = dir + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+            int e = errno;
+            free(dir);
+            errno = e;
+            return -1;
+        }
+        *p = '/';
+    }
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+        int e = errno;
+        free(dir);
+        errno = e;
+        return -1;
+    }
+    free(dir);
+    return 0;
+}
+
+static int write_planner_file(const char *path, const char *data, size_t len) {
+    if (!strcmp(path, "-")) {
+        int rc = (len && fwrite(data, 1, len, stdout) != len) ? -1 : 0;
+        if (fflush(stdout) != 0) rc = -1;
+        return rc;
+    }
+    if (mkdir_parents(path) != 0) return -1;
+    char *tmpl = kl_asprintf("%s.tmp-XXXXXX", path);
+    if (!tmpl) { errno = ENOMEM; return -1; }
+    int fd = mkstemp(tmpl);
+    if (fd < 0) { free(tmpl); return -1; }
+    int bad = 0;
+    if (fchmod(fd, 0644) != 0) bad = 1;
+    if (!bad && len && kl_write_all(fd, data, len) != 0) bad = 1;
+    int e = bad ? errno : 0;
+    if (close(fd) != 0 && !bad) { bad = 1; e = errno; }
+    if (!bad && rename(tmpl, path) != 0) { bad = 1; e = errno; }
+    if (bad) unlink(tmpl);
+    free(tmpl);
+    if (bad) { errno = e ? e : EIO; return -1; }
+    return 0;
+}
+
+static int open_planner_file(const char *path, char **err) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (err) *err = kl_asprintf("ERROR: cannot fork to open planner: %s.",
+                                    strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        char *av[] = { "xdg-open", (char *)path, NULL };
+        execvp(av[0], av);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (err) *err = kl_asprintf("ERROR: xdg-open could not open %s.", path);
+        return -1;
+    }
+    return 0;
+}
+
+int planner_cmd(int argc, char **argv, int json) {
+    long long now = (long long)time(NULL);
+    struct tm ltm;
+    time_t tt = (time_t)now;
+    if (!localtime_r(&tt, &ltm)) {
+        cli_err("planner: cannot read local time");
+        return 1;
+    }
+    int year = ltm.tm_year + 1900, month = ltm.tm_mon + 1;
+    const char *out = NULL, *month_arg = NULL;
+    int do_open = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--json")) { json = 1; continue; }
+        if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
+            fputs("usage: kepler planner [--month YYYY-MM] [--out FILE] "
+                  "[--open] [--json]\n"
+                  "\n"
+                  "Renders a self-contained HTML dashboard of local reminders\n"
+                  "(month calendar and upcoming jobs), system/file/web triggers,\n"
+                  "the persistent task queue and firing history. Without --out\n"
+                  "it writes ~/.local/share/kepler/planner.html; --out - prints\n"
+                  "the HTML to stdout; --open launches xdg-open on the file.\n",
+                  stdout);
+            return 0;
+        }
+        if (!strcmp(a, "--month")) {
+            if (++i >= argc) { cli_err("planner: --month needs YYYY-MM"); return 1; }
+            month_arg = argv[i];
+            continue;
+        }
+        if (!strcmp(a, "--out") || !strcmp(a, "-o")) {
+            if (++i >= argc) { cli_err("planner: --out needs a file path"); return 1; }
+            out = argv[i];
+            continue;
+        }
+        if (!strcmp(a, "--open")) { do_open = 1; continue; }
+        cli_err("planner: unexpected argument: %s", a);
+        return 1;
+    }
+    if (month_arg) {
+        int y = 0, m = 0, used = 0;
+        if (sscanf(month_arg, "%4d-%2d%n", &y, &m, &used) != 2 ||
+            month_arg[used] != 0 || y < 1970 || y > 9999 || m < 1 || m > 12) {
+            cli_err("planner: --month must be YYYY-MM (e.g. 2026-12): %s",
+                    month_arg);
+            return 1;
+        }
+        year = y;
+        month = m;
+    }
+    char *path = out ? strdup(out) : NULL;
+    if (!out) {
+        const char *xdg = getenv("XDG_DATA_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && *xdg) path = kl_asprintf("%s/kepler/planner.html", xdg);
+        else if (home && *home)
+            path = kl_asprintf("%s/.local/share/kepler/planner.html", home);
+        if (!path) {
+            cli_err("planner: cannot locate output path "
+                    "(set HOME, XDG_DATA_HOME or --out)");
+            return 1;
+        }
+    }
+    if (!strcmp(path, "-") && do_open) {
+        cli_err("planner: --open needs a file, not --out -");
+        free(path);
+        return 1;
+    }
+    AgentScheduleSnapshot sched;
+    AgentQueueSnapshot queue;
+    memset(&sched, 0, sizeof sched);
+    memset(&queue, 0, sizeof queue);
+    char *err = NULL;
+    if (agent_schedule_snapshot(now, 100, &sched, &err) != 0 ||
+        agent_queue_snapshot(now, NULL, &queue, &err) != 0) {
+        api_err(err);
+        free(err);
+        agent_schedule_snapshot_free(&sched);
+        agent_queue_snapshot_free(&queue);
+        free(path);
+        return 1;
+    }
+    char *html = agent_planner_render_html(now, year, month, &sched, &queue, &err);
+    agent_schedule_snapshot_free(&sched);
+    agent_queue_snapshot_free(&queue);
+    if (!html) {
+        api_err(err);
+        free(err);
+        free(path);
+        return 1;
+    }
+    if (write_planner_file(path, html, strlen(html)) != 0) {
+        cli_err("planner: cannot write %s: %s", path, strerror(errno));
+        free(html);
+        free(path);
+        return 1;
+    }
+    free(html);
+    if (!strcmp(path, "-")) {
+        free(path);
+        return 0;
+    }
+    if (json) {
+        fputs("{\"format\":\"kepler-planner\",\"path\":", stdout);
+        json_string(stdout, path);
+        printf(",\"month\":\"%04d-%02d\"}\n", year, month);
+    } else {
+        printf("planner: %s\n", path);
+    }
+    int rc = 0;
+    if (do_open) {
+        char *oerr = NULL;
+        if (open_planner_file(path, &oerr) != 0) {
+            api_err(oerr);
+            free(oerr);
+            rc = 1;
+        }
+    }
+    free(path);
+    return rc;
+}
+
 static void usage(FILE *f) {
     fputs(
         "usage: kepler schedule <command> [options]\n"
@@ -479,6 +678,9 @@ static void usage(FILE *f) {
         "  path [--json]\n"
         "  daemon [--interval DURATION] [--json]   foreground loop\n"
         "  help\n"
+        "\n"
+        "`kepler planner [--month YYYY-MM] [--out FILE] [--open]` renders a\n"
+        "visual HTML dashboard of reminders, triggers, queue and history.\n"
         "\n"
         "Durations accept seconds or s/m/h/d/w suffixes (e.g. 30m, 2h).\n"
         "--cron takes a 5-field expression \"min hour day month weekday\" in\n"

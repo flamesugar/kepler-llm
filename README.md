@@ -496,7 +496,11 @@ DURATION]` доставляют созревшие напоминания чер
 и `schedule_cancel` требуют подтверждения (ресурс
 политики — заголовок и `id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
 `kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.
-`docs/kepler-cli.md`.
+`docs/kepler-cli.md`. Для наглядного обзора есть `kepler planner [--month
+YYYY-MM] [--out FILE] [--open]`: самодостаточный HTML-дашборд без
+скриптов и сети с месячным календарём, ближайшими напоминаниями,
+триггерами, очередью и историей; по умолчанию пишет
+`~/.local/share/kepler/planner.html`, `--out -` печатает HTML в stdout.
 
 Локальная очередь — `kepler queue list|add|show|cancel|clear|run|path`:
 JSONL-хранилище `$KEPLER_QUEUE_DIR/queue.jsonl` (по умолчанию

@@ -1742,6 +1742,77 @@ int main(void) {
         unsetenv("KEPLER_CHAT_BIN");
     }
 
+    {   // read-only snapshot used by the planner
+        char snapdir[PATH_MAX];
+        snprintf(snapdir, sizeof snapdir, "%s/snapshot", root);
+        setenv("KEPLER_QUEUE_DIR", snapdir, 1);
+        long long now = 1800000000LL, id1 = 0, id2 = 0, id3 = 0;
+        char *a1[] = { "/bin/echo", "one" };
+        char *a2[] = { "/bin/true" };
+        char *a3[] = { "/bin/false" };
+        ok(agent_queue_add(a1, 2, now + 60, 2, 30, now, &id1, 0, &out,
+                           &err) == 0,
+           "snapshot: add pending task");
+        free(out); free(err); out = err = NULL;
+        ok(agent_queue_add(a2, 1, now, 1, 10, now, &id2, 0, &out,
+                           &err) == 0,
+           "snapshot: add task that will succeed");
+        free(out); free(err); out = err = NULL;
+        ok(agent_queue_add(a3, 1, now, 1, 10, now, &id3, 0, &out,
+                           &err) == 0,
+           "snapshot: add task that will fail");
+        free(out); free(err); out = err = NULL;
+        AgentQueueRunStats st;
+        memset(&st, 0, sizeof st);
+        ok(agent_queue_run(now, 5, 0, &st, &out, &err) == 0 &&
+           st.succeeded == 1 && st.failed == 1,
+           "snapshot: run the due queue tasks");
+        free(out); free(err); out = err = NULL;
+        AgentQueueSnapshot snap;
+        memset(&snap, 0, sizeof snap);
+        ok(agent_queue_snapshot(now + 1, NULL, &snap, &err) == 0 &&
+           snap.ntasks == 3,
+           "snapshot: includes every task in the queue");
+        free(err); err = NULL;
+        int saw_pending = 0, saw_done = 0, saw_failed = 0;
+        for (int i = 0; i < snap.ntasks; i++) {
+            const AgentQueueTaskInfo *t = &snap.tasks[i];
+            if (t->id == 1 && t->label &&
+                !strcmp(t->label, "/bin/echo one") && t->status &&
+                !strcmp(t->status, "pending") && t->due == now + 60 &&
+                t->max_attempts == 2 && t->timeout == 30)
+                saw_pending = 1;
+            if (t->id == 2 && t->status && !strcmp(t->status, "done") &&
+                t->exit_code == 0 && t->error && !strcmp(t->error, ""))
+                saw_done = 1;
+            if (t->id == 3 && t->status && !strcmp(t->status, "failed") &&
+                t->exit_code == 1 && t->error && *t->error)
+                saw_failed = 1;
+        }
+        ok(saw_pending && saw_done && saw_failed,
+           "snapshot: copies labels, status, counters and errors");
+        agent_queue_snapshot_free(&snap);
+        memset(&snap, 0, sizeof snap);
+        ok(agent_queue_snapshot(now + 1, "failed", &snap, &err) == 0 &&
+           snap.ntasks == 1 && snap.tasks[0].id == 3 &&
+           snap.tasks[0].status && !strcmp(snap.tasks[0].status, "failed"),
+           "snapshot: filters by task status");
+        agent_queue_snapshot_free(&snap);
+        memset(&snap, 0, sizeof snap);
+        ok(agent_queue_snapshot(now + 1, "bogus", &snap, &err) != 0 && err &&
+           has(err, "unknown task status filter"),
+           "snapshot: rejects an unknown status filter");
+        free(err); err = NULL;
+        ok(agent_queue_snapshot(0, NULL, &snap, &err) != 0 && err &&
+           has(err, "invalid current time"),
+           "snapshot: rejects a non-positive current time");
+        free(err); err = NULL;
+        ok(agent_queue_snapshot(now + 1, NULL, NULL, &err) != 0 && err &&
+           has(err, "invalid snapshot output"),
+           "snapshot: rejects a NULL output");
+        free(err); err = NULL;
+    }
+
     remove_tree(root);
     printf("test_queue_cli: %s\n", fails ? "FAILED" : "all checks passed");
     return fails ? 1 : 0;

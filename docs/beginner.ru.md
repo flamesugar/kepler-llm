@@ -319,6 +319,10 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 а `kepler schedule run` или `kepler daemon` доставляют их через
 `notify-send` и пишут историю (для фоновой работы есть юнит
 `contrib/kepler-daemon.service`); подробности — в `docs/kepler-cli.md`.
+Чтобы увидеть всё напоминания, триггеры, очередь и историю наглядно,
+выполните `kepler planner --open` (или `kepler planner --out - > plan.html`):
+это самодостаточная HTML-страница с календарём месяца, без скриптов и
+сети; по умолчанию она пишется в `~/.local/share/kepler/planner.html`.
 
 Фоновые команды можно ставить в персистентную очередь: `kepler queue add
 --in 5m -- /path/to/script args...` (или сразу, без `--in`), смотреть —

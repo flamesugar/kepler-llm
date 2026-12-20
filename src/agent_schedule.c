@@ -2610,6 +2610,122 @@ int agent_schedule_next(long long *due_out, char **err) {
     return 0;
 }
 
+static char *sched_view_dup(const char *s) {
+    return s ? strdup(s) : NULL;
+}
+
+void agent_schedule_snapshot_free(AgentScheduleSnapshot *s) {
+    if (!s) return;
+    for (int i = 0; i < s->njobs; i++) {
+        AgentScheduleJobInfo *j = &s->jobs[i];
+        free(j->title); free(j->message);
+        free(j->cron); free(j->watch); free(j->web);
+        free(j->event); free(j->event_sig);
+    }
+    for (int i = 0; i < s->nhistory; i++) {
+        AgentScheduleHistInfo *h = &s->history[i];
+        free(h->title); free(h->message);
+        free(h->watch); free(h->web); free(h->event); free(h->error);
+    }
+    free(s->jobs);
+    free(s->history);
+    memset(s, 0, sizeof *s);
+}
+
+int agent_schedule_snapshot(long long now, int history_limit,
+                            AgentScheduleSnapshot *out, char **err) {
+    if (out) memset(out, 0, sizeof *out);
+    if (err) *err = NULL;
+    if (!out) return sched_err(err, "ERROR: invalid snapshot output.");
+    if (now <= 0)
+        return sched_err(err, "ERROR: invalid current time.");
+    char *dir = sched_dir();
+    if (!dir)
+        return sched_err(err, "ERROR: cannot locate schedule directory "
+                             "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
+    JobList jobs;
+    HistList hist;
+    memset(&hist, 0, sizeof hist);
+    if (load_jobs(dir, &jobs, err) != 0) {
+        free(dir);
+        return -1;
+    }
+    if (load_history(dir, &hist, err) != 0) {
+        jobs_free(&jobs);
+        free(dir);
+        return -1;
+    }
+    free(dir);
+    AgentScheduleSnapshot snap;
+    memset(&snap, 0, sizeof snap);
+    if (jobs.n > 0) {
+        snap.jobs = calloc((size_t)jobs.n, sizeof *snap.jobs);
+        if (!snap.jobs) goto oom_cleanup;
+    }
+    for (int i = 0; i < jobs.n; i++) {
+        const SchedJob *src = &jobs.v[i];
+        AgentScheduleJobInfo *dst = &snap.jobs[i];
+        snap.njobs = i + 1;
+        dst->id = src->id;
+        dst->due = src->due;
+        dst->every = src->every;
+        dst->created = src->created;
+        dst->updated = src->updated;
+        dst->last_fired = src->last_fired;
+        dst->fired = src->fired;
+        dst->title = sched_view_dup(src->title);
+        dst->message = sched_view_dup(src->message);
+        dst->cron = sched_view_dup(src->cron);
+        dst->watch = sched_view_dup(src->watch);
+        dst->web = sched_view_dup(src->web);
+        dst->event = sched_view_dup(src->event);
+        dst->event_sig = sched_view_dup(src->event_sig);
+        if ((src->title && !dst->title) || (src->message && !dst->message) ||
+            (src->cron && !dst->cron) || (src->watch && !dst->watch) ||
+            (src->web && !dst->web) || (src->event && !dst->event) ||
+            (src->event_sig && !dst->event_sig))
+            goto oom_cleanup;
+    }
+    int hstart = 0;
+    if (history_limit > 0 && hist.n > history_limit)
+        hstart = hist.n - history_limit;
+    int hcount = hist.n - hstart;
+    if (hcount > 0) {
+        snap.history = calloc((size_t)hcount, sizeof *snap.history);
+        if (!snap.history) goto oom_cleanup;
+    }
+    for (int i = hstart; i < hist.n; i++) {
+        const HistEvent *src = &hist.v[i];
+        AgentScheduleHistInfo *dst = &snap.history[snap.nhistory];
+        snap.nhistory++;
+        dst->at = src->at;
+        dst->id = src->id;
+        dst->due = src->due;
+        dst->next = src->next;
+        dst->missed = src->missed;
+        snprintf(dst->notify, sizeof dst->notify, "%s", src->notify);
+        dst->title = sched_view_dup(src->title);
+        dst->message = sched_view_dup(src->message);
+        dst->watch = sched_view_dup(src->watch);
+        dst->web = sched_view_dup(src->web);
+        dst->event = sched_view_dup(src->event);
+        dst->error = sched_view_dup(src->error);
+        if ((src->title && !dst->title) || (src->message && !dst->message) ||
+            (src->watch && !dst->watch) || (src->web && !dst->web) ||
+            (src->event && !dst->event) || (src->error && !dst->error))
+            goto oom_cleanup;
+    }
+    jobs_free(&jobs);
+    hist_free(&hist);
+    *out = snap;
+    return 0;
+oom_cleanup:
+    agent_schedule_snapshot_free(&snap);
+    jobs_free(&jobs);
+    hist_free(&hist);
+    return sched_err(err, "ERROR: out of memory.");
+}
+
 int agent_schedule_path(char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;

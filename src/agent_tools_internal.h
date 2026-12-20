@@ -162,6 +162,51 @@ int agent_schedule_path(char **out, char **err);
 // Exclusive non-blocking daemon lock; returns the held fd (>= 0) or -1.
 int agent_schedule_daemon_lock(char **err);
 
+// Read-only snapshot used by the visual planner (tools + `kepler planner`).
+// All strings are owned copies; free with agent_schedule_snapshot_free().
+typedef struct {
+    long long id;
+    char *title;
+    char *message;
+    long long due;
+    long long every;
+    char *cron;
+    char *watch;
+    char *web;
+    char *event;
+    char *event_sig;
+    long long created;
+    long long updated;
+    long long last_fired;
+    long long fired;
+} AgentScheduleJobInfo;
+
+typedef struct {
+    long long at;
+    long long id;
+    char *title;
+    char *message;
+    long long due;
+    long long next;
+    long long missed;
+    char *watch;
+    char *web;
+    char *event;
+    char notify[16];
+    char *error;
+} AgentScheduleHistInfo;
+
+typedef struct {
+    AgentScheduleJobInfo *jobs;
+    int njobs;
+    AgentScheduleHistInfo *history;
+    int nhistory;
+} AgentScheduleSnapshot;
+
+int agent_schedule_snapshot(long long now, int history_limit,
+                            AgentScheduleSnapshot *out, char **err);
+void agent_schedule_snapshot_free(AgentScheduleSnapshot *s);
+
 // Persistent local task queue (agent_queue.c): argv commands without a shell,
 // bounded output tails, per-attempt timeouts, retry backoff, crash recovery
 // and a single-worker lock. Stored in local JSONL under
@@ -229,6 +274,39 @@ int agent_queue_worker_lock(char **err);
 // set, the child group is terminated (SIGTERM then SIGKILL) and the task is
 // left pending with its attempt not consumed. Pass NULL to clear.
 void agent_queue_set_cancel_flag(const volatile sig_atomic_t *flag);
+
+// Read-only snapshot used by the visual planner (tools + `kepler planner`).
+typedef struct {
+    long long id;
+    int agent;
+    char *label;
+    char *status;
+    long long due;
+    int attempts;
+    int max_attempts;
+    int exit_code;
+    long long timeout;
+    char *error;
+    long long created;
+    long long updated;
+    long long last_run;
+} AgentQueueTaskInfo;
+
+typedef struct {
+    AgentQueueTaskInfo *tasks;
+    int ntasks;
+} AgentQueueSnapshot;
+
+int agent_queue_snapshot(long long now, const char *status_filter,
+                         AgentQueueSnapshot *out, char **err);
+void agent_queue_snapshot_free(AgentQueueSnapshot *s);
+
+// Self-contained HTML dashboard for the visual planner: month calendar of
+// upcoming reminders plus trigger, queue and history panels. Returns an
+// allocated HTML document (UTF-8) or an error.
+char *agent_planner_render_html(long long now, int year, int month,
+                                const AgentScheduleSnapshot *sched,
+                                const AgentQueueSnapshot *queue, char **err);
 
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);

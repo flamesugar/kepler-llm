@@ -42,6 +42,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
 ./tools/kepler daemon [--interval DURATION]
+./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
 ./tools/kepler debug paths|config|agents [--json]
 ```
 
@@ -769,6 +770,35 @@ sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (п
 дожидается записи результата и оставляет задачу `pending` с ошибкой
 `interrupted before completion` без расхода попытки. Готовый юнит —
 `contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
+
+### Визуальный планировщик
+
+```sh
+kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
+```
+
+`kepler planner` собирает самодостаточный HTML-документ (без JavaScript,
+внешних шрифтов и сетевых запросов) из двух read-only снимков —
+`schedule.jsonl` с `history.jsonl` и `queue.jsonl` — и не изменяет
+хранилища планировщика и очереди. На странице: месячный календарь с
+чипами напоминаний по дням (до трёх на день плюс счётчик остальных),
+панели «Ближайшие напоминания» (с просроченными и повторяющимися),
+«Триггеры» (cron, watch, web, event с текущим `event_sig`), «Очередь
+задач» (статус, попытки/таймаут, код выхода, ошибка) и «История
+срабатываний» (уведомление, `missed`, событие/файл/веб/ошибка). Все
+пользовательские строки экранируются (`&`, `<`, `>`, `"`, `'`), ссылки
+ведут к якорям заданий; цвета и вёрстка встроены в `<style>`, тёмная тема
+не требуется. Даты показываются в локальном времени, `--month YYYY-MM`
+выбирает отображаемый месяц (по умолчанию текущий), `--out FILE` задаёт
+путь (родительские каталоги создаются, запись атомарная temp+rename),
+`--out -` печатает HTML в stdout, `--open` после записи запускает
+`xdg-open FILE` через fork/exec без shell. Без `--out` файл пишется в
+`$XDG_DATA_HOME/kepler/planner.html` или
+`~/.local/share/kepler/planner.html`; в этом режиме `--json` печатает
+`{"format":"kepler-planner","path":"...","month":"YYYY-MM"}`, иначе —
+строку `planner: PATH`. Снимки читают те же переменные
+`KEPLER_SCHEDULE_DIR`/`KEPLER_QUEUE_DIR` (и `HOME`/`XDG_DATA_HOME`), что и
+`kepler schedule`/`kepler queue`.
 
 JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;

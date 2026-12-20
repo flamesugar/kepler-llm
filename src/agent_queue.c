@@ -1923,6 +1923,84 @@ done:
     return rc;
 }
 
+void agent_queue_snapshot_free(AgentQueueSnapshot *s) {
+    if (!s) return;
+    for (int i = 0; i < s->ntasks; i++) {
+        free(s->tasks[i].label);
+        free(s->tasks[i].status);
+        free(s->tasks[i].error);
+    }
+    free(s->tasks);
+    memset(s, 0, sizeof *s);
+}
+
+int agent_queue_snapshot(long long now, const char *status_filter,
+                         AgentQueueSnapshot *out, char **err) {
+    if (out) memset(out, 0, sizeof *out);
+    if (err) *err = NULL;
+    if (!out) return q_err(err, "ERROR: invalid snapshot output.");
+    if (now <= 0)
+        return q_err(err, "ERROR: invalid current time.");
+    if (status_filter && *status_filter && !status_valid(status_filter))
+        return q_err(err, "ERROR: unknown task status filter: %s.",
+                     status_filter);
+    char *dir = queue_dir();
+    if (!dir)
+        return q_err(err, "ERROR: cannot locate queue directory "
+                          "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
+    TaskList list;
+    if (load_tasks(dir, &list, err) != 0) {
+        free(dir);
+        return -1;
+    }
+    free(dir);
+    int count = 0;
+    for (int i = 0; i < list.n; i++) {
+        if (status_filter && *status_filter &&
+            !status_is(list.v[i].status, status_filter))
+            continue;
+        count++;
+    }
+    AgentQueueSnapshot snap;
+    memset(&snap, 0, sizeof snap);
+    if (count > 0) {
+        snap.tasks = calloc((size_t)count, sizeof *snap.tasks);
+        if (!snap.tasks) {
+            tasks_free(&list);
+            return q_err(err, "ERROR: out of memory.");
+        }
+    }
+    for (int i = 0; i < list.n; i++) {
+        const QueueTask *src = &list.v[i];
+        if (status_filter && *status_filter &&
+            !status_is(src->status, status_filter))
+            continue;
+        AgentQueueTaskInfo *dst = &snap.tasks[snap.ntasks];
+        snap.ntasks++;
+        dst->id = src->id;
+        dst->agent = src->agent;
+        dst->due = src->due;
+        dst->attempts = src->attempts;
+        dst->max_attempts = src->max_attempts;
+        dst->exit_code = src->exit_code;
+        dst->timeout = src->timeout;
+        dst->created = src->created;
+        dst->updated = src->updated;
+        dst->last_run = src->last_run;
+        dst->label = task_label(src);
+        dst->status = strdup(status_of(src));
+        dst->error = strdup(src->error ? src->error : "");
+        if (!dst->label || !dst->status || !dst->error) {
+            agent_queue_snapshot_free(&snap);
+            tasks_free(&list);
+            return q_err(err, "ERROR: out of memory.");
+        }
+    }
+    tasks_free(&list);
+    *out = snap;
+    return 0;
+}
+
 int agent_queue_cancel(long long id, int json, char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;

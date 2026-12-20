@@ -254,6 +254,8 @@ int main(void) {
     char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
     char *old_xdg = getenv("XDG_DATA_HOME")
                         ? strdup(getenv("XDG_DATA_HOME")) : NULL;
+    char *old_qdir = getenv("KEPLER_QUEUE_DIR")
+                        ? strdup(getenv("KEPLER_QUEUE_DIR")) : NULL;
     unsetenv("NOTIFY_LOG");
 
     char nspath[PATH_MAX], failpath[PATH_MAX];
@@ -2269,6 +2271,178 @@ int main(void) {
         free(saved_wd);
     }
 
+    {   // read-only snapshots and the visual planner HTML dashboard
+        char snapdir[PATH_MAX], plandir[PATH_MAX], pqueue[PATH_MAX];
+        char htmlpath[PATH_MAX], xdgroot[PATH_MAX], xdgout[PATH_MAX], month[16];
+        snprintf(snapdir, sizeof snapdir, "%s/snapshot", dir);
+        snprintf(plandir, sizeof plandir, "%s/planner", dir);
+        snprintf(pqueue, sizeof pqueue, "%s/planner-queue", dir);
+        snprintf(htmlpath, sizeof htmlpath, "%s/out/planner.html", plandir);
+        snprintf(xdgroot, sizeof xdgroot, "%s/xdg", dir);
+        snprintf(xdgout, sizeof xdgout, "%s/kepler/planner.html", xdgroot);
+        setenv("PATH", db, 1);
+
+        // snapshot: fixed-time store with a fired repeating job and an event job
+        setenv("KEPLER_SCHEDULE_DIR", snapdir, 1);
+        long long sp_id = 0, se_id = 0;
+        ok(agent_schedule_add("Повтор", "тело", now + 10, 60, now, &sp_id, 0,
+                              &out, &err) == 0 && sp_id == 1,
+           "snapshot: add repeating reminder");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add_event("Событие", "ждём", "proc:nosuchprocxyz",
+                                    now, &se_id, 0, &out, &err) == 0 &&
+           se_id == 2,
+           "snapshot: add event trigger");
+        free(out); free(err); out = err = NULL;
+        AgentScheduleRunStats st;
+        memset(&st, 0, sizeof st);
+        ok(agent_schedule_run(now + 20, &st, 0, &out, &err) == 0 &&
+           st.fired == 1,
+           "snapshot: fire the due repeating reminder");
+        free(out); free(err); out = err = NULL;
+        AgentScheduleSnapshot snap;
+        memset(&snap, 0, sizeof snap);
+        ok(agent_schedule_snapshot(now + 30, 100, &snap, &err) == 0 &&
+           snap.njobs == 2 && snap.nhistory == 1,
+           "snapshot: copies jobs and history from the store");
+        free(err); err = NULL;
+        if (snap.njobs == 2 && snap.nhistory == 1) {
+            int saw_repeat = 0, saw_event = 0;
+            for (int i = 0; i < snap.njobs; i++) {
+                const AgentScheduleJobInfo *j = &snap.jobs[i];
+                if (j->id == 1 && j->title && !strcmp(j->title, "Повтор") &&
+                    j->message && !strcmp(j->message, "тело") &&
+                    j->every == 60 && j->fired == 1 && j->due > now)
+                    saw_repeat = 1;
+                if (j->id == 2 && j->title &&
+                    !strcmp(j->title, "Событие") &&
+                    j->event && !strcmp(j->event, "proc:nosuchprocxyz") &&
+                    j->event_sig && *j->event_sig && j->due == 0)
+                    saw_event = 1;
+            }
+            ok(saw_repeat && saw_event,
+               "snapshot: preserves repeat/event fields and firing counters");
+            const AgentScheduleHistInfo *h = &snap.history[0];
+            ok(h->id == 1 && h->title && !strcmp(h->title, "Повтор") &&
+               h->message && !strcmp(h->message, "тело") && h->at == now + 20,
+               "snapshot: history entry carries title, message and timestamp");
+        } else {
+            ok(0, "snapshot: preserves repeat/event fields and firing counters");
+            ok(0, "snapshot: history entry carries title, message and timestamp");
+        }
+        agent_schedule_snapshot_free(&snap);
+        memset(&snap, 0, sizeof snap);
+        ok(agent_schedule_snapshot(0, 0, &snap, &err) != 0 && err &&
+           has(err, "invalid current time"),
+           "snapshot: rejects a non-positive current time");
+        free(err); err = NULL;
+        ok(agent_schedule_snapshot(now + 30, 1, &snap, &err) == 0 &&
+           snap.nhistory == 1,
+           "snapshot: honours the history limit");
+        agent_schedule_snapshot_free(&snap);
+        memset(&snap, 0, sizeof snap);
+        ok(agent_schedule_snapshot(now + 30, 1, NULL, &err) != 0 && err &&
+           has(err, "invalid snapshot output"),
+           "snapshot: rejects a NULL output");
+        free(err); err = NULL;
+
+        // planner: escape markup, include upcoming/event/queue/history panels
+        setenv("KEPLER_SCHEDULE_DIR", plandir, 1);
+        setenv("KEPLER_QUEUE_DIR", pqueue, 1);
+        long long rnow = (long long)time(NULL);
+        long long pid1 = 0, pid2 = 0;
+        ok(agent_schedule_add("<b>&\"План", "Текст <script>alert(1)</script>",
+                              rnow + 3600, 0, rnow, &pid1, 0, &out, &err) == 0,
+           "planner: add reminder with HTML-sensitive title/message");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_add_event("Триггер", "наблюдение",
+                                    "proc:nosuchprocxyz", rnow, &pid2, 0,
+                                    &out, &err) == 0,
+           "planner: add event trigger job");
+        free(out); free(err); out = err = NULL;
+        long long hid = 0;
+        ok(agent_schedule_add("История", "сработало", rnow, 0, rnow, &hid,
+                              0, &out, &err) == 0,
+           "planner: add due reminder for history panel");
+        free(out); free(err); out = err = NULL;
+        memset(&st, 0, sizeof st);
+        ok(agent_schedule_run(rnow, &st, 0, &out, &err) == 0 && st.fired == 1,
+           "planner: fire due reminder into history");
+        free(out); free(err); out = err = NULL;
+        char *qargv[] = { "/bin/echo", "queue <tag> &" };
+        long long qid = 0;
+        ok(agent_queue_add(qargv, 2, rnow + 600, 2, 30, rnow, &qid, 0, &out,
+                           &err) == 0,
+           "planner: queue a pending task with HTML-sensitive label");
+        free(out); free(err); out = err = NULL;
+        time_t due_t = (time_t)(rnow + 3600);
+        struct tm dtm;
+        if (localtime_r(&due_t, &dtm))
+            snprintf(month, sizeof month, "%04d-%02d",
+                     dtm.tm_year + 1900, dtm.tm_mon + 1);
+        else
+            snprintf(month, sizeof month, "2026-12");
+        char *pargs[] = { "--month", month, "--out", htmlpath, "--json" };
+        ok(run_fn(planner_cmd, 5, pargs, 0, &out, &err, &rc) == 0 && rc == 0 &&
+           out && has(out, "\"format\":\"kepler-planner\"") &&
+           has(out, "\"month\":\"") && has(out, htmlpath) &&
+           err && !*err,
+           "planner: CLI writes HTML and reports path/month in JSON");
+        free(out); free(err); out = err = NULL;
+        char *html = read_file_all(htmlpath, NULL);
+        ok(html && has(html, "<!DOCTYPE html>") &&
+           has(html, "Планировщик Kepler") &&
+           has(html, "&lt;b&gt;&amp;&quot;План") &&
+           has(html, "&lt;script&gt;alert(1)&lt;/script&gt;") &&
+           !has(html, "<script>alert(1)</script>") &&
+           has(html, "queue &lt;tag&gt; &amp;") &&
+           has(html, "class=\"chip") &&
+           has(html, "href=\"#job-") &&
+           has(html, "Триггер") && has(html, "proc:nosuchprocxyz") &&
+           has(html, "class=\"status pending\"") &&
+           has(html, "История") && has(html, "сработало"),
+           "planner: HTML escapes markup and renders calendar, triggers, queue, history");
+        free(html);
+        char *pstdout[] = { "--out", "-" };
+        ok(run_fn(planner_cmd, 2, pstdout, 0, &out, &err, &rc) == 0 &&
+           rc == 0 && out && has(out, "<!DOCTYPE html>") &&
+           has(out, "Триггер") && err && !*err,
+           "planner: --out - prints the HTML document to stdout");
+        free(out); free(err); out = err = NULL;
+        char *pbadm[] = { "--month", "2026-13" };
+        ok(run_fn(planner_cmd, 2, pbadm, 0, &out, &err, &rc) == 0 && rc == 1 &&
+           has(err, "--month must be YYYY-MM"),
+           "planner: rejects an invalid --month");
+        free(out); free(err); out = err = NULL;
+        char *pbado[] = { "--out", "-", "--open" };
+        ok(run_fn(planner_cmd, 3, pbado, 0, &out, &err, &rc) == 0 && rc == 1 &&
+           has(err, "--open needs a file"),
+           "planner: rejects --open with stdout output");
+        free(out); free(err); out = err = NULL;
+        char *pbad[] = { "--nope" };
+        ok(run_fn(planner_cmd, 1, pbad, 0, &out, &err, &rc) == 0 && rc == 1 &&
+           has(err, "unexpected argument: --nope"),
+           "planner: rejects unknown arguments");
+        free(out); free(err); out = err = NULL;
+        char *phelp[] = { "--help" };
+        ok(run_fn(planner_cmd, 1, phelp, 0, &out, &err, &rc) == 0 && rc == 0 &&
+           has(out, "usage: kepler planner") && has(out, "--out -") &&
+           has(out, "--open"),
+           "planner: help documents options and stdout output");
+        free(out); free(err); out = err = NULL;
+        setenv("XDG_DATA_HOME", xdgroot, 1);
+        char *pdef[] = { };
+        ok(run_fn(planner_cmd, 0, pdef, 0, &out, &err, &rc) == 0 && rc == 0 &&
+           out && has(out, "planner: ") && has(out, xdgout),
+           "planner: default output path uses XDG_DATA_HOME");
+        free(out); free(err); out = err = NULL;
+        char *defhtml = read_file_all(xdgout, NULL);
+        ok(defhtml && has(defhtml, "<!DOCTYPE html>") &&
+           has(defhtml, "Ближайшие напоминания"),
+           "planner: default output creates parent directories");
+        free(defhtml);
+    }
+
     if (old_path) { setenv("PATH", old_path, 1); free(old_path); }
     else unsetenv("PATH");
     if (old_dir) { setenv("KEPLER_SCHEDULE_DIR", old_dir, 1); free(old_dir); }
@@ -2277,6 +2451,8 @@ int main(void) {
     else unsetenv("HOME");
     if (old_xdg) { setenv("XDG_DATA_HOME", old_xdg, 1); free(old_xdg); }
     else unsetenv("XDG_DATA_HOME");
+    if (old_qdir) { setenv("KEPLER_QUEUE_DIR", old_qdir, 1); free(old_qdir); }
+    else unsetenv("KEPLER_QUEUE_DIR");
     unsetenv("NOTIFY_LOG");
     remove_tree(dir);
     printf("\nschedule cli: %s (%d failures)\n",

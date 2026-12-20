@@ -13,4 +13,8 @@ int schedule_cmd(int argc, char **argv, int json);
 // `kepler daemon [--interval SEC] [--json]`; foreground scheduler loop.
 int schedule_daemon_cmd(int argc, char **argv, int json);
 
+// `kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]`;
+// self-contained HTML dashboard of reminders, triggers, queue and history.
+int planner_cmd(int argc, char **argv, int json);
+
 #endif // KLLM_SCHEDULE_CLI_H
