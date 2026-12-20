@@ -463,10 +463,14 @@ time; `~/...` and relative paths are resolved; metadata snapshot
 `in`/`at`/`cron`/`every`), optional web-page trigger `web` on the readable
 text of a page (canonical `http://`/`https://` URL; the page is fetched when
 the reminder is added and its text hash `web_sig` is 16 hex digits; cannot
-be combined with `in`/`at`/`cron`/`every`/`watch`) and counters; `schedule_add` takes `message`,
+be combined with `in`/`at`/`cron`/`every`/`watch`), optional system-event
+trigger `event` (`proc:NAME` for a process running/stopped,
+`power:ac` for AC power online/offline, `net:IFACE` for a network link
+up/down; the baseline state is stored in `event_sig`; cannot be combined
+with `in`/`at`/`cron`/`every`/`watch`/`web`) and counters; `schedule_add` takes `message`,
 `title` and exactly one of `in` (seconds from now), `at` (Unix timestamp),
-`cron` (the next match after now), `watch` (file or directory) or `web`
-(page URL),
+`cron` (the next match after now), `watch` (file or directory), `web`
+(page URL) or `event` (system event `SPEC`),
 `schedule_list` is read-only (`limit` up to 100, `history=true`), and
 `schedule_cancel` removes by `id`. `kepler schedule run` or the foreground
 daemon `kepler daemon [--interval DURATION]` delivers due reminders through
@@ -480,7 +484,13 @@ new snapshot; history events carry the watched `watch` path. A web
 reminder polls the page on every `run`/daemon tick: a change in the readable
 text hash (`web_sig`) fires the reminder and re-arms it with the new
 signature; a fetch failure neither fires nor changes the signature; history
-events carry `; web URL`. `schedule_add`
+events carry `; web URL`. An event reminder compares the current source state
+(`/proc/*/comm` for `proc:NAME`, `/sys/class/power_supply/*` with type
+`Mains`/`USB*` for `power:ac`, `/sys/class/net/IFACE/operstate` and
+`carrier` when `unknown` for `net:IFACE`) with the stored `event_sig`; a
+state change fires the reminder and re-arms it with the new signature, while
+an unavailable source neither fires nor changes the signature; history
+events carry `; event SPEC`. `schedule_add`
 and `schedule_cancel` need approval (policy resources are the title and
 `id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see

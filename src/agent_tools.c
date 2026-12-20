@@ -249,11 +249,13 @@ static const ChatTool g_agent[] = {
       "of in (seconds from now), at (Unix timestamp), cron (5-field cron "
       "expression \"min hour day-of-month month day-of-week\" in local time, "
       "or @hourly/@daily/@weekly/@monthly/@yearly), watch (file or directory "
-      "path; fires when its metadata changes and re-arms) or web (http/https "
+      "path; fires when its metadata changes and re-arms), web (http/https "
       "URL; polls the page and fires when its readable text changes, then "
-      "re-arms); every > 0 repeats at a fixed interval, collapses missed "
-      "repetitions into one firing and cannot be combined with cron, watch "
-      "or web. Needs approval.",
+      "re-arms) or event (proc:NAME when a process starts/stops, power:ac "
+      "when AC power is plugged/unplugged or net:IFACE when a network link "
+      "goes up/down; re-arms after firing); every > 0 repeats at a fixed "
+      "interval, collapses missed repetitions into one firing and cannot be "
+      "combined with cron, watch, web or event. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
       "\"message\":{\"type\":\"string\",\"description\":\"Reminder text shown in the notification.\"},"
       "\"title\":{\"type\":\"string\",\"description\":\"Optional short reminder title (default Reminder).\"},"
@@ -262,7 +264,8 @@ static const ChatTool g_agent[] = {
       "\"every\":{\"type\":\"integer\",\"description\":\"Optional repeat interval in seconds (0 or omitted means one-shot).\"},"
       "\"cron\":{\"type\":\"string\",\"description\":\"Optional cron expression (5 fields, local time) or macro @hourly/@daily/@weekly/@monthly/@yearly; cannot be combined with in, at, every or watch.\"},"
       "\"watch\":{\"type\":\"string\",\"description\":\"Optional file or directory path (absolute, ~/home or relative to cwd) to watch for changes; fires on stat changes and re-arms; cannot be combined with in, at, every, cron or web.\"},"
-      "\"web\":{\"type\":\"string\",\"description\":\"Optional http/https URL to poll for readable-text changes; fires when the page changes and re-arms; cannot be combined with in, at, every, cron or watch.\"}},"
+      "\"web\":{\"type\":\"string\",\"description\":\"Optional http/https URL to poll for readable-text changes; fires when the page changes and re-arms; cannot be combined with in, at, every, cron, watch or event.\"},"
+      "\"event\":{\"type\":\"string\",\"description\":\"Optional system event trigger: proc:NAME (process running/stopped), power:ac (AC online/offline) or net:IFACE (link up/down); fires on state change and re-arms; cannot be combined with in, at, every, cron, watch or web.\"}},"
       "\"required\":[\"message\"]}" },
     { "schedule_list",
       "List scheduled local reminders sorted by due time with id, title "
@@ -811,6 +814,15 @@ char *agent_tool_summary(const char *name, const char *args) {
             return r;
         }
         free(web);
+        char *event = tool_arg_trimmed_dup(args, "event");
+        if (event && *event) {
+            char *r = kl_asprintf("schedule_add(%s, event %s)",
+                                  title ? title : "", event);
+            free(title);
+            free(event);
+            return r;
+        }
+        free(event);
         long long in = 0, at = 0, every = 0;
         int hin = tool_arg_ll(args, "in", &in);
         int hat = tool_arg_ll(args, "at", &at);
@@ -1788,6 +1800,7 @@ static int tool_schedule_add(const char *args, char **out) {
     char *cron = tool_arg_trimmed_dup(args, "cron");
     char *watch = tool_arg_trimmed_dup(args, "watch");
     char *web = tool_arg_trimmed_dup(args, "web");
+    char *event = tool_arg_trimmed_dup(args, "event");
     char *err = NULL;
     int rc = -1;
     if (!message || !*message) {
@@ -1802,6 +1815,23 @@ static int tool_schedule_add(const char *args, char **out) {
         *out = strdup("ERROR: schedule_add \"in\", \"at\" and \"every\" "
                       "must be integers.");
         goto done;
+    }
+    if (event) {
+        if (!*event) {
+            *out = strdup("ERROR: schedule_add \"event\" must be a non-empty "
+                          "event source.");
+            goto done;
+        }
+        if (watch || web || cron || hin == 0 || hat == 0 || hev == 0) {
+            *out = strdup("ERROR: schedule_add \"event\" cannot be combined "
+                          "with \"in\", \"at\", \"every\", \"cron\", "
+                          "\"watch\" or \"web\".");
+            goto done;
+        }
+        long long now = (long long)time(NULL);
+        rc = agent_schedule_add_event(title, message, event, now, NULL, 0,
+                                      out, &err);
+        goto finish;
     }
     if (watch) {
         if (web) {
@@ -1893,6 +1923,7 @@ done:
     free(cron);
     free(watch);
     free(web);
+    free(event);
     return rc;
 }
 

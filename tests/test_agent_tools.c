@@ -3851,6 +3851,92 @@ int main(void) {
             free(saved_wcache); free(saved_wfail);
         }
 
+        {   // system event triggers through the tool
+            char evsys[600], evclass[600], evps[600], evac[600], evpath[600];
+            snprintf(evsys, sizeof evsys, "%s/evsys", dir);
+            snprintf(evclass, sizeof evclass, "%s/class", evsys);
+            snprintf(evps, sizeof evps, "%s/power_supply", evclass);
+            snprintf(evac, sizeof evac, "%s/AC0", evps);
+            check(mkdir(evsys, 0755) == 0 && mkdir(evclass, 0755) == 0 &&
+                  mkdir(evps, 0755) == 0 && mkdir(evac, 0755) == 0,
+                  "schedule: create fake sysfs for event tests");
+            snprintf(evpath, sizeof evpath, "%s/type", evac);
+            FILE *ef = fopen(evpath, "wb");
+            check(ef != NULL, "schedule: create fake AC type");
+            if (ef) { fputs("Mains\n", ef); fclose(ef); }
+            snprintf(evpath, sizeof evpath, "%s/online", evac);
+            ef = fopen(evpath, "wb");
+            check(ef != NULL, "schedule: create fake AC online state");
+            if (ef) { fputs("1\n", ef); fclose(ef); }
+            const char *old_sysfs = getenv("KEPLER_SYSFS_ROOT");
+            char *saved_sysfs = old_sysfs ? strdup(old_sysfs) : NULL;
+            setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"event\":\"power:ac\",\"in\":5}",
+                  &sres) == -1 &&
+                  has(sres, "\"event\" cannot be combined with") &&
+                  has(sres, "\"watch\" or \"web\""),
+                  "schedule: add rejects event combined with in");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"event\":\"power:ac\","
+                  "\"cron\":\"@daily\"}", &sres) == -1 &&
+                  has(sres, "\"event\" cannot be combined"),
+                  "schedule: add rejects event combined with cron");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"event\":\"power:ac\",\"every\":60}",
+                  &sres) == -1 &&
+                  has(sres, "\"event\" cannot be combined"),
+                  "schedule: add rejects event combined with every");
+            free(sres); sres = NULL;
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"event\":\"power:ac\","
+                     "\"watch\":\"%s\"}", scheddir);
+            check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+                  has(sres, "\"event\" cannot be combined"),
+                  "schedule: add rejects event combined with watch");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"event\":\"\"}", &sres) == -1 &&
+                  has(sres, "must be a non-empty event source"),
+                  "schedule: add rejects an empty event source");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"event\":\"bogus:x\"}", &sres) == -1 &&
+                  has(sres, "invalid event source") &&
+                  has(sres, "expected proc:NAME, power:ac or net:IFACE"),
+                  "schedule: add rejects an invalid event source");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"event\":\"net:eth-missing9\"}",
+                  &sres) == -1 &&
+                  has(sres, "cannot watch event net:eth-missing9"),
+                  "schedule: add reports an unavailable event source");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"plugged\",\"title\":\"Power\","
+                  "\"event\":\"power:ac\"}", &sres) == 0 &&
+                  has(sres, "scheduled reminder #1 \"Power\" watching event "
+                            "power:ac"),
+                  "schedule: add stores an event trigger");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+                  has(sres, "event power:ac [Power]") &&
+                  has(sres, "plugged"),
+                  "schedule: list shows the event source and message");
+            free(sres); sres = NULL;
+            check(agent_tool_run("schedule_cancel", "{\"id\":1}", &sres) == 0 &&
+                  has(sres, "cancelled reminder #1 \"Power\""),
+                  "schedule: cancel removes the event reminder");
+            free(sres); sres = NULL;
+
+            if (saved_sysfs) setenv("KEPLER_SYSFS_ROOT", saved_sysfs, 1);
+            else unsetenv("KEPLER_SYSFS_ROOT");
+            free(saved_sysfs);
+        }
+
         char *ssum = agent_tool_summary("schedule_add",
             "{\"title\":\"Tea\\nTime\",\"message\":\"x\",\"in\":5,"
             "\"every\":10}");
@@ -3895,6 +3981,16 @@ int main(void) {
         check(ssum && !strcmp(ssum, "schedule_add(Reminder, web "
                                     "http://93.184.216.34/feed)"),
               "schedule: web summary defaults the title");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"title\":\"Link\",\"message\":\"x\",\"event\":\"net:eth0\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Link, event net:eth0)"),
+              "schedule: add summary names the event source");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"message\":\"x\",\"event\":\"power:ac\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Reminder, event power:ac)"),
+              "schedule: event summary defaults the title");
         free(ssum);
         ssum = agent_tool_summary("schedule_list",
             "{\"limit\":5,\"history\":true}");

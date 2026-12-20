@@ -1312,6 +1312,372 @@ int main(void) {
         free(out); free(err); out = err = NULL;
     }
 
+    {   // system event triggers: proc/power/net, list/run/history/CLI
+        char evstore[PATH_MAX], evcli[PATH_MAX], evbad[PATH_MAX];
+        char evbadfile[PATH_MAX], evsys[PATH_MAX], evsysempty[PATH_MAX];
+        char evclass[PATH_MAX], evps[PATH_MAX], evac[PATH_MAX];
+        char evnet[PATH_MAX], evif[PATH_MAX], evscript[PATH_MAX];
+        char evlog[PATH_MAX], pname[32], spec[64];
+        snprintf(evstore, sizeof evstore, "%s/evstore", dir);
+        snprintf(evcli, sizeof evcli, "%s/evcli", dir);
+        snprintf(evbad, sizeof evbad, "%s/evbad", dir);
+        snprintf(evbadfile, sizeof evbadfile, "%s/schedule.jsonl", evbad);
+        snprintf(evsys, sizeof evsys, "%s/evsys", dir);
+        snprintf(evsysempty, sizeof evsysempty, "%s/evsysempty", dir);
+        snprintf(evclass, sizeof evclass, "%s/class", evsys);
+        snprintf(evps, sizeof evps, "%s/power_supply", evclass);
+        snprintf(evac, sizeof evac, "%s/AC0", evps);
+        snprintf(evnet, sizeof evnet, "%s/net", evclass);
+        snprintf(evif, sizeof evif, "%s/eth9", evnet);
+        snprintf(evlog, sizeof evlog, "%s/notify-evt.log", dir);
+        snprintf(pname, sizeof pname, "k%05ld", (long)getpid());
+        snprintf(spec, sizeof spec, "proc:%s", pname);
+        snprintf(evscript, sizeof evscript, "%s/%s", dir, pname);
+        ok(mkdir(evsys, 0755) == 0 && mkdir(evsysempty, 0755) == 0 &&
+           mkdir(evclass, 0755) == 0 && mkdir(evps, 0755) == 0 &&
+           mkdir(evac, 0755) == 0 && mkdir(evnet, 0755) == 0 &&
+           mkdir(evif, 0755) == 0,
+           "event: create fake sysfs fixtures");
+        char evpath[PATH_MAX];
+        snprintf(evpath, sizeof evpath, "%s/type", evac);
+        ok(put_text(evpath, "Mains\n") == 0, "event: fake AC supply type");
+        snprintf(evpath, sizeof evpath, "%s/online", evac);
+        ok(put_text(evpath, "1\n") == 0, "event: fake AC supply online");
+        snprintf(evpath, sizeof evpath, "%s/operstate", evif);
+        ok(put_text(evpath, "up\n") == 0, "event: fake interface operstate");
+        ok(make_script(evscript, "#!/bin/sh\nsleep 20\n") == 0,
+           "event: create named helper process script");
+
+        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+        setenv("KEPLER_SCHEDULE_DIR", evstore, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", evlog, 1);
+        if (evlog[0]) unlink(evlog);
+        const char *old_ss = getenv("KEPLER_SYSFS_ROOT");
+        char *saved_ss = old_ss ? strdup(old_ss) : NULL;
+
+        char *eout = NULL, *eerr = NULL;
+        long long eid = 0;
+        AgentScheduleRunStats est;
+        ok(agent_schedule_add_event("T", "m", "", now, &eid, 0, &eout,
+                                    &eerr) == -1 &&
+           has(eerr, "needs a non-empty \"event\" source"),
+           "event: add rejects an empty event source");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "bogus:x", now, &eid, 0,
+                                    &eout, &eerr) == -1 &&
+           has(eerr, "expected proc:NAME, power:ac or net:IFACE"),
+           "event: add rejects an unknown event source");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "proc:", now, &eid, 0, &eout,
+                                    &eerr) == -1 &&
+           has(eerr, "proc:NAME needs a process name"),
+           "event: add rejects an empty proc name");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "proc:abcdefghijklmnop", now,
+                                    &eid, 0, &eout, &eerr) == -1 &&
+           has(eerr, "1..15 bytes"),
+           "event: add rejects a proc name longer than 15 bytes");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "proc:a b", now, &eid, 0,
+                                    &eout, &eerr) == -1 &&
+           has(eerr, "printable non-space"),
+           "event: add rejects spaces in a proc name");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "power:usb", now, &eid, 0,
+                                    &eout, &eerr) == -1 &&
+           has(eerr, "only power:ac is supported"),
+           "event: add rejects unsupported power sources");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "net:a/b", now, &eid, 0, &eout,
+                                    &eerr) == -1 &&
+           has(eerr, "without '/'"),
+           "event: add rejects slashes in interface names");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("T", "m", "net:eth-missing9", now, &eid,
+                                    0, &eout, &eerr) == -1 &&
+           has(eerr, "cannot watch event net:eth-missing9") &&
+           has(eerr, "unavailable"),
+           "event: add reports a missing network interface");
+        free(eout); free(eerr); eout = eerr = NULL;
+        setenv("KEPLER_SYSFS_ROOT", evsysempty, 1);
+        ok(agent_schedule_add_event("T", "m", "power:ac", now, &eid, 0,
+                                    &eout, &eerr) == -1 &&
+           has(eerr, "cannot watch event power:ac") &&
+           has(eerr, "no power-supply information"),
+           "event: add reports missing power-supply information");
+        free(eout); free(eerr); eout = eerr = NULL;
+        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+
+        ok(agent_schedule_add_event("Proc Off", "proc note", spec, now, &eid,
+                                    0, &eout, &eerr) == 0 && eid == 1 &&
+           has(eout, "scheduled reminder #1 \"Proc Off\" watching event ") &&
+           has(eout, spec),
+           "event: add proc trigger prints a human confirmation");
+        free(eout); free(eerr); eout = eerr = NULL;
+        char want[512];
+        snprintf(want, sizeof want,
+                 "\"due\":0,\"every\":0,\"event\":\"%s\","
+                 "\"event_sig\":\"stopped\"", spec);
+        ok(agent_schedule_list(now, 0, 0, 1, &eout, &eerr) == 0 && eout &&
+           has(eout, want),
+           "event: JSON list includes event source and initial state");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("AC", "plug note", "power:ac", now, &eid,
+                                    0, &eout, &eerr) == 0 && eid == 2 &&
+           has(eout, "watching event power:ac"),
+           "event: add AC power trigger");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_add_event("Link", "link note", "net:eth9", now,
+                                    &eid, 0, &eout, &eerr) == 0 && eid == 3 &&
+           has(eout, "watching event net:eth9"),
+           "event: add network link trigger");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_list(now, 0, 0, 1, &eout, &eerr) == 0 && eout &&
+           has(eout, "\"event\":\"power:ac\",\"event_sig\":\"online\"") &&
+           has(eout, "\"event\":\"net:eth9\",\"event_sig\":\"up\""),
+           "event: JSON list stores power and link initial states");
+        free(eout); free(eerr); eout = eerr = NULL;
+        snprintf(want, sizeof want, "#2 event power:ac [AC]");
+        ok(agent_schedule_list(now, 0, 0, 0, &eout, &eerr) == 0 && eout &&
+           has(eout, want) && has(eout, "event net:eth9 [Link]") &&
+           has(eout, "  proc note\n"),
+           "event: human list shows event sources and messages");
+        free(eout); free(eerr); eout = eerr = NULL;
+        long long enext = -1;
+        ok(agent_schedule_next(&enext, &eerr) == 0 && enext == 0,
+           "event: next ignores event triggers");
+        free(eerr); eerr = NULL;
+
+        ok(agent_schedule_run(now + 10, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 0 && est.next_due == 0 && eout && !*eout,
+           "event: unchanged system state fires nothing");
+        free(eout); free(eerr); eout = eerr = NULL;
+
+        snprintf(evpath, sizeof evpath, "%s/online", evac);
+        ok(put_text(evpath, "0\n") == 0, "event: unplug the fake AC supply");
+        ok(agent_schedule_run(now + 20, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 1 && est.notified == 1 && est.missed == 0 &&
+           eout && has(eout, "reminder #2 \"AC\": plug note (notified)"),
+           "event: run fires once when AC state changes");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_log(0, 0, &eout, &eerr) == 0 && eout &&
+           has(eout, "; event power:ac)"),
+           "event: history records the event source");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_log(0, 1, &eout, &eerr) == 0 && eout &&
+           has(eout, "\"event\":\"power:ac\""),
+           "event: JSON history includes the event source");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_list(now + 20, 0, 0, 1, &eout, &eerr) == 0 && eout &&
+           has(eout, "\"event\":\"power:ac\",\"event_sig\":\"offline\"") &&
+           has(eout, "\"fired\":1") && has(eout, "\"last_fired\":1800000020"),
+           "event: firing re-arms with the new state and counters");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_run(now + 30, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 0,
+           "event: stable state does not re-fire");
+        free(eout); free(eerr); eout = eerr = NULL;
+
+        snprintf(evpath, sizeof evpath, "%s/operstate", evif);
+        ok(put_text(evpath, "down\n") == 0, "event: bring the fake link down");
+        ok(agent_schedule_run(now + 40, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 1 && eout &&
+           has(eout, "reminder #3 \"Link\": link note (notified)"),
+           "event: run fires when a network link goes down");
+        free(eout); free(eerr); eout = eerr = NULL;
+        unlink(evpath);
+        ok(agent_schedule_run(now + 50, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 0 && eout && !*eout,
+           "event: unavailable source does not fire or update state");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(put_text(evpath, "up\n") == 0, "event: bring the fake link back");
+        ok(agent_schedule_run(now + 60, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 1 && eout &&
+           has(eout, "reminder #3 \"Link\": link note (notified)"),
+           "event: recovery fires the pending link change");
+        free(eout); free(eerr); eout = eerr = NULL;
+
+        ok(agent_schedule_run(now + 70, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 0,
+           "event: state stable again after recovery");
+        free(eout); free(eerr); eout = eerr = NULL;
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            execl(evscript, evscript, (char *)NULL);
+            _exit(127);
+        }
+        int named = 0;
+        for (int i = 0; i < 100 && cpid > 0; i++) {
+            char cp[64], cm[64];
+            snprintf(cp, sizeof cp, "/proc/%ld/comm", (long)cpid);
+            FILE *cf = fopen(cp, "r");
+            if (cf) {
+                if (fgets(cm, sizeof cm, cf) && has(cm, pname)) named = 1;
+                fclose(cf);
+            }
+            if (named) break;
+            sleep_ms(10);
+        }
+        ok(cpid > 0 && named, "event: fake process runs under the watched name");
+        ok(agent_schedule_run(now + 80, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 1 && eout &&
+           has(eout, "reminder #1 \"Proc Off\": proc note (notified)"),
+           "event: run fires when the watched process appears");
+        free(eout); free(eerr); eout = eerr = NULL;
+        if (cpid > 0) {
+            kill(cpid, SIGKILL);
+            int cst = 0;
+            while (waitpid(cpid, &cst, 0) < 0 && errno == EINTR) {}
+            /* Give /proc a moment to drop the exited task's entry. */
+            for (int i = 0; i < 100; i++) {
+                char cp[64];
+                snprintf(cp, sizeof cp, "/proc/%ld/comm", (long)cpid);
+                if (access(cp, F_OK) != 0) break;
+                sleep_ms(10);
+            }
+        }
+        ok(agent_schedule_run(now + 90, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 1 && eout &&
+           has(eout, "reminder #1 \"Proc Off\": proc note (notified)"),
+           "event: run fires again when the watched process exits");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(agent_schedule_run(now + 100, &est, 0, &eout, &eerr) == 0 &&
+           est.fired == 0,
+           "event: stopped process does not refire");
+        free(eout); free(eerr); eout = eerr = NULL;
+        for (long long cid = 1; cid <= 3; cid++)
+            ok(agent_schedule_cancel(cid, 0, &eout, &eerr) == 0,
+               cid == 1 ? "event: cancel proc trigger"
+                        : cid == 2 ? "event: cancel power trigger"
+                                   : "event: cancel link trigger");
+        free(eout); free(eerr); eout = eerr = NULL;
+
+        // malformed stored event fixtures
+        ok(mkdir(evbad, 0700) == 0, "event: malformed fixture directory");
+        setenv("KEPLER_SCHEDULE_DIR", evbad, 1);
+        ok(put_text(evbadfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"event\":\"bogus:x\",\"event_sig\":\"running\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "event: fixture with unknown source");
+        ok(agent_schedule_list(now, 0, 0, 0, &eout, &eerr) == -1 &&
+           has(eerr, "schedule store is malformed on line 1"),
+           "event: unknown stored event source is rejected");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(put_text(evbadfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"event\":\"power:ac\",\"event_sig\":\"running\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "event: fixture with mismatched state signature");
+        ok(agent_schedule_list(now, 0, 0, 0, &eout, &eerr) == -1 &&
+           has(eerr, "schedule store is malformed on line 1"),
+           "event: mismatched event state signature is rejected");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(put_text(evbadfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":5,"
+            "\"every\":0,\"event\":\"power:ac\",\"event_sig\":\"online\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "event: fixture with a non-zero due time");
+        ok(agent_schedule_list(now, 0, 0, 0, &eout, &eerr) == -1 &&
+           has(eerr, "schedule store is malformed on line 1"),
+           "event: stored event trigger with due is rejected");
+        free(eout); free(eerr); eout = eerr = NULL;
+        ok(put_text(evbadfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"event\":\"power:ac\",\"event_sig\":\"online\","
+            "\"watch\":\"/tmp\",\"watch_sig\":\"1\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n") == 0,
+           "event: fixture combining event and watch");
+        ok(agent_schedule_list(now, 0, 0, 0, &eout, &eerr) == -1 &&
+           has(eerr, "schedule store is malformed on line 1"),
+           "event: stored event combined with watch is rejected");
+        free(eout); free(eerr); eout = eerr = NULL;
+
+        // CLI --event
+        setenv("KEPLER_SCHEDULE_DIR", evcli, 1);
+        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+        setenv("PATH", db, 1);
+        char *eh[] = { "help" };
+        ok(RUN(eh, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "--event SPEC") && has(out, "proc:NAME"),
+           "cli: help documents --event sources");
+        free(out); free(err); out = err = NULL;
+        char *ea1[] = { "add", "Power", "--event", "power:ac", "--json" };
+        ok(RUN(ea1, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"action\":\"add\"") && has(out, "\"due\":0") &&
+           has(out, "\"event\":\"power:ac\",\"event_sig\":\"offline\""),
+           "cli: add --event stores an event reminder in JSON");
+        free(out); free(err); out = err = NULL;
+        char *ea2[] = { "add", "Net", "--event", "net:eth9", "--title",
+                        "Link" };
+        ok(RUN(ea2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "scheduled reminder #2 \"Link\" watching event net:eth9"),
+           "cli: add --event prints a human confirmation");
+        free(out); free(err); out = err = NULL;
+        char *el[] = { "list" };
+        ok(RUN(el, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "event power:ac [Reminder]") &&
+           has(out, "event net:eth9 [Link]"),
+           "cli: list shows event reminders");
+        free(out); free(err); out = err = NULL;
+        char *ec1[] = { "add", "x", "--event", "power:ac", "--in", "1m" };
+        ok(RUN(ec1, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --event or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --event with --in");
+        free(out); free(err); out = err = NULL;
+        char *ec2[] = { "add", "x", "--event", "power:ac", "--cron", "@daily" };
+        ok(RUN(ec2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --event or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --event with --cron");
+        free(out); free(err); out = err = NULL;
+        char *ec3[] = { "add", "x", "--event", "power:ac", "--every", "1h" };
+        ok(RUN(ec3, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --event or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --event with --every");
+        free(out); free(err); out = err = NULL;
+        char *ec4[] = { "add", "x", "--event", "power:ac", "--watch", "/tmp" };
+        ok(RUN(ec4, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --event or --watch/--web, not both"),
+           "cli: add rejects --event with --watch");
+        free(out); free(err); out = err = NULL;
+        char *ec5[] = { "add", "x", "--event", "power:ac", "--web",
+                        "http://93.184.216.34/x" };
+        ok(RUN(ec5, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --event or --watch/--web, not both"),
+           "cli: add rejects --event with --web");
+        free(out); free(err); out = err = NULL;
+        char *ec6[] = { "add", "x", "--event" };
+        ok(RUN(ec6, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --event needs a value"),
+           "cli: add rejects a missing --event value");
+        free(out); free(err); out = err = NULL;
+        char *ec7[] = { "add", "x", "--event", "power:ac", "--event",
+                        "power:ac" };
+        ok(RUN(ec7, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --event given twice"),
+           "cli: add rejects a repeated --event");
+        free(out); free(err); out = err = NULL;
+        char *ec8[] = { "add", "x", "--event", "bogus:1" };
+        ok(RUN(ec8, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "expected proc:NAME, power:ac or net:IFACE"),
+           "cli: add rejects an invalid --event source");
+        free(out); free(err); out = err = NULL;
+        setenv("KEPLER_SYSFS_ROOT", evsysempty, 1);
+        char *ec9[] = { "add", "x", "--event", "power:ac" };
+        ok(RUN(ec9, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cannot watch event power:ac"),
+           "cli: add reports a missing event source");
+        free(out); free(err); out = err = NULL;
+        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+        if (saved_ss) {
+            setenv("KEPLER_SYSFS_ROOT", old_ss, 1);
+            free(saved_ss);
+        } else {
+            unsetenv("KEPLER_SYSFS_ROOT");
+        }
+    }
+
     {   // run: notify, repeat catch-up collapsing and history log
         setenv("KEPLER_SCHEDULE_DIR", rundir, 1);
         setenv("PATH", db, 1);

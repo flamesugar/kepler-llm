@@ -312,8 +312,11 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 срабатывания (не сочетается с `--in/--at/--cron/--every`), `--web URL`
 опрашивает веб-страницу и срабатывает при изменении её читаемого текста,
 перевзводится с новым отпечатком (не сочетается с
-`--in/--at/--cron/--watch/--every`), а
-`kepler schedule run` или `kepler daemon` доставляют их через
+`--in/--at/--cron/--watch/--every`), `--event SPEC` следит за системным
+событием (`proc:NAME` — процесс запущен/остановлен, `power:ac` — питание
+от сети, `net:IFACE` — сетевой интерфейс up/down) и перевзводится при
+изменении состояния (не сочетается с `--in/--at/--cron/--every/--watch/--web`),
+а `kepler schedule run` или `kepler daemon` доставляют их через
 `notify-send` и пишут историю (для фоновой работы есть юнит
 `contrib/kepler-daemon.service`); подробности — в `docs/kepler-cli.md`.
 
