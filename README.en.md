@@ -555,6 +555,12 @@ from XDG `user-dirs.dirs`, and tools accept `~/...`, `Desktop/...` and
 mode is shown in the status line. Switching modes mid-conversation keeps the
 context: history and the KV cache stay, and the next turn receives a short
 system note plus the current tool schemas.
+The same modes work without the REPL in a single request: `kepler chat -p
+"..." --mode agent` (or piped stdin) runs a headless tool turn with the same
+policy and `--max-steps`; stdout carries only the final answer or the JSON
+document, while the tool trace and notes go to stderr. Without a TTY,
+`ask`-level calls are denied unless `--allow-tools`, `--auto` or a
+`policy ... allow` rule approves them; `deny` always wins.
 
 With no model argument and no configured default, `kepler chat` opens the
 model picker right away; the chosen model is saved to

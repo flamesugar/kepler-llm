@@ -162,6 +162,7 @@ const char *trc(const char *en, const char *ru);
 int chat_log(const char *fmt, ...);
 extern ChatUI *g_cui;
 extern int g_ui_failed;
+extern int g_headless;              // one-shot agent turn: notes/tools to stderr
 int ui_on(void);
 int chat_ctx(const Chat *c);
 
@@ -262,6 +263,16 @@ int  generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
                      char **asst, size_t *shown,
                      int *ptok, double *pms, int *gtok, double *gms, double *ttfb);
 void run_turn(Chat *c, const char *line);
+// One-shot agent/plan turn without the REPL/TUI. Runs the same tool loop
+// (policy, --allow-tools/--auto, --max-steps); on success out->answer is the
+// final visible reply, on failure out->failed is 1 and out->error says why.
+// Caller frees out->answer and out->error. Returns out->failed.
+typedef struct {
+    char *answer;
+    char *error;
+    int failed;
+} HeadlessTurn;
+int  run_turn_headless(Chat *c, const char *line, HeadlessTurn *out);
 void repl(Chat *c);
 
 // Prompt/compaction/vision helpers (tools/chat_prompt.c).

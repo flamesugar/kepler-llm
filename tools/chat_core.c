@@ -45,6 +45,7 @@ static void on_sigint(int s) { (void)s; g_intr = 1; }
 // re-printed over the lines that are already visible.
 ChatUI *g_cui;
 int g_ui_failed;
+int g_headless;
 volatile sig_atomic_t g_winch;
 
 static void on_winch(int s) { (void)s; g_winch = 1; }
@@ -65,9 +66,13 @@ int ui_on(void) { return !g_ui_failed && g_cui && cui_on(g_cui); }
 // reading the file and would silently change any future call here.
 int chat_log(const char *fmt, ...) {
     va_list ap;
+    // A headless agent turn keeps stdout for the final answer and sends
+    // progress/notes (denied tools, budget warnings) to stderr, including in
+    // --quiet / --format json where stdout is machine-readable.
+    int capture = !g_headless && (oneshot_quiet_on() || oneshot_json_on());
     va_start(ap, fmt);
-    int n = (oneshot_quiet_on() || oneshot_json_on())
-                ? oneshot_vnote(fmt, ap) : vsnprintf(NULL, 0, fmt, ap);
+    int n = capture ? oneshot_vnote(fmt, ap)
+                    : vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
     if (n < 0) return n;
     char stack[1024];
@@ -77,7 +82,8 @@ int chat_log(const char *fmt, ...) {
     vsnprintf(buf, (size_t)n + 1, fmt, ap);
     va_end(ap);
     if (ui_on()) cui_note(g_cui, CUI_NOTE, "%s", buf);
-    else if (oneshot_quiet_on() || oneshot_json_on()) oneshot_note(buf, (size_t)n);
+    else if (g_headless) { fputs(buf, stderr); fflush(stderr); }
+    else if (capture) oneshot_note(buf, (size_t)n);
     else fputs(buf, stdout);
     if (buf != stack) free(buf);
     return n;

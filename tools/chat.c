@@ -62,11 +62,14 @@ static void usage(const char *a0) {
         "      --ctx N          context size (default 8192, `auto` = fit VRAM)\n"
         "      --n-gpu-layers N, -ngl N  last N layers on GPU (0=CPU, default auto)\n"
         "      --raw            no chat template\n"
-        "      --mode M         chat | agent | plan (default chat)\n"
+        "      --mode M         chat | agent | plan (default chat; agent/plan also\n"
+        "                       work with -p/piped stdin as a headless tool loop)\n"
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
         "      --auto           approve policy 'ask' calls unless explicitly denied\n"
         "      --policy SPEC    add a rule for this run: \"tool pattern allow|ask|deny\"\n"
         "      --max-steps N    hard ceiling on tool rounds per turn (default 0 = no ceiling)\n"
+        "                       (headless: ask-level calls are denied without a TTY unless\n"
+        "                       --allow-tools/--auto or a policy allow rule says otherwise)\n"
         "      --settings       open the settings panel and exit (no model needed)\n"
         "      --place P        device layout: auto (default), voice_gpu, voice_cpu,\n"
         "                       llm_cpu, sequential (same as [runtime] place /\n"
@@ -503,12 +506,10 @@ int main(int argc, char **argv) {
         c.snap_off = 1;          // image positions are not part of a snapshot
     }
 
-    if (!interactive && c.mode != MODE_CHAT) {
-        fprintf(stderr, "chat: --mode %s needs the interactive REPL; this is one chat turn\n",
-                mode_name(c.mode));
-        c.mode = MODE_CHAT;
-    }
-
+    // Headless agent/plan turns (-p or piped stdin) go through the same tool
+    // loop, policy and step budget as the REPL. Without a TTY, ask-level
+    // calls are denied unless --allow-tools/--auto or an allow rule approves
+    // them; tools were bound by mcp_sync() above.
     mcp_sync(&c);
     if (interactive) mcp_offer(&c);
 
@@ -567,6 +568,36 @@ int main(int argc, char **argv) {
             snprintf(marked, cap, "%s%s%s\n%s", RT_IMG_OPEN, image_path, RT_IMG_CLOSE, text);
             free(text);
             text = marked;
+        }
+        if (c.mode != MODE_CHAT) {
+            HeadlessTurn ht;
+            int failed = run_turn_headless(&c, text, &ht);
+            free(text);
+            if (failed) {
+                const char *emsg = ht.error && *ht.error ? ht.error
+                                                          : "agent turn failed";
+                if (oneshot_json_on()) oneshot_error_set(emsg);
+                else fprintf(stderr, "chat: %s\n", emsg);
+                exit_code = 1;
+            } else {
+                const char *ans = ht.answer ? ht.answer : "";
+                if (oneshot_json_on()) {
+                    oneshot_answer_set(ans);
+                } else {
+                    // Tool trace/notes go to stderr during a headless turn;
+                    // stdout carries only the final answer.
+                    fputs(ans, stdout);
+                    if (!*ans || ans[strlen(ans) - 1] != '\n') fputc('\n', stdout);
+                    fflush(stdout);
+                    if (!oneshot_quiet_on() && c.cfg.speak && c.cfg.speak_auto && *ans) {
+                        chat_speak_play(&c.cfg, ans);
+                        chat_speak_wait();
+                    }
+                }
+            }
+            free(ht.answer); free(ht.error);
+            if (oneshot_json_on()) exit_code = oneshot_emit(exit_code);
+            goto done;
         }
         char *pre = make_turn_prompt(&c, text, 1);
         if (!pre) {

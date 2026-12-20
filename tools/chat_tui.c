@@ -90,8 +90,12 @@ void ui_stream(CuiStyle st, const char *s, size_t n) {
     if (ui_on()) {
         cui_append(g_cui, st, s, n);
     } else if (st == CUI_THINK) {
-        if (oneshot_quiet_on()) oneshot_note(s, n);
+        if (g_headless) { fwrite(s, 1, n, stderr); fflush(stderr); }
+        else if (oneshot_quiet_on()) oneshot_note(s, n);
         else { fwrite(s, 1, n, stderr); fflush(stderr); }
+    } else if (g_headless) {
+        fwrite(s, 1, n, stderr);
+        fflush(stderr);
     } else if (oneshot_quiet_on() || oneshot_json_on()) {
         oneshot_answer_add(s, n);
     } else {
@@ -112,7 +116,13 @@ void ui_tool_line(const char *fmt, ...) {
     if (buf) vsnprintf(buf, (size_t)n + 1, fmt, ap2);
     va_end(ap2);
     if (ui_on()) cui_note(g_cui, CUI_TOOL, "%s", buf ? buf : "");
-    else { fputs("  ", stdout); fputs(buf ? buf : "", stdout); fputc('\n', stdout); fflush(stdout); }
+    else if (g_headless) {
+        fputs("  ", stderr); fputs(buf ? buf : "", stderr);
+        fputc('\n', stderr); fflush(stderr);
+    } else {
+        fputs("  ", stdout); fputs(buf ? buf : "", stdout);
+        fputc('\n', stdout); fflush(stdout);
+    }
     free(buf);
 }
 

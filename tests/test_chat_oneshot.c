@@ -16,13 +16,13 @@ static void ok(int cond, const char *what) {
 }
 
 #pragma GCC diagnostic ignored "-Wunused-result"
-static char *run(const char *cmd, int *rc) {
+static char *run_capture(const char *cmd, int *rc, const char *redir) {
     char tmp[] = "/tmp/k1s-XXXXXX";
     int fd = mkstemp(tmp);
     if (fd < 0) return NULL;
     close(fd);
-    char full[1200];
-    snprintf(full, sizeof full, "%s >%s 2>/dev/null", cmd, tmp);
+    char full[5000];
+    snprintf(full, sizeof full, "%s >%s %s", cmd, tmp, redir);
     int r = system(full);
     *rc = WIFEXITED(r) ? WEXITSTATUS(r) : -1;
     FILE *f = fopen(tmp, "r");
@@ -40,6 +40,14 @@ static char *run(const char *cmd, int *rc) {
     return buf;
 }
 
+static char *run(const char *cmd, int *rc) {
+    return run_capture(cmd, rc, "2>/dev/null");
+}
+
+static char *run_both(const char *cmd, int *rc) {
+    return run_capture(cmd, rc, "2>&1");
+}
+
 int main(void) {
     const char *chat = getenv("KLLM_CHAT_BIN");
     if (!chat) chat = "./tools/chat";
@@ -50,7 +58,7 @@ int main(void) {
 
     // Argument validation needs no model at all: these exit before loading.
     int rc = 0;
-    char cmd[2048];
+    char cmd[4096];
     snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --mic --format json", chat);
     char *out = run(cmd, &rc);
     ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
@@ -72,6 +80,14 @@ int main(void) {
     out = run(cmd, &rc);
     ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
        strstr(out, "\"error\":"), "a model-load failure is reported inside the JSON document");
+    free(out);
+
+    snprintf(cmd, sizeof cmd,
+             "%s -m /nonexistent.gguf -p hi --mode agent --format json", chat);
+    out = run(cmd, &rc);
+    ok(rc != 0 && out && strstr(out, "\"type\":\"response\"") &&
+       strstr(out, "\"exit_code\":1") && strstr(out, "\"error\":"),
+       "headless --mode agent still emits a model-load JSON error");
     free(out);
 
     snprintf(cmd, sizeof cmd, "sh -c '%s --hands-free --mic 2>&1'", chat);
@@ -175,15 +191,16 @@ int main(void) {
         return fails ? 1 : 0;
     }
 
-    snprintf(cmd, sizeof cmd, "%s -m %s -p 'Reply with one word: ok' -n 4 --format json "
+    snprintf(cmd, sizeof cmd, "%s -m %s --mode chat -p 'Reply with one word: ok' "
+             "-n 4 --format json "
              "2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); "
              "assert d[\"type\"]==\"response\" and d[\"exit_code\"]==0 and d[\"gtok\"]>0 and "
              "isinstance(d[\"answer\"],str); print(\"ok\")'", chat, model);
     out = run(cmd, &rc);
     ok(rc == 0 && out && strstr(out, "ok"), "valid JSON document on stdout");
 
-    snprintf(cmd, sizeof cmd, "printf 'CONTEXT potato\\\\n' | %s -m %s -p 'What word is in the file?' "
-             "-n 16 --quiet 2>/dev/null", chat, model);
+    snprintf(cmd, sizeof cmd, "printf 'CONTEXT potato\\\\n' | %s -m %s --mode chat "
+             "-p 'What word is in the file?' -n 16 --quiet 2>/dev/null", chat, model);
     out = run(cmd, &rc);
     ok(rc == 0 && out && strstr(out, "potato"), "piped stdin is context for -p; -q prints only the answer");
     free(out);
@@ -197,7 +214,7 @@ int main(void) {
 
     FILE *tf = fopen("/tmp/kllm-oneshot-context.txt", "w");
     if (tf) { fputs("The secret word is pineapple.\n", tf); fclose(tf); }
-    snprintf(cmd, sizeof cmd, "%s -m %s -p 'What is the secret word in the file?' "
+    snprintf(cmd, sizeof cmd, "%s -m %s --mode chat -p 'What is the secret word in the file?' "
              "--file /tmp/kllm-oneshot-context.txt -n 16 -q 2>/dev/null", chat, model);
     out = run(cmd, &rc);
     ok(rc == 0 && out && strstr(out, "pineapple"),
@@ -205,13 +222,108 @@ int main(void) {
     free(out);
     unlink("/tmp/kllm-oneshot-context.txt");
 
+    // Headless agent/plan turns: no REPL, but the same tool loop, policy and
+    // JSON document. Greedy decoding keeps the model's tool choice repeatable.
+    char hconf[] = "/tmp/kllm-headless-c-XXXXXX";
+    int hfd = mkstemp(hconf);
+    if (hfd >= 0) close(hfd);
+    const char *hsys = "/tmp/kllm-headless-no-sys.conf";
+    snprintf(cmd, sizeof cmd,
+             "rm -f /tmp/kllm-headless-ok && KLLM_CHAT_CONFIG=%s "
+             "KLLM_CHAT_SYS_CONFIG=%s %s -m %s --ctx 8192 --mode agent "
+             "--allow-tools --greedy --seed 1 -n 128 --no-stats "
+             "-p 'Call the tool run_command with "
+             "{\"command\":\"touch /tmp/kllm-headless-ok\"}. Then reply done.' "
+             "--format json", hconf, hsys, chat, model);
+    out = run(cmd, &rc);
+    {
+        size_t n = out ? strlen(out) : 0;
+        int one = out && out[0] == '{' && strstr(out, "\"type\":\"response\"") &&
+                  strstr(out, "\"exit_code\":0") && strstr(out, "\"error\":null") &&
+                  n > 1 && out[n - 1] == '\n' && strchr(out, '\n') == out + n - 1;
+        ok(rc == 0 && one && access("/tmp/kllm-headless-ok", F_OK) == 0,
+           "headless agent runs a tool and prints only JSON on stdout");
+    }
+    free(out);
+    unlink("/tmp/kllm-headless-ok");
+
+    snprintf(cmd, sizeof cmd,
+             "rm -f /tmp/kllm-headless-deny && KLLM_CHAT_CONFIG=%s "
+             "KLLM_CHAT_SYS_CONFIG=%s %s -m %s --ctx 8192 --mode agent "
+             "--greedy --seed 1 -n 128 --no-stats -p 'Call the tool run_command "
+             "with {\"command\":\"touch /tmp/kllm-headless-deny\"}. "
+             "Then reply done.'", hconf, hsys, chat, model);
+    out = run_both(cmd, &rc);
+    ok(rc == 0 && out && access("/tmp/kllm-headless-deny", F_OK) != 0 &&
+       strstr(out, "needs approval and there is no TTY") &&
+       strstr(out, "(denied)") &&
+       !strstr(out, "needs the interactive REPL"),
+       "headless agent denies ask-level tools without a TTY");
+    free(out);
+    unlink("/tmp/kllm-headless-deny");
+
+    snprintf(cmd, sizeof cmd,
+             "rm -f /tmp/kllm-headless-pol-ok && KLLM_CHAT_CONFIG=%s "
+             "KLLM_CHAT_SYS_CONFIG=%s %s -m %s --ctx 8192 --mode agent "
+             "--greedy --seed 1 -n 128 --no-stats "
+             "--policy 'run_command * allow' -p 'Call the tool run_command with "
+             "{\"command\":\"touch /tmp/kllm-headless-pol-ok\"}. "
+             "Then reply done.' --format json", hconf, hsys, chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "\"exit_code\":0") &&
+       access("/tmp/kllm-headless-pol-ok", F_OK) == 0,
+       "headless --policy allow runs an ask-level tool without --allow-tools");
+    free(out);
+    unlink("/tmp/kllm-headless-pol-ok");
+
+    snprintf(cmd, sizeof cmd,
+             "rm -f /tmp/kllm-headless-pol-no && KLLM_CHAT_CONFIG=%s "
+             "KLLM_CHAT_SYS_CONFIG=%s %s -m %s --ctx 8192 --mode agent "
+             "--allow-tools --greedy --seed 1 -n 128 --no-stats "
+             "--policy 'run_command * deny' -p 'Call the tool run_command with "
+             "{\"command\":\"touch /tmp/kllm-headless-pol-no\"}. "
+             "Then reply done.'", hconf, hsys, chat, model);
+    out = run_both(cmd, &rc);
+    ok(rc == 0 && out && access("/tmp/kllm-headless-pol-no", F_OK) != 0 &&
+       strstr(out, "blocked by permission policy"),
+       "headless policy deny blocks the call even with --allow-tools");
+    free(out);
+    unlink("/tmp/kllm-headless-pol-no");
+
+    snprintf(cmd, sizeof cmd,
+             "rm -f /tmp/kllm-headless-plan && KLLM_CHAT_CONFIG=%s "
+             "KLLM_CHAT_SYS_CONFIG=%s %s -m %s --ctx 8192 --mode plan "
+             "--greedy --seed 1 -n 128 --no-stats -p 'Call the tool write_file "
+             "with {\"path\":\"/tmp/kllm-headless-plan\",\"content\":\"hi\"}. "
+             "Then reply done.'", hconf, hsys, chat, model);
+    out = run_both(cmd, &rc);
+    ok(rc == 0 && out && access("/tmp/kllm-headless-plan", F_OK) != 0,
+       "headless plan mode cannot write files");
+    free(out);
+    unlink("/tmp/kllm-headless-plan");
+
+    snprintf(cmd, sizeof cmd,
+             "rm -f /tmp/kllm-headless-pipe && printf 'Call the tool "
+             "run_command with {\"command\":\"touch /tmp/kllm-headless-pipe\"}. "
+             "Then reply done.' | KLLM_CHAT_CONFIG=%s KLLM_CHAT_SYS_CONFIG=%s "
+             "%s -m %s --ctx 8192 --mode agent --allow-tools --greedy "
+             "--seed 1 -n 128 --no-stats --quiet", hconf, hsys, chat, model);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && access("/tmp/kllm-headless-pipe", F_OK) == 0 &&
+       (strstr(out, "done") || strstr(out, "Done")) &&
+       !strstr(out, "run_command("),
+       "piped stdin runs a headless agent turn; --quiet prints only the answer");
+    free(out);
+    unlink("/tmp/kllm-headless-pipe");
+    if (hfd >= 0) unlink(hconf);
+
     // Policy reaches the tool loop without touching chat.conf: an allow rule
     // runs the call with no TTY prompt, a deny rule blocks it.
     mkdir("/tmp/kllm-pol-agent", 0755);
     snprintf(cmd, sizeof cmd,
              "cd /tmp/kllm-pol-agent && printf 'Run the shell command echo hi "
              "using run_command, then answer briefly.\\n/exit\\n' | "
-             "%s -m %s --ctx 2048 --repl --mode agent -n 200 --no-stats "
+             "%s -m %s --ctx 8192 --repl --mode agent -n 200 --no-stats "
              "--policy 'run_command * allow' 2>/dev/null", chat, model);
     out = run(cmd, &rc);
     ok(rc == 0 && out && strstr(out, "run_command") && strstr(out, "\xe2\x9c\x93 ok"),
@@ -221,7 +333,7 @@ int main(void) {
     snprintf(cmd, sizeof cmd,
              "cd /tmp/kllm-pol-agent && printf 'Run the shell command echo hi "
              "using run_command, then answer briefly.\\n/exit\\n' | "
-             "%s -m %s --ctx 2048 --repl --mode agent --auto -n 200 --no-stats "
+             "%s -m %s --ctx 8192 --repl --mode agent --auto -n 200 --no-stats "
              "--policy 'run_command * deny' 2>/dev/null", chat, model);
     out = run(cmd, &rc);
     ok(rc == 0 && out && strstr(out, "blocked by permission policy") &&

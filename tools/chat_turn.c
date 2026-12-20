@@ -223,7 +223,17 @@ static int trivial_file_cmd(const char *cmd) {
 // With speak_auto the visible reply streams into TTS sentence by sentence,
 // overlapping synthesis/playback with generation; hands-free waits for the
 // queue to drain before listening again.
-void run_turn(Chat *c, const char *line) {
+static void headless_fail(HeadlessTurn *out, const char *msg) {
+    if (!out || out->failed) return;
+    out->failed = 1;
+    out->error = strdup(msg ? msg : "agent turn failed");
+}
+
+static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
+    int headless = out != NULL;
+    if (out) { out->answer = NULL; out->error = NULL; out->failed = 0; }
+    int old_headless = g_headless;
+    if (headless) g_headless = 1;
     // A new question interrupts the previous answer's voice: the card is
     // needed for generation, and hearing the old reply over the new one is
     // worse than losing its tail.
@@ -254,7 +264,12 @@ void run_turn(Chat *c, const char *line) {
             chat_log("[context compaction did not fit; using the full prompt]\n");
     }
     if (!pre) pre = make_turn_prompt(c, line, !c->started);
-    if (!pre) { chat_log("[prompt too long]\n"); return; }
+    if (!pre) {
+        chat_log("[prompt too long]\n");
+        headless_fail(out, "prompt too long");
+        g_headless = old_headless;
+        return out && out->failed;
+    }
     hist_push(c, "user", line);
     ui_user_message(line);
 
@@ -262,7 +277,8 @@ void run_turn(Chat *c, const char *line) {
     // for the whole reply. Each generation round has its own stream so audio
     // finishes before a tool (or its voice approval) runs; tool-call markup
     // is already held back from the visible text.
-    int voice_on = c->cfg.speak && c->cfg.speak_auto && !c->raw && !g_intr;
+    int voice_on = !headless && c->cfg.speak && c->cfg.speak_auto &&
+                   !c->raw && !g_intr;
     int last_voice_round = 0;
 
     int total_pt = 0, total_gt = 0, ttfb = -1, rounds = 0, final_step = 0;
@@ -283,10 +299,11 @@ void run_turn(Chat *c, const char *line) {
         // turns into a card instead of leaking <tool_call> into the terminal.
         int hold_markup = c->mode != MODE_CHAT && !c->raw;
         c->last_err[0] = 0;
+        int stream = !headless;
         int grc = c->rem
-            ? generate_remote(c, pre, 1, hold_markup, &asst, &shown,
+            ? generate_remote(c, pre, stream, hold_markup, &asst, &shown,
                               &pt, &pms, &gt, &gms, &tf)
-            : generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
+            : generate(c, pre, !c->raw, stream, hold_markup, &asst, &shown,
                        &pt, &pms, &gt, &gms, &tf);
         if (round_voice) {
             c->voice_stream = 0;
@@ -294,18 +311,32 @@ void run_turn(Chat *c, const char *line) {
         }
         if (grc) {
             int used = chat_pos(c), cap = chat_ctx(c);
+            char emsg[512];
             if (c->last_err[0])
-                chat_log("[error: %s]\n", c->last_err);
+                snprintf(emsg, sizeof emsg, "generation failed: %s", c->last_err);
             else if (cap > 0 && used >= cap * 9 / 10)
-                chat_log("[error: context full (%d/%d); use /reset]\n", used, cap);
-            else if (used > 0 && cap > 0)
-                chat_log("[error: generation failed (ctx %d/%d)]\n", used, cap);
+                snprintf(emsg, sizeof emsg,
+                         "generation failed: context full (%d/%d)", used, cap);
             else
-                chat_log("[error: generation failed]\n");
+                snprintf(emsg, sizeof emsg, "generation failed");
+            if (headless) {
+                headless_fail(out, emsg);
+            } else {
+                if (c->last_err[0])
+                    chat_log("[error: %s]\n", c->last_err);
+                else if (cap > 0 && used >= cap * 9 / 10)
+                    chat_log("[error: context full (%d/%d); use /reset]\n", used, cap);
+                else if (used > 0 && cap > 0)
+                    chat_log("[error: generation failed (ctx %d/%d)]\n", used, cap);
+                else
+                    chat_log("[error: generation failed]\n");
+            }
             free(asst); free(pre);
             if (ui_on()) cui_break(g_cui);
-            print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
-            return;
+            if (!headless)
+                print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+            g_headless = old_headless;
+            return headless && out->failed;
         }
         c->started = 1;
         total_pt += pt; total_gt += gt; total_pms += pms; total_gms += gms;
@@ -320,10 +351,13 @@ void run_turn(Chat *c, const char *line) {
             chat_parse_calls_mode(asst ? asst : "", c->cmode, &tc, &clean);
         else
             clean = strdup(asst ? asst : "");
-        free(clean);
+        if (!clean) clean = strdup("");
 
         if (!tc.n) {
-            if (g_intr) chat_log("[%s]\n", trc("interrupted", "прервано"));
+            if (g_intr) {
+                chat_log("[%s]\n", trc("interrupted", "прервано"));
+                headless_fail(out, "interrupted");
+            }
             if (had_marker) {
                 // The hold-back path hides everything from the first marker on,
                 // so an unfinished call would otherwise look like an empty
@@ -334,16 +368,28 @@ void run_turn(Chat *c, const char *line) {
                 chat_log("[%s]\n", trc("tool call was not complete (increase /n and retry)",
                                      "вызов инструмента оборван (увеличьте /n и повторите)"));
                 chat_log("%.800s\n", raw);
+                headless_fail(out, "tool call was not complete (increase -n and retry)");
             }
+            if (headless && !out->failed && !g_intr) {
+                out->answer = clean;
+                clean = NULL;
+            }
+            free(clean);
             chat_tool_calls_free(&tc);
             free(asst);
             break;
         }
+        free(clean);
         free(asst);
 
         if (final_step || g_intr) {
-            if (g_intr) chat_log("[interrupted]\n");
-            else chat_log("[tool budget exhausted; not running more calls]\n");
+            if (g_intr) {
+                chat_log("[interrupted]\n");
+                headless_fail(out, "interrupted");
+            } else {
+                chat_log("[tool budget exhausted; not running more calls]\n");
+                headless_fail(out, "tool budget exhausted");
+            }
             chat_tool_calls_free(&tc);
             break;
         }
@@ -355,6 +401,7 @@ void run_turn(Chat *c, const char *line) {
         if (!results || !tmsgs) {
             free(results); free(tmsgs); chat_tool_calls_free(&tc);
             chat_log("[out of memory]\n");
+            headless_fail(out, "out of memory");
             break;
         }
         int loop_stop = 0;
@@ -448,6 +495,7 @@ void run_turn(Chat *c, const char *line) {
             for (int i = 0; i < nres; i++) free(results[i]);
             free(results); free(tmsgs);
             chat_log("[agent stopped: repeated tool call with no progress]\n");
+            headless_fail(out, "agent stopped: repeated tool call with no progress");
             break;
         }
 
@@ -480,22 +528,52 @@ void run_turn(Chat *c, const char *line) {
         pre = make_tool_prompt(c, tmsgs, nres);
         for (int i = 0; i < nres; i++) free(results[i]);
         free(results); free(tmsgs);
-        if (!pre) { chat_log("[tool response too long]\n"); break; }
-        if (g_intr) break;
+        if (!pre) {
+            chat_log("[tool response too long]\n");
+            headless_fail(out, "tool response too long");
+            break;
+        }
+        if (g_intr) {
+            headless_fail(out, "interrupted");
+            break;
+        }
     }
 
     if (ui_on()) cui_break(g_cui);
-    print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
-    if (c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw &&
+    if (!headless || (out && !out->failed)) {
+        print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+    }
+    if (!headless && c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw &&
         (!voice_on || !last_voice_round)) {
         const char *answer = last_answer(c);
         if (answer) chat_speak_play(&c->cfg, answer);
     }
     // Let a later /resume restore this exact prefix instead of re-prefilling
     // the whole tail. Failure is not fatal: prefill remains the fallback.
-    snapshot_maybe_save(c);
+    if (!headless) snapshot_maybe_save(c);
     free(pre);
-    mouse_set(c->cfg.mouse);
+    if (!headless) mouse_set(c->cfg.mouse);
+    if (headless) {
+        if (!out->failed && !out->answer) headless_fail(out, "agent turn produced no answer");
+        g_headless = old_headless;
+        return out->failed;
+    }
+    g_headless = old_headless;
+    return 0;
+}
+
+// One user turn in the interactive REPL / voice loop. In chat mode output
+// streams as before; agent and plan buffer the reply so a tool call can be
+// rendered as a card instead of raw markup. With speak_auto the visible reply
+// streams into TTS sentence by sentence, overlapping synthesis/playback with
+// generation; hands-free waits for the queue to drain before listening again.
+void run_turn(Chat *c, const char *line) {
+    turn_impl(c, line, NULL);
+}
+
+int run_turn_headless(Chat *c, const char *line, HeadlessTurn *out) {
+    if (!c || !line || !out) return 1;
+    return turn_impl(c, line, out);
 }
 
 void model_short_name(const char *path, char *out, size_t cap) {

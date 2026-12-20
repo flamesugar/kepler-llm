@@ -572,8 +572,21 @@ printf 'контекст\n' | kepler chat -p "вопрос" -q
 - При `-p` и непустом stdin stdin приклеивается к промпту как контекст.
   `-q` оставляет только ответ в stdout (служебное — в stderr). У `kepler
   chat` `-f` — это `--format`; у `run`/`start` `-f` — `--foreground`.
-- Без TTY (`-p`, конвейер) чат делает один ход без инструментов; `--mode`
-  игнорируется с предупреждением.
+- Без TTY (`-p`, конвейер) режимы `agent` и `plan` (`--mode` или
+  `chat.conf`) выполняют тот же цикл инструментов, что и REPL: политика,
+  подтверждения, `--allow-tools`, `--auto`, `--policy`, `--max-steps`,
+  защита от зацикливания. Без TTY `ask`-вызовы запрещаются
+  (`needs approval and there is no TTY`), пока их не разрешают
+  `--allow-tools`, `--auto` или правило `policy … allow`; `deny` не
+  обходится. В stdout идёт только финальный ответ (или один JSON-документ,
+  где `ptok`/`gtok`/времена — сумма по раундам), трейс инструментов и
+  служебные примечания — в stderr. Для обычного ответа без инструментов
+  при `mode agent` в `chat.conf` укажите `--mode chat`.
+
+```sh
+kepler chat -m model.gguf --ctx 8192 --mode agent --allow-tools \
+  -p "Найди TODO в проекте и перечисли файлы" --format json
+```
 
 ### Сессии из CLI
 
