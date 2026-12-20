@@ -412,7 +412,8 @@ int ox_set_accel(OnnxExec *x, const char *name, char *err, size_t errcap) {
 
 // ---- creation / teardown --------------------------------------------------
 
-OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
+static OnnxExec *ox_create_impl(const OnnxModel *m, int allow_gpu,
+                                char *err, size_t errcap) {
     if (!m) { ox_fail(err, errcap, "no model"); return NULL; }
     OnnxExec *x = calloc(1, sizeof *x);
     if (!x) { ox_fail(err, errcap, "out of memory"); return NULL; }
@@ -440,7 +441,7 @@ OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
         }
         ox_map_find(x, t->name)->pinned = 1;
     }
-    const char *ge = getenv("KEPLER_ONNX_GPU");
+    const char *ge = allow_gpu ? getenv("KEPLER_ONNX_GPU") : NULL;
     if (ge && strcmp(ge, "0") != 0) {
         char gerr[160] = {0};
         if (ox_set_gpu(x, 1, gerr, sizeof gerr)) {
@@ -455,6 +456,14 @@ OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
         }
     }
     return x;
+}
+
+OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap) {
+    return ox_create_impl(m, 1, err, errcap);
+}
+
+OnnxExec *ox_create_cpu(const OnnxModel *m, char *err, size_t errcap) {
+    return ox_create_impl(m, 0, err, errcap);
 }
 
 void ox_free(OnnxExec *x) {

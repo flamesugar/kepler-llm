@@ -103,6 +103,20 @@ int pipeline_open_kind(OnnxPipeline *p, const char *kind,
     return pipeline_open(p, k->env_backend, k->tag, err, cap);
 }
 
+int pipeline_open_cpu(OnnxPipeline *p, char *err, size_t cap) {
+    p->model = onnx_load(p->graph, err, cap);
+    if (!p->model) return -1;
+    p->exec = ox_create_cpu(p->model, err, cap);
+    if (!p->exec) {
+        onnx_free(p->model);
+        p->model = NULL;
+        return -1;
+    }
+    ox_track_peak(p->exec, 1);
+    p->dev_base = og_dev_bytes();
+    return 0;
+}
+
 void pipeline_close(OnnxPipeline *p) {
     if (!p) return;
     if (p->exec) ox_free(p->exec);

@@ -245,10 +245,28 @@
    процесс, тело ограничено 64 КиБ, ответы с CSP/nosniff/no-referrer,
    страница автообновляется через `/api/revision` (FNV-хеш состояния),
    есть переходы по месяцам, живой поиск/фильтр по типу и flash-сообщения
-   об успехе/ошибке. Остались: голосовые триггеры (голосовое управление
-   планировщиком), потоковый RNN-T/VAD GigaAM-v4 (нужны
-   `DynamicQuantizeLSTM`/RNN-T в ONNX-исполнителе), плюс оставшиеся пункты
-   ниже.
+   об успехе/ошибке. Девятый срез — нативный GigaAM-v4 RNN-T:
+   `DynamicQuantizeLSTM` на CPU в `src/onnx_exec_cpu.c` (регистрация в
+   `src/onnx_exec.c`), поддержка трёх графов (`model.onnx` энкодер +
+   `decoder` + `joint`) в `src/asr.c`/`include/asr.h` с проверкой рёбер и
+   размерностей до запуска, жадный трансдьюсер по эталону onnx-asr
+   (состояние `h/c` и кэш decoder переживают кадры, blank переиспользует
+   кэш, лимит `max_tokens_per_step`, `▁`→пробел), `AsrMode`/`asr_mode`/
+   `asr_mode_name`, `asr_vocab_path`/`asr_mel_path`, CPU-only
+   `pipeline_open_cpu`/`ox_create_cpu` для decoder/joint (энкодер следует
+   `KEPLER_ASR_GPU`), слот-реестр учитывает все три графа. Пакет
+   `gigaam-v4-rnnt` (`istupakov/gigaam-v4-onnx@ca06ac6f…`:
+   `v4_rnnt_encoder.int8.onnx` 249 687 548 Б → `model.onnx`, decoder
+   2 156 674 Б, joint 704 031 Б, vocab 9 982 Б) в `kepler voice`;
+   `status`/`check` показывают `mode` и проверяют decoder/joint,
+   `tools/asr_native --info` печатает режим и пути, `tools/model_info`
+   проверяет `decoder`/`joint`. Проверено: decoder vs ORT `--tol 1e-5`,
+   живой `asr_native --model /tmp/rnnt-pkg-test` → `Привет, Мир, как
+   дела?` (CNN/RNN-T, 2.84 с CPU, пик RSS 258 МБ), CTC-регрессия та же
+   фраза, `test_voice_cli` + `test_pipeline` + `test_manifest` +
+   `test_model_dir` OK, `make test-fast` 63/63. Остались: потоковый
+   RNN-T/VAD GigaAM-v4 (инкрементальный декодер/стриминговые графы),
+   голосовые триггеры планировщика, плюс оставшиеся пункты ниже.
 5. **Контекст ОС и браузера.** Чтение дерева доступности ОС (AT-SPI2/D-Bus
    на Linux) и содержимого активного окна/элементов интерфейса как
    дополнение к скриншотам; развитие CDP-чтения (`read_page` уже читает

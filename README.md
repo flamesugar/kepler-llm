@@ -243,12 +243,17 @@ embedding текстовой модели и её архитектурой (`qwe
 Голосовые пакеты ставит и проверяет `kepler voice`: `status [--json]`
 показывает найденные ASR/TTS и готовность (без загрузки движков), `list` —
 каталог пакетов и установленные каталоги, `check [asr|tts]` возвращает
-exit code 0/1, а `pull gigaam-v4-ctc|ru-vits|all [--dry-run] [--force]
-[--mirror URL]` скачивает закреплённые ревизии с Hugging Face (резюмируемо,
-через `.part` и `rename`, с проверкой размера и `kepler.json`) в
-`~/.local/share/kepler/{asr,tts}/`. Для ASR матрица 64-mel встроена в
-бинарник, поэтому Python/numpy и `asr_export.py` для установки не нужны;
-файл `KEPLER_ASR_MEL`/`gigaam_v4_mel.f32` по-прежнему имеет приоритет.
+exit code 0/1, а `pull gigaam-v4-ctc|gigaam-v4-rnnt|ru-vits|all [--dry-run]
+[--force] [--mirror URL]` скачивает закреплённые ревизии с Hugging Face
+(резюмируемо, через `.part` и `rename`, с проверкой размера и
+`kepler.json`) в `~/.local/share/kepler/{asr,tts}/`. Для ASR матрица
+64-mel встроена в бинарник, поэтому Python/numpy и `asr_export.py` для
+установки не нужны; файл `KEPLER_ASR_MEL`/`gigaam_v4_mel.f32` по-прежнему
+имеет приоритет. Пакет `gigaam-v4-rnnt` ставит encoder как `model.onnx`
+плюс `decoder`/`joint` и свой словарь; режим (`ctc`/`rnnt`) виден в
+`status`/`check --json`, а выбрать установленный RNN-T можно каталогом
+`KEPLER_ASR_ONNX=~/.local/share/kepler/asr/gigaam-v4-rnnt` (без него
+автопоиск предпочитает `gigaam-v4-ctc`).
 Проверить найденные пайплайны: `tools/model_info --scan
 ~/.local/share/kepler`; пошагово — [docs/kepler-cli.md](docs/kepler-cli.md)
 и [docs/model-manifest.md](docs/model-manifest.md).
@@ -824,10 +829,13 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (в дереве
   исходников). Новый голос добавляется манифестом `kepler.json` —
   [docs/model-manifest.md](docs/model-manifest.md).
-- Распознавание: нативный GigaAM-v4 CTC со своим 64-mel фронтендом;
-  матрица мел-фильтров встроена в бинарник, сторонние Python/numpy не
-  нужны; на этой карте фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с),
-  без onnxruntime. `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
+- Распознавание: нативный GigaAM-v4 CTC и RNN-T (encoder+decoder+joint,
+  жадный трансдьюсер) со своим 64-mel фронтендом; матрица мел-фильтров
+  встроена в бинарник, сторонние Python/numpy не нужны; на этой карте
+  фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с), без onnxruntime.
+  Маленькие decoder/joint RNN-T всегда считаются на CPU и не занимают
+  VRAM; `tools/asr_native --info` показывает выбранный режим и пути.
+  `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
   режим без рук `--hands-free` (`/hands-free`, слово вызова `--wake-word`),
   `/v1/audio/transcriptions` и `input_audio` в `/v1/chat/completions`,
   `tools/asr_native` (в дереве исходников).

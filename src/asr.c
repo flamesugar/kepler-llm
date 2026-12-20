@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,17 +41,26 @@
 #define ASR_CEIL    1e9f
 
 struct AsrEngine {
-    OnnxPipeline pipe;
+    OnnxPipeline pipe;       // CTC graph, or the RNN-T encoder graph
+    OnnxPipeline dec_pipe;   // RNN-T prediction network (CPU only)
+    OnnxPipeline joint_pipe; // RNN-T joint network (CPU only)
+    AsrMode mode;
+    int max_tokens_per_step; // RNN-T: cap on tokens emitted at one frame
+    int dec_hidden;          // RNN-T: prediction hidden size (320)
+    int enc_hidden;          // RNN-T: encoder hidden size (0 if dynamic)
     float *mel;              // [ASR_NBINS][ASR_NMEL], k-major
     char **tok;              // vocabulary, index -> UTF-8 string
     int ntok;
-    int blank;               // CTC blank index
+    int blank;               // CTC/RNN-T blank index
     double *ct[ASR_NFFT];    // cos/sin twiddles for a 320-point DFT
     double *st[ASR_NFFT];
     char in_feat[64];        // graph edge names (kepler.json or default)
     char in_len[64];
-    char out_logits[64];
+    char out_logits[64];     // CTC log-probs, or RNN-T encoder output
+    char out_len[64];        // RNN-T encoder output lengths
     char slot_id[SLOT_ID_MAX];
+    char vocab_path[512];    // resolved vocabulary, for diagnostics
+    char mel_path[512];      // resolved matrix path, or "built-in"
     long long ram_mb;        // weights, as reported to the slot registry
     long long vram_peak_mb;  // measured high-water for slot accounting
 };
@@ -107,6 +117,28 @@ const char *asr_default_mel(void) {
 
 // ---- vocab ----------------------------------------------------------------
 
+// RNN-T vocabularies use the sentencepiece marker on ordinary pieces
+// ("▁привет"), so fold every occurrence to a space like the Python reference,
+// not just a standalone token.
+static char *vocab_normalize(const char *line) {
+    size_t n = strlen(line);
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < n; ) {
+        if ((unsigned char)line[i] == 0xE2 && i + 2 < n &&
+            (unsigned char)line[i + 1] == 0x96 &&
+            (unsigned char)line[i + 2] == 0x81) {
+            out[j++] = ' ';
+            i += 3;
+        } else {
+            out[j++] = line[i++];
+        }
+    }
+    out[j] = 0;
+    return out;
+}
+
 static int load_vocab(AsrEngine *a, const char *path, char *err, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(err, cap, "asr: cannot open vocab %s", path); return -1; }
@@ -132,7 +164,7 @@ static int load_vocab(AsrEngine *a, const char *path, char *err, size_t cap) {
         *sp = 0;
         int idx = atoi(sp + 1);
         if (idx < 0 || idx > maxidx) continue;
-        a->tok[idx] = strdup(line);
+        a->tok[idx] = vocab_normalize(line);
     }
     fclose(f);
     a->blank = a->ntok - 1;
@@ -290,9 +322,33 @@ static int wave_read(const char *path, Wave *out, char *err, size_t cap) {
     return 0;
 }
 
-static int has_value(const OnnxValue *v, int n, const char *name) {
+static const OnnxValue *find_value(const OnnxValue *v, int n, const char *name) {
     for (int i = 0; i < n; i++)
-        if (v[i].name && !strcmp(v[i].name, name)) return 1;
+        if (v[i].name && !strcmp(v[i].name, name)) return &v[i];
+    return NULL;
+}
+
+static int base_has_rnnt(const char *path) {
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    for (; *b; b++)
+        if (!strncasecmp(b, "rnnt", 4)) return 1;
+    return 0;
+}
+
+static int positive_dim(int64_t d) {
+    return d != ONNX_DIM_UNKNOWN && d > 0;
+}
+
+static int unify_dim(const char *what, int cur, int64_t dim, int *out,
+                     char *err, size_t cap) {
+    if (!positive_dim(dim)) return 0;
+    if (cur && cur != (int)dim) {
+        snprintf(err, cap, "asr: %s dim %lld disagrees with %d",
+                 what, (long long)dim, cur);
+        return -1;
+    }
+    *out = (int)dim;
     return 0;
 }
 
@@ -335,11 +391,152 @@ static float *features(const AsrEngine *a, const float *pcm, long n, int *T_out)
 
 // ---- engine ---------------------------------------------------------------
 
+static int validate_encoder(AsrEngine *a, char *err, size_t cap) {
+    const OnnxModel *m = a->pipe.model;
+    const OnnxValue *in_audio = find_value(m->inputs, m->n_inputs, a->in_feat);
+    const OnnxValue *in_len = find_value(m->inputs, m->n_inputs, a->in_len);
+    // A manifest that names an edge the graph does not have must fail here,
+    // not later as a confusing "node is missing its input".
+    if (!in_audio || !in_len) {
+        snprintf(err, cap, "asr: graph has no '%s'/'%s' inputs; this model "
+                           "needs a kepler.json naming its edges",
+                 a->in_feat, a->in_len);
+        return -1;
+    }
+    const OnnxValue *out_main = find_value(m->outputs, m->n_outputs, a->out_logits);
+    if (!out_main) {
+        snprintf(err, cap, "asr: graph has no '%s' output; this model "
+                           "needs a kepler.json naming its edges",
+                 a->out_logits);
+        return -1;
+    }
+    if (a->mode == ASR_MODE_CTC) return 0;
+
+    if (in_audio->dtype != ONNX_FLOAT || in_len->dtype != ONNX_INT64) {
+        snprintf(err, cap, "asr: RNN-T encoder expects f32 '%s' and i64 '%s'",
+                 a->in_feat, a->in_len);
+        return -1;
+    }
+    if (in_audio->n_dims == 3 && positive_dim(in_audio->dims[1]) &&
+        in_audio->dims[1] != ASR_NMEL) {
+        snprintf(err, cap, "asr: RNN-T encoder expects %d mel bins, graph has %lld",
+                 ASR_NMEL, (long long)in_audio->dims[1]);
+        return -1;
+    }
+    if (out_main->dtype != ONNX_FLOAT || out_main->n_dims != 3) {
+        snprintf(err, cap, "asr: RNN-T encoder output '%s' must be a 3-D f32 "
+                           "tensor [batch,hidden,time]", a->out_logits);
+        return -1;
+    }
+    if (out_main->n_dims == 3 && positive_dim(out_main->dims[1]))
+        a->enc_hidden = (int)out_main->dims[1];
+    const OnnxValue *out_len = find_value(m->outputs, m->n_outputs, a->out_len);
+    if (!out_len) {
+        snprintf(err, cap, "asr: graph has no '%s' output; this model "
+                           "needs a kepler.json naming its edges", a->out_len);
+        return -1;
+    }
+    if (out_len->dtype != ONNX_INT32 && out_len->dtype != ONNX_INT64) {
+        snprintf(err, cap, "asr: RNN-T encoder lengths '%s' must be int32/int64",
+                 a->out_len);
+        return -1;
+    }
+    return 0;
+}
+
+static int validate_decoder(AsrEngine *a, char *err, size_t cap) {
+    const OnnxModel *m = a->dec_pipe.model;
+    const OnnxValue *ix = find_value(m->inputs, m->n_inputs, "x");
+    const OnnxValue *ih = find_value(m->inputs, m->n_inputs, "h.1");
+    const OnnxValue *ic = find_value(m->inputs, m->n_inputs, "c.1");
+    const OnnxValue *od = find_value(m->outputs, m->n_outputs, "dec");
+    const OnnxValue *oh = find_value(m->outputs, m->n_outputs, "h");
+    const OnnxValue *oc = find_value(m->outputs, m->n_outputs, "c");
+    if (!ix || !ih || !ic) {
+        snprintf(err, cap, "asr: RNN-T decoder graph has no 'x'/'h.1'/'c.1' inputs");
+        return -1;
+    }
+    if (!od || !oh || !oc) {
+        snprintf(err, cap, "asr: RNN-T decoder graph has no 'dec'/'h'/'c' outputs");
+        return -1;
+    }
+    if (ix->dtype != ONNX_INT64 || ih->dtype != ONNX_FLOAT ||
+        ic->dtype != ONNX_FLOAT || od->dtype != ONNX_FLOAT ||
+        oh->dtype != ONNX_FLOAT || oc->dtype != ONNX_FLOAT) {
+        snprintf(err, cap, "asr: RNN-T decoder has unexpected input/output dtypes");
+        return -1;
+    }
+    if (ix->n_dims != 2 || ih->n_dims != 3 || ic->n_dims != 3 ||
+        od->n_dims != 3 || oh->n_dims != 3 || oc->n_dims != 3) {
+        snprintf(err, cap, "asr: RNN-T decoder has unexpected tensor ranks");
+        return -1;
+    }
+    int hd = 0;
+    if (unify_dim("decoder h.1 hidden", hd, ih->dims[2], &hd, err, cap) ||
+        unify_dim("decoder c.1 hidden", hd, ic->dims[2], &hd, err, cap) ||
+        unify_dim("decoder dec hidden", hd, od->dims[2], &hd, err, cap) ||
+        unify_dim("decoder h hidden", hd, oh->dims[2], &hd, err, cap) ||
+        unify_dim("decoder c hidden", hd, oc->dims[2], &hd, err, cap))
+        return -1;
+    // GigaAM-v4's prediction network uses 320; keep that fallback for graphs
+    // exported with every dimension symbolic.
+    a->dec_hidden = hd ? hd : 320;
+    return 0;
+}
+
+static int validate_joint(AsrEngine *a, char *err, size_t cap) {
+    const OnnxModel *m = a->joint_pipe.model;
+    const OnnxValue *ie = find_value(m->inputs, m->n_inputs, "enc");
+    const OnnxValue *id = find_value(m->inputs, m->n_inputs, "dec");
+    const OnnxValue *oj = find_value(m->outputs, m->n_outputs, "joint");
+    if (!ie || !id) {
+        snprintf(err, cap, "asr: RNN-T joint graph has no 'enc'/'dec' inputs");
+        return -1;
+    }
+    if (!oj) {
+        snprintf(err, cap, "asr: RNN-T joint graph has no 'joint' output");
+        return -1;
+    }
+    if (ie->dtype != ONNX_FLOAT || id->dtype != ONNX_FLOAT ||
+        oj->dtype != ONNX_FLOAT) {
+        snprintf(err, cap, "asr: RNN-T joint expects f32 enc/dec and joint");
+        return -1;
+    }
+    if (ie->n_dims != 3 || id->n_dims != 3 || oj->n_dims != 4) {
+        snprintf(err, cap, "asr: RNN-T joint has unexpected tensor ranks");
+        return -1;
+    }
+    int eh = a->enc_hidden;
+    if (unify_dim("joint enc hidden", eh, ie->dims[1], &eh, err, cap))
+        return -1;
+    a->enc_hidden = eh;
+    int hd = a->dec_hidden;
+    if (unify_dim("joint dec hidden", hd, id->dims[1], &hd, err, cap))
+        return -1;
+    a->dec_hidden = hd;
+    if (positive_dim(oj->dims[3])) {
+        int V = (int)oj->dims[3];
+        if (V > a->ntok) {
+            snprintf(err, cap, "asr: RNN-T joint output has %d classes but vocab has %d",
+                     V, a->ntok);
+            return -1;
+        }
+        if (a->blank < 0 || a->blank >= V) {
+            snprintf(err, cap, "asr: RNN-T blank token %d is outside joint classes %d",
+                     a->blank, V);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
                     char *err, size_t cap) {
     double t_load0 = kllm_now_ms();
     AsrEngine *a = calloc(1, sizeof *a);
     if (!a) { snprintf(err, cap, "asr: oom"); return NULL; }
+    a->max_tokens_per_step = 10;
+    a->dec_hidden = 320;
 
     const char *m = model ? model : asr_default_model();
     if (!m) { snprintf(err, cap, "asr: no model (set KEPLER_ASR_ONNX)"); goto bad; }
@@ -348,22 +545,92 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     // it the historical GigaAM names apply, so existing installs are untouched.
     if (pipeline_resolve_kind(&a->pipe, "asr", m, err, cap)) goto bad;
     m = a->pipe.graph;
-    const char *v_ = manifest_get(&a->pipe.mf, "audio_input");
-    snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
-    v_ = manifest_get(&a->pipe.mf, "length_input");
-    snprintf(a->in_len, sizeof a->in_len, "%s", v_ && *v_ ? v_ : "feature_lengths");
-    v_ = manifest_get(&a->pipe.mf, "logits_output");
-    snprintf(a->out_logits, sizeof a->out_logits, "%s",
-             v_ && *v_ ? v_ : "e2e_log_probs");
+    const char *md = manifest_get(&a->pipe.mf, "decoder");
+    const char *mj = manifest_get(&a->pipe.mf, "joint");
+    if ((md && *md) || (mj && *mj) || base_has_rnnt(m))
+        a->mode = ASR_MODE_RNNT;
+    else
+        a->mode = ASR_MODE_CTC;
+
+    const char *v_ = NULL;
+    if (a->mode == ASR_MODE_CTC) {
+        v_ = manifest_get(&a->pipe.mf, "audio_input");
+        snprintf(a->in_feat, sizeof a->in_feat, "%s", v_ && *v_ ? v_ : "features");
+        v_ = manifest_get(&a->pipe.mf, "length_input");
+        snprintf(a->in_len, sizeof a->in_len, "%s",
+                 v_ && *v_ ? v_ : "feature_lengths");
+        v_ = manifest_get(&a->pipe.mf, "logits_output");
+        snprintf(a->out_logits, sizeof a->out_logits, "%s",
+                 v_ && *v_ ? v_ : "e2e_log_probs");
+    } else {
+        v_ = manifest_get(&a->pipe.mf, "audio_input");
+        snprintf(a->in_feat, sizeof a->in_feat, "%s",
+                 v_ && *v_ ? v_ : "audio_signal");
+        v_ = manifest_get(&a->pipe.mf, "length_input");
+        snprintf(a->in_len, sizeof a->in_len, "%s", v_ && *v_ ? v_ : "length");
+        v_ = manifest_get(&a->pipe.mf, "encoded_output");
+        if (!v_ || !*v_) v_ = manifest_get(&a->pipe.mf, "logits_output");
+        snprintf(a->out_logits, sizeof a->out_logits, "%s",
+                 v_ && *v_ ? v_ : "encoded");
+        v_ = manifest_get(&a->pipe.mf, "lengths_output");
+        snprintf(a->out_len, sizeof a->out_len, "%s",
+                 v_ && *v_ ? v_ : "encoded_len");
+        int mt = manifest_int(&a->pipe.mf, "max_tokens_per_step", 10);
+        if (mt < 1) mt = 1;
+        if (mt > 1024) mt = 1024;
+        a->max_tokens_per_step = mt;
+
+        if (md && *md)
+            model_side_path(a->pipe.root, md, a->dec_pipe.graph,
+                            sizeof a->dec_pipe.graph);
+        else
+            model_side_path(a->pipe.root, "v4_rnnt_e2e_decoder.int8.onnx",
+                            a->dec_pipe.graph, sizeof a->dec_pipe.graph);
+        if (mj && *mj)
+            model_side_path(a->pipe.root, mj, a->joint_pipe.graph,
+                            sizeof a->joint_pipe.graph);
+        else
+            model_side_path(a->pipe.root, "v4_rnnt_e2e_joint.int8.onnx",
+                            a->joint_pipe.graph, sizeof a->joint_pipe.graph);
+        if (!model_exists(a->dec_pipe.graph)) {
+            snprintf(err, cap, "asr: no RNN-T decoder graph at %s",
+                     a->dec_pipe.graph);
+            goto bad;
+        }
+        if (!model_exists(a->joint_pipe.graph)) {
+            snprintf(err, cap, "asr: no RNN-T joint graph at %s",
+                     a->joint_pipe.graph);
+            goto bad;
+        }
+    }
 
     char fpath[512];
     const char *v = vocab ? vocab : NULL;
-    if (!v) v = manifest_get(&a->pipe.mf, "vocab");
-    if (v && *v && !vocab) {
-        model_side_path(a->pipe.root, v, fpath, sizeof fpath);
-        v = fpath;
+    if (!v) {
+        v = manifest_get(&a->pipe.mf, "vocab");
+        if (v && *v) {
+            model_side_path(a->pipe.root, v, fpath, sizeof fpath);
+            v = fpath;
+        }
     }
-    if (!v || !*v) v = asr_default_vocab();
+    if (!v || !*v) {
+        const char *ev = getenv("KEPLER_ASR_VOCAB");
+        if (ev && *ev) {
+            v = ev;
+        } else if (a->mode == ASR_MODE_RNNT) {
+            char sib[512];
+            model_side_path(a->pipe.root, "v4_rnnt_e2e_vocab.txt", sib,
+                            sizeof sib);
+            if (model_exists(sib)) {
+                snprintf(fpath, sizeof fpath, "%s", sib);
+                v = fpath;
+            } else {
+                v = hf_snapshot("v4_rnnt_e2e_vocab.txt", fpath, sizeof fpath);
+            }
+        } else {
+            v = asr_default_vocab();
+        }
+    }
     char melpath[512];
     const char *melp = mel ? mel : NULL;
     if (!melp) melp = manifest_get(&a->pipe.mf, "mel");
@@ -387,27 +654,22 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         snprintf(err, cap, "asr: no mel matrix (set KEPLER_ASR_MEL)");
         goto bad;
     }
+    snprintf(a->vocab_path, sizeof a->vocab_path, "%s", v);
+    snprintf(a->mel_path, sizeof a->mel_path, "%s",
+             builtin_mel ? "built-in" : melp);
 
     if (pipeline_open_kind(&a->pipe, "asr", err, cap)) goto bad;
-    // A manifest that names an edge the graph does not have must fail here,
-    // not later as a confusing "node is missing its input".
-    if (!has_value(a->pipe.model->inputs, a->pipe.model->n_inputs, a->in_feat) ||
-        !has_value(a->pipe.model->inputs, a->pipe.model->n_inputs, a->in_len)) {
-        snprintf(err, cap, "asr: graph has no '%s'/'%s' inputs; this model "
-                           "needs a kepler.json naming its edges",
-                 a->in_feat, a->in_len);
-        goto bad;
-    }
-    if (!has_value(a->pipe.model->outputs, a->pipe.model->n_outputs, a->out_logits)) {
-        snprintf(err, cap, "asr: graph has no '%s' output; this model "
-                           "needs a kepler.json naming its edges",
-                 a->out_logits);
-        goto bad;
-    }
+    if (validate_encoder(a, err, cap)) goto bad;
     if (load_vocab(a, v, err, cap)) goto bad;
     if (builtin_mel ? load_mel_builtin(a, err, cap)
                     : load_mel(a, melp, err, cap)) goto bad;
     if (build_dft(a, err, cap)) goto bad;
+    if (a->mode == ASR_MODE_RNNT) {
+        if (pipeline_open_cpu(&a->dec_pipe, err, cap)) goto bad;
+        if (validate_decoder(a, err, cap)) goto bad;
+        if (pipeline_open_cpu(&a->joint_pipe, err, cap)) goto bad;
+        if (validate_joint(a, err, cap)) goto bad;
+    }
     {
         Slot s;
         memset(&s, 0, sizeof s);
@@ -417,6 +679,10 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
                  ox_backend_name(a->pipe.exec) ? "gpu" : "cpu");
         snprintf(s.caps, sizeof s.caps, "transcribe");
         s.weights_mb = slot_file_mb(m);
+        if (a->mode == ASR_MODE_RNNT) {
+            s.weights_mb += slot_file_mb(a->dec_pipe.graph);
+            s.weights_mb += slot_file_mb(a->joint_pipe.graph);
+        }
         s.ram_mb = s.weights_mb;
         s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
         a->ram_mb = s.ram_mb;
@@ -439,12 +705,43 @@ void asr_close(AsrEngine *a) {
     }
     for (int k = 0; k < ASR_NFFT; k++) { free(a->ct[k]); free(a->st[k]); }
     free(a->mel);
+    pipeline_close(&a->joint_pipe);
+    pipeline_close(&a->dec_pipe);
     pipeline_close(&a->pipe);
     free(a);
 }
 
 int asr_ready(const AsrEngine *a) {
-    return a && a->pipe.exec && a->mel && a->tok && a->ntok > 0;
+    if (!a || !a->pipe.exec || !a->mel || !a->tok || a->ntok <= 0) return 0;
+    if (a->mode == ASR_MODE_RNNT &&
+        (!a->dec_pipe.exec || !a->joint_pipe.exec)) return 0;
+    return 1;
+}
+
+AsrMode asr_mode(const AsrEngine *a) {
+    return a ? a->mode : ASR_MODE_CTC;
+}
+
+const char *asr_mode_name(AsrMode mode) {
+    return mode == ASR_MODE_RNNT ? "rnnt" : "ctc";
+}
+
+const char *asr_decoder_path(const AsrEngine *a) {
+    return a && a->mode == ASR_MODE_RNNT && a->dec_pipe.graph[0]
+           ? a->dec_pipe.graph : NULL;
+}
+
+const char *asr_joint_path(const AsrEngine *a) {
+    return a && a->mode == ASR_MODE_RNNT && a->joint_pipe.graph[0]
+           ? a->joint_pipe.graph : NULL;
+}
+
+const char *asr_vocab_path(const AsrEngine *a) {
+    return a && a->vocab_path[0] ? a->vocab_path : NULL;
+}
+
+const char *asr_mel_path(const AsrEngine *a) {
+    return a && a->mel_path[0] ? a->mel_path : NULL;
 }
 
 long long asr_ram_mb(const AsrEngine *a) { return a ? a->ram_mb : 0; }
@@ -504,8 +801,140 @@ static char *ctc_decode(const AsrEngine *a, const float *lp, int T, int V) {
     return s;
 }
 
-// Run the graph on 16 kHz mono float PCM and greedily decode the CTC output.
-// Shared by the WAV path and the windowed streaming path.
+// ---- RNN-T decode ---------------------------------------------------------
+
+// Greedy transducer decode matching the onnx-asr Python reference: decoder
+// state (h,c) and cached decoder output persist across frames; a blank reuses
+// the cached decoder output, a non-blank token consumes it and asks the
+// decoder for the next token/state, capped at max_tokens_per_step per frame.
+static char *rnnt_decode(AsrEngine *a, const float *enc, int H, int Te,
+                         int L, char *err, size_t cap, int *ntok_out) {
+    if (L > Te) L = Te;
+    if (L < 0) L = 0;
+    int Hd = a->dec_hidden;
+    if (H <= 0 || Hd <= 0 || Te <= 0) {
+        snprintf(err, cap, "asr: invalid RNN-T tensor shapes");
+        return NULL;
+    }
+    OnnxExec *dx = a->dec_pipe.exec, *jx = a->joint_pipe.exec;
+    float *h = calloc((size_t)Hd, sizeof(float));
+    float *c = calloc((size_t)Hd, sizeof(float));
+    float *dec_out = malloc((size_t)Hd * sizeof(float));
+    float *enc_frame = malloc((size_t)H * sizeof(float));
+    size_t scap = 64, sn = 0;
+    char *out = malloc(scap);
+    if (!h || !c || !dec_out || !enc_frame || !out) {
+        snprintf(err, cap, "asr: oom");
+        goto fail;
+    }
+    out[0] = 0;
+    int last_token = a->blank;
+    int need_dec = 1, t = 0, emitted = 0, ntok = 0;
+    while (t < L) {
+        if (need_dec) {
+            int64_t xval = last_token;
+            int64_t xd[2] = { 1, 1 };
+            int64_t sd[3] = { 1, 1, Hd };
+            if (ox_set_input(dx, "x", ONNX_INT64, xd, 2, &xval) ||
+                ox_set_input(dx, "h.1", ONNX_FLOAT, sd, 3, h) ||
+                ox_set_input(dx, "c.1", ONNX_FLOAT, sd, 3, c)) {
+                snprintf(err, cap, "asr: cannot bind RNN-T decoder inputs");
+                goto fail;
+            }
+            if (ox_run(dx, err, cap)) goto fail;
+            const OtTensor *dout = ox_get(dx, "dec");
+            const OtTensor *hout = ox_get(dx, "h");
+            const OtTensor *cout = ox_get(dx, "c");
+            if (!dout || dout->dtype != ONNX_FLOAT || dout->nelem != (size_t)Hd ||
+                !hout || hout->dtype != ONNX_FLOAT || hout->nelem != (size_t)Hd ||
+                !cout || cout->dtype != ONNX_FLOAT || cout->nelem != (size_t)Hd) {
+                snprintf(err, cap, "asr: RNN-T decoder returned unexpected tensors");
+                goto fail;
+            }
+            memcpy(dec_out, dout->data, (size_t)Hd * sizeof(float));
+            memcpy(h, hout->data, (size_t)Hd * sizeof(float));
+            memcpy(c, cout->data, (size_t)Hd * sizeof(float));
+            need_dec = 0;
+        }
+        // Encoder output is [1,H,T], so one frame is a strided column.
+        for (int i = 0; i < H; i++)
+            enc_frame[i] = enc[(size_t)i * (size_t)Te + (size_t)t];
+        int64_t ed[3] = { 1, H, 1 };
+        int64_t dd[3] = { 1, Hd, 1 };
+        if (ox_set_input(jx, "enc", ONNX_FLOAT, ed, 3, enc_frame) ||
+            ox_set_input(jx, "dec", ONNX_FLOAT, dd, 3, dec_out)) {
+            snprintf(err, cap, "asr: cannot bind RNN-T joint inputs");
+            goto fail;
+        }
+        if (ox_run(jx, err, cap)) goto fail;
+        const OtTensor *jt = ox_get(jx, "joint");
+        if (!jt || jt->dtype != ONNX_FLOAT || jt->ndim != 4) {
+            snprintf(err, cap, "asr: no RNN-T joint output");
+            goto fail;
+        }
+        int V = (int)jt->dim[3];
+        if (V <= 0 || (size_t)V > jt->nelem) {
+            snprintf(err, cap, "asr: RNN-T joint output has invalid shape");
+            goto fail;
+        }
+        if (V > a->ntok) {
+            snprintf(err, cap, "asr: RNN-T joint has %d classes, vocab has %d",
+                     V, a->ntok);
+            goto fail;
+        }
+        if (a->blank < 0 || a->blank >= V) {
+            snprintf(err, cap, "asr: RNN-T blank token %d is outside joint classes %d",
+                     a->blank, V);
+            goto fail;
+        }
+        const float *logits = jt->data;
+        int best = 0;
+        float bv = logits[0];
+        for (int k = 1; k < V; k++)
+            if (logits[k] > bv) { bv = logits[k]; best = k; }
+        if (best != a->blank) {
+            const char *tok = (best >= 0 && best < a->ntok && a->tok[best])
+                              ? a->tok[best] : "";
+            size_t add = strlen(tok);
+            if (sn + add + 1 > scap) {
+                size_t nc = scap;
+                while (nc < sn + add + 1) nc *= 2;
+                char *ns = realloc(out, nc);
+                if (!ns) { snprintf(err, cap, "asr: oom"); goto fail; }
+                out = ns;
+                scap = nc;
+            }
+            memcpy(out + sn, tok, add);
+            sn += add;
+            out[sn] = 0;
+            last_token = best;
+            need_dec = 1;
+            ntok++;
+            emitted++;
+            if (emitted >= a->max_tokens_per_step) {
+                t++;
+                emitted = 0;
+            }
+        } else {
+            t++;
+            emitted = 0;
+        }
+    }
+    {
+        char *p = out;
+        while (*p == ' ') p++;
+        if (p != out) memmove(out, p, strlen(p) + 1);
+    }
+    free(h); free(c); free(dec_out); free(enc_frame);
+    if (ntok_out) *ntok_out = ntok;
+    return out;
+fail:
+    free(out); free(h); free(c); free(dec_out); free(enc_frame);
+    return NULL;
+}
+
+// Run the encoder graph (and for RNN-T the transducer loop) on 16 kHz mono
+// float PCM. Shared by the WAV path and the windowed streaming path.
 static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                             char *err, size_t cap) {
     if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
@@ -548,13 +977,45 @@ static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
     if (runrc) return NULL;
     clock_gettime(CLOCK_MONOTONIC, &t3);
 
-    const OtTensor *lp = ox_get(a->pipe.exec, a->out_logits);
-    if (!lp || lp->dtype != ONNX_FLOAT || lp->ndim != 3) {
-        snprintf(err, cap, "asr: no e2e_log_probs output");
-        return NULL;
+    char *txt = NULL;
+    int rnnt_ntok = 0, rnnt_te = 0, rnnt_l = 0;
+    if (a->mode == ASR_MODE_RNNT) {
+        const OtTensor *enc = ox_get(a->pipe.exec, a->out_logits);
+        if (!enc || enc->dtype != ONNX_FLOAT || enc->ndim != 3) {
+            snprintf(err, cap, "asr: no '%s' encoder output", a->out_logits);
+            return NULL;
+        }
+        const OtTensor *el = ox_get(a->pipe.exec, a->out_len);
+        if (!el || (el->dtype != ONNX_INT32 && el->dtype != ONNX_INT64) ||
+            el->nelem < 1) {
+            snprintf(err, cap, "asr: no '%s' encoder lengths output", a->out_len);
+            return NULL;
+        }
+        int H = (int)enc->dim[1], Te = (int)enc->dim[2];
+        if (H <= 0 || Te < 0) {
+            snprintf(err, cap, "asr: RNN-T encoder returned shape [%lld,%lld,%lld]",
+                     (long long)enc->dim[0], (long long)enc->dim[1],
+                     (long long)enc->dim[2]);
+            return NULL;
+        }
+        int64_t Lraw = el->dtype == ONNX_INT32
+                       ? (int64_t)*(const int32_t *)el->data
+                       : *(const int64_t *)el->data;
+        if (Lraw < 0) Lraw = 0;
+        if (Lraw > Te) Lraw = Te;
+        rnnt_te = Te;
+        rnnt_l = (int)Lraw;
+        txt = rnnt_decode(a, enc->data, H, Te, rnnt_l, err, cap, &rnnt_ntok);
+    } else {
+        const OtTensor *lp = ox_get(a->pipe.exec, a->out_logits);
+        if (!lp || lp->dtype != ONNX_FLOAT || lp->ndim != 3) {
+            snprintf(err, cap, "asr: no e2e_log_probs output");
+            return NULL;
+        }
+        int Tt = (int)lp->dim[1], V = (int)lp->dim[2];
+        txt = ctc_decode(a, lp->data, Tt, V);
     }
-    int Tt = (int)lp->dim[1], V = (int)lp->dim[2];
-    char *txt = ctc_decode(a, lp->data, Tt, V);
+    if (!txt) return NULL;
     if (timing) {
         clock_gettime(CLOCK_MONOTONIC, &t4);
         double sec[4];
@@ -564,6 +1025,9 @@ static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                      (double)(ts[i + 1]->tv_nsec - ts[i]->tv_nsec) / 1e9;
         fprintf(stderr, "[asr_t] feat %.3f bind %.3f run %.3f decode %.3f s\n",
                 sec[0], sec[1], sec[2], sec[3]);
+        if (a->mode == ASR_MODE_RNNT)
+            fprintf(stderr, "[asr_t] rnnt T=%d Tenc=%d len=%d tokens=%d\n",
+                    T, rnnt_te, rnnt_l, rnnt_ntok);
     }
     return txt;
 }

@@ -38,11 +38,7 @@ int main(int argc, char **argv) {
 
     if (info) {
         const char *pm = model ? model : asr_default_model();
-        const char *pv = vocab ? vocab : asr_default_vocab();
-        const char *pb = mel ? mel : asr_default_mel();
         printf("model: %s\n", pm ? pm : "(none)");
-        printf("vocab: %s\n", pv ? pv : "(none)");
-        printf("mel:   %s\n", pb ? pb : "(none)");
     }
     if (!wav && !info) {
         fprintf(stderr, "usage: asr_native [--model M --vocab V --mel B] [--repeat N] [--stream] FILE.wav | --info\n");
@@ -54,6 +50,17 @@ int main(int argc, char **argv) {
     AsrEngine *a = asr_open(model, vocab, mel, err, sizeof err);
     if (!a) { fprintf(stderr, "asr_native: %s\n", err); return 1; }
     double t1 = now_s();
+    if (info) {
+        printf("engine: %s\n", asr_mode_name(asr_mode(a)));
+        const char *vp = asr_vocab_path(a);
+        const char *mp = asr_mel_path(a);
+        if (vp) printf("vocab: %s\n", vp);
+        if (mp) printf("mel:   %s\n", mp);
+        const char *dec = asr_decoder_path(a);
+        const char *jnt = asr_joint_path(a);
+        if (dec) printf("decoder: %s\n", dec);
+        if (jnt) printf("joint: %s\n", jnt);
+    }
     if (!wav) {
         printf("engine ready in %.2f s\n", t1 - t0);
         asr_close(a);

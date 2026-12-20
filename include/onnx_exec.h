@@ -47,6 +47,9 @@ const OxAccel *ox_accel_find(const char *name);
 const OxAccel *ox_accel_active(const OnnxExec *x);
 
 OnnxExec *ox_create(const OnnxModel *m, char *err, size_t errcap);
+// Same, but always on the CPU path: KEPLER_ONNX_GPU is ignored. Small
+// per-token graphs (the RNN-T decoder/joint) use this to stay host-resident.
+OnnxExec *ox_create_cpu(const OnnxModel *m, char *err, size_t errcap);
 void ox_free(OnnxExec *x);
 
 // Bind a graph input by name (copies the data).

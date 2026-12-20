@@ -73,11 +73,16 @@ TTS возвращает найденный каталог, поэтому гр�
 | `family` | все | `vits`, `gigaam`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
 | `graph` | tts, asr | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx` |
 | `mmproj` | vision, audio | файл проектора в каталоге | `mmproj.gguf` |
-| `vocab` | asr | словарь CTC | кэш Hugging Face |
+| `vocab` | asr | словарь (CTC или RNN-T, индекс → строка) | CTC: кэш HF; RNN-T: `v4_rnnt_e2e_vocab.txt` рядом или в кэше |
 | `mel` | asr | матрица мел-фильтров | встроенная 161×64; иначе файл `~/.local/share/kepler/asr/gigaam_v4_mel.f32` или `KEPLER_ASR_MEL` |
-| `audio_input` | asr | вход мел-признаков | `features` |
-| `length_input` | asr | вход длин | `feature_lengths` |
-| `logits_output` | asr | выход логитов | `e2e_log_probs` |
+| `audio_input` | asr | вход мел-признаков | CTC: `features`; RNN-T: `audio_signal` (`[1,64,T]` f32) |
+| `length_input` | asr | вход длин | CTC: `feature_lengths`; RNN-T: `length` (i64) |
+| `logits_output` | asr | выход CTC-логитов | `e2e_log_probs` |
+| `decoder` | asr | RNN-T prediction network (`x`/`h.1`/`c.1` → `dec`/`h`/`c`) | RNN-T: `v4_rnnt_e2e_decoder.int8.onnx` |
+| `joint` | asr | RNN-T joint (`enc`/`dec` → `joint`) | RNN-T: `v4_rnnt_e2e_joint.int8.onnx` |
+| `encoded_output` | asr | выход энкодера RNN-T (`[1,H,T]` f32; запасной ключ — `logits_output`) | `encoded` |
+| `lengths_output` | asr | выход длин энкодера RNN-T (int32/int64) | `encoded_len` |
+| `max_tokens_per_step` | asr | предел непустых токенов на один кадр RNN-T (1…1024) | `10` |
 | `text_input` | tts | вход токенов | `input_ids` |
 | `mask_input` | tts | вход маски | `attention_mask` |
 | `sid_input` | tts | вход идентификатора голоса | `sid` |
@@ -114,6 +119,32 @@ GigaAM с графом и side-файлами в том же каталоге:
   "mel": "filters.f32"
 }
 ```
+
+GigaAM-v4 RNN-T (трансдьюсер: энкодер + decoder + joint; режим включается
+непустыми `decoder`/`joint` или `rnnt` в имени графа, decoder и joint
+всегда идут на CPU, энкодер — по `KEPLER_ASR_GPU`):
+
+```json
+{
+  "kind": "asr",
+  "family": "gigaam",
+  "graph": "model.onnx",
+  "decoder": "v4_rnnt_e2e_decoder.int8.onnx",
+  "joint": "v4_rnnt_e2e_joint.int8.onnx",
+  "vocab": "v4_rnnt_e2e_vocab.txt",
+  "audio_input": "audio_signal",
+  "length_input": "length",
+  "encoded_output": "encoded",
+  "lengths_output": "encoded_len",
+  "max_tokens_per_step": 10
+}
+```
+
+Перед запуском движок проверяет, что у энкодера есть `audio_input`,
+`length_input`, `encoded_output`/`lengths_output` (для RNN-T — трёхмерный
+f32 `[batch, hidden, time]`), а у decoder/joint — ожидаемые рёбра и
+согласованные размерности; `▁` в RNN-T словаре превращается в пробел, как
+в эталоне onnx-asr.
 
 Vision-модель:
 

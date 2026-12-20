@@ -53,6 +53,10 @@ int pipeline_open(OnnxPipeline *p, const char *env_offload, const char *tag,
 int pipeline_open_kind(OnnxPipeline *p, const char *kind,
                        char *err, size_t cap);
 
+// Open p->graph on the CPU path only (ignores backend overrides). Used for
+// small per-token helper graphs that should stay host-resident.
+int pipeline_open_cpu(OnnxPipeline *p, char *err, size_t cap);
+
 // Release the executor, graph and manifest; safe on a zeroed or partially
 // opened pipeline. The struct is zeroed so a second call is a no-op.
 void pipeline_close(OnnxPipeline *p);

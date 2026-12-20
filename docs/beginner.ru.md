@@ -211,7 +211,8 @@ ls -lh ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 
 ```sh
 kepler voice pull all       # GigaAM-v4 CTC (~250 МБ) + русский VITS (~51 МБ)
-kepler voice status         # что найдено и готово ли
+kepler voice pull gigaam-v4-rnnt  # опционально: RNN-T encoder+decoder+joint (~252 МБ)
+kepler voice status         # что найдено и готово ли (и режим ctc/rnnt)
 kepler voice check          # код возврата 0, если ASR и TTS готовы
 ```
 

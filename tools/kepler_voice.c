@@ -63,6 +63,21 @@ static const char k_asr_manifest[] =
     "  \"logits_output\": \"e2e_log_probs\"\n"
     "}\n";
 
+static const char k_rnnt_manifest[] =
+    "{\n"
+    "  \"kind\": \"asr\",\n"
+    "  \"family\": \"gigaam\",\n"
+    "  \"graph\": \"model.onnx\",\n"
+    "  \"decoder\": \"v4_rnnt_e2e_decoder.int8.onnx\",\n"
+    "  \"joint\": \"v4_rnnt_e2e_joint.int8.onnx\",\n"
+    "  \"vocab\": \"v4_rnnt_e2e_vocab.txt\",\n"
+    "  \"audio_input\": \"audio_signal\",\n"
+    "  \"length_input\": \"length\",\n"
+    "  \"encoded_output\": \"encoded\",\n"
+    "  \"lengths_output\": \"encoded_len\",\n"
+    "  \"max_tokens_per_step\": 10\n"
+    "}\n";
+
 static const char k_tts_manifest[] =
     "{\n"
     "  \"kind\": \"tts\",\n"
@@ -82,6 +97,21 @@ static const VoicePackage g_packages[] = {
         {
             { "v4_ctc.int8.onnx", "model.onnx", 250327515ULL },
             { "v4_ctc_e2e_vocab.txt", "v4_ctc_e2e_vocab.txt", 843ULL },
+        },
+    },
+    {
+        "gigaam-v4-rnnt", "asr", "gigaam-v4-rnnt",
+        "istupakov/gigaam-v4-onnx",
+        "ca06ac6f19de8e321a12e6a7804fc0975a04d293",
+        "GigaAM-v4 RNN-T int8 (encoder+decoder+joint), 64-mel built in, 16 kHz",
+        k_rnnt_manifest, 4,
+        {
+            { "v4_rnnt_encoder.int8.onnx", "model.onnx", 249687548ULL },
+            { "v4_rnnt_e2e_decoder.int8.onnx",
+              "v4_rnnt_e2e_decoder.int8.onnx", 2156674ULL },
+            { "v4_rnnt_e2e_joint.int8.onnx", "v4_rnnt_e2e_joint.int8.onnx",
+              704031ULL },
+            { "v4_rnnt_e2e_vocab.txt", "v4_rnnt_e2e_vocab.txt", 9982ULL },
         },
     },
     {
@@ -113,6 +143,7 @@ static int name_eq(const char *a, const char *b) {
 static const VoicePackage *package_find(const char *arg) {
     if (!arg) return NULL;
     if (name_eq(arg, "asr")) arg = "gigaam-v4-ctc";
+    else if (name_eq(arg, "rnnt")) arg = "gigaam-v4-rnnt";
     else if (name_eq(arg, "tts")) arg = "ru-vits";
     for (int i = 0; i < N_PACKAGES; i++)
         if (name_eq(arg, g_packages[i].name) ||
@@ -210,12 +241,15 @@ static void json_print_str(FILE *f, const char *s) {
 
 typedef struct {
     int found;                     // a candidate model path exists at all
-    int ready;                     // graph + vocab + mel are present
+    int ready;                     // graph(s) + vocab + mel are present
+    int rnnt;                      // RNN-T (encoder+decoder+joint) vs CTC
     int mel_builtin;               // the embedded 161x64 matrix will be used
     int mel_file;                  // explicit/default mel file is present
     char model[PATH_MAX];          // what asr_default_model() returned
     char dir[PATH_MAX];            // installed directory when model is a dir
     char graph[PATH_MAX];
+    char decoder[PATH_MAX];
+    char joint[PATH_MAX];
     char vocab[PATH_MAX];
     char mel[PATH_MAX];
     char problem[512];             // first missing piece when !ready
@@ -259,9 +293,18 @@ static int manifest_read_checked(const char *model, const char *env_name,
     return 0;
 }
 
-static void resolve_asr(AsrStatus *s) {
+static int asr_rnnt_name(const char *path) {
+    const char *b = strrchr(path, '/');
+    b = b ? b + 1 : path;
+    for (; *b; b++)
+        if (!strncasecmp(b, "rnnt", 4)) return 1;
+    return 0;
+}
+
+static void resolve_asr_at(const char *forced_model, AsrStatus *s) {
     memset(s, 0, sizeof *s);
-    const char *m = asr_default_model();
+    const char *m = forced_model && *forced_model ? forced_model
+                                                  : asr_default_model();
     if (!m || !*m) {
         snprintf(s->problem, sizeof s->problem,
                  "no model (run: kepler voice pull gigaam-v4-ctc)");
@@ -290,12 +333,38 @@ static void resolve_asr(AsrStatus *s) {
         snprintf(s->graph, sizeof s->graph, "%s", m);
     }
 
+    const char *md = manifest_get(&mf, "decoder");
+    const char *mj = manifest_get(&mf, "joint");
+    s->rnnt = (md && *md) || (mj && *mj) || asr_rnnt_name(s->graph);
+    if (s->rnnt) {
+        if (md && *md)
+            model_side_path(m, md, s->decoder, sizeof s->decoder);
+        else
+            model_side_path(m, "v4_rnnt_e2e_decoder.int8.onnx",
+                            s->decoder, sizeof s->decoder);
+        if (mj && *mj)
+            model_side_path(m, mj, s->joint, sizeof s->joint);
+        else
+            model_side_path(m, "v4_rnnt_e2e_joint.int8.onnx",
+                            s->joint, sizeof s->joint);
+    }
+
     const char *mv = manifest_get(&mf, "vocab");
     if (mv && *mv) {
         model_side_path(m, mv, s->vocab, sizeof s->vocab);
     } else {
-        const char *v = asr_default_vocab();
-        if (v && *v) snprintf(s->vocab, sizeof s->vocab, "%s", v);
+        const char *ev = getenv("KEPLER_ASR_VOCAB");
+        if (ev && *ev) {
+            snprintf(s->vocab, sizeof s->vocab, "%s", ev);
+        } else if (s->rnnt) {
+            char sib[PATH_MAX];
+            model_side_path(m, "v4_rnnt_e2e_vocab.txt", sib, sizeof sib);
+            if (have_file(sib, NULL))
+                snprintf(s->vocab, sizeof s->vocab, "%s", sib);
+        } else {
+            const char *v = asr_default_vocab();
+            if (v && *v) snprintf(s->vocab, sizeof s->vocab, "%s", v);
+        }
     }
 
     const char *mm = manifest_get(&mf, "mel");
@@ -319,6 +388,16 @@ static void resolve_asr(AsrStatus *s) {
         snprintf(s->problem, sizeof s->problem, "graph missing: %s", s->graph);
         return;
     }
+    if (s->rnnt && !have_file(s->decoder, NULL)) {
+        snprintf(s->problem, sizeof s->problem, "decoder graph missing: %s",
+                 s->decoder);
+        return;
+    }
+    if (s->rnnt && !have_file(s->joint, NULL)) {
+        snprintf(s->problem, sizeof s->problem, "joint graph missing: %s",
+                 s->joint);
+        return;
+    }
     if (!s->vocab[0] || !have_file(s->vocab, NULL)) {
         snprintf(s->problem, sizeof s->problem, "vocabulary missing: %s",
                  s->vocab[0] ? s->vocab : "(not found)");
@@ -330,6 +409,10 @@ static void resolve_asr(AsrStatus *s) {
         return;
     }
     s->ready = 1;
+}
+
+static void resolve_asr(AsrStatus *s) {
+    resolve_asr_at(NULL, s);
 }
 
 static void resolve_tts(TtsStatus *s) {
@@ -427,15 +510,20 @@ static void print_path_line(const char *label, const char *path, int as_dir) {
 }
 
 static void print_asr_human(const AsrStatus *a) {
-    printf("ASR (native GigaAM CTC): %s\n",
+    printf("ASR (native GigaAM %s): %s\n", a->rnnt ? "RNN-T" : "CTC",
            a->ready ? "ready" : (a->found ? "incomplete" : "not installed"));
     if (!a->found) {
         printf("  %s\n", a->problem);
-        printf("  hint:   kepler voice pull gigaam-v4-ctc\n");
+        printf("  hint:   kepler voice pull gigaam-v4-ctc|gigaam-v4-rnnt\n");
         return;
     }
     if (a->dir[0]) printf("  dir:    %s/\n", a->dir);
+    printf("  mode:   %s\n", a->rnnt ? "RNN-T (encoder+decoder+joint)" : "CTC");
     print_path_line("graph:", a->graph, 0);
+    if (a->rnnt) {
+        print_path_line("decoder:", a->decoder, 0);
+        print_path_line("joint:", a->joint, 0);
+    }
     print_path_line("vocab:", a->vocab, 0);
     if (a->mel_builtin) printf("  mel:    built-in (161x64)\n");
     else print_path_line("mel:", a->mel, 0);
@@ -485,6 +573,13 @@ static int status_cmd(int argc, char **argv, int json) {
         print_json_path(f, "model", a.model);
         fputc(',', f);
         print_json_path(f, "graph", a.graph);
+        fputc(',', f);
+        fputs("\"mode\":", f);
+        json_print_str(f, a.rnnt ? "rnnt" : "ctc");
+        fputc(',', f);
+        print_json_path(f, "decoder", a.rnnt ? a.decoder : NULL);
+        fputc(',', f);
+        print_json_path(f, "joint", a.rnnt ? a.joint : NULL);
         fputc(',', f);
         print_json_path(f, "vocab", a.vocab);
         fputs(",\"mel\":", f);
@@ -553,7 +648,9 @@ static int check_cmd(int argc, char **argv, int json) {
         fputc('{', f);
         if (want_asr) {
             fputs("\"asr\":{\"ready\":", f);
-            fprintf(f, "%s,\"problem\":", a.ready ? "true" : "false");
+            fprintf(f, "%s,\"mode\":", a.ready ? "true" : "false");
+            json_print_str(f, a.rnnt ? "rnnt" : "ctc");
+            fputs(",\"problem\":", f);
             if (a.problem[0]) json_print_str(f, a.problem);
             else fputs("null", f);
             fputc('}', f);
@@ -889,7 +986,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
         TtsStatus t;
         int ready = 0;
         if (!strcmp(p->kind, "asr")) {
-            resolve_asr(&a);
+            resolve_asr_at(dir, &a);
             ready = a.ready;
         } else {
             resolve_tts(&t);
@@ -916,7 +1013,8 @@ static int pull_cmd(int argc, char **argv, int json) {
         if ((!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))) {
             printf("usage: kepler voice pull [--dry-run] [--force] "
                    "[--mirror URL] <package|all>...\n"
-                   "packages: gigaam-v4-ctc (asr), ru-vits (tts), all\n"
+                   "packages: gigaam-v4-ctc, gigaam-v4-rnnt (asr), "
+                   "ru-vits (tts), all\n"
                    "mirror defaults to $KEPLER_VOICE_MIRROR or "
                    "https://huggingface.co\n");
             return 0;
@@ -929,7 +1027,8 @@ static int pull_cmd(int argc, char **argv, int json) {
         const VoicePackage *p = package_find(argv[i]);
         if (!p) {
             fprintf(stderr, "kepler voice pull: unknown package '%s' "
-                            "(try: gigaam-v4-ctc, ru-vits, all)\n", argv[i]);
+                            "(try: gigaam-v4-ctc, gigaam-v4-rnnt, ru-vits, all)\n",
+                    argv[i]);
             return 1;
         }
         int dup = 0;
@@ -969,7 +1068,8 @@ static void voice_help(FILE *f) {
 "  check [asr|tts]        verify both engines (or one) are ready\n"
 "  pull [--dry-run] [--force] [--mirror URL] <pkg|all>...\n"
 "                         fetch pinned packages into ~/.local/share/kepler\n"
-"                         packages: gigaam-v4-ctc (asr), ru-vits (tts)\n"
+"                         packages: gigaam-v4-ctc, gigaam-v4-rnnt (asr),\n"
+"                                   ru-vits (tts)\n"
 "\n"
 "Global --json is honoured by status, list and check.\n");
 }

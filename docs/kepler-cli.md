@@ -79,28 +79,41 @@ kepler voice status [--json]       # что найдено и готово ли 
 kepler voice list [--json]         # пакеты, размеры/статус и установленные каталоги
 kepler voice check [asr|tts] [--json]  # 0 — готово, 1 — нет (причина в problem)
 kepler voice pull gigaam-v4-ctc    # GigaAM-v4 CTC int8 + словарь (ASR, ~250 МБ)
+kepler voice pull gigaam-v4-rnnt   # GigaAM-v4 RNN-T: encoder+decoder+joint (~252 МБ)
 kepler voice pull ru-vits          # русский VITS, два голоса (TTS, ~51 МБ)
 kepler voice pull all [--dry-run] [--force] [--mirror URL]
 ```
 
-Пакеты закреплены на ревизиях Hugging Face: `gigaam-v4-ctc` —
-`istupakov/gigaam-v4-onnx` (`ca06ac6f…`, `v4_ctc.int8.onnx` →
-`model.onnx`, словарь `v4_ctc_e2e_vocab.txt`), `ru-vits` —
-`utrobinmv/tts_ru_free_hf_vits_low_multispeaker` (`0e9a3958…`,
+Пакеты закреплены на ревизиях Hugging Face: `gigaam-v4-ctc` и
+`gigaam-v4-rnnt` (`istupakov/gigaam-v4-onnx`, `ca06ac6f…`): у CTC
+`v4_ctc.int8.onnx` → `model.onnx` и словарь `v4_ctc_e2e_vocab.txt`; у RNN-T
+`v4_rnnt_encoder.int8.onnx` → `model.onnx`, отдельные
+`v4_rnnt_e2e_decoder.int8.onnx` (2.16 МБ), `v4_rnnt_e2e_joint.int8.onnx`
+(704 КБ) и словарь `v4_rnnt_e2e_vocab.txt` (1025 меток, `<blk>` = 1024).
+`ru-vits` — `utrobinmv/tts_ru_free_hf_vits_low_multispeaker` (`0e9a3958…`,
 `model.onnx`, `vocab.json`, `config.json`). `pull` пишет `kepler.json`
-(`kind`, `family`, `graph`, `vocab`, `rate`/`text_profile`) и качает каждый
-файл в `<name>.part` с докачкой (`curl -C -` / `wget -c`), проверяет точный
-размер и атомарно переименовывает; при ошибке `.part` удаляется, а годный
-файл остаётся. `--dry-run` печатает URL и ничего не создаёт, `--force`
-перекачивает и перезаписывает; уже установленные файлы (в том числе после
+(`kind`, `family`, `graph`, `vocab`, `rate`/`text_profile`, а для RNN-T ещё
+`decoder`, `joint`, `audio_input`, `length_input`, `encoded_output`,
+`lengths_output`, `max_tokens_per_step`) и качает каждый файл в `<name>.part`
+с докачкой (`curl -C -` / `wget -c`), проверяет точный размер и атомарно
+переименовывает; при ошибке `.part` удаляется, а годный файл остаётся.
+`--dry-run` печатает URL и ничего не создаёт, `--force` перекачивает и
+перезаписывает; уже установленные файлы (в том числе после
 `pull gigaam-v4-ctc`) повторно не скачиваются. Зеркало — `--mirror URL` или
 `KEPLER_VOICE_MIRROR` (по умолчанию `https://huggingface.co`); в тестах
 поддерживается `file:///каталог`. Для ASR `mel` не нужен: встроенная
 матрица 64-mel (161×64) компилируется в бинарник, а `KEPLER_ASR_MEL` или
 `~/.local/share/kepler/asr/gigaam_v4_mel.f32` перекрывают её, если заданы.
-`kepler voice check` проверяет `model.onnx`, словарь, `config.json` и
-манифест, но не запускает инференс; готовность бэкендов (`KEPLER_ASR_GPU`,
-`KEPLER_TTS_GPU`) смотрите в `kepler debug`/`tools/onnx_probe`.
+`kepler voice status`/`check` показывают режим (`mode`: `ctc` или `rnnt`) и
+для RNN-T проверяют ещё decoder и joint; `check` не запускает инференс.
+`status`/`list` не загружают движки; готовность бэкендов (`KEPLER_ASR_GPU`,
+`KEPLER_TTS_GPU`) смотрите в `kepler debug`/`tools/onnx_probe`. Автопоиск
+установленного ASR выбирает `gigaam-v4-ctc` раньше `gigaam-v4-rnnt`;
+чтобы использовать RNN-T, передайте каталог явно:
+`KEPLER_ASR_ONNX=~/.local/share/kepler/asr/gigaam-v4-rnnt` или
+`tools/asr_native --model ~/.local/share/kepler/asr/gigaam-v4-rnnt`. Алиасы
+`pull`: `asr` = `gigaam-v4-ctc`, `rnnt` = `gigaam-v4-rnnt`,
+`tts` = `ru-vits`.
 
 ## Диагностика: `kepler debug`
 
@@ -1173,20 +1186,30 @@ seed        1234
   on|off|auto`, `dict_silence <мс>` (700 по умолчанию, до 10000; >700 —
   запись до 60 с). Внешний мост (`KEPLER_ASR_NATIVE=0`/`asr_cmd`) даёт
   текст только после распознавания.
-- Нативный ASR: `src/onnx_exec.c` + 64-mel GigaAM-v4 CTC, без onnxruntime
-  и Python. Нужны `KEPLER_ASR_ONNX` (по умолчанию `v4_ctc.int8.onnx` из
-  кэша HF) и словарь `KEPLER_ASR_VOCAB`; матрица мел-фильтров встроена в
-  бинарник (`src/asr_mel_data.h`), поэтому установка не требует
-  Python/numpy. Явный `KEPLER_ASR_MEL` (или `mel` в манифесте) и
+- Нативный ASR: `src/onnx_exec.c` + 64-mel GigaAM-v4 CTC и RNN-T, без
+  onnxruntime и Python. Нужны `KEPLER_ASR_ONNX` (по умолчанию
+  `v4_ctc.int8.onnx` из кэша HF) и словарь `KEPLER_ASR_VOCAB`; матрица
+  мел-фильтров встроена в бинарник (`src/asr_mel_data.h`), поэтому установка
+  не требует Python/numpy. Явный `KEPLER_ASR_MEL` (или `mel` в манифесте) и
   существующий `~/.local/share/kepler/asr/gigaam_v4_mel.f32` имеют
   приоритет над встроенной; `python3 tools/asr_export.py` нужен только
   чтобы пересобрать/подменить файл. Каталог может содержать `kepler.json`
   (`graph`, `vocab`, `mel`, `audio_input`, `length_input`, `logits_output`;
   `KEPLER_ASR_MANIFEST`); без него — исторические имена и поиск в HF-кэше.
-  `kepler voice status|check` проверяет этот набор до запуска движка.
-  `tools/asr_native FILE.wav [--stream]`, `ASR_STREAM_SHOW=1`;
-  `KEPLER_ASR_GPU=1/0` (иначе `KEPLER_ONNX_GPU`), `OX_PROF=1`. На GT 740M
-  фраза 4.5 с — ~1 с GPU / ~5 с CPU (было ~173 с).
+  Для RNN-T манифест добавляет `decoder`, `joint` и при необходимости
+  `encoded_output`/`lengths_output`/`max_tokens_per_step`; режим также
+  определяется по `rnnt` в имени графа. Движок проверяет входы/выходы всех
+  трёх графов до чтения весов, жадный трансдьюсер повторяет эталон
+  onnx-asr (состояние `h/c` и кэш выхода decoder переживают кадры, blank
+  переиспользует кэш, не более `max_tokens_per_step` токенов на кадр,
+  `▁` в словаре → пробел). Decoder и joint всегда открываются на CPU
+  (`pipeline_open_cpu`), энкодер следует `KEPLER_ASR_GPU`. В слот-реестр
+  пишется суммарный размер трёх графов. `kepler voice status|check`
+  проверяет этот набор до запуска движка. `tools/asr_native FILE.wav
+  [--stream] [--info]`, `ASR_STREAM_SHOW=1`; `KEPLER_ASR_GPU=1/0` (иначе
+  `KEPLER_ONNX_GPU`), `OX_PROF=1`, `ASR_TIMING=1` (для RNN-T печатает
+  `T`, `Tenc`, `len`, `tokens`). На GT 740M фраза 4.5 с — ~1 с GPU / ~5 с
+  CPU (было ~173 с); RNN-T CPU на фразе 2.35 с — ~2.9 с, пик RSS ~258 МБ.
 - Нативный TTS: VITS на том же ONNX-исполнителе. По умолчанию
   мультиспикерный `ru_vits` (`model.onnx`, `vocab.json`, `config.json` в
   `~/.local/share/kepler/tts/ru_vits` или `KEPLER_TTS_ONNX/VOCAB/CONFIG`);

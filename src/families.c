@@ -21,7 +21,7 @@ static const KllmFamily families[] = {
       "VITS: MMS-TTS-RUS and ru_vits grapheme exports",
       "tools/tts_native DIR \"text\"" },
     { "asr", "gigaam", "supported",
-      "GigaAM-v4 CTC with its 64-mel frontend",
+      "GigaAM-v4 CTC and RNN-T with its 64-mel frontend",
       "tools/asr_native --model DIR FILE.wav" },
     { "vision", "qwen3vl", "supported",
       "CLIP tower + qwen3vl_merger projector (CPU or GPU)",

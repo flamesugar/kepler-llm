@@ -93,8 +93,8 @@ static int inspect(const char *arg, int verbose) {
     manifest_dir(arg, mpath, dir, sizeof dir);
 
     int missing = 0;
-    const char *files[] = { "graph", "vocab", "mel", "mmproj" };
-    for (int i = 0; i < 4; i++) {
+    const char *files[] = { "graph", "decoder", "joint", "vocab", "mel", "mmproj" };
+    for (int i = 0; i < (int)(sizeof files / sizeof files[0]); i++) {
         const char *name = manifest_get(&m, files[i]);
         if (name && *name && !check_file(dir, name, verbose)) missing++;
     }

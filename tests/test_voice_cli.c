@@ -212,6 +212,14 @@ int main(void) {
                              "ca06ac6f19de8e321a12e6a7804fc0975a04d293/"
                              "v4_ctc.int8.onnx") &&
        strstr(out_body(out), "would fetch https://huggingface.co/"
+                             "istupakov/gigaam-v4-onnx/resolve/"
+                             "ca06ac6f19de8e321a12e6a7804fc0975a04d293/"
+                             "v4_rnnt_encoder.int8.onnx") &&
+       strstr(out_body(out), "would fetch https://huggingface.co/"
+                             "istupakov/gigaam-v4-onnx/resolve/"
+                             "ca06ac6f19de8e321a12e6a7804fc0975a04d293/"
+                             "v4_rnnt_e2e_decoder.int8.onnx") &&
+       strstr(out_body(out), "would fetch https://huggingface.co/"
                              "utrobinmv/tts_ru_free_hf_vits_low_multispeaker/"
                              "resolve/0e9a39581aac24f21487004f7e4f6c4c8c441de2/"
                              "model.onnx") &&
@@ -339,6 +347,59 @@ int main(void) {
     write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
                   "\"vocab\":\"words.txt\"}\n");
 
+    // An RNN-T manifest names decoder/joint; missing helpers are reported
+    // before the engine is opened, and a complete install reports mode rnnt.
+    char rnnt_fix[PATH_MAX];
+    snprintf(rnnt_fix, sizeof rnnt_fix,
+             "%s/.local/share/kepler/asr/gigaam-v4-rnnt", fix_home);
+    mkdir_p(rnnt_fix);
+    snprintf(p, sizeof p, "%s/model.onnx", rnnt_fix);
+    write_file(p, "graph");
+    snprintf(p, sizeof p, "%s/v4_rnnt_e2e_vocab.txt", rnnt_fix);
+    write_file(p, "a 0\n");
+    snprintf(p, sizeof p, "%s/kepler.json", rnnt_fix);
+    write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
+                  "\"decoder\":\"dec.onnx\",\"joint\":\"joint.onnx\","
+                  "\"vocab\":\"v4_rnnt_e2e_vocab.txt\"}\n");
+    out = run("KEPLER_ASR_ONNX=%s %s voice status --json", rnnt_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "\"mode\":\"rnnt\"") &&
+       strstr(out_body(out), "decoder graph missing"),
+       "fixture: RNN-T manifest reports a missing decoder");
+    free(out);
+    snprintf(p, sizeof p, "%s/dec.onnx", rnnt_fix);
+    write_file(p, "dec");
+    out = run("KEPLER_ASR_ONNX=%s %s voice status --json", rnnt_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "joint graph missing"),
+       "fixture: RNN-T manifest reports a missing joint");
+    free(out);
+    snprintf(p, sizeof p, "%s/joint.onnx", rnnt_fix);
+    write_file(p, "jnt");
+    out = run("KEPLER_ASR_ONNX=%s %s voice status --json", rnnt_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":true") &&
+       strstr(out_body(out), "\"mode\":\"rnnt\"") &&
+       strstr(out_body(out), "dec.onnx") &&
+       strstr(out_body(out), "joint.onnx"),
+       "fixture: RNN-T status reports mode and helper graphs");
+    free(out);
+    out = run("KEPLER_ASR_ONNX=%s %s voice check asr --json", rnnt_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"ready\":true,\"mode\":\"rnnt\""),
+       "fixture: RNN-T check passes with mode in JSON");
+    free(out);
+    out = run("KEPLER_ASR_ONNX=%s %s voice status", rnnt_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "ASR (native GigaAM RNN-T): ready") &&
+       strstr(out_body(out), "mode:   RNN-T (encoder+decoder+joint)") &&
+       strstr(out_body(out), "decoder:") &&
+       strstr(out_body(out), "joint:"),
+       "fixture: RNN-T human status names the transducer");
+    free(out);
+
     // ---- pull from a local file:// mirror (sparse files, hardlinked) -----
     const char *asr_repo = "istupakov/gigaam-v4-onnx";
     const char *asr_rev = "ca06ac6f19de8e321a12e6a7804fc0975a04d293";
@@ -346,6 +407,10 @@ int main(void) {
     const char *tts_rev = "0e9a39581aac24f21487004f7e4f6c4c8c441de2";
     const unsigned long long asr_model_b = 250327515ULL;
     const unsigned long long asr_vocab_b = 843ULL;
+    const unsigned long long rnnt_enc_b = 249687548ULL;
+    const unsigned long long rnnt_dec_b = 2156674ULL;
+    const unsigned long long rnnt_joint_b = 704031ULL;
+    const unsigned long long rnnt_vocab_b = 9982ULL;
     const unsigned long long tts_model_b = 50849741ULL;
     const unsigned long long tts_vocab_b = 507ULL;
     const unsigned long long tts_cfg_b = 1741ULL;
@@ -357,6 +422,18 @@ int main(void) {
     snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_ctc_e2e_vocab.txt", mirror,
              asr_repo, asr_rev);
     ok(make_sparse(p, asr_vocab_b) == 0, "mirror: create sparse asr vocab");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_rnnt_encoder.int8.onnx", mirror,
+             asr_repo, asr_rev);
+    ok(make_sparse(p, rnnt_enc_b) == 0, "mirror: create sparse rnnt encoder");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_rnnt_e2e_decoder.int8.onnx",
+             mirror, asr_repo, asr_rev);
+    ok(make_sparse(p, rnnt_dec_b) == 0, "mirror: create sparse rnnt decoder");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_rnnt_e2e_joint.int8.onnx",
+             mirror, asr_repo, asr_rev);
+    ok(make_sparse(p, rnnt_joint_b) == 0, "mirror: create sparse rnnt joint");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_rnnt_e2e_vocab.txt", mirror,
+             asr_repo, asr_rev);
+    ok(make_sparse(p, rnnt_vocab_b) == 0, "mirror: create sparse rnnt vocab");
     snprintf(p, sizeof p, "%s/%s/resolve/%s", mirror, tts_repo, tts_rev);
     mkdir_p(p);
     snprintf(p, sizeof p, "%s/%s/resolve/%s/model.onnx", mirror, tts_repo,
@@ -375,19 +452,30 @@ int main(void) {
     out = run("%s voice pull all --mirror %s", bin, mirror_url);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "gigaam-v4-ctc: ready") &&
+       strstr(out_body(out), "gigaam-v4-rnnt: ready") &&
        strstr(out_body(out), "ru-vits: ready"),
        "pull: all packages install and report ready");
     free(out);
 
-    char asr_dir[PATH_MAX], tts_dir[PATH_MAX];
+    char asr_dir[PATH_MAX], rnnt_dir[PATH_MAX], tts_dir[PATH_MAX];
     snprintf(asr_dir, sizeof asr_dir,
              "%s/.local/share/kepler/asr/gigaam-v4-ctc", pull_home);
+    snprintf(rnnt_dir, sizeof rnnt_dir,
+             "%s/.local/share/kepler/asr/gigaam-v4-rnnt", pull_home);
     snprintf(tts_dir, sizeof tts_dir,
              "%s/.local/share/kepler/tts/ru_vits", pull_home);
     snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
     unsigned long long got_asr_model = file_size(p);
     snprintf(p, sizeof p, "%s/v4_ctc_e2e_vocab.txt", asr_dir);
     unsigned long long got_asr_vocab = file_size(p);
+    snprintf(p, sizeof p, "%s/model.onnx", rnnt_dir);
+    unsigned long long got_rnnt_enc = file_size(p);
+    snprintf(p, sizeof p, "%s/v4_rnnt_e2e_decoder.int8.onnx", rnnt_dir);
+    unsigned long long got_rnnt_dec = file_size(p);
+    snprintf(p, sizeof p, "%s/v4_rnnt_e2e_joint.int8.onnx", rnnt_dir);
+    unsigned long long got_rnnt_joint = file_size(p);
+    snprintf(p, sizeof p, "%s/v4_rnnt_e2e_vocab.txt", rnnt_dir);
+    unsigned long long got_rnnt_vocab = file_size(p);
     snprintf(p, sizeof p, "%s/model.onnx", tts_dir);
     unsigned long long got_tts_model = file_size(p);
     snprintf(p, sizeof p, "%s/vocab.json", tts_dir);
@@ -395,6 +483,8 @@ int main(void) {
     snprintf(p, sizeof p, "%s/config.json", tts_dir);
     unsigned long long got_tts_cfg = file_size(p);
     ok(got_asr_model == asr_model_b && got_asr_vocab == asr_vocab_b &&
+       got_rnnt_enc == rnnt_enc_b && got_rnnt_dec == rnnt_dec_b &&
+       got_rnnt_joint == rnnt_joint_b && got_rnnt_vocab == rnnt_vocab_b &&
        got_tts_model == tts_model_b && got_tts_vocab == tts_vocab_b &&
        got_tts_cfg == tts_cfg_b,
        "pull: installed files have the exact expected sizes");
@@ -414,6 +504,24 @@ int main(void) {
        strstr(mf, "\"graph\": \"model.onnx\"") &&
        strstr(mf, "\"vocab\": \"v4_ctc_e2e_vocab.txt\""),
        "pull: ASR kepler.json is written with graph and vocab");
+    free(mf);
+    snprintf(p, sizeof p, "%s/kepler.json", rnnt_dir);
+    mf = NULL;
+    {
+        FILE *f = fopen(p, "rb");
+        if (f) {
+            char b[1024];
+            size_t n = fread(b, 1, sizeof b - 1, f);
+            b[n] = 0;
+            mf = strdup(b);
+            fclose(f);
+        }
+    }
+    ok(mf && strstr(mf, "\"decoder\": \"v4_rnnt_e2e_decoder.int8.onnx\"") &&
+       strstr(mf, "\"joint\": \"v4_rnnt_e2e_joint.int8.onnx\"") &&
+       strstr(mf, "\"encoded_output\": \"encoded\"") &&
+       strstr(mf, "\"max_tokens_per_step\": 10"),
+       "pull: RNN-T kepler.json names decoder, joint and encoder edges");
     free(mf);
     snprintf(p, sizeof p, "%s/kepler.json", tts_dir);
     mf = NULL;
@@ -448,12 +556,31 @@ int main(void) {
        strstr(out_body(out), "\"tts\":{\"ready\":true"),
        "pull: status sees the pulled ASR (builtin mel) and TTS");
     free(out);
+    out = run("KEPLER_ASR_ONNX=%s %s voice status --json", rnnt_dir, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":true") &&
+       strstr(out_body(out), "\"mode\":\"rnnt\"") &&
+       strstr(out_body(out), "v4_rnnt_e2e_decoder.int8.onnx") &&
+       strstr(out_body(out), "v4_rnnt_e2e_joint.int8.onnx"),
+       "pull: RNN-T install reports ready in rnnt mode");
+    free(out);
 
     out = run("%s voice pull all --mirror %s", bin, mirror_url);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "already installed") &&
        strstr(out_body(out), "kept existing"),
        "pull: second run skips present files and keeps kepler.json");
+    free(out);
+
+    // Partial RNN-T install: a missing joint is refetched alone.
+    snprintf(p, sizeof p, "%s/v4_rnnt_e2e_joint.int8.onnx", rnnt_dir);
+    unlink(p);
+    out = run("%s voice pull gigaam-v4-rnnt --mirror %s", bin, mirror_url);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "v4_rnnt_e2e_joint.int8.onnx") &&
+       strstr(out_body(out), "fetched") &&
+       strstr(out_body(out), "already installed"),
+       "pull: missing RNN-T joint is refetched, other files kept");
     free(out);
 
     // Partial install: remove one file, pull only that package.
