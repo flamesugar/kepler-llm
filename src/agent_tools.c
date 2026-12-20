@@ -242,21 +242,24 @@ static const ChatTool g_agent[] = {
       "\"all\":{\"type\":\"boolean\",\"description\":\"Delete all memories in scope, or every memory when scope is omitted (default false).\"}},"
       "\"required\":[]}" },
     { "schedule_add",
-      "Schedule a local desktop reminder for a future time, optionally "
-      "repeating. The reminder is stored in the local schedule store and "
-      "delivered through desktop notifications when `kepler daemon` or "
-      "`kepler schedule run` processes it. Give either in (seconds from now), "
-      "at (Unix timestamp) or cron (5-field cron expression \"min hour "
-      "day-of-month month day-of-week\" in local time, or @hourly/@daily/"
-      "@weekly/@monthly/@yearly); every > 0 repeats at a fixed interval and "
-      "collapses missed repetitions into one firing. Needs approval.",
+      "Schedule a local desktop reminder for a future time or file change, "
+      "optionally repeating. The reminder is stored in the local schedule "
+      "store and delivered through desktop notifications when `kepler daemon` "
+      "or `kepler schedule run` processes it. Give exactly one of in (seconds "
+      "from now), at (Unix timestamp), cron (5-field cron expression \"min "
+      "hour day-of-month month day-of-week\" in local time, or @hourly/@daily/"
+      "@weekly/@monthly/@yearly) or watch (file or directory path; fires when "
+      "its metadata changes and re-arms); every > 0 repeats at a fixed "
+      "interval, collapses missed repetitions into one firing and cannot be "
+      "combined with cron or watch. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
       "\"message\":{\"type\":\"string\",\"description\":\"Reminder text shown in the notification.\"},"
       "\"title\":{\"type\":\"string\",\"description\":\"Optional short reminder title (default Reminder).\"},"
       "\"in\":{\"type\":\"integer\",\"description\":\"Delay in seconds from now (non-negative).\"},"
       "\"at\":{\"type\":\"integer\",\"description\":\"Absolute Unix timestamp in seconds.\"},"
       "\"every\":{\"type\":\"integer\",\"description\":\"Optional repeat interval in seconds (0 or omitted means one-shot).\"},"
-      "\"cron\":{\"type\":\"string\",\"description\":\"Optional cron expression (5 fields, local time) or macro @hourly/@daily/@weekly/@monthly/@yearly; cannot be combined with in, at or every.\"}},"
+      "\"cron\":{\"type\":\"string\",\"description\":\"Optional cron expression (5 fields, local time) or macro @hourly/@daily/@weekly/@monthly/@yearly; cannot be combined with in, at, every or watch.\"},"
+      "\"watch\":{\"type\":\"string\",\"description\":\"Optional file or directory path (absolute, ~/home or relative to cwd) to watch for changes; fires on stat changes and re-arms; cannot be combined with in, at, every or cron.\"}},"
       "\"required\":[\"message\"]}" },
     { "schedule_list",
       "List scheduled local reminders sorted by due time with id, title "
@@ -745,6 +748,15 @@ char *agent_tool_summary(const char *name, const char *args) {
             return r;
         }
         free(cron);
+        char *watch = tool_arg_trimmed_dup(args, "watch");
+        if (watch && *watch) {
+            char *r = kl_asprintf("schedule_add(%s, watch %s)",
+                                  title ? title : "", watch);
+            free(title);
+            free(watch);
+            return r;
+        }
+        free(watch);
         long long in = 0, at = 0, every = 0;
         int hin = tool_arg_ll(args, "in", &in);
         int hat = tool_arg_ll(args, "at", &at);
@@ -1662,13 +1674,40 @@ static int tool_schedule_add(const char *args, char **out) {
     int hin = tool_arg_ll(args, "in", &in);
     int hat = tool_arg_ll(args, "at", &at);
     int hev = tool_arg_ll(args, "every", &every);
+    char *watch = tool_arg_trimmed_dup(args, "watch");
     if (hin < 0 || hat < 0 || hev < 0) {
         free(message);
         free(title);
         free(cron);
-        *out = strdup("ERROR: schedule_add \"in\", \"at\", \"every\" and "
-                      "\"cron\" must be integers.");
+        free(watch);
+        *out = strdup("ERROR: schedule_add \"in\", \"at\" and \"every\" "
+                      "must be integers.");
         return -1;
+    }
+    if (watch) {
+        if (hin == 0 || hat == 0 || hev == 0 || cron) {
+            free(message);
+            free(title);
+            free(cron);
+            free(watch);
+            *out = strdup("ERROR: schedule_add \"watch\" cannot be combined "
+                          "with \"in\", \"at\", \"every\" or \"cron\".");
+            return -1;
+        }
+        long long now = (long long)time(NULL);
+        char *err = NULL;
+        int rc = agent_schedule_add_watch(title, message, watch, now, NULL,
+                                          0, out, &err);
+        free(message);
+        free(title);
+        free(watch);
+        if (rc != 0) {
+            if (err) *out = err;
+            else if (!*out) *out = strdup("ERROR: schedule_add failed.");
+            return -1;
+        }
+        free(err);
+        return 0;
     }
     if (cron && *cron) {
         if (hin == 0 || hat == 0 || hev == 0) {

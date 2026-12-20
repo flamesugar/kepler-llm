@@ -761,6 +761,268 @@ int main(void) {
         tzset();
     }
 
+    {   // file-change watches: validation, list/next/run, history, CLI
+        char watchstore[PATH_MAX], watchcli[PATH_MAX], wfile[PATH_MAX];
+        char badwatch[PATH_MAX], badwatchfile[PATH_MAX];
+        snprintf(watchstore, sizeof watchstore, "%s/watchstore", dir);
+        snprintf(watchcli, sizeof watchcli, "%s/watchcli", dir);
+        snprintf(badwatch, sizeof badwatch, "%s/badwatch", dir);
+        snprintf(badwatchfile, sizeof badwatchfile, "%s/schedule.jsonl",
+                 badwatch);
+        snprintf(wfile, sizeof wfile, "%s/watched.txt", dir);
+        ok(put_text(wfile, "one\n") == 0,
+           "watch: fixture file exists");
+        char *wout = NULL, *werr = NULL;
+        long long wid = 0;
+        setenv("KEPLER_SCHEDULE_DIR", watchstore, 1);
+        ok(agent_schedule_add_watch("T", "m", "", now, &wid, 0, &wout,
+                                    &werr) == -1 &&
+           has(werr, "needs a non-empty \"watch\" path"),
+           "watch: add rejects an empty watch path");
+        free(wout); free(werr); wout = werr = NULL;
+        char nofile[PATH_MAX];
+        snprintf(nofile, sizeof nofile, "%s/does-not-exist", dir);
+        ok(agent_schedule_add_watch("T", "m", nofile, now, &wid, 0, &wout,
+                                    &werr) == -1 &&
+           has(werr, "cannot watch") && has(werr, "No such file"),
+           "watch: add reports a missing watched path");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_add_watch("T", "m", "/tmp/a\nb", now, &wid, 0,
+                                    &wout, &werr) == -1 &&
+           has(werr, "control characters"),
+           "watch: add rejects control characters in the path");
+        free(wout); free(werr); wout = werr = NULL;
+
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+        if (logfile[0]) unlink(logfile);
+        ok(agent_schedule_add_watch("Change", "note", wfile, now, &wid, 0,
+                                    &wout, &werr) == 0 && wid == 1 &&
+           has(wout, "scheduled reminder #1 \"Change\" watching ") &&
+           has(wout, wfile),
+           "watch: add prints a human confirmation");
+        free(wout); free(werr); wout = werr = NULL;
+        char want[PATH_MAX + 64];
+        snprintf(want, sizeof want, "\"due\":0,\"every\":0,\"watch\":\"%s\"",
+                 wfile);
+        ok(agent_schedule_list(now, 0, 0, 1, &wout, &werr) == 0 && wout &&
+           has(wout, want) && has(wout, "\"watch_sig\":\"") &&
+           has(wout, "\"created\":1800000000"),
+           "watch: JSON list includes path, signature and due 0");
+        free(wout); free(werr); wout = werr = NULL;
+        snprintf(want, sizeof want, "#1 watch %s [Change]", wfile);
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == 0 && wout &&
+           has(wout, want) && has(wout, "  note\n"),
+           "watch: human list names the watched path");
+        free(wout); free(werr); wout = werr = NULL;
+
+        long long tid = 0, nxt = -1;
+        ok(agent_schedule_add("Timed", "later", now + 200, 0, now, &tid, 0,
+                              &wout, &werr) == 0 && tid == 2,
+           "watch: add a timed reminder beside the watch");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_next(&nxt, &werr) == 0 && nxt == now + 200,
+           "watch: next ignores file watches and reports the timed due");
+        free(werr); werr = NULL;
+        ok(agent_schedule_cancel(2, 0, &wout, &werr) == 0,
+           "watch: cancel the timed reminder");
+        free(wout); free(werr); wout = werr = NULL;
+
+        AgentScheduleRunStats wst;
+        ok(agent_schedule_run(now + 10, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 0 && wst.next_due == 0 &&
+           wout && !*wout,
+           "watch: run without file changes fires nothing");
+        free(wout); free(werr); wout = werr = NULL;
+
+        ok(put_text(wfile, "two changed\n") == 0,
+           "watch: modify the watched file");
+        struct timespec wts[2] = { { now + 10, 123456789 },
+                                   { now + 10, 123456789 } };
+        (void)utimensat(AT_FDCWD, wfile, wts, 0);
+        ok(agent_schedule_run(now + 10, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 1 && wst.notified == 1 && wst.missed == 0 &&
+           wst.next_due == 0 && wout &&
+           has(wout, "reminder #1 \"Change\": note (notified)"),
+           "watch: run fires once when the file changes");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_log(0, 0, &wout, &werr) == 0 && wout &&
+           has(wout, "#1 Change (notified; watch ") && has(wout, wfile),
+           "watch: history records the watched path");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_log(0, 1, &wout, &werr) == 0 && wout &&
+           has(wout, "\"watch\":\"") && has(wout, wfile),
+           "watch: JSON history includes the watched path");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_list(now + 10, 0, 0, 1, &wout, &werr) == 0 &&
+           wout && has(wout, "\"fired\":1") &&
+           has(wout, "\"last_fired\":1800000010"),
+           "watch: firing updates counters and stays armed");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_run(now + 20, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 0,
+           "watch: unchanged file does not fire again");
+        free(wout); free(werr); wout = werr = NULL;
+
+        unlink(wfile);
+        ok(agent_schedule_run(now + 30, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 1 && wst.notified == 1,
+           "watch: removing the watched file fires the reminder");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_run(now + 35, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 0,
+           "watch: missing path does not refire every run");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(wfile, "back\n") == 0,
+           "watch: recreate the watched file");
+        ok(agent_schedule_run(now + 40, &wst, 0, &wout, &werr) == 0 &&
+           wst.fired == 1,
+           "watch: reappearing file fires the reminder");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_cancel(1, 0, &wout, &werr) == 0,
+           "watch: cancel removes the watch reminder");
+        free(wout); free(werr); wout = werr = NULL;
+
+        // HOME and ~/ expansion resolves to an absolute watched path
+        setenv("HOME", dir, 1);
+        ok(agent_schedule_add_watch("Home", "m", "~/watched.txt", now, &wid,
+                                    1, &wout, &werr) == 0 && wid == 1 &&
+           wout && has(wout, wfile),
+           "watch: ~/ path expands to HOME with an absolute stored path");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(agent_schedule_cancel(1, 0, &wout, &werr) == 0,
+           "watch: cancel the HOME-expanded reminder");
+        free(wout); free(werr); wout = werr = NULL;
+        if (old_home) setenv("HOME", old_home, 1);
+        else unsetenv("HOME");
+
+        // malformed stored watch fixtures
+        ok(mkdir(badwatch, 0700) == 0,
+           "watch: malformed fixture directory created");
+        setenv("KEPLER_SCHEDULE_DIR", badwatch, 1);
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"watch\":\"relative.txt\","
+            "\"watch_sig\":\"1:2:3:4:5\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with a relative path");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: relative stored path is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":1800000000,"
+            "\"every\":0,\"watch\":\"/tmp/x\","
+            "\"watch_sig\":\"1:2:3:4:5\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with a nonzero due");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored watch with a timed due is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":60,\"watch\":\"/tmp/x\","
+            "\"watch_sig\":\"1:2:3:4:5\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with every set");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored watch with every is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"watch\":\"/tmp/x\",\"watch_sig\":\"\","
+            "\"created\":1,\"updated\":1,\"last_fired\":0,\"fired\":0}\n")
+           == 0,
+           "watch: fixture with an empty signature");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored watch with an empty signature is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
+            "\"every\":0,\"watch\":\"/tmp/x\",\"watch_sig\":\"abc\","
+            "\"cron\":\"@daily\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with both watch and cron");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored watch with cron is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+        ok(put_text(badwatchfile,
+            "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":1800000000,"
+            "\"every\":0,\"watch_sig\":\"abc\",\"created\":1,\"updated\":1,"
+            "\"last_fired\":0,\"fired\":0}\n") == 0,
+           "watch: fixture with signature but no watch path");
+        ok(agent_schedule_list(now, 0, 0, 0, &wout, &werr) == -1 &&
+           has(werr, "schedule store is malformed on line 1"),
+           "watch: stored signature without a path is rejected");
+        free(wout); free(werr); wout = werr = NULL;
+
+        // watch through the CLI
+        setenv("KEPLER_SCHEDULE_DIR", watchcli, 1);
+        char *wh[] = { "help" };
+        ok(RUN(wh, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "--watch PATH") && has(out, "file metadata changes"),
+           "cli: help documents --watch paths");
+        free(out); free(err); out = err = NULL;
+        char *wa[] = { "add", "Changed", "--watch", wfile, "--json" };
+        snprintf(want, sizeof want, "\"watch\":\"%s\"", wfile);
+        ok(RUN(wa, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"action\":\"add\"") && has(out, "\"due\":0") &&
+           has(out, want),
+           "cli: add --watch stores a watch reminder in JSON");
+        free(out); free(err); out = err = NULL;
+        char *wa2[] = { "add", "Watching", "--watch", wfile, "--title",
+                        "File" };
+        ok(RUN(wa2, 0, rc, out, err) == 0 && rc == 0 &&
+           has(out, "scheduled reminder #2 \"File\" watching ") &&
+           has(out, wfile),
+           "cli: add --watch prints a human confirmation");
+        free(out); free(err); out = err = NULL;
+        char *wl[] = { "list" };
+        snprintf(want, sizeof want, "watch %s [File]", wfile);
+        ok(RUN(wl, 0, rc, out, err) == 0 && rc == 0 && has(out, want),
+           "cli: list shows watch reminders");
+        free(out); free(err); out = err = NULL;
+        char *wb1[] = { "add", "x", "--watch", wfile, "--in", "1m" };
+        ok(RUN(wb1, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --watch or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --watch with --in");
+        free(out); free(err); out = err = NULL;
+        char *wb2[] = { "add", "x", "--watch", wfile, "--cron", "@daily" };
+        ok(RUN(wb2, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --watch or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --watch with --cron");
+        free(out); free(err); out = err = NULL;
+        char *wb3[] = { "add", "x", "--watch", wfile, "--every", "1h" };
+        ok(RUN(wb3, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "use either --watch or --in/--at/--cron/--every, not both"),
+           "cli: add rejects --watch with --every");
+        free(out); free(err); out = err = NULL;
+        char *wb4[] = { "add", "x", "--watch" };
+        ok(RUN(wb4, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --watch needs a value"),
+           "cli: add rejects a missing --watch value");
+        free(out); free(err); out = err = NULL;
+        char *wb5[] = { "add", "x", "--watch", wfile, "--watch", wfile };
+        ok(RUN(wb5, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "add: --watch given twice"),
+           "cli: add rejects a repeated --watch");
+        free(out); free(err); out = err = NULL;
+        char *wb6[] = { "add", "x", "--watch", nofile };
+        ok(RUN(wb6, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cannot watch") && has(err, "No such file"),
+           "cli: add rejects a missing watched path");
+        free(out); free(err); out = err = NULL;
+        char *wb7[] = { "add", "x", "--watch", "" };
+        ok(RUN(wb7, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "needs a non-empty \"watch\" path"),
+           "cli: add rejects an empty watched path");
+        free(out); free(err); out = err = NULL;
+    }
+
     {   // run: notify, repeat catch-up collapsing and history log
         setenv("KEPLER_SCHEDULE_DIR", rundir, 1);
         setenv("PATH", db, 1);

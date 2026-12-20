@@ -3639,6 +3639,63 @@ int main(void) {
               "schedule: cancel removes the cron reminder");
         free(sres); sres = NULL;
 
+        char wfile[600];
+        snprintf(wfile, sizeof wfile, "%s/watched-agent.txt", dir);
+        {
+            FILE *wf = fopen(wfile, "wb");
+            check(wf != NULL, "schedule: create file for watch tests");
+            if (wf) { fputs("one\n", wf); fclose(wf); }
+        }
+        snprintf(sargs, sizeof sargs,
+                 "{\"message\":\"x\",\"watch\":\"%s\",\"in\":5}", wfile);
+        check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+              has(sres, "cannot be combined with \"in\", \"at\", \"every\" "
+                        "or \"cron\""),
+              "schedule: add rejects watch combined with in");
+        free(sres); sres = NULL;
+        snprintf(sargs, sizeof sargs,
+                 "{\"message\":\"x\",\"watch\":\"%s\",\"cron\":\"@daily\"}",
+                 wfile);
+        check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+              has(sres, "cannot be combined"),
+              "schedule: add rejects watch combined with cron");
+        free(sres); sres = NULL;
+        snprintf(sargs, sizeof sargs,
+                 "{\"message\":\"x\",\"watch\":\"%s\",\"every\":60}", wfile);
+        check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+              has(sres, "cannot be combined"),
+              "schedule: add rejects watch combined with every");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_add",
+              "{\"message\":\"x\",\"watch\":\"\"}", &sres) == -1 &&
+              has(sres, "needs a non-empty \"watch\" path"),
+              "schedule: add rejects an empty watch path");
+        free(sres); sres = NULL;
+        snprintf(sargs, sizeof sargs,
+                 "{\"message\":\"x\",\"watch\":\"%s/nope\"}", dir);
+        check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
+              has(sres, "cannot watch"),
+              "schedule: add reports a missing watched path");
+        free(sres); sres = NULL;
+        snprintf(sargs, sizeof sargs,
+                 "{\"message\":\"changed\",\"title\":\"Watcher\","
+                 "\"watch\":\"%s\"}", wfile);
+        check(agent_tool_run("schedule_add", sargs, &sres) == 0 &&
+              has(sres, "scheduled reminder #1 \"Watcher\" watching ") &&
+              has(sres, wfile),
+              "schedule: add stores a file watch reminder");
+        free(sres); sres = NULL;
+        snprintf(sargs, sizeof sargs, "watch %s [Watcher]", wfile);
+        check(agent_tool_run("schedule_list", "{}", &sres) == 0 &&
+              has(sres, sargs) && has(sres, "changed"),
+              "schedule: list shows the watch path and message");
+        free(sres); sres = NULL;
+        check(agent_tool_run("schedule_cancel", "{\"id\":1}", &sres) == 0 &&
+              has(sres, "cancelled reminder #1 \"Watcher\""),
+              "schedule: cancel removes the watch reminder");
+        free(sres); sres = NULL;
+        unlink(wfile);
+
         {
             FILE *sf = fopen(schedfile, "wb");
             check(sf != NULL, "schedule: open store for malformed fixture");
@@ -3683,6 +3740,16 @@ int main(void) {
             "{\"message\":\"x\",\"cron\":\"@daily\"}");
         check(ssum && !strcmp(ssum, "schedule_add(Reminder, cron @daily)"),
               "schedule: cron summary defaults the title");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"title\":\"Watcher\",\"message\":\"x\",\"watch\":\"/tmp/a b\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Watcher, watch /tmp/a b)"),
+              "schedule: add summary names the watched path");
+        free(ssum);
+        ssum = agent_tool_summary("schedule_add",
+            "{\"message\":\"x\",\"watch\":\"/tmp/a\"}");
+        check(ssum && !strcmp(ssum, "schedule_add(Reminder, watch /tmp/a)"),
+              "schedule: watch summary defaults the title");
         free(ssum);
         ssum = agent_tool_summary("schedule_list",
             "{\"limit\":5,\"history\":true}");

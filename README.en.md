@@ -457,19 +457,24 @@ optional cron schedule `cron` (5 fields `min hour day-of-month month
 day-of-week` in local time: `*`, lists, ranges, `/n` steps, month/day
 names; macros `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`,
 `@yearly`/`@annually`; `7` is Sunday; `cron` cannot be combined with
-`every`) and counters; `schedule_add` takes `message`, `title` and
-exactly one of `in` (seconds from now), `at` (Unix timestamp) or `cron`
-(the next match after now), `schedule_list` is read-only (`limit` up to
-100, `history=true`), and `schedule_cancel` removes by `id`.
-`kepler schedule run` or the foreground daemon
-`kepler daemon [--interval DURATION]` delivers due reminders through
+`every`), optional file-change trigger `watch` (path made absolute at add
+time; `~/...` and relative paths are resolved; metadata snapshot
+`watch_sig` covers mtime/ctime/size; cannot be combined with
+`in`/`at`/`cron`/`every`) and counters; `schedule_add` takes `message`,
+`title` and exactly one of `in` (seconds from now), `at` (Unix timestamp),
+`cron` (the next match after now) or `watch` (file or directory),
+`schedule_list` is read-only (`limit` up to 100, `history=true`), and
+`schedule_cancel` removes by `id`. `kepler schedule run` or the foreground
+daemon `kepler daemon [--interval DURATION]` delivers due reminders through
 `notify-send` (argv after `--`, no shell; a missing or failing notifier is
 not fatal and is recorded in history as `unavailable`/`failed`); missed
 repeat occurrences (and missed cron matches) collapse into one firing with
 a `missed` count and the `due` time advanced beyond now (for cron, to the
-next match after `now`). `schedule_add` and `schedule_cancel` need
-approval (policy resources are the title and `id:<N>`), while
-`schedule_list` is read-only. Manage and inspect reminders from the CLI with
+next match after `now`). A watch reminder fires when `watch_sig` no longer
+matches (change, removal or reappearance of the path) and re-arms with the
+new snapshot; history events carry the watched `watch` path. `schedule_add`
+and `schedule_cancel` need approval (policy resources are the title and
+`id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
 `docs/kepler-cli.md`. `open` launches
 a URL, file or directory with the

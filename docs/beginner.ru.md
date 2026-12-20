@@ -303,6 +303,8 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 Локальные напоминания работают и из CLI: `kepler schedule add "Текст"
 --in 10m` или `--cron "0 9 * * 1-5"` (5 полей локального времени или
 макрос `@daily`/`@hourly` и т.п.; `--cron` не сочетается с `--every`),
+`--watch PATH` следит за изменением файла/каталога и перевзводится после
+срабатывания (не сочетается с `--in/--at/--cron/--every`), а
 `kepler schedule run` или `kepler daemon` доставляют их через
 `notify-send` и пишут историю; подробности — в `docs/kepler-cli.md`.
 

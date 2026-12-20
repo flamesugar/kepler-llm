@@ -454,19 +454,25 @@ JSONL-хранилище `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (по умолч�
 `min hour day-of-month month day-of-week` в локальном времени: `*`,
 списки, диапазоны, шаги `/n`, имена месяцев/дней; макросы `@hourly`,
 `@daily`/`@midnight`, `@weekly`, `@monthly`, `@yearly`/`@annually`; `7` —
-воскресенье; `cron` не сочетается с `every`) и счётчики; `schedule_add`
-принимает `message`, `title` и ровно одно из `in` (секунды от текущего
-момента), `at` (Unix timestamp) или `cron` (ближайшее совпадение после
-текущего момента), `schedule_list` только читает (`limit` до 100,
-`history=true`), `schedule_cancel` отменяет по `id`. `kepler schedule run`
-или foreground-демон `kepler daemon [--interval DURATION]` доставляют
-созревшие напоминания через `notify-send` (argv после `--`, без shell;
-отсутствие или ошибка уведомителя не фатальны и попадают в историю
-статусами `unavailable`/`failed`), а пропущенные повторы (и пропущенные
-совпадения cron) сворачивают в одно срабатывание с подсчётом `missed` и
-сдвигом `due` вперёд (у cron — к следующему совпадению после `now`). `schedule_add` и
-`schedule_cancel` требуют подтверждения (ресурс политики — заголовок и
-`id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
+воскресенье; `cron` не сочетается с `every`), необязательный триггер
+`watch` по изменению файла/каталога (абсолютный путь, `~/...` или
+относительный — хранится абсолютным; снимок метаданных `watch_sig`:
+mtime/ctime/size; не сочетается с `in`/`at`/`cron`/`every`) и счётчики;
+`schedule_add` принимает `message`, `title` и ровно одно из `in` (секунды
+от текущего момента), `at` (Unix timestamp), `cron` (ближайшее совпадение
+после текущего момента) или `watch` (файл/каталог), `schedule_list` только
+читает (`limit` до 100, `history=true`), `schedule_cancel` отменяет по `id`.
+`kepler schedule run` или foreground-демон `kepler daemon [--interval
+DURATION]` доставляют созревшие напоминания через `notify-send` (argv после
+`--`, без shell; отсутствие или ошибка уведомителя не фатальны и попадают в
+историю статусами `unavailable`/`failed`), а пропущенные повторы (и
+пропущенные совпадения cron) сворачивают в одно срабатывание с подсчётом
+`missed` и сдвигом `due` вперёд (у cron — к следующему совпадению после
+`now`). Watch-напоминание срабатывает, когда `watch_sig` перестаёт
+совпадать (изменение, удаление или повторное появление файла), и после
+срабатывания перевзводится с новым снимком; в истории событие хранит путь
+`watch`. `schedule_add` и `schedule_cancel` требуют подтверждения (ресурс
+политики — заголовок и `id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
 `kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.
 `docs/kepler-cli.md`. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без

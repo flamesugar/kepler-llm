@@ -99,10 +99,10 @@ static int parse_duration(const char *s, int allow_zero, long long *out) {
 }
 
 static int cmd_add(int argc, char **argv, int json) {
-    const char *title = NULL, *message = NULL, *cron = NULL;
+    const char *title = NULL, *message = NULL, *cron = NULL, *watch = NULL;
     long long in = 0, at = 0, every = 0;
     int have_in = 0, have_at = 0, have_every = 0, have_cron = 0,
-        endopts = 0;
+        have_watch = 0, endopts = 0;
     KlBuf pos = {0};
     int rc = 1;
 
@@ -126,6 +126,13 @@ static int cmd_add(int argc, char **argv, int json) {
             if (have_cron) { cli_err("add: --cron given twice"); goto done; }
             cron = argv[i];
             have_cron = 1;
+            continue;
+        }
+        if (!endopts && !strcmp(a, "--watch")) {
+            if (++i >= argc) { cli_err("add: --watch needs a value"); goto done; }
+            if (have_watch) { cli_err("add: --watch given twice"); goto done; }
+            watch = argv[i];
+            have_watch = 1;
             continue;
         }
         if (!endopts && !strcmp(a, "--in")) {
@@ -193,8 +200,13 @@ static int cmd_add(int argc, char **argv, int json) {
         cli_err("add: use either --cron or --every, not both");
         goto done;
     }
-    if (!have_in && !have_at && !have_cron) {
-        cli_err("add needs --in SECONDS or --at TIMESTAMP (or --cron EXPR)");
+    if (have_watch && (have_in || have_at || have_cron || have_every)) {
+        cli_err("add: use either --watch or --in/--at/--cron/--every, not both");
+        goto done;
+    }
+    if (!have_in && !have_at && !have_cron && !have_watch) {
+        cli_err("add needs --in SECONDS or --at TIMESTAMP "
+                "(or --cron EXPR or --watch PATH)");
         goto done;
     }
     long long now = (long long)time(NULL);
@@ -208,10 +220,14 @@ static int cmd_add(int argc, char **argv, int json) {
     }
     char *out = NULL, *err = NULL;
     long long id = 0;
-    int arc = have_cron
-        ? agent_schedule_add_cron(title, msg, cron, now, &id, json, &out, &err)
-        : agent_schedule_add(title, msg, due, every, now, &id, json, &out,
-                             &err);
+    int arc = have_watch
+        ? agent_schedule_add_watch(title, msg, watch, now, &id, json, &out,
+                                   &err)
+        : have_cron
+          ? agent_schedule_add_cron(title, msg, cron, now, &id, json, &out,
+                                    &err)
+          : agent_schedule_add(title, msg, due, every, now, &id, json, &out,
+                               &err);
     if (arc != 0) {
         api_err(err);
         free(err);
@@ -410,7 +426,8 @@ static void usage(FILE *f) {
     fputs(
         "usage: kepler schedule <command> [options]\n"
         "  list [--limit N] [--history] [--json]\n"
-        "  add MESSAGE|--message TEXT (--in DURATION | --at UNIX_TIME | --cron EXPR)\n"
+        "  add MESSAGE|--message TEXT\n"
+        "      (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH)\n"
         "      [--title TITLE] [--every DURATION] [--json]\n"
         "  cancel ID [--json]\n"
         "  run [--json]                       fire due reminders once\n"
@@ -423,9 +440,10 @@ static void usage(FILE *f) {
         "Durations accept seconds or s/m/h/d/w suffixes (e.g. 30m, 2h).\n"
         "--cron takes a 5-field expression \"min hour day month weekday\" in\n"
         "local time (or @hourly/@daily/@weekly/@monthly/@yearly) and cannot\n"
-        "be combined with --in/--at/--every. Reminders are stored in local\n"
-        "JSONL (default ~/.local/share/kepler/schedule/, override\n"
-        "KEPLER_SCHEDULE_DIR).\n"
+        "be combined with --in/--at/--every. --watch PATH arms a reminder on\n"
+        "file metadata changes (cannot be combined with --in/--at/--cron/\n"
+        "--every). Reminders are stored in local JSONL (default\n"
+        "~/.local/share/kepler/schedule/, override KEPLER_SCHEDULE_DIR).\n"
         "`run` and `daemon` deliver due reminders with notify-send and log\n"
         "them to history; missed repeats collapse into one firing.\n",
         f);
