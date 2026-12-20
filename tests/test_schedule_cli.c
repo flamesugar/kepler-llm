@@ -2,15 +2,18 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/schedule_cli.h"
 #include "../tools/schedule_speak.h"
+#include "../tools/planner_serve.h"
 #include "../include/gpu.h"
 #include "../include/tts.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -140,6 +143,39 @@ static int run_fn(CliFn fn, int argc, char **argv, int json,
 static int run_cmd(int argc, char **argv, int json,
                    char **out, char **errout, int *rc_out) {
     return run_fn(schedule_cmd, argc, argv, json, out, errout, rc_out);
+}
+
+// Drive planner_serve_conn directly over a socketpair, returning the whole
+// raw HTTP response (status line, headers, body) and the handler's return code.
+static char *ps_http(const char *req, const char *csrf, int *handler_rc) {
+    int sv[2];
+    if (handler_rc) *handler_rc = -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return NULL;
+    size_t len = strlen(req), off = 0;
+    while (off < len) {
+        ssize_t w = write(sv[0], req + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(sv[0]); close(sv[1]); return NULL; }
+        off += (size_t)w;
+    }
+    int rc = planner_serve_conn(sv[1], csrf, NULL);
+    if (handler_rc) *handler_rc = rc;
+    shutdown(sv[1], SHUT_WR);
+    close(sv[1]);
+    KlBuf b = {0};
+    char chunk[4096];
+    for (;;) {
+        ssize_t n = read(sv[0], chunk, sizeof chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (kl_buf_add(&b, chunk, (size_t)n) != 0) break;
+    }
+    close(sv[0]);
+    if (!b.p) b.p = strdup("");
+    return b.p;
 }
 
 
@@ -2496,8 +2532,28 @@ int main(void) {
         char *phelp[] = { "--help" };
         ok(run_fn(planner_cmd, 1, phelp, 0, &out, &err, &rc) == 0 && rc == 0 &&
            has(out, "usage: kepler planner") && has(out, "--out -") &&
-           has(out, "--open"),
+           has(out, "--open") && has(out, "--serve") && has(out, "--port"),
            "planner: help documents options and stdout output");
+        free(out); free(err); out = err = NULL;
+        char *pbadport[] = { "--serve", "--port", "70000" };
+        ok(run_fn(planner_cmd, 3, pbadport, 0, &out, &err, &rc) == 0 && rc == 1 &&
+           has(err, "--port must be 0..65535"),
+           "planner: rejects an out-of-range --port");
+        free(out); free(err); out = err = NULL;
+        char *portnoserve[] = { "--port", "9000" };
+        ok(run_fn(planner_cmd, 2, portnoserve, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "--port requires --serve"),
+           "planner: --port requires --serve");
+        free(out); free(err); out = err = NULL;
+        char *serveout[] = { "--serve", "--out", "-" };
+        ok(run_fn(planner_cmd, 3, serveout, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "cannot be combined with --out or --open"),
+           "planner: --serve rejects --out");
+        free(out); free(err); out = err = NULL;
+        char *servemonth[] = { "--serve", "--month", "2026-12" };
+        ok(run_fn(planner_cmd, 3, servemonth, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "cannot be combined with --month"),
+           "planner: --serve rejects --month");
         free(out); free(err); out = err = NULL;
         setenv("XDG_DATA_HOME", xdgroot, 1);
         char *pdef[] = { };
@@ -2510,6 +2566,240 @@ int main(void) {
            has(defhtml, "Ближайшие напоминания"),
            "planner: default output creates parent directories");
         free(defhtml);
+
+        // interactive planner server: connection handler, CSRF, forms, JSON API
+        const char *csrf = "0123456789abcdef0123456789abcdef";
+        int hrc = 0;
+        char *resp = ps_http("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                             csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 200 OK") &&
+           has(resp, "Content-Security-Policy: default-src 'none'") &&
+           has(resp, "Добавить напоминание") &&
+           has(resp, "name=\"csrf\" value=\"0123456789abcdef") &&
+           has(resp, "name=\"kepler-revision\"") &&
+           has(resp, "fetch('/api/revision'") &&
+           has(resp, "action=\"/schedule/add?month=") &&
+           has(resp, "action=\"/schedule/cancel?month=") &&
+           has(resp, "action=\"/queue/cancel?month="),
+           "planner serve: GET / renders interactive forms, CSRF and live refresh");
+        free(resp);
+        resp = ps_http("GET /?month=2026-13 HTTP/1.1\r\nHost: x\r\n\r\n",
+                       csrf, &hrc);
+        ok(resp && hrc != 0 && has(resp, "HTTP/1.1 400 Bad Request") &&
+           has(resp, "Некорректный месяц"),
+           "planner serve: rejects an invalid month query");
+        free(resp);
+        resp = ps_http("GET /api/revision HTTP/1.1\r\nHost: x\r\n\r\n",
+                       csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 200 OK") &&
+           has(resp, "application/json") && has(resp, "{\"revision\":\"") &&
+           has(resp, "\"}\n"),
+           "planner serve: /api/revision returns a state hash");
+        free(resp);
+        resp = ps_http("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n", csrf, &hrc);
+        ok(resp && hrc != 0 && has(resp, "HTTP/1.1 404 Not Found"),
+           "planner serve: unknown path returns 404");
+        free(resp);
+        resp = ps_http("HEAD / HTTP/1.1\r\nHost: x\r\n\r\n", csrf, &hrc);
+        ok(resp && hrc != 0 && has(resp, "HTTP/1.1 405 Method Not Allowed"),
+           "planner serve: rejects unsupported methods with 405");
+        free(resp);
+        resp = ps_http("POST /schedule/add HTTP/1.1\r\nHost: x\r\n"
+                       "Content-Length: 17\r\n\r\nmode=in&message=x", csrf, &hrc);
+        ok(resp && hrc != 0 && has(resp, "HTTP/1.1 403 Forbidden"),
+           "planner serve: POST without CSRF token is rejected");
+        free(resp);
+        resp = ps_http("POST /schedule/add HTTP/1.1\r\nHost: x\r\n"
+                       "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                       csrf, &hrc);
+        ok(resp && hrc != 0 && has(resp, "HTTP/1.1 400 Bad Request"),
+           "planner serve: rejects Transfer-Encoding/chunked bodies");
+        free(resp);
+        resp = ps_http("POST /schedule/add HTTP/1.1\r\nHost: x\r\n"
+                       "Content-Length: 70000\r\n\r\n", csrf, &hrc);
+        ok(resp && hrc != 0 && has(resp, "HTTP/1.1 413 Payload Too Large"),
+           "planner serve: oversized Content-Length returns 413");
+        free(resp);
+
+        char body[1024];
+        char req[2048];
+        snprintf(body, sizeof body,
+                 "csrf=%s&mode=in&message=from+web&title=Web+Job&in=1h&every=",
+                 csrf);
+        snprintf(req, sizeof req,
+                 "POST /schedule/add?month=%s HTTP/1.1\r\nHost: x\r\n"
+                 "Content-Type: application/x-www-form-urlencoded\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 month, strlen(body), body);
+        resp = ps_http(req, csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 303 See Other") &&
+           has(resp, "Location: /?month=") && has(resp, "&notice="),
+           "planner serve: POST /schedule/add redirects with a notice");
+        free(resp);
+        AgentScheduleSnapshot snap2;
+        memset(&snap2, 0, sizeof snap2);
+        long long wid = 0;
+        ok(agent_schedule_snapshot(rnow, 100, &snap2, &err) == 0,
+           "planner serve: snapshot after add");
+        for (int i = 0; i < snap2.njobs; i++) {
+            const AgentScheduleJobInfo *j = &snap2.jobs[i];
+            if (j->title && !strcmp(j->title, "Web Job")) wid = j->id;
+        }
+        agent_schedule_snapshot_free(&snap2);
+        memset(&snap2, 0, sizeof snap2);
+        free(err); err = NULL;
+        ok(wid > 0, "planner serve: form-created reminder is persisted");
+
+        snprintf(body, sizeof body,
+                 "csrf=%s&mode=in&message=x&in=notaduration", csrf);
+        snprintf(req, sizeof req,
+                 "POST /schedule/add?month=%s HTTP/1.1\r\nHost: x\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 month, strlen(body), body);
+        resp = ps_http(req, csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 303 See Other") &&
+           has(resp, "level=error"),
+           "planner serve: invalid interval redirects with an error notice");
+        free(resp);
+
+        snprintf(body, sizeof body, "csrf=%s&id=%lld", csrf, wid);
+        snprintf(req, sizeof req,
+                 "POST /schedule/cancel?month=%s HTTP/1.1\r\nHost: x\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 month, strlen(body), body);
+        resp = ps_http(req, csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 303 See Other"),
+           "planner serve: POST /schedule/cancel redirects");
+        free(resp);
+        memset(&snap2, 0, sizeof snap2);
+        ok(agent_schedule_snapshot(rnow, 100, &snap2, &err) == 0,
+           "planner serve: snapshot after cancel");
+        int still_wid = 0;
+        for (int i = 0; i < snap2.njobs; i++)
+            if (snap2.jobs[i].id == wid) still_wid = 1;
+        agent_schedule_snapshot_free(&snap2);
+        free(err); err = NULL;
+        ok(!still_wid, "planner serve: cancelled reminder is removed");
+
+        long long due_id = 0;
+        ok(agent_schedule_add("Сейчас", "сработать", rnow, 0, rnow,
+                              &due_id, 0, &out, &err) == 0,
+           "planner serve: add due reminder for POST /schedule/run");
+        free(out); free(err); out = err = NULL;
+        snprintf(body, sizeof body, "csrf=%s", csrf);
+        snprintf(req, sizeof req,
+                 "POST /schedule/run?month=%s HTTP/1.1\r\nHost: x\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 month, strlen(body), body);
+        resp = ps_http(req, csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 303 See Other"),
+           "planner serve: POST /schedule/run delivers due reminders");
+        free(resp);
+        memset(&snap2, 0, sizeof snap2);
+        ok(agent_schedule_snapshot(rnow + 1, 100, &snap2, &err) == 0 &&
+           snap2.nhistory >= 1,
+           "planner serve: fired reminder lands in history");
+        agent_schedule_snapshot_free(&snap2);
+        free(err); err = NULL;
+
+        snprintf(body, sizeof body, "csrf=%s&id=%lld", csrf, qid);
+        snprintf(req, sizeof req,
+                 "POST /queue/cancel?month=%s HTTP/1.1\r\nHost: x\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 month, strlen(body), body);
+        resp = ps_http(req, csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 303 See Other"),
+           "planner serve: POST /queue/cancel removes a queued task");
+        free(resp);
+        AgentQueueSnapshot qsnap;
+        memset(&qsnap, 0, sizeof qsnap);
+        ok(agent_queue_snapshot(rnow, NULL, &qsnap, &err) == 0 &&
+           qsnap.ntasks == 0,
+           "planner serve: queue is empty after cancel");
+        agent_queue_snapshot_free(&qsnap);
+        free(err); err = NULL;
+        snprintf(body, sizeof body, "csrf=%s", csrf);
+        snprintf(req, sizeof req,
+                 "POST /queue/clear?month=%s HTTP/1.1\r\nHost: x\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 month, strlen(body), body);
+        resp = ps_http(req, csrf, &hrc);
+        ok(resp && hrc == 0 && has(resp, "HTTP/1.1 303 See Other"),
+           "planner serve: POST /queue/clear succeeds");
+        free(resp);
+
+        // planner_serve_run: live loopback server, startup JSON and clean stop
+        int pfd[2];
+        if (pipe(pfd) == 0) {
+            fflush(stdout);
+            fflush(stderr);
+            pid_t spid = fork();
+            if (spid == 0) {
+                close(pfd[0]);
+                dup2(pfd[1], STDOUT_FILENO);
+                close(pfd[1]);
+                _exit(planner_serve_run(0, 1));
+            }
+            close(pfd[1]);
+            char jline[256];
+            jline[0] = 0;
+            ssize_t jn = 0;
+            if (spid > 0) {
+                struct pollfd pp = { pfd[0], POLLIN, 0 };
+                if (poll(&pp, 1, 5000) > 0)
+                    jn = read(pfd[0], jline, sizeof jline - 1);
+                if (jn > 0) jline[jn] = 0;
+            }
+            int sport = 0;
+            const char *pj = strstr(jline, "\"port\":");
+            if (pj) sscanf(pj, "\"port\":%d", &sport);
+            ok(spid > 0 &&
+               has(jline, "\"format\":\"kepler-planner-serve\"") &&
+               has(jline, "\"url\":\"http://127.0.0.1:") && sport > 0,
+               "planner serve: planner_serve_run prints startup JSON with port");
+            char rbuf[2048];
+            int got_ok = 0;
+            if (sport > 0) {
+                int cs = socket(AF_INET, SOCK_STREAM, 0);
+                struct sockaddr_in sa;
+                memset(&sa, 0, sizeof sa);
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons((uint16_t)sport);
+                sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (cs >= 0 && connect(cs, (struct sockaddr *)&sa, sizeof sa) == 0) {
+                    const char *hreq = "GET /api/revision HTTP/1.0\r\n"
+                                       "Host: localhost\r\n\r\n";
+                    size_t hlen = strlen(hreq), hoff = 0;
+                    while (hoff < hlen) {
+                        ssize_t w = write(cs, hreq + hoff, hlen - hoff);
+                        if (w <= 0) break;
+                        hoff += (size_t)w;
+                    }
+                    struct pollfd cp = { cs, POLLIN, 0 };
+                    if (poll(&cp, 1, 3000) > 0) {
+                        ssize_t rn = read(cs, rbuf, sizeof rbuf - 1);
+                        if (rn > 0) {
+                            rbuf[rn] = 0;
+                            got_ok = has(rbuf, "HTTP/1.1 200 OK") &&
+                                     has(rbuf, "\"revision\":");
+                        }
+                    }
+                }
+                if (cs >= 0) close(cs);
+            }
+            ok(got_ok,
+               "planner serve: live loopback server answers /api/revision");
+            if (spid > 0) kill(spid, SIGTERM);
+            int wstatus = 0;
+            if (spid > 0) waitpid(spid, &wstatus, 0);
+            ok(spid > 0 && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+               "planner serve: SIGTERM stops planner_serve_run cleanly");
+            close(pfd[0]);
+        } else {
+            ok(0, "planner serve: planner_serve_run prints startup JSON with port");
+            ok(0, "planner serve: live loopback server answers /api/revision");
+            ok(0, "planner serve: SIGTERM stops planner_serve_run cleanly");
+        }
     }
 
 

@@ -4,6 +4,7 @@
 
 #include "schedule_cli.h"
 #include "schedule_speak.h"
+#include "planner_serve.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
@@ -561,19 +562,25 @@ int planner_cmd(int argc, char **argv, int json) {
     }
     int year = ltm.tm_year + 1900, month = ltm.tm_mon + 1;
     const char *out = NULL, *month_arg = NULL;
-    int do_open = 0;
+    int do_open = 0, do_serve = 0, have_port = 0, port_arg = 8765;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--json")) { json = 1; continue; }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             fputs("usage: kepler planner [--month YYYY-MM] [--out FILE] "
                   "[--open] [--json]\n"
+                  "       kepler planner --serve [--port N] [--json]\n"
                   "\n"
                   "Renders a self-contained HTML dashboard of local reminders\n"
                   "(month calendar and upcoming jobs), system/file/web triggers,\n"
                   "the persistent task queue and firing history. Without --out\n"
                   "it writes ~/.local/share/kepler/planner.html; --out - prints\n"
-                  "the HTML to stdout; --open launches xdg-open on the file.\n",
+                  "the HTML to stdout; --open launches xdg-open on the file.\n"
+                  "--serve starts a loopback-only interactive web UI on\n"
+                  "127.0.0.1 (default port 8765, 0 picks a free port) with\n"
+                  "forms to add/cancel reminders and manage the task queue.\n"
+                  "--json prints {\"format\":\"kepler-planner-serve\",\"url\":...,\n"
+                  "\"port\":N} when serving, or the file result otherwise.\n",
                   stdout);
             return 0;
         }
@@ -588,7 +595,37 @@ int planner_cmd(int argc, char **argv, int json) {
             continue;
         }
         if (!strcmp(a, "--open")) { do_open = 1; continue; }
+        if (!strcmp(a, "--serve")) { do_serve = 1; continue; }
+        if (!strcmp(a, "--port")) {
+            if (++i >= argc) { cli_err("planner: --port needs a number"); return 1; }
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(argv[i], &end, 10);
+            if (errno || !end || end == argv[i] || *end || v < 0 || v > 65535) {
+                cli_err("planner: --port must be 0..65535: %s", argv[i]);
+                return 1;
+            }
+            port_arg = (int)v;
+            have_port = 1;
+            continue;
+        }
         cli_err("planner: unexpected argument: %s", a);
+        return 1;
+    }
+    if (do_serve) {
+        if (out || do_open) {
+            cli_err("planner: --serve cannot be combined with --out or --open");
+            return 1;
+        }
+        if (month_arg) {
+            cli_err("planner: --serve cannot be combined with --month "
+                    "(use the month links in the page)");
+            return 1;
+        }
+        return planner_serve_run(port_arg, json);
+    }
+    if (have_port) {
+        cli_err("planner: --port requires --serve");
         return 1;
     }
     if (month_arg) {
@@ -691,7 +728,8 @@ static void usage(FILE *f) {
         "  help\n"
         "\n"
         "`kepler planner [--month YYYY-MM] [--out FILE] [--open]` renders a\n"
-        "visual HTML dashboard of reminders, triggers, queue and history.\n"
+        "visual HTML dashboard of reminders, triggers, queue and history;\n"
+        "`kepler planner --serve [--port N]` serves an interactive loopback UI.\n"
         "\n"
         "Durations accept seconds or s/m/h/d/w suffixes (e.g. 30m, 2h).\n"
         "--cron takes a 5-field expression \"min hour day month weekday\" in\n"

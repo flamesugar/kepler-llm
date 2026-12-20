@@ -77,6 +77,8 @@ SESSIONS_OBJ := tools/sessions_cli.o
 MEMORY_CLI_OBJ := tools/memory_cli.o
 # `kepler schedule`/`kepler daemon` frontend over agent_schedule.o; frontend-only.
 SCHEDULE_CLI_OBJ := tools/schedule_cli.o
+# Loopback web UI for `kepler planner --serve`; frontend-only.
+PLANNER_SERVE_OBJ := tools/planner_serve.o
 # `kepler queue` frontend over agent_queue.o; frontend-only.
 QUEUE_CLI_OBJ := tools/queue_cli.o
 # GitHub release check and self-update; frontend-only.
@@ -259,7 +261,10 @@ tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_
 tools/memory_cli.o: tools/memory_cli.c tools/memory_cli.h src/agent_tools_internal.h src/kl_json.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h src/agent_tools_internal.h include/kl_util.h
+tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tools/planner_serve.o: tools/planner_serve.c tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 tools/schedule_speak.o: tools/schedule_speak.c tools/schedule_speak.h include/audio_output.h include/gpu.h include/speech_text.h include/tts.h
@@ -268,7 +273,7 @@ tools/schedule_speak.o: tools/schedule_speak.c tools/schedule_speak.h include/au
 tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -523,7 +528,7 @@ TEST_LIB    := build/libkepler-tests.a
 TEST_LIB_OBJ := $(OBJ_MODEL) $(OBJ_CORE) src/kepler.o \
                 $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) \
                 $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) \
-                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) tools/schedule_speak.o \
+                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) tools/schedule_speak.o \
                 src/audio_capture.o src/audio_output.o src/audio_front.o \
                 src/engine_worker.o tools/serve_http.o tools/chat_speak.o \
                 tools/chat_voice.o
@@ -679,6 +684,6 @@ clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
 	rm -rf build/tests
 	rm -f src/kepler.o src/tool_guard.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o tools/schedule_speak.o
-	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
+	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

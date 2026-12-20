@@ -151,14 +151,19 @@ static int status_group_cmp(const void *a, const void *b) {
 #define PUTS(s) do { if (kl_buf_s(&b, (s)) != 0) goto oom; } while (0)
 #define ESC(s) do { if (html_escape(&b, (s)) != 0) goto oom; } while (0)
 
-char *agent_planner_render_html(long long now, int year, int month,
-                                const AgentScheduleSnapshot *sched,
-                                const AgentQueueSnapshot *queue, char **err) {
+char *agent_planner_render_html_ex(long long now, int year, int month,
+                                   const AgentScheduleSnapshot *sched,
+                                   const AgentQueueSnapshot *queue,
+                                   const AgentPlannerOptions *opts, char **err) {
     if (err) *err = NULL;
     if (!sched || year < 1970 || year > 9999 || month < 1 || month > 12) {
         if (err) *err = strdup("ERROR: invalid planner arguments.");
         return NULL;
     }
+    AgentPlannerOptions defaults;
+    memset(&defaults, 0, sizeof defaults);
+    defaults.interactive = 1;
+    if (!opts) opts = &defaults;
     const AgentScheduleJobInfo *jobs = sched->jobs;
     int njobs = sched->njobs;
     const AgentScheduleJobInfo **up = NULL, **trig = NULL;
@@ -199,7 +204,8 @@ char *agent_planner_render_html(long long now, int year, int month,
         else if (!strcmp(st, "failed")) qfailed++;
     }
 
-    char now_s[64], gen_s[64], next_s[64];
+    char now_s[64], gen_s[64], next_s[64], ym[16];
+    snprintf(ym, sizeof ym, "%04d-%02d", year, month);
     fmt_local(now, now_s, sizeof now_s, "%Y-%m-%d %H:%M");
     fmt_local((long long)time(NULL), gen_s, sizeof gen_s, "%Y-%m-%d %H:%M:%S %Z");
     long long next_due = 0;
@@ -212,7 +218,14 @@ char *agent_planner_render_html(long long now, int year, int month,
     PUTS("<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n"
          "<meta charset=\"utf-8\">\n"
          "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-         "<title>Планировщик Kepler</title>\n"
+         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
+         "style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
+         "form-action 'self'; base-uri 'none'\">\n");
+    if (opts->served) {
+        PUT("<meta name=\"kepler-revision\" content=\"%016llx\">\n",
+            opts->revision);
+    }
+    PUTS("<title>Планировщик Kepler</title>\n"
          "<style>\n"
          ":root{--bg:#f4f6fb;--card:#fff;--ink:#1d2433;--muted:#687386;"
          "--line:#dfe5f0;--accent:#4263eb;--warn:#b45309;--bad:#b91c1c;"
@@ -272,12 +285,46 @@ char *agent_planner_render_html(long long now, int year, int month,
          ".status.failed{background:#fee2e2;color:#991b1b}\n"
          ".empty{color:var(--muted);font-style:italic;margin:4px 0}\n"
          ".hint{color:var(--muted);font-size:.82rem;margin:6px 0 0}\n"
+         ".toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 16px}\n"
+         ".toolbar input[type=search]{flex:1 1 240px;min-width:0}\n"
+         ".toolbar .hint{margin:0;flex-basis:100%}\n"
+         "input,select,button{font:inherit}\n"
+         "input[type=search],input[type=text],input[type=datetime-local],select{"
+         "border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:#fff;color:var(--ink)}\n"
+         "input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}\n"
+         "button{border:0;border-radius:9px;padding:8px 13px;background:var(--accent);color:#fff;font-weight:650;cursor:pointer}\n"
+         "button:hover{filter:brightness(1.08)}button.danger{background:#dc2626}\n"
+         "button.ghost{background:#e5e7eb;color:var(--ink)}\n"
+         ".notice{border-radius:12px;padding:11px 14px;margin:0 0 16px;background:#ecfdf5;"
+         "color:#065f46;border:1px solid #a7f3d0;overflow-wrap:anywhere}\n"
+         ".notice.error{background:#fef2f2;color:#991b1b;border-color:#fecaca}\n"
+         ".sec-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}\n"
+         ".sec-head h2{margin:0}.monthnav{display:flex;gap:6px;flex-wrap:wrap}\n"
+         ".monthnav a{text-decoration:none;color:var(--accent);border:1px solid var(--line);"
+         "border-radius:8px;padding:4px 9px;font-size:.82rem;background:#fff}\n"
+         ".monthnav a:hover{border-color:var(--accent)}\n"
+         ".act{margin-top:8px;display:inline-flex;gap:6px;align-items:center}\n"
+         ".act button{padding:5px 10px;font-size:.8rem}\n"
+         ".addform{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));"
+         "gap:10px;align-items:end}\n"
+         ".addform label{display:flex;flex-direction:column;gap:4px;font-size:.82rem;color:var(--muted)}\n"
+         ".addform .wide{grid-column:1/-1}.addform .submit{display:flex;align-items:end}\n"
+         ".addform .submit button{width:100%}\n"
+         "summary{cursor:pointer;font-size:1.05rem}\n"
+         ".hint code{background:#eef2ff;border-radius:5px;padding:1px 5px}\n"
          "footer{color:var(--muted);font-size:.8rem;text-align:center;margin-top:22px}\n"
          "</style>\n</head>\n<body>\n<main>\n");
 
     PUTS("<header><h1>Планировщик Kepler</h1><div class=\"sub\">");
     ESC(now_s);
     PUTS(" · локальное время</div></header>\n");
+    if (opts->notice && *opts->notice) {
+        PUTS("<div class=\"notice");
+        if (opts->notice_is_error) PUTS(" error");
+        PUTS("\" role=\"status\">");
+        ESC(opts->notice);
+        PUTS("</div>\n");
+    }
 
     // Summary cards
     PUTS("<div class=\"cards\">");
@@ -293,12 +340,89 @@ char *agent_planner_render_html(long long now, int year, int month,
     ESC(next_s);
     PUTS("</b></div>\n");
 
+    if (opts->interactive) {
+        PUTS("<div class=\"toolbar\">"
+             "<input id=\"planner-q\" type=\"search\" "
+             "placeholder=\"Поиск по напоминаниям, триггерам, очереди и истории\" "
+             "aria-label=\"Поиск\">"
+             "<select id=\"planner-kind\" aria-label=\"Тип\">"
+             "<option value=\"\">Все типы</option>"
+             "<option value=\"once\">Разовые</option>"
+             "<option value=\"repeat\">Повторы</option>"
+             "<option value=\"cron\">Cron</option>"
+             "<option value=\"event\">События</option>"
+             "<option value=\"watch\">Файлы</option>"
+             "<option value=\"web\">Веб</option>"
+             "<option value=\"queue\">Очередь</option>"
+             "<option value=\"history\">История</option>"
+             "</select>"
+             "<button type=\"button\" id=\"planner-clear\" "
+             "class=\"ghost\">Сбросить</button>"
+             "<span id=\"planner-count\" class=\"hint\" "
+             "aria-live=\"polite\"></span></div>\n");
+    }
+
+    if (opts->served) {
+        PUTS("<section><details open><summary><b>Добавить напоминание</b></summary>"
+             "<form class=\"addform\" method=\"post\" action=\"/schedule/add?month=");
+        PUTS(ym);
+        PUTS("\">"
+             "<input type=\"hidden\" name=\"csrf\" value=\"");
+        ESC(opts->csrf ? opts->csrf : "");
+        PUTS("\">"
+             "<label>Заголовок<input type=\"text\" name=\"title\" "
+             "maxlength=\"128\" placeholder=\"Необязательно\"></label>"
+             "<label>Режим<select id=\"planner-mode\" name=\"mode\">"
+             "<option value=\"in\">Через интервал</option>"
+             "<option value=\"at\">На дату и время</option>"
+             "<option value=\"cron\">Cron-расписание</option></select></label>"
+             "<label class=\"wide\">Текст<input type=\"text\" name=\"message\" "
+             "maxlength=\"4096\" required placeholder=\"Что напомнить\"></label>"
+             "<label data-mode=\"in\">Через (30s/5m/2h/1d)"
+             "<input type=\"text\" name=\"in\" value=\"30m\"></label>"
+             "<label data-mode=\"at\">Дата и время (локально)"
+             "<input type=\"datetime-local\" name=\"at\"></label>"
+             "<label data-mode=\"cron\">Cron-выражение"
+             "<input type=\"text\" name=\"cron\" maxlength=\"128\" "
+             "placeholder=\"0 9 * * 1-5\"></label>"
+             "<label data-mode=\"in at\">Повторять каждые (необязательно)"
+             "<input type=\"text\" name=\"every\" placeholder=\"1d\"></label>"
+             "<div class=\"submit\"><button type=\"submit\">Добавить</button></div>"
+             "</form>"
+             "<p class=\"hint\">Интервалы: секунды, <code>5m</code>, "
+             "<code>2h</code>, <code>1d</code>, <code>1w</code>. Cron — 5 полей "
+             "в локальном времени или <code>@daily</code>. Уведомление "
+             "отправляет <code>notify-send</code>; озвучка доступна в "
+             "<code>kepler daemon --speak</code>.</p>"
+             "</details></section>\n");
+    }
+
     PUTS("<div class=\"grid\"><div>\n");
 
     // Calendar
-    PUTS("<section><h2>");
+    PUTS("<section><div class=\"sec-head\"><h2>");
     ESC(k_months[month - 1]);
-    PUT(" %d</h2>\n<table class=\"cal\"><thead><tr>", year);
+    PUT(" %d</h2>", year);
+    if (opts->served) {
+        int py = year, pm = month - 1;
+        if (pm < 1) { pm = 12; py--; }
+        int ny = year, nm = month + 1;
+        if (nm > 12) { nm = 1; ny++; }
+        PUTS("<nav class=\"monthnav\" aria-label=\"Месяц\">");
+        if (py >= 1970)
+            PUT("<a href=\"/?month=%04d-%02d\">← %s</a>", py, pm,
+                k_months[pm - 1]);
+        time_t tnow = (time_t)now;
+        struct tm ctm;
+        if (localtime_r(&tnow, &ctm))
+            PUT("<a href=\"/?month=%04d-%02d\">Текущий месяц</a>",
+                ctm.tm_year + 1900, ctm.tm_mon + 1);
+        if (ny <= 9999)
+            PUT("<a href=\"/?month=%04d-%02d\">%s →</a>", ny, nm,
+                k_months[nm - 1]);
+        PUTS("</nav>");
+    }
+    PUTS("</div>\n<table class=\"cal\"><thead><tr>");
     for (int i = 0; i < 7; i++) PUT("<th>%s</th>", k_wd_short[i]);
     PUTS("</tr></thead><tbody><tr>");
     int offset = first_weekday(year, month);
@@ -345,10 +469,12 @@ char *agent_planner_render_html(long long now, int year, int month,
             const AgentScheduleJobInfo *j = trig[i];
             const char *tk = job_trigger_kind(j);
             if (!tk) tk = "once";
-            PUT("<div class=\"job\" id=\"job-%lld\"><div class=\"top\">"
+            const char *kind = job_kind(j);
+            PUT("<div class=\"job\" id=\"job-%lld\" data-kind=\"%s\"><div class=\"top\">"
                 "<span class=\"id\">#%lld</span>"
                 "<span class=\"kind %s\">%s</span>"
-                "<span class=\"title\">", j->id, j->id, tk, kind_ru(tk));
+                "<span class=\"title\">", j->id, kind, j->id, tk,
+                kind_ru(tk));
             ESC(j->title);
             PUTS("</span></div>");
             if (j->message && *j->message) {
@@ -362,6 +488,17 @@ char *agent_planner_render_html(long long now, int year, int month,
                 }
                 PUTS("</div>");
             }
+            if (opts->served) {
+                PUTS("<form class=\"act\" method=\"post\" "
+                     "action=\"/schedule/cancel?month=");
+                PUTS(ym);
+                PUTS("\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                ESC(opts->csrf ? opts->csrf : "");
+                PUTS("\"><input type=\"hidden\" name=\"id\" value=\"");
+                PUT("%lld", j->id);
+                PUTS("\"><button class=\"danger\" type=\"submit\">"
+                     "Отменить</button></form>");
+            }
             PUTS("</div>\n");
         }
     }
@@ -369,7 +506,16 @@ char *agent_planner_render_html(long long now, int year, int month,
     PUTS("</div><div>\n");
 
     // Upcoming reminders
-    PUTS("<section><h2>Ближайшие напоминания</h2>\n");
+    PUTS("<section><div class=\"sec-head\"><h2>Ближайшие напоминания</h2>");
+    if (opts->served) {
+        PUTS("<form method=\"post\" action=\"/schedule/run?month=");
+        PUTS(ym);
+        PUTS("\"><input type=\"hidden\" name=\"csrf\" value=\"");
+        ESC(opts->csrf ? opts->csrf : "");
+        PUTS("\"><button class=\"ghost\" type=\"submit\">"
+             "Запустить готовые</button></form>");
+    }
+    PUTS("</div>\n");
     if (nup == 0) {
         PUTS("<p class=\"empty\">Напоминаний пока нет. "
              "Добавьте: <code>kepler schedule add ...</code></p>\n");
@@ -380,11 +526,11 @@ char *agent_planner_render_html(long long now, int year, int month,
             int overdue = j->due <= now;
             char when[64], meta[160];
             fmt_local(j->due, when, sizeof when, "%Y-%m-%d %H:%M");
-            PUT("<a class=\"job%s\" id=\"job-%lld\" href=\"#job-%lld\">"
+            PUT("<div class=\"job%s\" id=\"job-%lld\" data-kind=\"%s\">"
                 "<div class=\"top\"><span class=\"id\">#%lld</span>"
                 "<span class=\"kind %s\">%s</span>"
                 "<span class=\"title\">",
-                overdue ? " overdue" : "", j->id, j->id, j->id, kind,
+                overdue ? " overdue" : "", j->id, kind, j->id, kind,
                 kind_ru(kind));
             ESC(j->title);
             PUT("<span class=\"when\">%s%s</span></div>", when,
@@ -410,13 +556,34 @@ char *agent_planner_render_html(long long now, int year, int month,
             }
             PUTS("<div class=\"meta\">"); ESC(meta);
             if (j->fired > 0) PUT(" · срабатываний: %lld", j->fired);
-            PUTS("</div></a>\n");
+            PUTS("</div>");
+            if (opts->served) {
+                PUTS("<form class=\"act\" method=\"post\" "
+                     "action=\"/schedule/cancel?month=");
+                PUTS(ym);
+                PUTS("\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                ESC(opts->csrf ? opts->csrf : "");
+                PUTS("\"><input type=\"hidden\" name=\"id\" value=\"");
+                PUT("%lld", j->id);
+                PUTS("\"><button class=\"danger\" type=\"submit\">"
+                     "Отменить</button></form>");
+            }
+            PUTS("</div>\n");
         }
     }
     PUTS("</section>\n");
 
     // Queue
-    PUTS("<section><h2>Очередь задач</h2>\n");
+    PUTS("<section><div class=\"sec-head\"><h2>Очередь задач</h2>");
+    if (opts->served) {
+        PUTS("<form method=\"post\" action=\"/queue/clear?month=");
+        PUTS(ym);
+        PUTS("\"><input type=\"hidden\" name=\"csrf\" value=\"");
+        ESC(opts->csrf ? opts->csrf : "");
+        PUTS("\"><button class=\"ghost\" type=\"submit\">"
+             "Очистить завершённые</button></form>");
+    }
+    PUTS("</div>\n");
     if (nqtasks == 0) {
         PUTS("<p class=\"empty\">Очередь пуста.</p>\n");
     } else {
@@ -425,9 +592,10 @@ char *agent_planner_render_html(long long now, int year, int month,
             const char *st = t->status ? t->status : "pending";
             char when[64], meta[200];
             fmt_local(t->due, when, sizeof when, "%Y-%m-%d %H:%M");
-            PUT("<div class=\"task\"><div class=\"top\"><span class=\"id\">#%lld</span>"
+            PUT("<div class=\"task\" data-kind=\"queue\" data-status=\"%s\">"
+                "<div class=\"top\"><span class=\"id\">#%lld</span>"
                 "<span class=\"status %s\">%s</span>"
-                "<span class=\"title\">", t->id, st, st);
+                "<span class=\"title\">", st, t->id, st, st);
             ESC(t->label ? t->label : "");
             PUT("<span class=\"when\">%s</span></div>", when);
             snprintf(meta, sizeof meta, "попытки %d/%d · таймаут %lld с · due %s",
@@ -438,6 +606,18 @@ char *agent_planner_render_html(long long now, int year, int month,
             PUTS("</div>");
             if (t->error && *t->error) {
                 PUTS("<div class=\"msg\">"); ESC(t->error); PUTS("</div>");
+            }
+            if (opts->served && strcmp(st, "running") != 0) {
+                PUTS("<form class=\"act\" method=\"post\" "
+                     "action=\"/queue/cancel?month=");
+                PUTS(ym);
+                PUTS("\"><input type=\"hidden\" name=\"csrf\" value=\"");
+                ESC(opts->csrf ? opts->csrf : "");
+                PUTS("\"><input type=\"hidden\" name=\"id\" value=\"");
+                PUT("%lld", t->id);
+                PUTS("\"><button class=\"danger\" type=\"submit\">");
+                PUTS(!strcmp(st, "pending") ? "Отменить" : "Удалить");
+                PUTS("</button></form>");
             }
             PUTS("</div>\n");
         }
@@ -453,7 +633,8 @@ char *agent_planner_render_html(long long now, int year, int month,
             const AgentScheduleHistInfo *h = &sched->history[i];
             char when[64];
             fmt_local(h->at, when, sizeof when, "%Y-%m-%d %H:%M");
-            PUT("<div class=\"job\"><div class=\"top\"><span class=\"id\">#%lld</span>"
+            PUT("<div class=\"job\" data-kind=\"history\">"
+                "<div class=\"top\"><span class=\"id\">#%lld</span>"
                 "<span class=\"title\">", h->id);
             ESC(h->title ? h->title : "");
             PUT("<span class=\"when\">%s</span></div>", when);
@@ -479,8 +660,76 @@ char *agent_planner_render_html(long long now, int year, int month,
 
     PUTS("<footer>Сгенерировано ");
     ESC(gen_s);
-    PUTS(" · kepler planner · только чтение данных планировщика</footer>\n"
-         "</main>\n</body>\n</html>\n");
+    if (opts->served)
+        PUTS(" · kepler planner · локальный веб-планировщик</footer>\n</main>\n");
+    else
+        PUTS(" · kepler planner · только чтение данных планировщика</footer>\n</main>\n");
+
+    if (opts->interactive) {
+        PUTS("<script>\n(function(){"
+             "var q=document.getElementById('planner-q');"
+             "if(!q)return;"
+             "var k=document.getElementById('planner-kind');"
+             "var cnt=document.getElementById('planner-count');"
+             "var items=Array.prototype.slice.call(document.querySelectorAll('.job,.task'));"
+             "function apply(){"
+             "var text=(q.value||'').trim().toLowerCase();"
+             "var kind=k?k.value:'';"
+             "var shown=0;"
+             "for(var i=0;i<items.length;i++){"
+             "var el=items[i];"
+             "var ok=(!kind||el.getAttribute('data-kind')===kind)&&"
+             "(!text||el.textContent.toLowerCase().indexOf(text)>=0);"
+             "el.style.display=ok?'':'none';"
+             "if(ok)shown++;"
+             "}"
+             "if(cnt)cnt.textContent='Показано: '+shown+' из '+items.length;"
+             "}"
+             "q.addEventListener('input',apply);"
+             "if(k)k.addEventListener('change',apply);"
+             "var clr=document.getElementById('planner-clear');"
+             "if(clr)clr.addEventListener('click',function(){"
+             "q.value='';if(k)k.value='';apply();q.focus();"
+             "});"
+             "apply();"
+             "var mode=document.getElementById('planner-mode');"
+             "if(mode){"
+             "function syncMode(){"
+             "var v=mode.value;"
+             "var labels=document.querySelectorAll('[data-mode]');"
+             "for(var j=0;j<labels.length;j++){"
+             "var lab=labels[j];"
+             "var on=(' '+lab.getAttribute('data-mode')+' ').indexOf(' '+v+' ')>=0;"
+             "lab.style.display=on?'':'none';"
+             "var inp=lab.querySelector('input');"
+             "if(inp)inp.disabled=!on;"
+             "}"
+             "}"
+             "mode.addEventListener('change',syncMode);"
+             "syncMode();"
+             "}"
+             "})();\n");
+        if (opts->served) {
+            PUTS("(function(){"
+                 "var m=document.querySelector('meta[name=\"kepler-revision\"]');"
+                 "if(!m||location.protocol==='file:')return;"
+                 "var rev=m.getAttribute('content');"
+                 "function check(){"
+                 "if(document.hidden)return;"
+                 "var ae=document.activeElement;"
+                 "if(ae&&/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))return;"
+                 "fetch('/api/revision',{cache:'no-store'})"
+                 ".then(function(r){return r.ok?r.json():null;})"
+                 ".then(function(j){"
+                 "if(j&&j.revision&&j.revision!==rev)location.reload();"
+                 "}).catch(function(){});"
+                 "}"
+                 "setInterval(check,4000);"
+                 "})();\n");
+        }
+        PUTS("</script>\n");
+    }
+    PUTS("</body>\n</html>\n");
 
     free(up);
     free(trig);
@@ -493,4 +742,10 @@ oom:
     free(qtasks);
     if (err) *err = strdup("ERROR: out of memory.");
     return NULL;
+}
+
+char *agent_planner_render_html(long long now, int year, int month,
+                                const AgentScheduleSnapshot *sched,
+                                const AgentQueueSnapshot *queue, char **err) {
+    return agent_planner_render_html_ex(now, year, month, sched, queue, NULL, err);
 }

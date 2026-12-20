@@ -316,9 +316,23 @@ void agent_queue_snapshot_free(AgentQueueSnapshot *s);
 // Self-contained HTML dashboard for the visual planner: month calendar of
 // upcoming reminders plus trigger, queue and history panels. Returns an
 // allocated HTML document (UTF-8) or an error.
+typedef struct {
+    int interactive;            // inline search/filter script (static and served)
+    int served;                 // action forms, month links and live refresh
+    unsigned long long revision; // state hash embedded for live refresh
+    const char *csrf;           // hidden form token (served mode)
+    const char *notice;         // optional flash message, HTML-escaped
+    int notice_is_error;        // style the flash message as an error
+} AgentPlannerOptions;
+
 char *agent_planner_render_html(long long now, int year, int month,
                                 const AgentScheduleSnapshot *sched,
                                 const AgentQueueSnapshot *queue, char **err);
+char *agent_planner_render_html_ex(long long now, int year, int month,
+                                   const AgentScheduleSnapshot *sched,
+                                   const AgentQueueSnapshot *queue,
+                                   const AgentPlannerOptions *opts,
+                                   char **err);
 
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);

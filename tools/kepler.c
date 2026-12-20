@@ -78,6 +78,7 @@ static void help(FILE *f) {
 "  queue list|add|show|cancel|clear|run|path  persistent task queue\n"
 "  daemon [--interval SEC] [--speak]  serve reminders/queue in the foreground\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
+"  planner --serve [--port N]             interactive loopback planner UI\n"
 "  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"

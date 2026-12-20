@@ -44,6 +44,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler queue list|add|show|cancel|clear|run|path
 ./tools/kepler daemon [--interval DURATION] [--speak]
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
+./tools/kepler planner --serve [--port N] [--json]
 ./tools/kepler debug paths|config|agents [--json]
 ```
 
@@ -825,16 +826,17 @@ sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (п
 kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
 ```
 
-`kepler planner` собирает самодостаточный HTML-документ (без JavaScript,
-внешних шрифтов и сетевых запросов) из двух read-only снимков —
-`schedule.jsonl` с `history.jsonl` и `queue.jsonl` — и не изменяет
-хранилища планировщика и очереди. На странице: месячный календарь с
-чипами напоминаний по дням (до трёх на день плюс счётчик остальных),
-панели «Ближайшие напоминания» (с просроченными и повторяющимися),
-«Триггеры» (cron, watch, web, event с текущим `event_sig`), «Очередь
-задач» (статус, попытки/таймаут, код выхода, ошибка) и «История
-срабатываний» (уведомление, `missed`, событие/файл/веб/ошибка). Все
-пользовательские строки экранируются (`&`, `<`, `>`, `"`, `'`), ссылки
+`kepler planner` собирает самодостаточный HTML-документ (без сети,
+внешних шрифтов и запросов; встроенный `<script>` даёт локальный поиск и
+фильтр по типу, а в режиме `--serve` ещё и опрос `/api/revision`) из двух
+read-only снимков — `schedule.jsonl` с `history.jsonl` и `queue.jsonl` — и
+не изменяет хранилища планировщика и очереди. На странице: месячный
+календарь с чипами напоминаний по дням (до трёх на день плюс счётчик
+остальных), панели «Ближайшие напоминания» (с просроченными и
+повторяющимися), «Триггеры» (cron, watch, web, event с текущим
+`event_sig`), «Очередь задач» (статус, попытки/таймаут, код выхода, ошибка)
+и «История срабатываний» (уведомление, `missed`, событие/файл/веб/ошибка).
+Все пользовательские строки экранируются (`&`, `<`, `>`, `"`, `'`), ссылки
 ведут к якорям заданий; цвета и вёрстка встроены в `<style>`, тёмная тема
 не требуется. Даты показываются в локальном времени, `--month YYYY-MM`
 выбирает отображаемый месяц (по умолчанию текущий), `--out FILE` задаёт
@@ -847,6 +849,44 @@ kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
 строку `planner: PATH`. Снимки читают те же переменные
 `KEPLER_SCHEDULE_DIR`/`KEPLER_QUEUE_DIR` (и `HOME`/`XDG_DATA_HOME`), что и
 `kepler schedule`/`kepler queue`.
+
+### Интерактивный веб-планировщик: `kepler planner --serve`
+
+```sh
+kepler planner --serve [--port N] [--json]
+```
+
+Запускает локальный HTTP-сервер только на `127.0.0.1` (порт по умолчанию
+8765, `--port 0` выбирает свободный). В JSON-режиме при старте печатается
+одна строка `{"format":"kepler-planner-serve","url":"http://127.0.0.1:PORT/",
+"port":PORT}`, иначе — `planner: serving http://127.0.0.1:PORT/ (Ctrl-C to
+stop)`. Сервер останавливается по `SIGINT`/`SIGTERM` с кодом 0.
+
+Возможности и маршруты:
+- `GET /` — та же страница планировщика, плюс ссылки перехода по месяцам
+  (`?month=YYYY-MM`), форма «Добавить напоминание» (режимы `in`, `at`,
+  `cron`, опциональный повтор `every`, заголовок и текст), кнопки
+  «Отменить» у напоминаний и задач очереди, «Запустить готовые» и
+  «Очистить завершённые», а также автообновление раз в 4 секунды, пока
+  вкладка активна и фокус не в поле ввода.
+- `GET /api/revision` — `{"revision":"<16 hex>"}` (FNV-хеш состояния
+  расписания и очереди; страница перезагружается при его изменении).
+- `POST /schedule/add`, `POST /schedule/cancel`, `POST /schedule/run`,
+  `POST /queue/cancel`, `POST /queue/clear` — формы
+  `application/x-www-form-urlencoded`; после действия отвечают `303 See
+  Other` с `notice` (и `level=error` при ошибке) обратно на страницу.
+- Все POST требуют скрытый `csrf`-токен, случайно сгенерированный на
+  процесс; без него возвращается `403`. Тело ограничено 64 КиБ,
+  `Transfer-Encoding: chunked` отклоняется (`400`), слишком большой
+  `Content-Length` — `413`. Ответы содержат `Content-Security-Policy`
+  (`default-src 'none'`, только inline-стили/скрипт и `connect-src
+  'self'`), `X-Content-Type-Options: nosniff` и `Referrer-Policy:
+  no-referrer`; внешние ресурсы не загружаются.
+- `--serve` не сочетается с `--month`, `--out` и `--open`; `--port`
+  допустим только вместе с `--serve`.
+- Одновременно обслуживается одно соединение (локальный сценарий для
+  одного пользователя); снимки читаются на каждый запрос, поэтому
+  изменения из CLI или `kepler daemon` видны сразу.
 
 JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;

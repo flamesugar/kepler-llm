@@ -509,10 +509,17 @@ and `schedule_cancel` need approval (policy resources are the title and
 `id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
 `docs/kepler-cli.md`. For an overview open `kepler planner [--month
-YYYY-MM] [--out FILE] [--open]`: a self-contained HTML dashboard with no
-scripts or network access, showing a month calendar, upcoming reminders,
-triggers, the task queue and firing history; by default it writes
+YYYY-MM] [--out FILE] [--open] [--json]`: an offline HTML dashboard with no
+network access or external resources (an inline script adds local search and
+kind filters), showing a month calendar, upcoming reminders, triggers, the
+task queue and firing history; by default it writes
 `~/.local/share/kepler/planner.html` and `--out -` prints the HTML to stdout.
+`kepler planner --serve [--port N]` starts an interactive loopback UI on
+`127.0.0.1` (default port 8765, `0` picks a free one): forms add one-shot,
+repeating and cron reminders, cancel reminders and queue tasks, run due
+reminders now and clear finished tasks; every POST is protected by a
+per-process CSRF token, the page live-refreshes on state changes via
+`/api/revision`, and month navigation plus live search/filter are built in.
 
 A persistent local queue lives at `kepler queue
 list|add|show|cancel|clear|run|path`: JSONL store
