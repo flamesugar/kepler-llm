@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <poll.h>
 #include <time.h>
+#include <limits.h>
 
 // ---- growing buffer helpers ----
 #define BUF_ENSURE(b, n, cap) do { \
@@ -31,6 +32,42 @@
     if (!(b)) return -1; \
     memcpy((b) + (n), _p, _m); (n) += _m; \
 } while (0)
+
+// A KV snapshot path accepted by the HTTP API: an absolute *.jsonl.kv path
+// directly inside one of the kepler sessions directories. This keeps the
+// snapshot endpoints from reading or overwriting arbitrary files.
+static int snap_dir_is_root(const char *dir) {
+    char rd[PATH_MAX], cand[PATH_MAX], rr[PATH_MAX];
+    if (!realpath(dir, rd)) return 0;
+    const char *env = getenv("KLLM_CHAT_LOG_DIR");
+    if (env && *env && realpath(env, cand) && !strcmp(rd, cand)) return 1;
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && *xdg &&
+        snprintf(cand, sizeof cand, "%s/kepler/sessions", xdg) < (int)sizeof cand &&
+        realpath(cand, rr) && !strcmp(rd, rr)) return 1;
+    const char *home = getenv("HOME");
+    if (home && *home &&
+        snprintf(cand, sizeof cand, "%s/.local/share/kepler/sessions", home) < (int)sizeof cand &&
+        realpath(cand, rr) && !strcmp(rd, rr)) return 1;
+    return 0;
+}
+
+int http_snapshot_path_ok(const char *path) {
+    if (!path || path[0] != '/' || strlen(path) >= PATH_MAX) return 0;
+    size_t l = strlen(path);
+    static const char suffix[] = ".jsonl.kv";
+    size_t sl = sizeof suffix - 1;
+    if (l <= sl || strcmp(path + l - sl, suffix)) return 0;
+    for (const char *q = path; *q; q++)
+        if ((unsigned char)*q < 0x20) return 0;
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path || !slash[1]) return 0;
+    char dir[PATH_MAX];
+    size_t dl = (size_t)(slash - path);
+    memcpy(dir, path, dl);
+    dir[dl] = 0;
+    return snap_dir_is_root(dir);
+}
 
 // ---- minimal JSON output ----
 int json_escape_cat(char **b, size_t *n, size_t *cap, const char *s) {

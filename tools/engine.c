@@ -833,6 +833,73 @@ static void write_registry(void) {
     fclose(f);
 }
 
+// --------------------------------------------------------------- compat API
+
+static void props_json(int fd) {
+    EngSnap s;
+    snap_get(&s);
+    const char *path = NULL;
+    if (s.state == ENG_READY && s.path[0]) path = s.path;
+    else if (s.default_model[0]) path = s.default_model;
+    else path = g_kc.model;
+    char name[300] = "";
+    if (path && *path) model_name_of_path(path, name, sizeof name);
+    int ctx = g_kc.ctx > 0 ? g_kc.ctx : 8192;
+    char pj[2300], nj[700], b[4096];
+    jstr(pj, sizeof pj, path ? path : "");
+    jstr(nj, sizeof nj, name);
+    snprintf(b, sizeof b,
+             "{\"n_ctx\":%d,\"model_path\":%s,\"model_alias\":%s,"
+             "\"default_generation_settings\":{\"n_ctx\":%d},\"total_slots\":1}\n",
+             ctx, pj, nj, ctx);
+    http_reply(fd, 200, "OK", b);
+}
+
+// Resolve and load the model for one proxied request, then stream the reply.
+// Caller has already parsed the request body.
+static void proxy_with_model(int c, int method, const char *target,
+                             const char *body, size_t blen, const char *want) {
+    char resolved[1024] = "";
+    if (resolve_model(want, resolved, sizeof resolved)) {
+        char msg[700];
+        snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
+        reply_error_json(c, 404, "Not Found", msg);
+        return;
+    }
+    int need_cancel = 0;
+    pthread_mutex_lock(&g_state_mtx);
+    if (g_state == ENG_LOADING && strcmp(g_child_path, resolved)) need_cancel = 1;
+    pthread_mutex_unlock(&g_state_mtx);
+    if (need_cancel) __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_ctl_mtx);
+    __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+    char err[1024] = "";
+    int fail = ensure_model(resolved, err, sizeof err);
+    int bport = 0;
+    if (!fail) {
+        pthread_mutex_lock(&g_state_mtx);
+        if (g_state == ENG_READY && !strcmp(g_child_path, resolved)) {
+            bport = g_child_port;
+            g_active++;
+        } else {
+            fail = 1;
+            snprintf(err, sizeof err, "model is not ready");
+        }
+        pthread_mutex_unlock(&g_state_mtx);
+    }
+    pthread_mutex_unlock(&g_ctl_mtx);
+    if (fail) {
+        reply_error_json(c, 500, "Error", err);
+        return;
+    }
+    proxy(c, method, target, body, blen, bport);
+    pthread_mutex_lock(&g_state_mtx);
+    if (g_active > 0) g_active--;
+    if (g_idle > 0 && g_state == ENG_READY && !strcmp(g_child_path, resolved))
+        g_child_expire = time(NULL) + g_idle;
+    pthread_mutex_unlock(&g_state_mtx);
+}
+
 // --------------------------------------------------------------- clients
 
 typedef struct { int fd; } ClientArg;
@@ -870,6 +937,14 @@ static void *client_thread(void *arg) {
         handle_kepler_unload(c, body, blen);
     } else if (!strcmp(path, "/api/kepler/default") && method == 1) {
         handle_kepler_default(c, body, blen);
+    } else if (!strcmp(path, "/props") && method == 0) {
+        props_json(c);
+    } else if ((!strcmp(path, "/tokenize") || !strcmp(path, "/completion") ||
+                !strcmp(path, "/api/kepler/snapshot/save") ||
+                !strcmp(path, "/api/kepler/snapshot/load")) && method == 1) {
+        char want[512] = "";
+        json_model(body, blen, want, sizeof want);
+        proxy_with_model(c, method, target, body, blen, want);
     } else if (!strcmp(path, "/api/show")) {
         char want[512] = "", resolved[1024] = "";
         json_model(body, blen, want, sizeof want);

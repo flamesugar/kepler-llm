@@ -43,6 +43,18 @@ void remote_reset(Remote *r);
 // or a /reset. Returns the token count, or -1.
 int remote_set_history(Remote *r, const char *prompt);
 int remote_token_count(Remote *r, const char *text);
+// Exact token ids for `text` (llama:// engines; -1 for cloud). Fills *ids
+// (caller frees) and updates the engine's EOS id seen in /tokenize.
+int remote_tokenize(Remote *r, const char *text, int **ids, int *n);
+int remote_eos(const Remote *r);
+// KV snapshots of the active engine model, stored server-side at `path`
+// (inside the engine's kepler sessions directory). Save writes the current
+// KV state; load restores a prefix verified against ids[0..nids), prefills
+// the tail and reports how many tokens came from the snapshot.
+int remote_snapshot_save(Remote *r, const char *path, int *tokens,
+                         char *err, size_t errcap);
+int remote_snapshot_load(Remote *r, const char *path, const int *ids, int nids,
+                         int *snap_tokens, char *err, size_t errcap);
 
 // Append prompt_chunk, stream the completion through sink, then append the
 // generated text and <|im_end|> to the remote transcript. `content` receives

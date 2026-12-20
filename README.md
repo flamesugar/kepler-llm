@@ -237,8 +237,8 @@ kepler pull --list            # встроенный список
 выгружают только модель (движок продолжает работать), `kepler serve stop`
 останавливает движок целиком. Старый `kepler start` — алиас
 `kepler serve start`; контрольный API движка (`/api/kepler/status`,
-`/api/kepler/load`, `/api/kepler/unload`, `/api/kepler/default`) описан в
-`docs/kepler-cli.md`. `kepler debug paths|config|agents` печатает пути,
+`/api/kepler/load`, `/api/kepler/unload`, `/api/kepler/default`,
+`/api/kepler/snapshot/save|load`) описан в `docs/kepler-cli.md`. `kepler debug paths|config|agents` печатает пути,
 действующий конфиг и режимы чата — удобно приложить к bug report.
 
 Голос и зрение настраиваются отдельно: TTS по умолчанию ищется в
@@ -667,8 +667,11 @@ llama.cpp: `/model llama://127.0.0.1:8080` (движки на типовых п�
 локальный шлюз Our Free Model (OFM): `/model cloud://deepseek-v4.1-flash-free`
 (или выбрать её в пикере моделей; шлюз по умолчанию `http://127.0.0.1:18900/v1`,
 ключ берётся из `~/.local/share/ofm/settings.json`, можно задать
-`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`). В удалённом/облачном режиме KV-снимков
-и `/resume` нет.
+`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`). В режиме `llama://` (в том числе
+через движок `kepler serve`) `/resume` работает с KV-снимком: журнал и
+`.jsonl.kv` лежат локально рядом, а движок сохраняет/загружает KV активной
+модели через `/api/kepler/snapshot/save|load`. У облачных `cloud://`
+KV-снимков нет — `/resume` восстанавливает историю из журнала.
 
 Голос: `Ctrl+G` в интерактивном чате — push-to-talk с потоковой
 расшифровкой прямо в строке ввода (удерживайте клавишу, пока говорите,
@@ -932,7 +935,10 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `tools`, изображения и `input_audio`), `/api/embed`, `/api/embeddings`,
   `/v1/embeddings`, `/v1/audio/transcriptions`, `/v1/audio/speech`
   (wav/pcm, chunked), `/v1/models`, `/api/tags`, `/api/ps`, `/api/version`
-  (стиль Ollama/OpenAI).
+  (стиль Ollama/OpenAI), llama.cpp-совместимые `/props`, `/tokenize`,
+  `/completion` и path-based `/api/kepler/snapshot/save|load` для
+  KV-снимков сессий; движок `kepler serve` отдаёт `/props` сразу из
+  состояния/конфига и маршрутизирует остальные запросы к активной модели.
 - Без CUDA toolkit и nvcc: PTX генерируется Python-скриптами и
   JIT-компилируется установленным драйвером; ONNX-графы идут через тот же
   исполнитель на своих ядрах.

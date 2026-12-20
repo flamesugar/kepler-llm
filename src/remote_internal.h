@@ -28,6 +28,7 @@ struct Remote {
     char model[512];
     int  ctx;
     int  pos;            // tokens currently in the remote transcript
+    int  eos;            // EOS token id reported by /tokenize, -1 unknown
     char *hist;
     size_t hist_n, hist_cap;
     int  openai;         // 1 = OpenAI-compatible cloud gateway (cloud://MODEL)

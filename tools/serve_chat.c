@@ -251,6 +251,7 @@ typedef struct {
     const char *oai_id;
     long oai_ts;
     int calls;                   // reply carries tool calls: keep content out
+    int wire_cpl;                // /completion SSE frames
 } SinkCtx;
 
 static int oai_chunk(int fd, const char *model, const char *id, long created,
@@ -259,6 +260,8 @@ static int ndjson_chunk(int fd, int chat, const char *model, const char *created
                         const char *content, const char *thinking, int done, const char *reason,
                         int eval_count, uint64_t eval_ns,
                         int prompt_count, uint64_t prompt_ns, int cached);
+static int cpl_chunk(int fd, const char *content, int final, int predicted,
+                     int evaluated, uint64_t prompt_ns, uint64_t pred_ns);
 
 static void sink_think(void *ctx, const char *s, int len) {
     SinkCtx *c = ctx;
@@ -281,7 +284,9 @@ static void sink_content(void *ctx, const char *s, int len) {
     char *buf = malloc((size_t)len + 1);
     if (!buf) return;
     memcpy(buf, s, (size_t)len); buf[len] = 0;
-    if (c->wire_oai) {
+    if (c->wire_cpl) {
+        if (cpl_chunk(c->fd, buf, 0, 0, 0, 0, 0)) c->aborted = 1;
+    } else if (c->wire_oai) {
         if (oai_chunk(c->fd, c->model, c->oai_id, c->oai_ts, buf, 0, NULL))
             c->aborted = 1;
     } else {
@@ -756,13 +761,48 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
     return 0;
 }
 
+// llama.cpp /completion wire format: SSE frames with content and final stop.
+static int cpl_stream_start(int fd) {
+    int rc = swrite_s(fd,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!rc) g_status = 200;
+    return rc;
+}
+
+static int cpl_chunk(int fd, const char *content, int final, int predicted,
+                     int evaluated, uint64_t prompt_ns, uint64_t pred_ns) {
+    char *b = NULL; size_t n = 0, cap = 0;
+    BUF_S(b, n, cap, "data: {\"content\":\"");
+    json_escape_cat(&b, &n, &cap, content ? content : "");
+    BUF_S(b, n, cap, "\"");
+    if (final) {
+        char tmp[256];
+        snprintf(tmp, sizeof tmp,
+                 ",\"tokens_predicted\":%d,\"tokens_evaluated\":%d,"
+                 "\"timings\":{\"prompt_ms\":%.3f,\"predicted_ms\":%.3f,"
+                 "\"prompt_n\":%d,\"predicted_n\":%d},\"stop\":true",
+                 predicted, evaluated, (double)prompt_ns / 1e6,
+                 (double)pred_ns / 1e6, evaluated, predicted);
+        BUF_S(b, n, cap, tmp);
+    } else {
+        BUF_S(b, n, cap, ",\"stop\":false");
+    }
+    BUF_S(b, n, cap, "}\n\n");
+    int w = swrite(fd, b, n);
+    free(b);
+    return w;
+}
+
 // common sampling loop; writes chunks to fd when stream != 0
 static int run_generation(int fd, int chat, const char *model, Runtime *rt, const char *text,
                           int raw, int stream, int think, int json,
                           SampleParams *sp, int npred, char **stop, int nstop,
                           const ChatToolCalls *tcalls) {
-    // chat == 2 means OpenAI /v1/chat/completions wire format.
+    // chat == 2 means OpenAI /v1/chat/completions wire format;
+    // chat == 3 means llama.cpp /completion SSE (raw prompt, no template).
     int wire_oai = chat == 2; if (wire_oai) chat = 1;
+    int wire_cpl = chat == 3; if (wire_cpl) chat = 0;
     int *ids = NULL;
     GenStart gs = {0};
     int prep = generation_prepare(fd, rt, text, &ids, &gs);
@@ -787,13 +827,17 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
     int tok = -1;
     char oai_id[48]; long oai_ts = unix_now();
     snprintf(oai_id, sizeof oai_id, "%ld-%d", oai_ts, (int)getpid());
-    if (stream && (wire_oai ? oai_sse_start(fd) : http_stream_start(fd))) { free(ids); return -1; }
+    if (stream && (wire_oai ? oai_sse_start(fd) :
+                   wire_cpl ? cpl_stream_start(fd) : http_stream_start(fd))) {
+        free(ids); return -1;
+    }
     if (stream && wire_oai && oai_chunk(fd, model, oai_id, oai_ts, "", 1, NULL)) {
         free(ids); return -1;
     }
     ThinkSplit ts; think_reset(&ts);
     if (think) ts.state = 1;  // think=true: сгенерированное до  answer — это рассуждение
-    SinkCtx sc = {fd, chat, wire_oai, 0, model, created, oai_id, oai_ts, have_calls};
+    SinkCtx sc = {fd, chat, wire_oai, 0, model, created, oai_id, oai_ts,
+                  have_calls, wire_cpl};
     while (npred < 0 || gen < npred) {
         if (g_done) { stop_reason = 0; break; }     // server stop = truncated
         if (json) {
@@ -821,8 +865,10 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
         gen++;
         if (npred >= 0 && gen >= npred) { stop_reason = 0; break; }   // limit hit
         if (stream) {
-            if (pn > 0)
-                think_feed(&ts, piece, pn, sink_think, sink_content, &sc);
+            if (pn > 0) {
+                if (wire_cpl) sink_content(&sc, piece, pn);
+                else think_feed(&ts, piece, pn, sink_think, sink_content, &sc);
+            }
             if (sc.aborted) { stop_reason = 2; break; }   // client is gone
         }
         if (rt_feed(rt, tok)) { stop_reason = 3; break; }
@@ -833,7 +879,27 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
     const char *reason = stop_reason == 1 || stop_reason == 2 ? "stop" : "length";
     if (have_calls) reason = "tool_calls";
 
-    if (!stream && wire_oai) {
+    if (!stream && wire_cpl) {
+        char *b = NULL; size_t nb = 0, cb = 0;
+        char tmp[256];
+        BUF_S(b, nb, cb, "{\"content\":\"");
+        json_escape_cat(&b, &nb, &cb, resp ? resp : "");
+        BUF_S(b, nb, cb, "\"");
+        snprintf(tmp, sizeof tmp,
+                 ",\"tokens_predicted\":%d,\"tokens_evaluated\":%d,"
+                 "\"timings\":{\"prompt_ms\":%.3f,\"predicted_ms\":%.3f,"
+                 "\"prompt_n\":%d,\"predicted_n\":%d},\"stop\":true}\n",
+                 gen, n, (double)(prefill_t1 - prefill_t0) / 1e6,
+                 (double)gen_ns / 1e6, n, gen);
+        BUF_S(b, nb, cb, tmp);
+        char head[256];
+        snprintf(head, sizeof head,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n", nb);
+        int w = swrite_s(fd, head) || swrite(fd, b, nb);
+        free(b);
+        if (w) { free(ids); free(resp); jm_free(jm); return -1; }
+    } else if (!stream && wire_oai) {
         char *thinking = NULL, *content = NULL;
         think_split_final_ex(resp ? resp : "", think, &thinking, &content);
         if (oai_reply(fd, model, oai_id, oai_ts, content ? content : "", reason, n, gen, tcalls)) {
@@ -892,6 +958,11 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
         int w = swrite_s(fd, head) || swrite(fd, b, nb);
         free(b);
         if (w) { free(ids); free(resp); jm_free(jm); return -1; }
+    } else if (!sc.aborted && wire_cpl) {
+        if (cpl_chunk(fd, "", 1, gen, n, (uint64_t)(prefill_t1 - prefill_t0), gen_ns)) {
+            free(ids); free(resp); jm_free(jm); return -1;
+        }
+        swrite_s(fd, "data: [DONE]\n\n");
     } else if (!sc.aborted && wire_oai) {
         if (have_calls && oai_tool_chunks(fd, model, oai_id, oai_ts, "call_", tcalls)) {
             free(ids); free(resp); jm_free(jm); return -1;
@@ -1485,6 +1556,214 @@ int handle_openai_chat(int fd, const char *body, size_t blen) {
     free(model);
     imgtemps_clear(&temps);
     return rc;
+}
+
+// ---- llama.cpp compatibility endpoints and snapshot API ----------------
+
+int handle_props(int fd) {
+    char *b = NULL; size_t n = 0, cap = 0;
+    char tmp[64];
+    int ctx = rt_n_ctx(g_rt);
+    BUF_S(b, n, cap, "{\"n_ctx\":");
+    snprintf(tmp, sizeof tmp, "%d", ctx); BUF_S(b, n, cap, tmp);
+    BUF_S(b, n, cap, ",\"model_path\":\"");
+    json_escape_cat(&b, &n, &cap, g_model_file ? g_model_file : "");
+    BUF_S(b, n, cap, "\",\"model_alias\":\"");
+    json_escape_cat(&b, &n, &cap, g_model_name ? g_model_name : "");
+    BUF_S(b, n, cap, "\",\"eos_token_id\":");
+    snprintf(tmp, sizeof tmp, "%d", rt_eos(g_rt)); BUF_S(b, n, cap, tmp);
+    BUF_S(b, n, cap, ",\"default_generation_settings\":{\"n_ctx\":");
+    snprintf(tmp, sizeof tmp, "%d", ctx); BUF_S(b, n, cap, tmp);
+    BUF_S(b, n, cap, "},\"total_slots\":1}\n");
+    int rc = b ? http_reply(fd, 200, "OK", b) : -1;
+    free(b);
+    return rc;
+}
+
+int handle_tokenize(int fd, const char *body, size_t blen) {
+    J j; j.s = body; j.end = body + blen;
+    char *content = NULL;
+    if (j_get_str(&j, "content", &content) || !content) {
+        free(content);
+        return http_reply(fd, 400, "Bad Request", "{\"error\":\"content is required\"}\n");
+    }
+    int *ids = NULL;
+    int n = encode_inferred(g_rt, content, &ids);
+    free(content);
+    if (n < 0) {
+        return http_reply(fd, 413, "Payload Too Large", "{\"error\":\"text is too long\"}\n");
+    }
+    char *b = NULL; size_t bn = 0, cap = 0;
+    BUF_S(b, bn, cap, "{\"tokens\":[");
+    for (int i = 0; i < n; i++) {
+        char t[24];
+        snprintf(t, sizeof t, "%s%d", i ? "," : "", ids[i]);
+        BUF_S(b, bn, cap, t);
+    }
+    char tail[64];
+    snprintf(tail, sizeof tail, "],\"eos_token_id\":%d}\n", rt_eos(g_rt));
+    BUF_S(b, bn, cap, tail);
+    free(ids);
+    int rc = b ? http_reply(fd, 200, "OK", b) : -1;
+    free(b);
+    return rc;
+}
+
+int handle_completion(int fd, const char *body, size_t blen) {
+    J j; j.s = body; j.end = body + blen;
+    char *prompt = NULL, *model = NULL;
+    j_get_str(&j, "prompt", &prompt);
+    j_get_str(&j, "model", &model);
+    int stream = j_get_bool(&j, "stream", 0);
+    SampleParams sp; sp_defaults(&sp);
+    sp.temp = (float)j_get_num(&j, "temperature", sp.temp);
+    sp.top_k = (int)j_get_num(&j, "top_k", sp.top_k);
+    sp.top_p = (float)j_get_num(&j, "top_p", sp.top_p);
+    sp.min_p = (float)j_get_num(&j, "min_p", sp.min_p);
+    sp.repeat_penalty = (float)j_get_num(&j, "repeat_penalty", sp.repeat_penalty);
+    sp.repeat_last = (int)j_get_num(&j, "repeat_last_n", sp.repeat_last);
+    sp.seed = (uint64_t)j_get_num(&j, "seed", sp.seed);
+    int npred = (int)j_get_num(&j, "n_predict", -1);
+    int nstop = 0;
+    char **stop = parse_stop(&j, "stop", &nstop);
+    char *text = strdup(prompt ? prompt : "");
+    free(prompt);
+    if (!text) {
+        free_stop(stop, nstop);
+        free(model);
+        return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
+    }
+    int rc = run_generation(fd, 3, model ? model : (g_model_name ? g_model_name : ""),
+                            g_rt, text, 1, stream, 0, 0, &sp, npred,
+                            stop, nstop, NULL);
+    free_stop(stop, nstop);
+    free(text);
+    free(model);
+    return rc;
+}
+
+// Session KV snapshots travel by path, not by value: a real conversation
+// snapshot is tens of megabytes and the HTTP body limit is 64 MiB. The path
+// is restricted to the kepler sessions directory so the API cannot read or
+// overwrite arbitrary files.
+
+int handle_snapshot_save(int fd, const char *body, size_t blen) {
+    J j; j.s = body; j.end = body + blen;
+    char *path = NULL;
+    if (j_get_str(&j, "path", &path) || !path) {
+        free(path);
+        return reply_error(fd, 400, "Bad Request", "path is required");
+    }
+    if (!http_snapshot_path_ok(path)) {
+        free(path);
+        return reply_error(fd, 403, "Forbidden", "snapshot path is outside the sessions directory");
+    }
+    struct stat st;
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        free(path);
+        return reply_error(fd, 403, "Forbidden", "snapshot path is not a regular file");
+    }
+    RtSnap *s = rt_snapshot(g_rt);
+    if (!s) {
+        free(path);
+        return reply_error(fd, 409, "Conflict", "no KV state to snapshot");
+    }
+    int tokens = rt_snapshot_len(s);
+    int rc = rt_snapshot_save(s, path);
+    rt_snapshot_free(s);
+    if (rc) {
+        free(path);
+        return reply_error(fd, 500, "Internal Server Error", "cannot write snapshot");
+    }
+    unsigned long long bytes = 0;
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) bytes = (unsigned long long)st.st_size;
+    free(path);
+    char resp[192];
+    snprintf(resp, sizeof resp,
+             "{\"status\":\"saved\",\"tokens\":%d,\"bytes\":%llu,\"ctx\":%d}\n",
+             tokens, bytes, rt_n_ctx(g_rt));
+    return http_reply(fd, 200, "OK", resp);
+}
+
+int handle_snapshot_load(int fd, const char *body, size_t blen) {
+    J j; j.s = body; j.end = body + blen;
+    char *path = NULL;
+    if (j_get_str(&j, "path", &path) || !path) {
+        free(path);
+        return reply_error(fd, 400, "Bad Request", "path is required");
+    }
+    if (!http_snapshot_path_ok(path)) {
+        free(path);
+        return reply_error(fd, 403, "Forbidden", "snapshot path is outside the sessions directory");
+    }
+    J arr;
+    if (j_find_key(&j, "ids", &arr)) {
+        free(path);
+        return reply_error(fd, 400, "Bad Request", "ids array is required");
+    }
+    int cap = 256, nids = 0;
+    int *ids = malloc(sizeof(int) * (size_t)cap);
+    if (!ids) { free(path); return -1; }
+    for (;;) {
+        J e;
+        if (j_arr_next(&arr, &e)) break;
+        char *end = NULL;
+        long v = strtol(e.s, &end, 10);
+        if (end == e.s || end != e.end || v < INT_MIN || v > INT_MAX) {
+            free(ids); free(path);
+            return reply_error(fd, 400, "Bad Request", "ids must be integers");
+        }
+        if (nids == cap) {
+            cap *= 2;
+            int *ni = realloc(ids, sizeof(int) * (size_t)cap);
+            if (!ni) { free(ids); free(path); return -1; }
+            ids = ni;
+        }
+        ids[nids++] = (int)v;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        free(ids); free(path);
+        return reply_error(fd, 404, "Not Found", "snapshot file is missing");
+    }
+    if (nids <= 0 || nids > rt_n_ctx(g_rt)) {
+        free(ids); free(path);
+        return reply_error(fd, 409, "Conflict", "resumed token list does not fit the context");
+    }
+    RtSnap *snap = rt_snapshot_load(g_rt, path);
+    free(path);
+    if (!snap) {
+        free(ids);
+        return reply_error(fd, 409, "Conflict",
+                           "snapshot is incompatible with the loaded model or context");
+    }
+    int sl = rt_snapshot_match(snap, ids, nids);
+    if (sl <= 0) {
+        rt_snapshot_free(snap); free(ids);
+        return reply_error(fd, 409, "Conflict", "snapshot does not match the resumed tokens");
+    }
+    if (rt_restore(g_rt, snap) != 0) {
+        rt_snapshot_free(snap); free(ids);
+        return reply_error(fd, 500, "Internal Server Error", "snapshot restore failed");
+    }
+    rt_snapshot_free(snap);
+    if (sl < nids && rt_prefill(g_rt, ids + sl, nids - sl) != 0) {
+        rt_reset(g_rt);
+        free(ids);
+        return reply_error(fd, 500, "Internal Server Error", "snapshot tail prefill failed");
+    }
+    // The live KV now corresponds to the resumed transcript; drop the
+    // auto-prefix snapshot so the next request starts from this state.
+    rt_snapshot_free(g_snap);
+    g_snap = NULL;
+    g_snap_junk = 0;
+    g_snap_tried_file = 1;
+    char resp[224];
+    snprintf(resp, sizeof resp,
+             "{\"status\":\"restored\",\"tokens\":%d,\"snapshot_tokens\":%d,\"ctx\":%d}\n",
+             nids, sl, rt_n_ctx(g_rt));
+    free(ids);
+    return http_reply(fd, 200, "OK", resp);
 }
 
 static void sb_printf(SB *b, const char *fmt, ...) {

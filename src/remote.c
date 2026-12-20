@@ -418,18 +418,65 @@ static int http_json(const char *url, const char *method, const char *path,
     return rc;
 }
 
-static int json_tokens(const char *body, size_t n) {
-    KlJsonCur root = { body, body + n };
-    KlJsonCur a;
-    if (!kl_json_member(root, "tokens", &a)) return -1;
-    int count = 0;
-    KlJsonCur e;
-    while (kl_json_arr_next(&a, &e) == 1) count++;
-    return count;
+int remote_tokenize(Remote *r, const char *text, int **ids_out, int *n_out) {
+    if (ids_out) *ids_out = NULL;
+    if (n_out) *n_out = 0;
+    if (!r || !ids_out || !n_out || r->openai) return -1;
+    Sb req = {0};
+    kl_buf_add(&req, "{\"content\":", 11);
+    rm_sb_json(&req, text ? text : "");
+    if (r->model[0]) {
+        kl_buf_add(&req, ",\"model\":", 9);
+        rm_sb_json(&req, r->model);
+    }
+    kl_buf_add(&req, "}", 1);
+    char host[128], port[16];
+    int tls = 0;
+    if (parse_url(r->url, host, sizeof host, port, sizeof port, &tls) || tls) {
+        kl_buf_free(&req);
+        return -1;
+    }
+    Hr h;
+    int status = 0;
+    char err[256];
+    if (rm_http_start(host, port, "POST", "/tokenize", NULL, req.p, req.n, 15000,
+                      &h, &status, err, sizeof err)) {
+        kl_buf_free(&req);
+        return -1;
+    }
+    kl_buf_free(&req);
+    char *resp = NULL;
+    size_t rn = 0;
+    int rc = rm_read_body_all(&h, &resp, &rn);
+    close(h.fd);
+    if (rc) return -1;
+    KlJsonCur root = { resp, resp + rn };
+    KlJsonCur v, e;
+    if (kl_json_member(root, "eos_token_id", &v))
+        r->eos = (int)kl_json_ll(v);
+    if (!kl_json_member(root, "tokens", &v)) { free(resp); return -1; }
+    int cap = 64, n = 0;
+    int *ids = malloc(sizeof(int) * (size_t)cap);
+    if (!ids) { free(resp); return -1; }
+    while (kl_json_arr_next(&v, &e) == 1) {
+        if (n == cap) {
+            cap *= 2;
+            int *ni = realloc(ids, sizeof(int) * (size_t)cap);
+            if (!ni) { free(ids); free(resp); return -1; }
+            ids = ni;
+        }
+        ids[n++] = (int)kl_json_ll(e);
+    }
+    free(resp);
+    *ids_out = ids;
+    *n_out = n;
+    return 0;
 }
 
-static int remote_tokenize_raw(const char *url, const char *text, int *count,
-                               char *err, size_t errcap) {
+int remote_eos(const Remote *r) { return r ? r->eos : -1; }
+
+int remote_tokenize_raw(const char *url, const char *text, int *count,
+                        char *err, size_t errcap) {
     Sb req = {0};
     kl_buf_add(&req, "{\"content\":", 11);
     rm_sb_json(&req, text);
@@ -440,9 +487,16 @@ static int remote_tokenize_raw(const char *url, const char *text, int *count,
                        &resp, &rn, err, errcap);
     kl_buf_free(&req);
     if (rc) return -1;
-    int n = json_tokens(resp, rn);
+    KlJsonCur root = { resp, resp + rn };
+    KlJsonCur v, e;
+    if (!kl_json_member(root, "tokens", &v)) {
+        free(resp);
+        snprintf(err, errcap, "tokenize: no token array");
+        return -1;
+    }
+    int n = 0;
+    while (kl_json_arr_next(&v, &e) == 1) n++;
     free(resp);
-    if (n < 0) { snprintf(err, errcap, "tokenize: no token array"); return -1; }
     *count = n;
     return 0;
 }
@@ -575,6 +629,7 @@ Remote *remote_open(const char *url, char *err, size_t errcap) {
     snprintf(r->url, sizeof r->url, "%s", info.url);
     snprintf(r->model, sizeof r->model, "%s", info.model);
     r->ctx = info.ctx;
+    r->eos = -1;
     if (!strncmp(url, "cloud://", 8)) {
         r->openai = 1;
         if (rm_cloud_config(r->base, sizeof r->base, r->key, sizeof r->key) != 0) {
@@ -610,9 +665,9 @@ void remote_reset(Remote *r) {
 int remote_token_count(Remote *r, const char *text) {
     if (!r) return -1;
     if (r->openai) return rm_estimate_tokens(text);
-    int n = 0;
-    char err[128];
-    if (remote_tokenize_raw(r->url, text ? text : "", &n, err, sizeof err)) return -1;
+    int *ids = NULL, n = 0;
+    if (remote_tokenize(r, text, &ids, &n)) return -1;
+    free(ids);
     return n;
 }
 
@@ -694,6 +749,10 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     Sb req = {0};
     kl_buf_add(&req, "{\"prompt\":", 10);
     rm_sb_json(&req, r->hist);
+    if (r->model[0]) {
+        kl_buf_add(&req, ",\"model\":", 9);
+        rm_sb_json(&req, r->model);
+    }
     kl_buf_addf(&req, ",\"n_predict\":%d,\"temperature\":%.4f,\"top_k\":%d,"
                   "\"top_p\":%.4f,\"min_p\":%.4f,\"repeat_penalty\":%.4f,"
                   "\"repeat_last_n\":%d,\"seed\":%llu,\"stream\":true,"
@@ -772,5 +831,106 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     if (pms) *pms = prompt_ms >= 0 ? prompt_ms : (t_first >= 0 ? t_first : 0);
     if (gms) *gms = pred_ms >= 0 ? pred_ms : (double)(kllm_mono_ms() - t0) - (t_first > 0 ? t_first : 0);
     if (ttfb) *ttfb = t_first;
+    return 0;
+}
+
+// ---- KV snapshots over the engine API -------------------------------------
+
+static int snap_mode_name(Remote *r, const char *path, char *err, size_t errcap) {
+    if (r->openai) {
+        snprintf(err, errcap, "snapshot: not supported by cloud models");
+        return -1;
+    }
+    if (!path || !*path) {
+        snprintf(err, errcap, "snapshot: missing path");
+        return -1;
+    }
+    (void)r;
+    return 0;
+}
+
+int remote_snapshot_save(Remote *r, const char *path, int *tokens,
+                         char *err, size_t errcap) {
+    char ebuf[256];
+    if (!err) { err = ebuf; errcap = sizeof ebuf; }
+    if (tokens) *tokens = 0;
+    if (!r || snap_mode_name(r, path, err, errcap)) return -1;
+    Sb req = {0};
+    kl_buf_add(&req, "{\"path\":", 8);
+    rm_sb_json(&req, path);
+    if (r->model[0]) {
+        kl_buf_add(&req, ",\"model\":", 9);
+        rm_sb_json(&req, r->model);
+    }
+    kl_buf_add(&req, "}", 1);
+    Hr h;
+    int status = 0;
+    if (rm_http_start(r->host, r->port, "POST", "/api/kepler/snapshot/save", NULL,
+                      req.p, req.n, 120000, &h, &status, err, errcap)) {
+        kl_buf_free(&req);
+        return -1;
+    }
+    kl_buf_free(&req);
+    char *resp = NULL;
+    size_t rn = 0;
+    int rc = rm_read_body_all(&h, &resp, &rn);
+    close(h.fd);
+    if (rc) {
+        free(resp);
+        snprintf(err, errcap, "snapshot save: read failed");
+        return -1;
+    }
+    if (tokens && resp && rn) {
+        KlJsonCur root = { resp, resp + rn };
+        KlJsonCur tv;
+        if (kl_json_member(root, "tokens", &tv)) *tokens = (int)kl_json_ll(tv);
+    }
+    free(resp);
+    return 0;
+}
+
+int remote_snapshot_load(Remote *r, const char *path, const int *ids, int nids,
+                         int *snap_tokens, char *err, size_t errcap) {
+    char ebuf[256];
+    if (!err) { err = ebuf; errcap = sizeof ebuf; }
+    if (snap_tokens) *snap_tokens = 0;
+    if (!r || nids < 0 || (nids > 0 && !ids) ||
+        snap_mode_name(r, path, err, errcap)) {
+        if (r && !err[0] && nids < 0) snprintf(err, errcap, "snapshot: bad token list");
+        return -1;
+    }
+    Sb req = {0};
+    kl_buf_add(&req, "{\"path\":", 8);
+    rm_sb_json(&req, path);
+    if (r->model[0]) {
+        kl_buf_add(&req, ",\"model\":", 9);
+        rm_sb_json(&req, r->model);
+    }
+    kl_buf_s(&req, ",\"ids\":[");
+    for (int i = 0; i < nids; i++)
+        kl_buf_addf(&req, i ? ",%d" : "%d", ids[i]);
+    kl_buf_add(&req, "]}", 2);
+    Hr h;
+    int status = 0;
+    int rc = rm_http_start(r->host, r->port, "POST", "/api/kepler/snapshot/load", NULL,
+                           req.p, req.n, 120000, &h, &status, err, errcap);
+    kl_buf_free(&req);
+    if (rc) return -1;
+    char *resp = NULL;
+    size_t rn = 0;
+    rc = rm_read_body_all(&h, &resp, &rn);
+    close(h.fd);
+    if (rc) {
+        free(resp);
+        snprintf(err, errcap, "snapshot load: read failed");
+        return -1;
+    }
+    if (snap_tokens && resp && rn) {
+        KlJsonCur root = { resp, resp + rn };
+        KlJsonCur tv;
+        if (kl_json_member(root, "snapshot_tokens", &tv))
+            *snap_tokens = (int)kl_json_ll(tv);
+    }
+    free(resp);
     return 0;
 }

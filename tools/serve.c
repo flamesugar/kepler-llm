@@ -223,6 +223,16 @@ int serve_connection(int c) {
         BUF_C(b, n, cap, 0);
         rc = b ? http_reply(c, 200, "OK", b) : -1;
         free(b);
+    } else if (!strcmp(path, "/props") && method == 0) {
+        rc = handle_props(c);
+    } else if (!strcmp(path, "/tokenize") && method == 1) {
+        rc = handle_tokenize(c, body, blen);
+    } else if (!strcmp(path, "/completion") && method == 1) {
+        rc = handle_completion(c, body, blen);
+    } else if (!strcmp(path, "/api/kepler/snapshot/save") && method == 1) {
+        rc = handle_snapshot_save(c, body, blen);
+    } else if (!strcmp(path, "/api/kepler/snapshot/load") && method == 1) {
+        rc = handle_snapshot_load(c, body, blen);
     } else if (!strcmp(path, "/api/embed") && method == 1)
         rc = handle_embed(c, body, blen, 0);
     else if (!strcmp(path, "/api/embeddings") && method == 1)

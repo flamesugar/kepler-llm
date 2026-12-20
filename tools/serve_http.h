@@ -64,5 +64,7 @@ int read_header(int fd, char *buf, size_t cap);
 int get_content_length(const char *head);
 int parse_req_line(const char *head, int *method, char *path, size_t pathsz);
 int read_body(int fd, char **buf, size_t *len, size_t cl);
+// True when `path` is a snapshot file inside the kepler sessions directory.
+int http_snapshot_path_ok(const char *path);
 
 #endif

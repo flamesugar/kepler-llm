@@ -53,6 +53,11 @@ const char *serve_prefix_dir(void);
 int handle_generate(int fd, const char *body, size_t blen);
 int handle_chat(int fd, const char *body, size_t blen);
 int handle_openai_chat(int fd, const char *body, size_t blen);
+int handle_completion(int fd, const char *body, size_t blen);
+int handle_tokenize(int fd, const char *body, size_t blen);
+int handle_props(int fd);
+int handle_snapshot_save(int fd, const char *body, size_t blen);
+int handle_snapshot_load(int fd, const char *body, size_t blen);
 int handle_embed(int fd, const char *body, size_t blen, int mode);
 
 // Shared server plumbing from serve.c.

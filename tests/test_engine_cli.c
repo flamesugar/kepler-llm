@@ -81,6 +81,30 @@ static int connect_local(int port) {
     return fd;
 }
 
+static int http_call(int port, const char *method, const char *path,
+                     const char *body, char *out, size_t cap) {
+    int fd = connect_local(port);
+    if (fd < 0) return -1;
+    char req[1024];
+    size_t blen = body ? strlen(body) : 0;
+    int n = snprintf(req, sizeof req,
+                     "%s %s HTTP/1.1\r\nHost: x\r\n"
+                     "Content-Type: application/json\r\nContent-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     method, path, blen, body ? body : "");
+    if (n < 0 || n >= (int)sizeof req) { close(fd); return -1; }
+    if (write(fd, req, (size_t)n) != n) { close(fd); return -1; }
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t r = read(fd, out + got, cap - 1 - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    out[got] = 0;
+    close(fd);
+    return (int)got;
+}
+
 int main(void) {
     const char *bin = getenv("KLLM_DEBUG_BIN");
     if (!bin) bin = "./tools/kepler";
@@ -174,6 +198,28 @@ int main(void) {
        "serve status prints a human summary");
     free(out);
 
+    char resp[4096];
+    int hn = http_call(port, "GET", "/props", NULL, resp, sizeof resp);
+    ok(hn > 0 && strstr(resp, "HTTP/1.1 200") && strstr(resp, "\"n_ctx\":") &&
+       strstr(resp, "\"model_alias\":\"model-b\"") &&
+       strstr(resp, "\"model_path\":\"") && strstr(resp, "model-b.gguf"),
+       "GET /props answers from the engine without loading the model");
+    hn = http_call(port, "POST", "/tokenize",
+                   "{\"model\":\"no-such-model\",\"content\":\"hi\"}",
+                   resp, sizeof resp);
+    ok(hn > 0 && strstr(resp, "HTTP/1.1 404") && strstr(resp, "not found"),
+       "POST /tokenize rejects an unknown model");
+    hn = http_call(port, "POST", "/api/kepler/snapshot/load",
+                   "{\"model\":\"no-such-model\",\"path\":\"/tmp/x.jsonl.kv\",\"ids\":[]}",
+                   resp, sizeof resp);
+    ok(hn > 0 && strstr(resp, "HTTP/1.1 404") && strstr(resp, "not found"),
+       "snapshot load rejects an unknown model");
+    hn = http_call(port, "POST", "/api/kepler/snapshot/save",
+                   "{\"model\":\"no-such-model\",\"path\":\"/tmp/x.jsonl.kv\"}",
+                   resp, sizeof resp);
+    ok(hn > 0 && strstr(resp, "HTTP/1.1 404") && strstr(resp, "not found"),
+       "snapshot save rejects an unknown model");
+
     snprintf(cmd, sizeof cmd, "%s use model-a", bin);
     out = run(cmd, &rc);
     ok(rc == 0 && out && !strstr(out, "did not accept"),
@@ -184,6 +230,10 @@ int main(void) {
     ok(rc == 0 && out && strstr(out, "\"default_name\":\"model-a\""),
        "running engine sees the new default model");
     free(out);
+
+    hn = http_call(port, "GET", "/props", NULL, resp, sizeof resp);
+    ok(hn > 0 && strstr(resp, "\"model_alias\":\"model-a\""),
+       "GET /props reflects the updated default model");
 
     // A stalled client must not block the control API: the engine serves each
     // connection in its own thread.

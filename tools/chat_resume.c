@@ -414,17 +414,57 @@ static char *snap_path_for(const char *journal) {
     return p;
 }
 
+// Tokenize one prompt piece with whichever backend owns the session.
+static int chat_encode_ids(Chat *c, const char *text, int *ids, int cap) {
+    if (c->rem) {
+        int *v = NULL, n = 0;
+        if (remote_tokenize(c->rem, text, &v, &n)) return -1;
+        if (n > cap) { free(v); return -1; }
+        if (n > 0) memcpy(ids, v, sizeof(int) * (size_t)n);
+        free(v);
+        return n;
+    }
+    return rt_encode(c->rt, text, ids, cap);
+}
+
+static int chat_eos_id(Chat *c) {
+    if (c->rem) return remote_eos(c->rem);
+    return rt_eos(c->rt);
+}
+
+static char *abs_snap_path(const char *p) {
+    if (!p || !*p) return NULL;
+    if (p[0] == '/') return strdup(p);
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) return NULL;
+    size_t n = strlen(cwd) + strlen(p) + 2;
+    char *out = malloc(n);
+    if (out) snprintf(out, n, "%s/%s", cwd, p);
+    return out;
+}
+
 void snapshot_save(Chat *c) {
-    if (c->snap_off || !c->log || c->rem) return;   // remote has no local KV
+    if (c->snap_off || !c->log) return;
     const char *e = getenv("KLLM_CHAT_SNAP");
     if (e && (*e == '0' || *e == 'n' || *e == 'N')) { c->snap_off = 1; return; }
     if (!c->cfg.snap) return;
-    RtSnap *s = rt_snapshot(c->rt);
-    if (!s) return;              // CPU-only or OOM: prefill still works
     char *p = snap_path_for(slog_path(c->log));
-    int rc = p ? rt_snapshot_save(s, p) : -1;
+    int rc = -1;
+    if (c->rem) {
+        // Cloud gateways have no local KV to persist.
+        if (c->model && !strncmp(c->model, "cloud://", 8)) { free(p); return; }
+        char *ap = abs_snap_path(p);
+        char err[256] = "";
+        int tok = 0;
+        if (ap) rc = remote_snapshot_save(c->rem, ap, &tok, err, sizeof err);
+        free(ap);
+    } else {
+        RtSnap *s = rt_snapshot(c->rt);
+        if (!s) { free(p); return; }   // CPU-only or OOM: prefill still works
+        if (p) rc = rt_snapshot_save(s, p);
+        rt_snapshot_free(s);
+    }
     free(p);
-    rt_snapshot_free(s);
     if (rc == 0) { c->snap_fail = 0; c->snap_turn = c->turn_no; return; }
     if (++c->snap_fail >= 2) {
         c->snap_off = 1;
@@ -447,7 +487,7 @@ static int snap_every_n(const Chat *c) {
 }
 
 void snapshot_maybe_save(Chat *c) {
-    if (c->snap_off || !c->log || !c->cfg.snap || c->rem) return;
+    if (c->snap_off || !c->log || !c->cfg.snap) return;
     int every = snap_every_n(c);
     if (c->turn_no > 2 && c->turn_no - c->snap_turn < every) return;
     snapshot_save(c);
@@ -503,12 +543,12 @@ static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
             if (!piece) return -1;
             i++;
         }
-        int n = rt_encode(c->rt, piece, ids + k, cap - k);
+        int n = chat_encode_ids(c, piece, ids + k, cap - k);
         free(piece);
         if (n < 0) return -1;
         k += n;
         if (!strcmp(role, "assistant")) {
-            int e = rt_eos(c->rt);
+            int e = chat_eos_id(c);
             if (e < 0 || k >= cap) return -1;
             ids[k++] = e;
         }
@@ -516,11 +556,56 @@ static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
     return k;
 }
 
-int resume_session(Chat *c, char *arg) {
-    if (c->rem) {
-        chat_log("[resume: not available with a remote engine; use /reset]\n");
-        return 0;
+// Rebuild the exact transcript text a remote session has sent so far: first
+// turn prompt, assistant reply, <|im_end|>, then "\n" + next turn prompt, ...
+// This mirrors how remote_generate appends to r->hist, without the chat-level
+// rendering differences of a single whole-transcript render.
+static char *resume_remote_text(Chat *c, const ResumeMsg *m, int keep) {
+    if (!m || keep <= 0) return NULL;
+    if (!m[0].role || strcmp(m[0].role, "user")) return NULL;  // window seam
+    KlBuf b = {0};
+    c->mode_dirty = 0;
+    for (int i = 0; i < keep; ) {
+        const char *role = m[i].role ? m[i].role : "user";
+        char *piece = NULL;
+        int is_asst = 0;
+        if (!strcmp(role, "assistant")) {
+            piece = strdup(m[i].text ? m[i].text : "");
+            is_asst = 1;
+            i++;
+        } else if (!strcmp(role, "tool")) {
+            int j = i;
+            while (j < keep && m[j].role && !strcmp(m[j].role, "tool")) j++;
+            ChatMsg *tm = calloc((size_t)(j - i), sizeof *tm);
+            if (!tm) { kl_buf_free(&b); return NULL; }
+            for (int t = i; t < j; t++) {
+                tm[t - i].role = "tool";
+                tm[t - i].content = m[t].text ? m[t].text : "";
+            }
+            piece = make_tool_prompt(c, tm, j - i);
+            free(tm);
+            i = j;
+        } else {
+            piece = make_turn_prompt(c, m[i].text ? m[i].text : "", i == 0);
+            i++;
+        }
+        if (!piece) { kl_buf_free(&b); return NULL; }
+        int bad = kl_buf_s(&b, piece);
+        free(piece);
+        if (bad) { kl_buf_free(&b); return NULL; }
+        if (is_asst && kl_buf_s(&b, "<|im_end|>")) { kl_buf_free(&b); return NULL; }
     }
+    return b.p ? b.p : strdup("");
+}
+
+// The server returns HTTP 404 (file gone) or 409 (model/ctx/tokens mismatch)
+// when a stored snapshot cannot be used; such a file is stale and safe to
+// remove locally. Transport errors are not a reason to delete it.
+static int snap_error_stale(const char *err) {
+    return err && (strstr(err, "HTTP 404") || strstr(err, "HTTP 409"));
+}
+
+int resume_session(Chat *c, char *arg) {
     if (!*arg) {
         chat_log("[usage: /resume N|PATH   (see /sessions)]\n");
         return 0;
@@ -566,7 +651,7 @@ int resume_session(Chat *c, char *arg) {
         return 0;
     }
     int n = slog_count(l);
-    int ctx = rt_n_ctx(c->rt);
+    int ctx = chat_ctx(c);
     SlogMeta jm;
     int have_meta = slog_meta_read(path, &jm) == 0;
     if (have_meta) {
@@ -609,10 +694,46 @@ int resume_session(Chat *c, char *arg) {
         return 0;
     }
 
-    int *ids = ctx > 0 ? malloc(sizeof(int) * (size_t)ctx) : NULL;
-    char *prompt = NULL;
+    // Cloud gateways have no /tokenize, so the transcript is only measured
+    // by the client-side estimate and resumed without a KV snapshot.
+    int cloud = c->rem && c->model && !strncmp(c->model, "cloud://", 8);
+    int *ids = ctx > 0 && !cloud ? malloc(sizeof(int) * (size_t)ctx) : NULL;
+    char *prompt = NULL, *rtext = NULL;
     int k = -1, keep = got;
-    if (ids) {
+    if (ids && c->rem) {
+        // A remote session sends one growing transcript string to the engine,
+        // so encode the reconstructed text in one piece to match what the
+        // engine will tokenize on the next /completion call.
+        while (keep > 0) {
+            free(rtext);
+            rtext = resume_remote_text(c, m + (got - keep), keep);
+            if (!rtext) {
+                keep--;
+                keep -= tool_prefix_len(m + (got - keep), keep);
+                continue;
+            }
+            k = chat_encode_ids(c, rtext, ids, ctx);
+            if (k > 0 && k < ctx && k <= ctx * 85 / 100) break;
+            k = -1;
+            keep--;
+            keep -= tool_prefix_len(m + (got - keep), keep);
+        }
+    } else if (cloud) {
+        while (keep > 0) {
+            free(rtext);
+            rtext = resume_remote_text(c, m + (got - keep), keep);
+            if (!rtext) {
+                keep--;
+                keep -= tool_prefix_len(m + (got - keep), keep);
+                continue;
+            }
+            k = remote_token_count(c->rem, rtext);
+            if (k > 0 && (!ctx || (k < ctx && k <= ctx * 85 / 100))) break;
+            k = -1;
+            keep--;
+            keep -= tool_prefix_len(m + (got - keep), keep);
+        }
+    } else if (ids) {
         while (keep > 0) {
             free(prompt);
             prompt = render_resume(c, m + (got - keep), keep);
@@ -624,16 +745,19 @@ int resume_session(Chat *c, char *arg) {
             keep -= tool_prefix_len(m + (got - keep), keep);
         }
     }
-    // Prefer the per-turn chunking of the live session, so a snapshot can
-    // match; fall back to the single-render ids when the window starts on
-    // an assistant message or the model has no EOS token.
-    int kc = k > 0 ? resume_ids_chunked(c, m + (got - keep), keep, ids, ctx) : -1;
+    if (!c->rem) {
+        // Prefer the per-turn chunking of the live session, so a snapshot can
+        // match; fall back to the single-render ids when the window starts on
+        // an assistant message or the model has no EOS token.
+        int kc = k > 0 ? resume_ids_chunked(c, m + (got - keep), keep, ids, ctx) : -1;
+        if (kc > 0) k = kc;
+    }
     free(prompt);
-    if (kc > 0) k = kc;
     if (k <= 0) {
         resume_free(m, got);
         free(m);
         free(ids);
+        free(rtext);
         slog_close(l);
         chat_log("[resume: %s]\n", trc("the saved tail does not fit this context; "
                                       "use /ctx with a larger window",
@@ -656,30 +780,50 @@ int resume_session(Chat *c, char *arg) {
     // journal's first token, so it neither restores nor overwrites a snapshot.
     int full_window = full && keep == got;
     int rc = -1, from_snap = 0;
-    char *kp = full_window ? snap_path_for(path) : NULL;
-    RtSnap *snap = kp ? rt_snapshot_load(c->rt, kp) : NULL;
-    free(kp);
-    if (snap) {
-        int sl = rt_snapshot_match(snap, ids, k);
-        if (sl > 0 && rt_restore(c->rt, snap) == 0) {
-            if (sl < k) {
-                if (rt_prefill(c->rt, ids + sl, k - sl) == 0) {
-                    rc = 0;
-                    from_snap = sl;
-                } else {
-                    rt_reset(c->rt);
+    if (c->rem) {
+        if (remote_set_history(c->rem, rtext ? rtext : "") >= 0) rc = 0;
+        if (rc == 0 && full_window && !cloud) {
+            char *kp = snap_path_for(path);
+            char *ap = abs_snap_path(kp);
+            free(kp);
+            if (ap) {
+                int st = 0;
+                char serr[256] = "";
+                if (remote_snapshot_load(c->rem, ap, ids, k, &st, serr, sizeof serr) == 0 &&
+                    st > 0) {
+                    from_snap = st;
+                } else if (snap_error_stale(serr)) {
+                    snapshot_forget(c);
                 }
-            } else {
-                rc = 0;
-                from_snap = sl;
+                free(ap);
             }
         }
-        // A stale or incompatible file only costs disk; drop it so the next
-        // turn writes a clean one.
-        if (from_snap == 0) snapshot_forget(c);
-        rt_snapshot_free(snap);
+    } else {
+        char *kp = full_window ? snap_path_for(path) : NULL;
+        RtSnap *snap = kp ? rt_snapshot_load(c->rt, kp) : NULL;
+        free(kp);
+        if (snap) {
+            int sl = rt_snapshot_match(snap, ids, k);
+            if (sl > 0 && rt_restore(c->rt, snap) == 0) {
+                if (sl < k) {
+                    if (rt_prefill(c->rt, ids + sl, k - sl) == 0) {
+                        rc = 0;
+                        from_snap = sl;
+                    } else {
+                        rt_reset(c->rt);
+                    }
+                } else {
+                    rc = 0;
+                    from_snap = sl;
+                }
+            }
+            // A stale or incompatible file only costs disk; drop it so the next
+            // turn writes a clean one.
+            if (from_snap == 0) snapshot_forget(c);
+            rt_snapshot_free(snap);
+        }
+        if (rc != 0) rc = rt_prefill(c->rt, ids, k);
     }
-    if (rc != 0) rc = rt_prefill(c->rt, ids, k);
 
     c->started = rc == 0;
     c->mode_dirty = 0;
@@ -696,6 +840,7 @@ int resume_session(Chat *c, char *arg) {
     resume_free(m, got);
     free(m);
     free(ids);
+    free(rtext);
     if (rc != 0)
         chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
                                        "журнал загружен, но контекст не собран"));
@@ -709,7 +854,6 @@ int resume_session(Chat *c, char *arg) {
         chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
     return 1;
 }
-
 
 // ---- engine reload over a live session ------------------------------------
 

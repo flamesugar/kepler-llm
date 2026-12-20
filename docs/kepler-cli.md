@@ -187,8 +187,25 @@ kepler debug paths --json
   `POST /api/kepler/default {"model":...}`. Загрузка/выгрузка выполняются в
   отдельных потоках на соединение, поэтому статус и остальные запросы
   отвечают во время загрузки или генерации; новый `load`/`unload` отменяет
-  идущую загрузку. `/api/tags`, `/api/ps`, `/api/version`, `/api/show`
-  отвечают без загрузки модели.
+  идущую загрузку. `/api/tags`, `/api/ps`, `/api/version`, `/api/show`,
+  `/props` отвечают без загрузки модели.
+- `serve` и движок понимают llama.cpp-совместимые запросы:
+  `GET /props` (`n_ctx`, `model_path`, `model_alias`,
+  `default_generation_settings`), `POST /tokenize` (`content` → `tokens`,
+  `eos_token_id`), `POST /completion` (`prompt`, `n_predict`,
+  `stream:true|false`; SSE `data: {"content":...,"stop":bool}` и финальный
+  чанк с `tokens_predicted`/`tokens_evaluated`/`timings` + `data: [DONE]`,
+  либо один JSON). Движок отдаёт `/props` сразу из состояния/конфига и
+  маршрутизирует `/tokenize`, `/completion` и snapshot-запросы к дочернему
+  `serve`, выбирая/загружая модель по полю `model` или по выбранной
+  `kepler use`; неизвестная модель — HTTP 404.
+- KV-снимки сессий: `POST /api/kepler/snapshot/save` (`{"path": "..."}`) и
+  `POST /api/kepler/snapshot/load` (`{"path": "...", "ids": [1, 2, ...]}`)
+  активной модели. Снимок передаётся абсолютным путём `*.jsonl.kv` внутри
+  разрешённых каталогов сессий (`KLLM_CHAT_LOG_DIR`,
+  `$XDG_DATA_HOME/kepler/sessions`, `$HOME/.local/share/kepler/sessions`),
+  без symlink; при несовпадении модели/ctx/token ids — HTTP 409, при
+  отсутствии файла — 404.
 - Если порт занят, `kepler serve start` сообщает об ошибке (адрес должен
   быть стабильным): поможет `--port N` или остановка занявшего порт.
   `kepler run` берёт следующий свободный порт и печатает URL.
@@ -347,12 +364,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
   `chat.conf`. `/model [путь]`, `/models`, `/ctx [N]` — смена модели/ctx
   внутри процесса с сохранением истории (при ошибке модель откатывается).
-  `llama://host:port` — удалённый llama.cpp (`/props`, `/tokenize`,
-  `/completion`; без KV-снимков; автообнаружение портов 8080–8085/18080
-  или `KLLM_ENGINE_PORTS`). `cloud://MODEL` — локальный OFM-шлюз
+  `llama://host:port` — удалённый llama.cpp или движок `kepler serve`
+  (`/props`, `/tokenize`, `/completion`; KV-снимки через
+  `/api/kepler/snapshot/save|load` движка; автообнаружение портов
+  8080–8085/18080 или `KLLM_ENGINE_PORTS`). `cloud://MODEL` — локальный OFM-шлюз
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
-  перекладываются в Qwen XML.
+  перекладываются в Qwen XML; KV-снимков нет, `/resume` переигрывает
+  историю из журнала.
 - `write_file`/`write_doc`/`write_report`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
   а также `read_page`, `memory_save`/`memory_forget`,
   `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel` (`open`,
@@ -649,6 +668,12 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `KLLM_CHAT_SNAP_EVERY`). Снимок пишется после первых двух ходов, затем
   раз в N и при выходе; `/resume` восстанавливает его вместо префилла
   (4B, 575 токенов: 64 с → 0.45 с). Неподходящий снимок удаляется.
+- С движком (`llama://`, в том числе `kepler serve`) журнал и `.jsonl.kv`
+  остаются локальными рядом друг с другом; чат просит движок сохранить/
+  загрузить KV активной модели через `/api/kepler/snapshot/save|load`
+  (модель, ctx и token ids проверяются движком). Без снимка или при
+  несовпадении движок получает ту же историю и до-префиллит её на
+  следующем `/completion` (общий префикс переиспользуется).
 - В памяти держится окно транскрипта (мягкий потолок ~2000 блоков/2 МБ),
   старые страницы подгружаются с диска по `PgUp`/колесу (`KLLM_CHAT_PAGE=120`).
 - `/sessions` — список (время, сообщения, первая строка, модель/ctx, kv),
@@ -1415,7 +1440,8 @@ seed        1234
 Ollama/OpenAI-совместимый сервер (`/api/generate`, `/api/chat`,
 `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/version`,
 `/api/show`, `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`,
-`/v1/audio/transcriptions`, `/v1/audio/speech`), streaming, JSON-грамматика
+`/v1/audio/transcriptions`, `/v1/audio/speech`, `/props`, `/tokenize`,
+`/completion`, snapshot API движка), streaming, JSON-грамматика
 и tools; пул резидентов, очередь, дисковый кэш и idle-prewarm; чат
 `chat`/`agent`/`plan` с инструментами, MCP, голосом, журналом/`/resume`,
 автосжатием, панелями и ярлыком; кванты Q4_0/Q4_K/Q5_K/Q6_K/Q8_0, KV
