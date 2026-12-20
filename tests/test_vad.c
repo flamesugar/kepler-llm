@@ -123,6 +123,78 @@ int main(void) {
       check(run_seg(probs, 8, 8 * 640, NULL, w, 1),
             "unfinished trailing speech is closed at clip end"); }
 
+    // Early endpoint over a probability grid: speech followed by a short low
+    // tail. Seven speech frames (4480 samples > 4000 min speech).
+    float ep[64];
+    memset(ep, 0, sizeof ep);
+    for (int i = 0; i < 7; i++) ep[i] = 0.9f;
+    check(!vad_endpoint_probs(ep, 7, 640, NULL, 160),
+          "endpoint: still-speaking tail is not an endpoint");
+    check(!vad_endpoint_probs(ep, 10, 640, NULL, 160),
+          "endpoint: three low frames (120 ms) are too short");
+    check(vad_endpoint_probs(ep, 11, 640, NULL, 160),
+          "endpoint: speech plus 160 ms low tail is detected");
+    check(vad_endpoint_probs(ep, 11, 640, NULL, 0),
+          "endpoint: zero threshold accepts the first low frame");
+    check(!vad_endpoint_probs(ep, 11, 640, NULL, 400),
+          "endpoint: longer required silence is not reached yet");
+    check(!vad_endpoint_probs(ep, 5, 640, NULL, 160),
+          "endpoint: speech shorter than min_speech is not confirmed");
+    // An intermediate probability neither resets the silence timer nor
+    // counts as speech (matching the offline segmenter hysteresis).
+    ep[9] = 0.4f;
+    ep[10] = 0.0f;
+    check(!vad_endpoint_probs(ep, 10, 640, NULL, 160),
+          "endpoint: intermediate prob does not shorten the tail");
+    check(vad_endpoint_probs(ep, 11, 640, NULL, 160),
+          "endpoint: intermediate prob does not reset the silence tail");
+    // Resumed speech after an already-satisfied endpoint clears it.
+    ep[11] = 0.9f;
+    check(!vad_endpoint_probs(ep, 12, 640, NULL, 160),
+          "endpoint: resumed speech clears a previous endpoint");
+    memcpy(ep + 12, ep + 7, 4 * sizeof ep[0]);
+    check(vad_endpoint_probs(ep, 16, 640, NULL, 160),
+          "endpoint: a later pause after resumed speech is detected");
+    ep[11] = 0.4f;      // intermediate tail keeps the pause state
+    check(vad_endpoint_probs(ep, 16, 640, NULL, 160),
+          "endpoint: intermediate prob after endpoint keeps it set");
+    // New speech after a low run resets the trailing-silence timer.
+    memset(ep, 0, sizeof ep);
+    for (int i = 0; i < 7; i++) ep[i] = 0.9f;
+    ep[10] = 0.9f;
+    check(!vad_endpoint_probs(ep, 12, 640, NULL, 160),
+          "endpoint: resumed speech resets the silence timer");
+    // Custom thresholds are honoured.
+    memset(ep, 0, sizeof ep);
+    for (int i = 0; i < 7; i++) ep[i] = 0.9f;
+    for (int i = 7; i < 11; i++) ep[i] = 0.3f;
+    VadOptions strict = def;
+    strict.threshold = 0.8;
+    strict.neg_threshold = 0.1;
+    check(!vad_endpoint_probs(ep, 11, 640, &strict, 160),
+          "endpoint: custom negative threshold ignores mid probs");
+    check(!vad_endpoint_probs(NULL, 11, 640, NULL, 160) &&
+          !vad_endpoint_probs(ep, 0, 640, NULL, 160),
+          "endpoint: null or empty input is not an endpoint");
+
+    // Streaming VAD defaults and error paths (no model loaded here).
+    VadStreamOptions so;
+    vad_stream_options_default(&so);
+    check(so.window_ms == 1000 && so.hop_ms == 160 &&
+          so.endpoint_ms == 160 && so.vad.threshold == def.threshold,
+          "stream defaults: 1000 ms window, 160 ms hop/endpoint");
+    err[0] = 0;
+    check(vad_stream_open(NULL, &so, err, sizeof err) == NULL &&
+          strstr(err, "not ready"), "stream: null engine is rejected");
+    check(vad_stream_push(NULL, NULL, 0, err, sizeof err) == -1 &&
+          vad_stream_push_pcm(NULL, NULL, 0, err, sizeof err) == -1 &&
+          vad_stream_step(NULL, err, sizeof err) == -1,
+          "stream: null stream calls report errors");
+    check(vad_stream_endpoint(NULL) == 0 &&
+          vad_stream_last_prob(NULL) < 0 && vad_stream_nprobs(NULL) == 0,
+          "stream: null stream queries are safe");
+    vad_stream_close(NULL);
+
     printf(fails ? "test_vad: %d failure(s)\n" : "test_vad: all checks passed\n",
            fails);
     return fails ? 1 : 0;

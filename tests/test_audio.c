@@ -33,6 +33,44 @@ static void ptt_feed(void *ctx, const short *pcm, int n) {
     }
 }
 
+typedef struct {
+    int blocks;
+    int speech_blocks;
+    int first_speech_block;
+    int max_silence_ms;
+    int stop_at_ms;
+    int triggered;
+    int tone_seen;
+} ProbeStats;
+
+static int early_probe(void *ctx, const short *pcm, int n, int speech,
+                       int silence_ms) {
+    ProbeStats *st = ctx;
+    st->blocks++;
+    for (int i = 0; i < n; i++) {
+        int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (v > 5000) { st->tone_seen = 1; break; }
+    }
+    if (speech) {
+        if (!st->speech_blocks) st->first_speech_block = st->blocks;
+        st->speech_blocks++;
+        if (silence_ms > st->max_silence_ms) st->max_silence_ms = silence_ms;
+        if (st->stop_at_ms >= 0 && silence_ms >= st->stop_at_ms) {
+            st->triggered = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int write_raw_pcm(const char *path, const short *pcm, int n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t got = fwrite(pcm, sizeof(short), (size_t)n, f);
+    if (fclose(f) != 0) return -1;
+    return got == (size_t)n ? 0 : -1;
+}
+
 static void check(int ok, const char *what) {
     if (!ok) { printf("FAIL %s\n", what); fails++; }
     else     printf("ok   %s\n", what);
@@ -416,6 +454,115 @@ int main(void) {
             }
             setenv("PATH", oldpath3, 1);
         }
+    }
+
+    // Streaming capture probe: an early endpoint can stop before the energy
+    // hang, and the probe receives classified blocks with the speech flag and
+    // trailing silence while the clip is trimmed exactly like the old path.
+    char prdir[] = "/tmp/test_audio_probe_XXXXXX";
+    char *prd = mkdtemp(prdir);
+    check(prd != NULL, "probe: fake bin dir");
+    if (prd) {
+        char abin[512], rawpath[512], acmd[512];
+        snprintf(abin, sizeof abin, "%s/arecord", prd);
+        snprintf(rawpath, sizeof rawpath, "%s/input.raw", prd);
+        int pn = rate * 2;   // 0.3 s silence, 0.5 s tone, 1.2 s silence
+        short *ppcm = calloc((size_t)pn, sizeof(short));
+        check(ppcm != NULL, "probe: raw buffer");
+        if (ppcm) {
+            int ps = rate * 3 / 10, plen = rate / 2;
+            for (int i = 0; i < plen; i++)
+                ppcm[ps + i] = (short)(9000.0 *
+                                       sin(2.0 * M_PI * 440.0 * i / rate));
+            check(write_raw_pcm(rawpath, ppcm, pn) == 0,
+                  "probe: raw PCM written");
+            snprintf(acmd, sizeof acmd,
+                     "#!/bin/sh\n/bin/cat \"$FAKE_RAW\"\n");
+            FILE *af = fopen(abin, "w");
+            if (af) {
+                fputs(acmd, af);
+                fclose(af);
+                chmod(abin, 0755);
+            }
+            char oldp[4096];
+            snprintf(oldp, sizeof oldp, "%s",
+                     getenv("PATH") ? getenv("PATH") : "");
+            setenv("PATH", prd, 1);
+            setenv("FAKE_RAW", rawpath, 1);
+            unsetenv("KEPLER_AUDIO_SRC");
+
+            // Early endpoint after 160 ms of classified silence.
+            AudioCapture *pc = audio_capture_open(rate);
+            check(pc != NULL, "probe: capture opens");
+            if (pc) {
+                ProbeStats early = { .stop_at_ms = 160 };
+                AudioClip clip = {0};
+                int rc = audio_record_until_silence_probe(
+                    pc, rate, 5000, 700, &clip, NULL, NULL,
+                    early_probe, &early);
+                int peak = 0;
+                for (int i = 0; i < clip.n; i++) {
+                    int v = clip.pcm[i] < 0 ? -clip.pcm[i] : clip.pcm[i];
+                    if (v > peak) peak = v;
+                }
+                check(rc == 0 && early.triggered,
+                      "probe: early endpoint callback stopped capture");
+                check(early.tone_seen && early.speech_blocks > 10 &&
+                      early.first_speech_block > 10,
+                      "probe: callback saw leading silence then speech");
+                check(early.blocks >= 40 && early.blocks < 60,
+                      "probe: early stop happens long before the 700 ms hang");
+                check(early.max_silence_ms >= 160 &&
+                      early.max_silence_ms <= 240,
+                      "probe: silence_ms reports the pending pause");
+                check(clip.n > rate / 2 && clip.n < rate * 7 / 10 &&
+                      peak > 5000,
+                      "probe: early clip keeps the tone and trims silence");
+                int lead = 0;
+                while (lead < clip.n && clip.pcm[lead] == 0) lead++;
+                check(lead < 10,
+                      "probe: leading silence was trimmed from the clip");
+                audio_clip_free(&clip);
+                audio_capture_close(pc);
+            }
+
+            // A probe that never decides falls back to the energy hang.
+            pc = audio_capture_open(rate);
+            check(pc != NULL, "probe: fallback capture opens");
+            if (pc) {
+                ProbeStats lazy = { .stop_at_ms = -1 };
+                AudioClip clip = {0};
+                int rc = audio_record_until_silence_probe(
+                    pc, rate, 5000, 700, &clip, NULL, NULL,
+                    early_probe, &lazy);
+                check(rc == 0 && !lazy.triggered &&
+                      lazy.blocks > 70 && lazy.max_silence_ms >= 600,
+                      "probe: unresolved probe falls back to hang_ms");
+                check(clip.n > rate / 2 && clip.n < rate * 7 / 10,
+                      "probe: fallback clip is trimmed the same way");
+                audio_clip_free(&clip);
+                audio_capture_close(pc);
+            }
+
+            // NULL probe matches audio_record_until_silence_ex.
+            pc = audio_capture_open(rate);
+            if (pc) {
+                AudioClip clip = {0};
+                int rc = audio_record_until_silence_probe(
+                    pc, rate, 5000, 700, &clip, NULL, NULL, NULL, NULL);
+                check(rc == 0 && clip.n > rate / 2 && clip.n < rate * 7 / 10,
+                      "probe: NULL callback keeps the hang path");
+                audio_clip_free(&clip);
+                audio_capture_close(pc);
+            }
+
+            setenv("PATH", oldp, 1);
+            unsetenv("FAKE_RAW");
+            free(ppcm);
+            unlink(rawpath);
+            unlink(abin);
+        }
+        rmdir(prd);
     }
 
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);

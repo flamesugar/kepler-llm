@@ -276,6 +276,8 @@ the package directory, and writes a manifest with `frontend`/
 `vad.yaml`) provides native GigaAM-v4 VAD on the same 64-mel frontend and
 ONNX executor; `voice check vad` reports readiness and
 `KEPLER_VAD_ONNX`/`KEPLER_VAD_MANIFEST` override the path.
+The streaming `VadStream` (sliding window, contiguous probabilities, early
+endpoint) is checked with `tools/vad_probe --stream`.
 `tools/asr_native --info` prints the resolved
 mode, helper graph paths and streaming context.
 
@@ -659,8 +661,9 @@ Voice: `Ctrl+G` in interactive chat is push-to-talk with live transcription
 in the input line (hold while speaking, release to stop); `--mic` and
 `--mic-file FILE.wav` do a one-shot voice turn. For hands-free use
 `--hands-free` or `/hands-free [on|off|wake WORD]`: the chat records until
-silence (the turn ends on an energy VAD; when the native GigaAM VAD is
-installed it refines the clip boundaries before ASR), answers, waits for
+silence (the energy VAD ends the turn; when the native GigaAM VAD is
+installed it also stops earlier from streaming probabilities and refines the
+clip boundaries before ASR), answers, waits for
 speech playback to finish and listens again
 (half-duplex: the microphone is closed while the reply is generated and
 spoken). Tool approval in this mode is spoken too: say "yes", "no" or
@@ -852,7 +855,13 @@ same machine).
   (`src/vad.c`, package `gigaam-vad`, `tools/vad_probe`) shares the 64-mel
   frontend (`src/gigaam_mel.c`), runs 10 s windows on a 40 ms grid and uses
   the hysteresis/20 s split/30 ms padding segmenter; on CPU 2.35 s of audio
-  takes ~0.19 s and spans match onnx-asr.
+  takes ~0.19 s and spans match onnx-asr. The streaming `VadStream` scores
+  40 ms probabilities over a sliding window from 400 ms and, when a pause
+  tail stays below the negative threshold for 160 ms after speech, stops
+  `--mic`/`--hands-free` capture before the 700 ms `dict_silence` hang: on a
+  2.35 s phrase the endpoint lands at 1.68 s and capture stops at ~1.72 s
+  versus ~2.14 s on the energy fallback; verify with
+  `tools/vad_probe --stream`.
 - Vision: Qwen3.5-VL and (experimentally) Gemma 4 images via a
   separate `mmproj*.gguf` (our own encoders, no llama.cpp; preview).
   `chat --image photo.png --mmproj mmproj.gguf -p "what is this?"` (or

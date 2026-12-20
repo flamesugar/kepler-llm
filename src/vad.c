@@ -384,6 +384,40 @@ int vad_segment_probs(const float *probs, int nprobs, int step,
     return 0;
 }
 
+int vad_endpoint_probs(const float *probs, int nprobs, int step,
+                       const VadOptions *opts, int endpoint_ms) {
+    if (!probs || nprobs <= 0 || step <= 0) return 0;
+    VadOptions def;
+    if (!opts) { vad_options_default(&def); opts = &def; }
+    double threshold = opts->threshold;
+    double neg = opts->neg_threshold;
+    if (neg <= 0.0) {
+        neg = threshold - 0.15;
+        if (neg < 0.01) neg = 0.01;
+    }
+    int64_t min_speech = (int64_t)opts->min_speech_ms * VAD_RATE / 1000;
+    int64_t endpoint = endpoint_ms > 0
+                           ? (int64_t)endpoint_ms * VAD_RATE / 1000 : 0;
+    int64_t start = -1, silence_start = -1;
+    int at_endpoint = 0;
+    for (int i = 0; i < nprobs; i++) {
+        int64_t sample = (int64_t)i * step;
+        double p = (double)probs[i];
+        if (p >= threshold) {
+            silence_start = -1;
+            at_endpoint = 0;        // speech resumed: the tail is not a pause
+            if (start == -1) start = sample;
+        } else if (p < neg) {
+            if (start == -1) continue;
+            if (silence_start == -1) silence_start = sample;
+            int64_t low = sample + step - silence_start;
+            if (low >= endpoint && silence_start - start > min_speech)
+                at_endpoint = 1;
+        }
+    }
+    return at_endpoint;
+}
+
 // ---- inference ------------------------------------------------------------
 
 static int probs_push(float **probs, int *n, int *cap, const float *vals,
@@ -402,6 +436,40 @@ static int probs_push(float **probs, int *n, int *cap, const float *vals,
     return 0;
 }
 
+// Run the VAD graph on one feature window and return its logits tensor.
+// `width` must hold at least GIGAAM_NFFT samples; the tensor stays owned by
+// the executor until the next graph run.
+static int graph_run(VadEngine *v, const float *pcm, int width,
+                     const OtTensor **out, char *err, size_t cap_err) {
+    int T = 0;
+    float *feat = gigam_mel_features(&v->melbank, pcm, width, &T);
+    if (!feat || T < 1) {
+        free(feat);
+        snprintf(err, cap_err, "vad: feature extraction failed");
+        return -1;
+    }
+    int64_t fd[3] = { 1, GIGAAM_NMEL, T };
+    int64_t ld[1] = { 1 };
+    int64_t lv = T;
+    OnnxExec *x = v->pipe.exec;
+    int rc = ox_set_input(x, v->in_feat, ONNX_FLOAT, fd, 3, feat);
+    if (!rc) rc = ox_set_input(x, v->in_len, ONNX_INT64, ld, 1, &lv);
+    if (!rc) rc = ox_run(x, err, cap_err);
+    free(feat);
+    if (rc) {
+        if (!err[0]) snprintf(err, cap_err, "vad: graph run failed");
+        return -1;
+    }
+    const OtTensor *o = ox_get(x, v->out_logits);
+    if (!o || o->dtype != ONNX_FLOAT || !o->data || o->nelem == 0) {
+        snprintf(err, cap_err, "vad: graph produced no '%s' tensor",
+                 v->out_logits);
+        return -1;
+    }
+    *out = o;
+    return 0;
+}
+
 static int run_window(VadEngine *v, const float *pcm, int n, int start,
                       float **probs, int *nprobs, int *cap,
                       char *err, size_t cap_err) {
@@ -413,31 +481,8 @@ static int run_window(VadEngine *v, const float *pcm, int n, int start,
     int lengths = frames;
     if (lengths <= 0) return 0;
 
-    int T = 0;
-    float *feat = gigam_mel_features(&v->melbank, pcm + start, width, &T);
-    if (!feat || T < lengths) {
-        free(feat);
-        snprintf(err, cap_err, "vad: feature extraction failed");
-        return -1;
-    }
-    int64_t fd[3] = { 1, GIGAAM_NMEL, lengths };
-    int64_t ld[1] = { 1 };
-    int64_t lv = lengths;
-    OnnxExec *x = v->pipe.exec;
-    int rc = ox_set_input(x, v->in_feat, ONNX_FLOAT, fd, 3, feat);
-    if (!rc) rc = ox_set_input(x, v->in_len, ONNX_INT64, ld, 1, &lv);
-    if (!rc) rc = ox_run(x, err, cap_err);
-    free(feat);
-    if (rc) {
-        if (!err[0]) snprintf(err, cap_err, "vad: graph run failed");
-        return -1;
-    }
-    const OtTensor *out = ox_get(x, v->out_logits);
-    if (!out || out->dtype != ONNX_FLOAT || !out->data || out->nelem == 0) {
-        snprintf(err, cap_err, "vad: graph produced no '%s' tensor",
-                 v->out_logits);
-        return -1;
-    }
+    const OtTensor *out = NULL;
+    if (graph_run(v, pcm + start, width, &out, err, cap_err)) return -1;
     int steps = (int)out->nelem;
     int model_valid = (lengths + 3) / 4;
     if (model_valid > steps) model_valid = steps;
@@ -532,4 +577,201 @@ void vad_result_free(VadResult *r) {
     free(r->spans);
     free(r->probs);
     memset(r, 0, sizeof *r);
+}
+
+// ---- streaming VAD ---------------------------------------------------------
+
+#define VAD_STREAM_MIN_MS 400
+
+void vad_stream_options_default(VadStreamOptions *o) {
+    if (!o) return;
+    vad_options_default(&o->vad);
+    o->window_ms = 1000;
+    o->hop_ms = 160;
+    o->endpoint_ms = 160;
+}
+
+struct VadStream {
+    VadEngine *v;
+    VadStreamOptions o;
+    int step;
+    int win_steps;
+    int hop_steps;
+    int cap;                // ring capacity: window + one pending grid step
+    float *ring;
+    float *win;
+    int64_t total;          // samples pushed
+    int has_run;
+    int failed;
+    int64_t next_step;      // next global grid step to emit
+    float *probs;           // contiguous probability history
+    int nprobs, pcap;
+    float last_prob;
+    int endpoint;
+};
+
+VadStream *vad_stream_open(VadEngine *v, const VadStreamOptions *opts,
+                           char *err, size_t cap) {
+    if (!vad_ready(v)) {
+        if (err && cap) snprintf(err, cap, "vad: engine not ready");
+        return NULL;
+    }
+    VadStreamOptions o;
+    if (opts) o = *opts;
+    else vad_stream_options_default(&o);
+    if (o.window_ms < VAD_STREAM_MIN_MS || o.window_ms % 40 ||
+        o.hop_ms < 40 || o.hop_ms % 40 || o.endpoint_ms < 0) {
+        if (err && cap) snprintf(err, cap, "vad: invalid stream options");
+        return NULL;
+    }
+    VadStream *s = calloc(1, sizeof *s);
+    if (!s) {
+        if (err && cap) snprintf(err, cap, "vad: oom");
+        return NULL;
+    }
+    s->v = v;
+    s->o = o;
+    s->step = VAD_FRAME_STEP;
+    s->win_steps = o.window_ms / 40;
+    s->hop_steps = o.hop_ms / 40;
+    s->cap = s->win_steps * s->step + s->step;
+    s->ring = calloc((size_t)s->cap, sizeof *s->ring);
+    s->win = calloc((size_t)(s->win_steps * s->step), sizeof *s->win);
+    if (!s->ring || !s->win) {
+        free(s->ring);
+        free(s->win);
+        free(s);
+        if (err && cap) snprintf(err, cap, "vad: oom");
+        return NULL;
+    }
+    s->last_prob = -1.0f;
+    return s;
+}
+
+void vad_stream_close(VadStream *s) {
+    if (!s) return;
+    free(s->ring);
+    free(s->win);
+    free(s->probs);
+    free(s);
+}
+
+static int stream_push(VadStream *s, const short *spcm, const float *fpcm,
+                       int n, char *err, size_t cap) {
+    if (!s) {
+        if (err && cap) snprintf(err, cap, "vad: null stream");
+        return -1;
+    }
+    if (s->failed) {
+        if (err && cap) snprintf(err, cap, "vad: stream failed");
+        return -1;
+    }
+    if (n < 0 || (n > 0 && !spcm && !fpcm)) {
+        if (err && cap) snprintf(err, cap, "vad: invalid samples");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        int64_t idx = (s->total + i) % s->cap;
+        s->ring[idx] = fpcm ? fpcm[i] : (float)spcm[i] / 32768.0f;
+    }
+    s->total += n;
+    return 0;
+}
+
+int vad_stream_push(VadStream *s, const float *pcm, int n,
+                    char *err, size_t cap) {
+    return stream_push(s, NULL, pcm, n, err, cap);
+}
+
+int vad_stream_push_pcm(VadStream *s, const short *pcm, int n,
+                        char *err, size_t cap) {
+    return stream_push(s, pcm, NULL, n, err, cap);
+}
+
+int vad_stream_step(VadStream *s, char *err, size_t cap) {
+    if (!s) {
+        if (err && cap) snprintf(err, cap, "vad: null stream");
+        return -1;
+    }
+    if (s->failed) {
+        if (err && cap) snprintf(err, cap, "vad: stream failed");
+        return -1;
+    }
+    const int min_steps = VAD_STREAM_MIN_MS / 40;
+    int64_t avail = s->total / s->step;
+    if (avail < min_steps) return 0;
+    if (s->has_run && avail - s->next_step < s->hop_steps) return 0;
+
+    int wsteps = avail < s->win_steps ? (int)avail : s->win_steps;
+    if (wsteps < min_steps) return 0;
+    int64_t win_start = avail - wsteps;
+    if (!s->has_run || s->next_step < win_start) {
+        s->nprobs = 0;
+        s->next_step = win_start;
+        s->endpoint = 0;
+    }
+    if (s->next_step >= avail) return 0;
+
+    int width = wsteps * s->step;
+    int64_t start_sample = win_start * s->step;
+    for (int k = 0; k < width; k++)
+        s->win[k] = s->ring[(start_sample + k) % s->cap];
+
+    const OtTensor *out = NULL;
+    if (graph_run(s->v, s->win, width, &out, err, cap)) {
+        s->failed = 1;
+        return -1;
+    }
+    int T = (width - GIGAAM_NFFT) / GIGAAM_HOP + 1;
+    int valid = (T + 3) / 4;
+    if (valid > (int)out->nelem) valid = (int)out->nelem;
+    if (valid < wsteps) {
+        s->failed = 1;
+        if (err && cap) snprintf(err, cap, "vad: stream output too short");
+        return -1;
+    }
+
+    int count = (int)(avail - s->next_step);
+    if (s->nprobs + count > s->pcap) {
+        int nc = s->pcap ? s->pcap : 64;
+        while (nc < s->nprobs + count) nc *= 2;
+        float *np = realloc(s->probs, (size_t)nc * sizeof *np);
+        if (!np) {
+            s->failed = 1;
+            if (err && cap) snprintf(err, cap, "vad: oom");
+            return -1;
+        }
+        s->probs = np;
+        s->pcap = nc;
+    }
+    const float *logits = out->data;
+    int64_t g = s->next_step;
+    for (int64_t k = g; k < avail; k++) {
+        int idx = (int)(k - win_start);
+        if (idx < 0 || idx >= valid) {
+            s->failed = 1;
+            if (err && cap) snprintf(err, cap, "vad: stream grid mismatch");
+            return -1;
+        }
+        float p = 1.0f / (1.0f + expf(-logits[idx]));
+        s->probs[s->nprobs++] = p;
+        s->last_prob = p;
+    }
+    s->next_step = avail;
+    s->has_run = 1;
+    s->endpoint = vad_endpoint_probs(s->probs, s->nprobs, s->step,
+                                     &s->o.vad, s->o.endpoint_ms);
+    return 1;
+}
+
+int vad_stream_endpoint(const VadStream *s) {
+    return s ? s->endpoint : 0;
+}
+
+float vad_stream_last_prob(const VadStream *s) {
+    return s ? s->last_prob : -1.0f;
+}
+
+int vad_stream_nprobs(const VadStream *s) {
+    return s ? s->nprobs : 0;
 }

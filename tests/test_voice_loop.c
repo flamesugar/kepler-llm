@@ -108,6 +108,7 @@ int main(void) {
     unsetenv("KEPLER_ASR_NATIVE");
     unsetenv("KEPLER_VAD_ONNX");
     unsetenv("KEPLER_VAD_MANIFEST");
+    setenv("KEPLER_VAD", "0", 1);   // deterministic energy fallback
 
     ChatConfig cfg;
     chatc_defaults(&cfg);

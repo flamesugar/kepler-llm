@@ -68,6 +68,22 @@ int audio_record_until_silence_ex(AudioCapture *cap, int rate, int max_ms,
                                   int hang_ms, AudioClip *out,
                                   int (*stop_poll)(void *), void *ctx);
 
+// Per-block hook for live capture decisions. Called on the caller's thread
+// after each captured block is classified. `speech` becomes 1 once the energy
+// VAD armed on speech; `silence_ms` is the current trailing silence while
+// speaking (0 before speech and while holding). Returning non-zero ends the
+// recording immediately; used for native VAD early endpointing. May be NULL.
+typedef int (*AudioBlockProbe)(void *ctx, const short *pcm, int n,
+                               int speech, int silence_ms);
+
+// Same as audio_record_until_silence_ex, plus a per-block probe. Returning
+// non-zero from `probe` stops capture before `hang_ms` (the caller already
+// provides a conservative hang fallback). `probe` may be NULL.
+int audio_record_until_silence_probe(AudioCapture *cap, int rate, int max_ms,
+                                     int hang_ms, AudioClip *out,
+                                     int (*stop_poll)(void *), void *ctx,
+                                     AudioBlockProbe probe, void *probe_ctx);
+
 // Hold-to-talk capture: record until `stop_poll` returns non-zero or `max_ms`
 // elapses; silence pauses do not end the turn. VAD still trims leading and
 // trailing silence when the clip is finished.

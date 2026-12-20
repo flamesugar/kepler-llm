@@ -1196,10 +1196,11 @@ seed        1234
 
 - `--mic` — одна фраза до паузы; `--mic-file FILE.wav` — готовый WAV.
   Конец фразы определяет дешёвый энергетический VAD в `audio_capture`
-  (`dict_silence`, 20 мс кадры); если установлен нативный GigaAM VAD, он
-  дополнительно уточняет границы готовой записи перед ASR, а без модели
-  остаётся энергетическая обрезка. `KEPLER_VAD=0` отключает нативный VAD
-  явно.
+  (`dict_silence`, 20 мс кадры). Если установлен нативный GigaAM VAD, запись
+  дополнительно прерывается раньше по потоковым вероятностям (`VadStream`,
+  окно 640 мс, шаг 80 мс, минимум речи 150 мс, 160 мс тишины модели), а
+  затем границы готовой записи уточняются тем же VAD перед ASR; без модели
+  или с `KEPLER_VAD=0` остаётся порог `dict_silence`.
   `--hands-free` (или `/hands-free [on|off|wake WORD]`) — цикл без рук:
   запись до тишины (`dict_silence`), ход, ожидание конца озвучки, снова
   запись. Полудуплекс: во время генерации и речи микрофон закрыт.
@@ -1294,11 +1295,22 @@ seed        1234
   `~/.local/share/kepler/vad/` (`kepler.json`, `graph` по умолчанию
   `vad.onnx`) или в HF-кэше `istupakov/gigaam-vad-onnx`; ключи манифеста
   `audio_input`/`length_input`/`logits_output` по умолчанию
-  `features`/`lengths`/`logits`, бэкенд — `KEPLER_VAD_GPU`. Проверка на
-  WAV: `tools/vad_probe [--model DIR|FILE] [--json] [--probs] FILE.wav`
-  (спаны в сэмплах/секундах, вероятности, `--info`). На CPU 2.35-секундная
-  фраза обрабатывается за ~0.19 с, 8.7-секундная — за ~0.72 с; спаны и
-  средние вероятности совпадают с эталоном onnx-asr.
+  `features`/`lengths`/`logits`, бэкенд — `KEPLER_VAD_GPU`. Для раннего
+  завершения фразы есть инкрементальный `VadStream`
+  (`vad_stream_open`/`vad_stream_push_pcm`/`vad_stream_step`/`vad_stream_endpoint`):
+  скользящее окно от 400 мс (по умолчанию 1000 мс) с шагом `hop_ms` по
+  сетке 40 мс, непрерывная история вероятностей и проверка хвоста
+  `vad_endpoint_probs` — речь дольше `min_speech_ms`, затем не меньше
+  `endpoint_ms` (по умолчанию 160 мс) вероятностей ниже отрицательного
+  порога; возобновление речи сбрасывает endpoint. Проверка на WAV:
+  `tools/vad_probe [--model DIR|FILE] [--json] [--probs] FILE.wav`, для
+  потока — `--stream [--stream-window MS] [--stream-hop MS]
+  [--endpoint MS]` (выводит время первого endpoint и вероятности по шагам);
+  `--info` печатает контракт графа. На CPU 2.35-секундная фраза
+  обрабатывается за ~0.19 с, 8.7-секундная — за ~0.72 с; спаны и средние
+  вероятности совпадают с эталоном onnx-asr, а `vad_probe --stream` находит
+  endpoint на 1.68 с (речь до ~1.51 с) за ~0.82 с при окне 400 мс
+  (1.2 с при 640 мс, 1.7 с при 1000 мс).
 - Нативный TTS: VITS на том же ONNX-исполнителе. По умолчанию
   мультиспикерный `ru_vits` (`model.onnx`, `vocab.json`, `config.json` в
   `~/.local/share/kepler/tts/ru_vits` или `KEPLER_TTS_ONNX/VOCAB/CONFIG`);

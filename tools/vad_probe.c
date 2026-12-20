@@ -2,11 +2,14 @@
 //
 //   vad_probe [--model DIR|FILE] [--threshold X] [--min-speech MS]
 //             [--min-silence MS] [--pad MS] [--max-speech S] [--probs]
-//             [--json] FILE.wav
+//             [--stream [--stream-window MS] [--stream-hop MS]
+//             [--endpoint MS]] [--json] FILE.wav
 //   vad_probe --info [--model DIR|FILE]
 //
 // Prints speech spans in samples and seconds plus probability diagnostics.
-// onnxruntime is never involved.
+// --stream feeds the clip in 20 ms blocks through VadStream and reports
+// incremental probabilities and the first early endpoint instead of running
+// the offline detector. onnxruntime is never involved.
 #include "audio_capture.h"
 #include "vad.h"
 
@@ -25,18 +28,28 @@ static void usage(const char *exe) {
     fprintf(stderr,
             "usage: %s [--model DIR|FILE] [--threshold X] [--min-speech MS]\n"
             "          [--min-silence MS] [--pad MS] [--max-speech S]\n"
-            "          [--probs] [--json] [--info] FILE.wav\n", exe);
+            "          [--probs] [--stream [--stream-window MS]"
+            " [--stream-hop MS] [--endpoint MS]]\n"
+            "          [--json] [--info] FILE.wav\n", exe);
 }
 
 int main(int argc, char **argv) {
     const char *model = NULL, *wav = NULL;
     VadOptions opts;
     vad_options_default(&opts);
-    int info = 0, json = 0, show_probs = 0;
+    int info = 0, json = 0, show_probs = 0, stream = 0;
+    int stream_window = 0, stream_hop = 0, endpoint_ms = -1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--info")) info = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--probs")) show_probs = 1;
+        else if (!strcmp(argv[i], "--stream")) stream = 1;
+        else if (!strcmp(argv[i], "--stream-window") && i + 1 < argc)
+            stream_window = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--stream-hop") && i + 1 < argc)
+            stream_hop = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--endpoint") && i + 1 < argc)
+            endpoint_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--model") && i + 1 < argc) model = argv[++i];
         else if (!strcmp(argv[i], "--threshold") && i + 1 < argc)
             opts.threshold = atof(argv[++i]);
@@ -87,6 +100,65 @@ int main(int argc, char **argv) {
     }
     VadResult r;
     double t2 = now_s();
+    if (stream) {
+        VadStreamOptions so;
+        vad_stream_options_default(&so);
+        if (stream_window > 0) so.window_ms = stream_window;
+        if (stream_hop > 0) so.hop_ms = stream_hop;
+        if (endpoint_ms >= 0) so.endpoint_ms = endpoint_ms;
+        VadStream *st = vad_stream_open(v, &so, err, sizeof err);
+        if (!st) {
+            fprintf(stderr, "vad_probe: %s\n", err);
+            free(pcm);
+            vad_close(v);
+            return 1;
+        }
+        int block = 16000 / 50;   // 20 ms
+        int runs = 0, endpoint_at = -1;
+        float last = -1.0f;
+        for (int off = 0; off < n; off += block) {
+            int m = n - off < block ? n - off : block;
+            int sr = vad_stream_push_pcm(st, pcm + off, m, err, sizeof err);
+            if (!sr) sr = vad_stream_step(st, err, sizeof err);
+            if (sr < 0) {
+                fprintf(stderr, "vad_probe: %s\n", err);
+                vad_stream_close(st);
+                free(pcm);
+                vad_close(v);
+                return 1;
+            }
+            if (sr > 0) {
+                runs++;
+                last = vad_stream_last_prob(st);
+                if (endpoint_at < 0 && vad_stream_endpoint(st))
+                    endpoint_at = off + m;
+                if (show_probs && !json)
+                    printf("  %d %.6f%s\n", off + m, (double)last,
+                           endpoint_at == off + m ? " endpoint" : "");
+            }
+        }
+        int nprobs = vad_stream_nprobs(st);
+        double t3 = now_s();
+        if (json) {
+            printf("{\"samples\":%d,\"duration\":%.3f,\"elapsed\":%.3f,"
+                   "\"stream\":true,\"runs\":%d,\"probs\":%d,"
+                   "\"endpoint_sample\":%d,\"last_prob\":%.6f}\n",
+                   n, (double)n / 16000.0, t3 - t2, runs, nprobs,
+                   endpoint_at, (double)last);
+        } else {
+            printf("stream N %d dur %.3f runs %d probs %d endpoint %d "
+                   "(%.3f s) last %.6f\n", n, (double)n / 16000.0, runs,
+                   nprobs, endpoint_at,
+                   endpoint_at >= 0 ? (double)endpoint_at / 16000.0 : -1.0,
+                   (double)last);
+            printf("[vad_probe] open %.2f s, stream %.2f s "
+                   "(%.3f s audio)\n", t1 - t0, t3 - t2, (double)n / 16000.0);
+        }
+        vad_stream_close(st);
+        free(pcm);
+        vad_close(v);
+        return 0;
+    }
     int rc = vad_detect_pcm(v, pcm, n, &opts, &r, err, sizeof err);
     double t3 = now_s();
     if (rc) {

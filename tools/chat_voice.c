@@ -118,6 +118,37 @@ static VadEngine *native_vad_get(int ru, int log) {
     return g_vad;
 }
 
+// Streaming VAD early endpoint for silence-terminated listening. The energy
+// VAD still owns the 700 ms hang fallback; while speaking, blocks are fed
+// into a native VadStream and, once the energy VAD reports a short silence,
+// a model step confirms the endpoint from the tail probabilities. This trims
+// the fixed pause when the native model is installed and changes nothing
+// when it is not (or with KEPLER_VAD=0).
+#define VOICE_EARLY_PROBE_MS 80
+
+typedef struct {
+    VadStream *stream;
+    int failed;
+} VoiceEarlyVad;
+
+static int voice_early_vad_block(void *ctx, const short *pcm, int n,
+                                 int speech, int silence_ms) {
+    VoiceEarlyVad *e = ctx;
+    if (!e || !e->stream || e->failed) return 0;
+    char err[256] = {0};
+    if (vad_stream_push_pcm(e->stream, pcm, n, err, sizeof err)) {
+        e->failed = 1;
+        return 0;
+    }
+    if (!speech || silence_ms < VOICE_EARLY_PROBE_MS) return 0;
+    int r = vad_stream_step(e->stream, err, sizeof err);
+    if (r < 0) {
+        e->failed = 1;
+        return 0;
+    }
+    return r > 0 && vad_stream_endpoint(e->stream);
+}
+
 static void native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
     if (!clip || clip->n <= 0 || clip->rate != 16000) return;
     VadEngine *v = native_vad_get(voice_ru(cfg), 1);
@@ -405,9 +436,32 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     else if (push_to_talk && stop_poll)
         rc = audio_record_push_to_talk(cap, 16000, max_ms, &clip,
                                        stop_poll, ctx);
-    else
-        rc = audio_record_until_silence_ex(cap, 16000, max_ms, hang, &clip,
-                                           stop_poll, ctx);
+    else {
+        VoiceEarlyVad early = {0};
+        VadEngine *v = native_vad_get(ru, 1);
+        if (v) {
+            VadStreamOptions vo;
+            vad_stream_options_default(&vo);
+            vo.window_ms = 640;  // short context: cheap enough to run inside a pause
+            vo.hop_ms = 80;      // recheck quickly while a pause holds
+            vo.vad.min_speech_ms = 150;  // match the energy VAD's minimum burst
+            char verr[256] = {0};
+            early.stream = vad_stream_open(v, &vo, verr, sizeof verr);
+            if (!early.stream)
+                chat_log(ru ? "[voice: потоковый VAD недоступен: %s]\n"
+                            : "[voice: streaming VAD unavailable: %s]\n",
+                         verr);
+        }
+        if (early.stream)
+            rc = audio_record_until_silence_probe(cap, 16000, max_ms, hang,
+                                                  &clip, stop_poll, ctx,
+                                                  voice_early_vad_block,
+                                                  &early);
+        else
+            rc = audio_record_until_silence_ex(cap, 16000, max_ms, hang,
+                                               &clip, stop_poll, ctx);
+        if (early.stream) vad_stream_close(early.stream);
+    }
     if (streaming) voice_stream_stop(&vs);
     audio_capture_close(cap);
     if (!rc && clip.n > 0) native_vad_trim(&clip, cfg);
