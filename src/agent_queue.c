@@ -144,6 +144,12 @@ static void fmt_delta(long long sec, char *out, size_t cap) {
 // Shell-like rendering for human output (informational only; execution always
 // uses argv directly). Safe word characters stay bare, everything else is
 // single-quoted with '\'' for embedded quotes.
+static const volatile sig_atomic_t *g_q_cancel_flag;
+
+void agent_queue_set_cancel_flag(const volatile sig_atomic_t *flag) {
+    g_q_cancel_flag = flag;
+}
+
 static char *argv_join(char *const *argv, int argc) {
     KlBuf b = {0};
     for (int i = 0; i < argc; i++) {
@@ -1079,11 +1085,13 @@ static int drain_fd(int *fdp, CatchRing *r) {
 // *error (and possibly *output) set for an internal setup failure.
 static int q_exec_impl(char *const *argv, long long timeout_s, int split,
                        long long out_cap, long long err_cap, int *exit_code,
-                       char **output, char **stderr_out, char **error) {
+                       char **output, char **stderr_out, char **error,
+                       int *interrupted) {
     *output = NULL;
     if (stderr_out) *stderr_out = NULL;
     *error = NULL;
     *exit_code = 127;
+    if (interrupted) *interrupted = 0;
     int outp[2] = { -1, -1 }, errp[2] = { -1, -1 },
         datap[2] = { -1, -1 };
     CatchRing ro = {0}, re = {0};
@@ -1152,13 +1160,14 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
     }
 
     long long deadline = kl_mono_ms() + timeout_s * 1000;
-    int status = 0, done = 0, timed_out = 0;
+    int status = 0, done = 0, timed_out = 0, cancelled = 0;
     for (;;) {
         drain_fd(&outfd, &ro);
         if (errfd >= 0) drain_fd(&errfd, &re);
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) { done = 1; break; }
         if (w < 0 && errno != EINTR) { done = 1; break; }
+        if (g_q_cancel_flag && *g_q_cancel_flag) { cancelled = 1; break; }
         if (kl_mono_ms() >= deadline) { timed_out = 1; break; }
         long long rem = deadline - kl_mono_ms();
         if (rem > 50) rem = 50;
@@ -1220,9 +1229,14 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
     free(eb);
     *output = ob;
 
+    if (interrupted) *interrupted = cancelled;
     if (exec_errno > 0) {
         *exit_code = 127;
         *error = kl_asprintf("exec failed: %s", strerror(exec_errno));
+    } else if (cancelled) {
+        if (WIFSIGNALED(status)) *exit_code = -WTERMSIG(status);
+        else *exit_code = 143;
+        *error = strdup("interrupted");
     } else if (timed_out) {
         if (WIFSIGNALED(status)) *exit_code = -WTERMSIG(status);
         else *exit_code = 124;
@@ -1278,9 +1292,9 @@ fail:
 }
 
 static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
-                  char **output, char **error) {
+                  char **output, char **error, int *interrupted) {
     return q_exec_impl(argv, timeout_s, 0, Q_TAIL_CAP, 0, exit_code, output,
-                       NULL, error);
+                       NULL, error, interrupted);
 }
 
 static char *sanitize_error_text(const char *s) {
@@ -1395,14 +1409,17 @@ static int parse_agent_response(const char *s, int *doc_exit, char **answer,
 // output on failure); the stored error is the JSON error or a concrete
 // exec/timeout/parse failure.
 static int q_exec_agent(char *const *argv, long long timeout_s,
-                        int *exit_code, char **output, char **error) {
+                        int *exit_code, char **output, char **error,
+                        int *interrupted) {
     *output = NULL;
     *error = NULL;
     *exit_code = 127;
+    if (interrupted) *interrupted = 0;
     int child_exit = 127;
     char *child_err = NULL, *stdout_tail = NULL, *stderr_tail = NULL;
     int rc = q_exec_impl(argv, timeout_s, 1, Q_AGENT_CAPTURE, Q_MAX_OUTPUT,
-                         &child_exit, &stdout_tail, &stderr_tail, &child_err);
+                         &child_exit, &stdout_tail, &stderr_tail, &child_err,
+                         interrupted);
     if (rc != 0) {
         *error = child_err ? child_err : strdup("ERROR: out of memory.");
         child_err = NULL;
@@ -2265,6 +2282,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
     }
 
     while (st.ran < max_tasks) {
+        if (g_q_cancel_flag && *g_q_cancel_flag) break;
         int lock = q_lock_store(dir, err);
         if (lock < 0) goto done;
         TaskList list;
@@ -2340,10 +2358,12 @@ static int queue_run_impl(long long now, int max_tasks, int json,
 
         int exit_code = 127;
         char *output = NULL, *error = NULL;
+        int interrupted = 0;
         int rr = is_agent
                      ? q_exec_agent(argv_run, timeout, &exit_code, &output,
-                                    &error)
-                     : q_exec(argv_run, timeout, &exit_code, &output, &error);
+                                    &error, &interrupted)
+                     : q_exec(argv_run, timeout, &exit_code, &output, &error,
+                              &interrupted);
         if (rr != 0 || !output || !error) {
             exit_code = 127;
             if (!error) error = strdup("ERROR: out of memory.");
@@ -2394,6 +2414,37 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             close(lock);
             free(output);
             free(error);
+            free(cmd);
+            continue;
+        }
+        if (interrupted) {
+            // Graceful worker shutdown: do not consume the attempt; the task
+            // stays pending and runs again on the next tick/start.
+            free(output);
+            output = NULL;
+            free(error);
+            error = NULL;
+            if (cur->attempts > 0) cur->attempts--;
+            cur->exit_code = 0;
+            cur->due = now;
+            st.retried++;
+            set_str(&cur->status, strdup("pending"));
+            set_str(&cur->error, strdup("interrupted before completion"));
+            set_str(&cur->output, strdup(""));
+            if (!cur->status || !cur->error || !cur->output) goto run_oom;
+            if (!json &&
+                kl_buf_addf(&human, "task #%lld interrupted, left pending: %s\n",
+                            id, cmd) != 0)
+                goto run_oom;
+            cur->updated = now;
+            if (write_tasks(&list, dir, err) != 0) {
+                tasks_free(&list);
+                close(lock);
+                free(cmd);
+                goto done;
+            }
+            tasks_free(&list);
+            close(lock);
             free(cmd);
             continue;
         }

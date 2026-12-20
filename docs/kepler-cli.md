@@ -741,11 +741,15 @@ day-of-week` в локальном времени: `*`, списки через 
 `READY=1` после захвата блокировки, `WATCHDOG=1` на каждом тике и во время
 сна (шаг — половина `WATCHDOG_USEC`, не меньше 10 мс) и `STOPPING=1` перед
 выходом; ошибка отправки не фатальна. Кроме напоминаний `daemon` удерживает
-блокировку очереди `worker.lock` и на каждом тике вызывает обработку
-`kepler queue run` (см. ниже); если лок уже занят другим воркером, он пишет
-в stderr `kepler daemon: queue disabled: ...` и продолжает работать только
-с напоминаниями. Готовый юнит — `contrib/kepler-daemon.service`
-(`Type=notify`, `WatchdogSec=120`).
+блокировку очереди `worker.lock` и на каждом тике запускает обработку
+`kepler queue run` (см. ниже) в отдельном фоновом потоке, поэтому долгая
+задача не задерживает напоминания и `WATCHDOG=1`; если лок уже занят другим
+воркером, он пишет в stderr `kepler daemon: queue disabled: ...` и
+продолжает работать только с напоминаниями. По `SIGINT`/`SIGTERM` демон
+прерывает дочерний процесс выполняющейся задачи (SIGTERM, затем SIGKILL),
+дожидается записи результата и оставляет задачу `pending` с ошибкой
+`interrupted before completion` без расхода попытки. Готовый юнит —
+`contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
 
 JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;
@@ -869,9 +873,10 @@ mode, max steps, policy, allow tools, auto, model/ctx/npred при наличи�
 увеличится `cancelled`); `clear` оставляет только активные.
 
 `queue run` (и `kepler daemon`, удерживающий `worker.lock` на всё время
-работы) выполняет созревшие задачи (`due <= now`) по одной в собственной
-процессной группе. Ненулевой выход, смерть от сигнала, ошибка `exec`
-(`exit_code` 127, `exec failed: ...`) или таймаут (SIGTERM всей группе,
+работы и выполняющий задачи в фоновом потоке) выполняет созревшие задачи
+(`due <= now`) по одной в собственной процессной группе. Ненулевой выход,
+смерть от сигнала, ошибка `exec` (`exit_code` 127, `exec failed: ...`) или
+таймаут (SIGTERM всей группе,
 через 200 мс SIGKILL; `error` — `timed out after Ns`, `exit_code` —
 отрицательный номер сигнала либо 124) считаются неудачной попыткой: пока
 `attempts < max_attempts`, задача возвращается в `pending` с задержкой
@@ -882,7 +887,11 @@ mode, max steps, policy, allow tools, auto, model/ctx/npred при наличи�
 если попытки исчерпаны — `failed` с `error="interrupted before
 completion"`, иначе `pending` с `due=now` и той же ошибкой, после чего
 может выполниться в этом же запуске; счётчик `recovered` показывает число
-таких задач. `run --max-tasks N` ограничивает число выполнений за запуск.
+таких задач. Прерванная штатным завершением `daemon` задача (сигнал
+`SIGINT`/`SIGTERM`) не считается неудачной попыткой: попытка возвращается,
+задача остаётся `pending` с `due=now` и `error="interrupted before
+completion"`, чтобы выполниться после следующего запуска. `run --max-tasks
+N` ограничивает число выполнений за запуск.
 Если задачи нет в хранилище к моменту завершения команды (её отменили во
 время работы), результат отбрасывается.
 

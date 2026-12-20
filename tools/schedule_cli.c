@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -509,10 +510,76 @@ int schedule_cmd(int argc, char **argv, int json) {
 // ---- foreground daemon -----------------------------------------------------
 
 static volatile sig_atomic_t g_sched_stop;
+static pthread_mutex_t g_print_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_queue_cv = PTHREAD_COND_INITIALIZER;
+static int g_queue_tick;
+static int g_queue_stop;
+static int g_queue_rc;
+static volatile sig_atomic_t g_queue_cancel;
 
 static void sched_stop_handler(int sig) {
     (void)sig;
     g_sched_stop = 1;
+    g_queue_cancel = 1;
+}
+
+static void print_stdout_locked(const char *s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_print_mu);
+    fputs(s, stdout);
+    fflush(stdout);
+    pthread_mutex_unlock(&g_print_mu);
+}
+
+typedef struct {
+    int json;
+} DaemonQueueArg;
+
+// Queue worker thread: runs due background tasks while the main loop keeps
+// delivering reminders and systemd watchdog heartbeats. The thread is the
+// only reader/writer of the queue for the daemon lifetime; store mutations
+// still use queue.lock so `kepler queue list/show/add/cancel` remain safe.
+static void *daemon_queue_worker(void *arg) {
+    DaemonQueueArg *qa = arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    sigaddset(&set, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    for (;;) {
+        pthread_mutex_lock(&g_queue_mu);
+        while (!g_queue_tick && !g_queue_stop && !g_queue_cancel)
+            pthread_cond_wait(&g_queue_cv, &g_queue_mu);
+        int stop = g_queue_stop || g_queue_cancel;
+        int run = !stop && g_queue_tick;
+        g_queue_tick = 0;
+        pthread_mutex_unlock(&g_queue_mu);
+        if (stop) break;
+        if (!run) continue;
+        char *qout = NULL, *qerr = NULL;
+        AgentQueueRunStats qst;
+        long long now = (long long)time(NULL);
+        if (agent_queue_run_locked(now, 0, qa->json, &qst, &qout, &qerr) != 0) {
+            const char *qs = qerr ? qerr : "unknown error";
+            if (!strncmp(qs, "ERROR: ", 7)) qs += 7;
+            pthread_mutex_lock(&g_print_mu);
+            fprintf(stderr, "kepler daemon: queue: %s\n", qs);
+            fflush(stderr);
+            pthread_mutex_unlock(&g_print_mu);
+            free(qerr);
+            free(qout);
+            pthread_mutex_lock(&g_queue_mu);
+            g_queue_rc = 1;
+            pthread_mutex_unlock(&g_queue_mu);
+            break;
+        }
+        free(qerr);
+        if (qout && (qst.ran > 0 || qst.recovered > 0))
+            print_stdout_locked(qout);
+        free(qout);
+    }
+    return NULL;
 }
 
 // Best-effort sd_notify(3) equivalent: send one datagram state line to the
@@ -595,13 +662,15 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
             fputs("usage: kepler daemon [--interval DURATION] [--json]\n"
                   "\n"
                   "Runs due reminders and queued tasks in a foreground loop\n"
-                  "(default interval 30s, min 1s, max 24h). Stop with\n"
-                  "Ctrl-C/SIGTERM. Only one daemon can run per schedule\n"
-                  "directory (daemon.lock); while running it also holds the\n"
-                  "queue worker lock (worker.lock) and recovers tasks left\n"
-                  "running by a crashed worker. Under systemd (NOTIFY_SOCKET\n"
-                  "set) it sends READY=1, WATCHDOG=1 heartbeats honoring\n"
-                  "WATCHDOG_USEC, and STOPPING=1 on exit.\n", stdout);
+                  "(default interval 30s, min 1s, max 24h). Queued tasks run\n"
+                  "on a background worker thread so reminders and watchdog\n"
+                  "heartbeats keep flowing; Ctrl-C/SIGTERM interrupts a\n"
+                  "running child and leaves its task pending. Only one daemon\n"
+                  "can run per schedule directory (daemon.lock); while\n"
+                  "running it also holds the queue worker lock (worker.lock)\n"
+                  "and recovers tasks left running by a crashed worker. Under\n"
+                  "systemd (NOTIFY_SOCKET set) it sends READY=1, WATCHDOG=1\n"
+                  "heartbeats honoring WATCHDOG_USEC, and STOPPING=1 on exit.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -642,6 +711,12 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     }
 
     g_sched_stop = 0;
+    g_queue_cancel = 0;
+    pthread_mutex_lock(&g_queue_mu);
+    g_queue_tick = 0;
+    g_queue_stop = 0;
+    g_queue_rc = 0;
+    pthread_mutex_unlock(&g_queue_mu);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = sched_stop_handler;
@@ -670,6 +745,27 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         fprintf(stderr, "kepler daemon: cannot send READY=1 to "
                         "NOTIFY_SOCKET: %s\n", strerror(errno));
 
+    pthread_t qthr;
+    DaemonQueueArg qarg = { json };
+    int qstarted = 0;
+    if (qlock >= 0) {
+        agent_queue_set_cancel_flag(&g_queue_cancel);
+        sigset_t block, oldmask;
+        sigemptyset(&block);
+        sigaddset(&block, SIGINT);
+        sigaddset(&block, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &block, &oldmask);
+        int prc = pthread_create(&qthr, NULL, daemon_queue_worker, &qarg);
+        pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
+        if (prc == 0) {
+            qstarted = 1;
+        } else {
+            agent_queue_set_cancel_flag(NULL);
+            fprintf(stderr, "kepler daemon: queue worker thread failed: %s\n",
+                    strerror(prc));
+        }
+    }
+
     int rc = 0;
     while (!g_sched_stop) {
         long long now = (long long)time(NULL);
@@ -685,35 +781,37 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         }
         free(err);
         err = NULL;
-        if (st.fired > 0 && out) {
-            fputs(out, stdout);
-            fflush(stdout);
-        }
+        if (st.fired > 0 && out) print_stdout_locked(out);
         free(out);
-        if (qlock >= 0 && !g_sched_stop) {
-            char *qout = NULL, *qerr = NULL;
-            AgentQueueRunStats qst;
-            if (agent_queue_run_locked(now, 0, json, &qst, &qout,
-                                       &qerr) != 0) {
-                const char *qs = qerr ? qerr : "unknown error";
-                if (!strncmp(qs, "ERROR: ", 7)) qs += 7;
-                fprintf(stderr, "kepler daemon: queue: %s\n", qs);
-                free(qerr);
-                free(qout);
-                rc = 1;
-                break;
-            }
-            free(qerr);
-            if (qout && (qst.ran > 0 || qst.recovered > 0)) {
-                fputs(qout, stdout);
-                fflush(stdout);
-            }
-            free(qout);
+        int qrc = 0;
+        pthread_mutex_lock(&g_queue_mu);
+        if (g_queue_rc) {
+            qrc = 1;
+        } else if (qstarted && !g_sched_stop) {
+            g_queue_tick = 1;
+            pthread_cond_signal(&g_queue_cv);
+        }
+        pthread_mutex_unlock(&g_queue_mu);
+        if (qrc) {
+            rc = 1;
+            break;
         }
         if (!g_sched_stop) {
             sd_notify_send("WATCHDOG=1");
             daemon_sleep(interval);
         }
+    }
+    if (qstarted) {
+        pthread_mutex_lock(&g_queue_mu);
+        g_queue_stop = 1;
+        g_queue_cancel = 1;
+        pthread_cond_signal(&g_queue_cv);
+        pthread_mutex_unlock(&g_queue_mu);
+        pthread_join(qthr, NULL);
+        agent_queue_set_cancel_flag(NULL);
+        if (g_queue_rc) rc = 1;
+    } else if (qlock >= 0) {
+        agent_queue_set_cancel_flag(NULL);
     }
     sd_notify_send("STOPPING=1");
     free(path);

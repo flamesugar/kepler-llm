@@ -511,9 +511,11 @@ until attempts run out; only one worker per store runs at a time
 (`worker.lock`). A task left `running` by a crashed worker is recovered on the
 next `run`: it is rescheduled or marked `failed` with `interrupted before
 completion`. `kepler daemon` holds `worker.lock` and processes the queue on
-every tick alongside reminders; when another worker already owns the lock it
-logs a warning and keeps delivering reminders. The queue persists on disk
-across daemon restarts. Agent queue tools: `queue_list` (read-only, `limit`
+a background worker thread on every tick alongside reminders and watchdog
+heartbeats; when another worker already owns the lock it logs a warning and
+keeps delivering reminders. The queue persists on disk across daemon restarts;
+a graceful `SIGTERM` interrupts a running task and leaves it `pending` without
+consuming an attempt. Agent queue tools: `queue_list` (read-only, `limit`
 up to 500, `status` filter, available in `plan`), `queue_add`
 (prompt/mode/steps/policy/attempts/timeout, needs approval with policy
 resource `queue`) and `queue_cancel` (approval, resource `id:<N>`). `open` launches

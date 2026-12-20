@@ -247,6 +247,7 @@ int main(void) {
     char timedir[PATH_MAX], recdir[PATH_MAX], limitdir[PATH_MAX];
     char clidir[PATH_MAX], daemonq[PATH_MAX], daemons[PATH_MAX];
     char daemonq2[PATH_MAX], daemons2[PATH_MAX];
+    char daemonq3[PATH_MAX], daemons3[PATH_MAX];
     snprintf(coredir, sizeof coredir, "%s/core/store/q", root);
     snprintf(rundir, sizeof rundir, "%s/run", root);
     snprintf(retrydir, sizeof retrydir, "%s/retry", root);
@@ -258,6 +259,8 @@ int main(void) {
     snprintf(daemons, sizeof daemons, "%s/daemon/schedule", root);
     snprintf(daemonq2, sizeof daemonq2, "%s/daemon2/queue", root);
     snprintf(daemons2, sizeof daemons2, "%s/daemon2/schedule", root);
+    snprintf(daemonq3, sizeof daemonq3, "%s/daemon3/queue", root);
+    snprintf(daemons3, sizeof daemons3, "%s/daemon3/schedule", root);
     char *out = NULL, *err = NULL;
     int rc = 0;
     long long id = 0;
@@ -1124,9 +1127,122 @@ int main(void) {
         char *dhelp[] = { "--help" };
         ok(run_fn(schedule_daemon_cmd, 1, dhelp, 0, &out, &err, &rc) == 0 &&
            rc == 0 && out && has(out, "usage: kepler daemon") &&
-           has(out, "queued tasks") && has(out, "queue worker lock"),
-           "daemon: --help mentions queued tasks and worker lock");
+           has(out, "queued tasks") && has(out, "queue worker lock") &&
+           has(out, "background worker thread"),
+           "daemon: --help mentions queued tasks, worker lock and thread");
         free(out); free(err); out = err = NULL;
+    }
+
+    {   // daemon: a long queued task does not block reminders or shutdown
+        setenv("KEPLER_QUEUE_DIR", daemonq3, 1);
+        setenv("KEPLER_SCHEDULE_DIR", daemons3, 1);
+        const char *old_path = getenv("PATH");
+        char *saved_path = old_path ? strdup(old_path) : NULL;
+        char notifybin[PATH_MAX], notifypath[PATH_MAX];
+        snprintf(notifybin, sizeof notifybin, "%s/notifybin", root);
+        snprintf(notifypath, sizeof notifypath, "%s/notify-send", notifybin);
+        mkdir(notifybin, 0700);
+        ok(make_script(notifypath, "#!/bin/sh\nexit 0\n") == 0,
+           "daemon-long: create fake notify-send");
+        setenv("PATH", notifybin, 1);
+
+        char lscript[PATH_MAX], lstarted[PATH_MAX], lfinished[PATH_MAX];
+        snprintf(lscript, sizeof lscript, "%s/long-task.sh", root);
+        snprintf(lstarted, sizeof lstarted, "%s/long-started", root);
+        snprintf(lfinished, sizeof lfinished, "%s/long-finished", root);
+        ok(make_script(lscript, "#!/bin/sh\n"
+                                "printf 'started\\n' > \"$1\"\n"
+                                "/bin/sleep 30\n"
+                                "printf 'finished\\n' > \"$2\"\n") == 0,
+           "daemon-long: create long-running task script");
+        long long now = (long long)time(NULL);
+        char *largv[] = { lscript, lstarted, lfinished };
+        ok(queue_add1(largv, 3, now, 2, 60, now, &id, 0, &out, &err) == 0 &&
+           id == 1, "daemon-long: queue long task");
+        free(out); free(err); out = err = NULL;
+        long long rid = 0;
+        ok(agent_schedule_add("Long task reminder", "ping", now, 0, now,
+                              &rid, 0, &out, &err) == 0 && rid == 1,
+           "daemon-long: schedule immediate reminder");
+        free(out); free(err); out = err = NULL;
+
+        char dout[64] = "/tmp/kqueue-daemon3-XXXXXX";
+        int dofd = mkstemp(dout);
+        ok(dofd >= 0, "daemon-long: create capture file");
+        if (dofd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                dup2(dofd, STDOUT_FILENO);
+                dup2(dofd, STDERR_FILENO);
+                close(dofd);
+                char *args[] = { "--interval", "1", "--json" };
+                _exit(schedule_daemon_cmd(3, args, 0));
+            }
+            close(dofd);
+            int started = 0;
+            for (int i = 0; i < 250 && pid > 0; i++) {
+                struct stat st;
+                if (stat(lstarted, &st) == 0) { started = 1; break; }
+                sleep_ms(20);
+            }
+            ok(pid > 0 && started, "daemon-long: long task starts in worker");
+            char hist[PATH_MAX];
+            snprintf(hist, sizeof hist, "%s/history.jsonl", daemons3);
+            int fired = 0;
+            for (int i = 0; i < 400 && pid > 0; i++) {
+                char *h = NULL;
+                int hfd = open(hist, O_RDONLY);
+                if (hfd >= 0) {
+                    read_fd_all(hfd, &h);
+                    close(hfd);
+                }
+                if (h && has(h, "Long task reminder")) fired = 1;
+                free(h);
+                if (fired) break;
+                sleep_ms(20);
+            }
+            struct stat st;
+            int still_running = stat(lfinished, &st) != 0 &&
+                                stat(lstarted, &st) == 0;
+            ok(fired && still_running,
+               "daemon-long: reminder fires while long task is running");
+            if (pid > 0) {
+                kill(pid, SIGTERM);
+                int status = 0, waited = 0;
+                for (int i = 0; i < 150; i++) {
+                    pid_t w = waitpid(pid, &status, WNOHANG);
+                    if (w == pid) { waited = 1; break; }
+                    sleep_ms(20);
+                }
+                if (!waited) {
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &status, 0);
+                }
+                ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                   "daemon-long: SIGTERM interrupts running child promptly");
+            }
+            int left_pending = 0;
+            if (started) {
+                for (int i = 0; i < 50; i++) {
+                    char *so = NULL, *se = NULL;
+                    if (agent_queue_show(1, 1, &so, &se) == 0 && so &&
+                        has(so, "\"status\":\"pending\"") &&
+                        has(so, "\"attempts\":0") &&
+                        has(so, "interrupted before completion"))
+                        left_pending = 1;
+                    free(so); free(se);
+                    if (left_pending) break;
+                    sleep_ms(20);
+                }
+            }
+            ok(left_pending,
+               "daemon-long: interrupted task stays pending without attempt");
+            unlink(dout);
+        }
+        if (saved_path) { setenv("PATH", saved_path, 1); free(saved_path); }
+        else unsetenv("PATH");
     }
 
     {   // daemon degrades gracefully when another queue worker holds the lock

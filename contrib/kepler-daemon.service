@@ -10,7 +10,9 @@ Type=notify
 ExecStart=%h/.local/bin/kepler daemon
 # The daemon sends READY=1 on startup, STOPPING=1 on exit and WATCHDOG=1
 # heartbeats that respect WATCHDOG_USEC, including while sleeping between
-# ticks, so any --interval is safe with this watchdog timeout.
+# ticks and while a queued task runs on its background worker thread, so any
+# --interval is safe with this watchdog timeout. SIGTERM interrupts a running
+# task child and leaves the task pending without consuming an attempt.
 WatchdogSec=120
 Restart=on-failure
 RestartSec=5

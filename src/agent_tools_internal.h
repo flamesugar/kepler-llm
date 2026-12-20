@@ -220,6 +220,10 @@ int agent_queue_run_locked(long long now, int max_tasks, int json,
                            AgentQueueRunStats *stats, char **out, char **err);
 // Exclusive non-blocking queue worker lock; returns the held fd (>= 0) or -1.
 int agent_queue_worker_lock(char **err);
+// Optional graceful-shutdown flag polled while a task child is running: when
+// set, the child group is terminated (SIGTERM then SIGKILL) and the task is
+// left pending with its attempt not consumed. Pass NULL to clear.
+void agent_queue_set_cancel_flag(const volatile sig_atomic_t *flag);
 
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
