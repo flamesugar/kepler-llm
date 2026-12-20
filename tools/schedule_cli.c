@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "schedule_cli.h"
+#include "schedule_speak.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
@@ -65,6 +66,12 @@ static int parse_ll(const char *s, long long *out) {
     if (errno == ERANGE || end == s || *end) return -1;
     *out = v;
     return 0;
+}
+
+// True when `name` is set to a non-empty value that does not start with '0'.
+static int env_flag_on(const char *name) {
+    const char *v = getenv(name);
+    return v && *v && *v != '0';
 }
 
 static int parse_limit(const char *s, int max, int *out, const char *cmd) {
@@ -360,8 +367,10 @@ static int cmd_list(int argc, char **argv, int json) {
 }
 
 static int cmd_run(int argc, char **argv, int json) {
+    int speak = env_flag_on("KEPLER_SCHEDULE_SPEAK");
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--json")) json = 1;
+        else if (!strcmp(argv[i], "--speak")) speak = 1;
         else {
             cli_err("run: unexpected argument: %s", argv[i]);
             return 1;
@@ -369,7 +378,9 @@ static int cmd_run(int argc, char **argv, int json) {
     }
     char *out = NULL, *err = NULL;
     AgentScheduleRunStats st;
-    if (agent_schedule_run((long long)time(NULL), &st, json, &out, &err) != 0) {
+    if (agent_schedule_run_ex((long long)time(NULL), &st, json,
+                              speak ? schedule_speak_callback : NULL, NULL,
+                              &out, &err) != 0) {
         api_err(err);
         free(err);
         return 1;
@@ -672,11 +683,11 @@ static void usage(FILE *f) {
         "       --web URL | --event SPEC)\n"
         "      [--title TITLE] [--every DURATION] [--json]\n"
         "  cancel ID [--json]\n"
-        "  run [--json]                       fire due reminders once\n"
+        "  run [--speak] [--json]             fire due reminders once\n"
         "  log [--limit N] [--json]           fired-reminder history\n"
         "  next [--json]                      earliest pending due time\n"
         "  path [--json]\n"
-        "  daemon [--interval DURATION] [--json]   foreground loop\n"
+        "  daemon [--interval DURATION] [--speak] [--json]  foreground loop\n"
         "  help\n"
         "\n"
         "`kepler planner [--month YYYY-MM] [--out FILE] [--open]` renders a\n"
@@ -696,7 +707,11 @@ static void usage(FILE *f) {
         "Reminders are stored in local JSONL (default\n"
         "~/.local/share/kepler/schedule/, override KEPLER_SCHEDULE_DIR).\n"
         "`run` and `daemon` deliver due reminders with notify-send and log\n"
-        "them to history; missed repeats collapse into one firing.\n",
+        "them to history; missed repeats collapse into one firing.\n"
+        "--speak (or KEPLER_SCHEDULE_SPEAK=1) also announces fired reminders\n"
+        "through the native VITS voice and audio backend; in daemon mode\n"
+        "speech runs on a background queue so reminders and watchdog\n"
+        "heartbeats keep flowing.\n",
         f);
 }
 
@@ -874,17 +889,19 @@ static void daemon_sleep(long long seconds) {
 static int daemon_usage_error(const char *msg, const char *arg) {
     if (arg) cli_err("%s: %s", msg, arg);
     else cli_err("%s", msg);
-    fputs("usage: kepler daemon [--interval DURATION] [--json]\n", stderr);
+    fputs("usage: kepler daemon [--interval DURATION] [--speak] [--json]\n", stderr);
     return 1;
 }
 
 int schedule_daemon_cmd(int argc, char **argv, int json) {
     long long interval = 30;
+    int speak = env_flag_on("KEPLER_SCHEDULE_SPEAK");
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--speak")) speak = 1;
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
-            fputs("usage: kepler daemon [--interval DURATION] [--json]\n"
+            fputs("usage: kepler daemon [--interval DURATION] [--speak] [--json]\n"
                   "\n"
                   "Runs due reminders and queued tasks in a foreground loop\n"
                   "(default interval 30s, min 1s, max 24h). Queued tasks run\n"
@@ -895,7 +912,9 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                   "running it also holds the queue worker lock (worker.lock)\n"
                   "and recovers tasks left running by a crashed worker. Under\n"
                   "systemd (NOTIFY_SOCKET set) it sends READY=1, WATCHDOG=1\n"
-                  "heartbeats honoring WATCHDOG_USEC, and STOPPING=1 on exit.\n", stdout);
+                  "heartbeats honoring WATCHDOG_USEC, and STOPPING=1 on exit.\n"
+                  "--speak (or KEPLER_SCHEDULE_SPEAK=1) reads fired reminders\n"
+                  "aloud through the native voice on a background queue.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -934,6 +953,17 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         close(lock);
         return 1;
     }
+    SchedSpeakQueue *speakq = NULL;
+    if (speak) {
+        speakq = schedule_speak_queue_new(16);
+        if (!speakq) {
+            cli_err("cannot start the speech queue");
+            free(path);
+            if (qlock >= 0) close(qlock);
+            close(lock);
+            return 1;
+        }
+    }
 
     g_sched_stop = 0;
     g_queue_cancel = 0;
@@ -949,6 +979,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     if (sigaction(SIGINT, &sa, NULL) != 0 ||
         sigaction(SIGTERM, &sa, NULL) != 0) {
         cli_err("cannot install signal handlers: %s", strerror(errno));
+        schedule_speak_queue_free(speakq);
         free(path);
         if (qlock >= 0) close(qlock);
         close(lock);
@@ -996,7 +1027,9 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         long long now = (long long)time(NULL);
         char *out = NULL;
         AgentScheduleRunStats st;
-        if (agent_schedule_run(now, &st, json, &out, &err) != 0) {
+        if (agent_schedule_run_ex(now, &st, json,
+                                  speakq ? schedule_speak_queue_callback : NULL,
+                                  speakq, &out, &err) != 0) {
             api_err(err);
             free(err);
             err = NULL;
@@ -1038,6 +1071,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     } else if (qlock >= 0) {
         agent_queue_set_cancel_flag(NULL);
     }
+    schedule_speak_queue_free(speakq);
     sd_notify_send("STOPPING=1");
     free(path);
     free(err);

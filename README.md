@@ -492,7 +492,12 @@ DURATION]` доставляют созревшие напоминания чер
 `net:IFACE`) с сохранённым `event_sig`; изменение состояния запускает
 уведомление и перевзводит напоминание с новой сигнатурой, недоступность
 источника не срабатывает и сигнатуру не меняет; в истории событие хранит
-`; event SPEC`. `schedule_add`
+`; event SPEC`. `kepler schedule run --speak` или `kepler daemon --speak`
+(либо `KEPLER_SCHEDULE_SPEAK=1`) дополнительно озвучивают сработавшие
+напоминания нативным VITS-голосом; отсутствие или ошибка TTS/аудио-бэкенда
+не фатальны (уведомление и история доставляются всегда), а демон произносит
+напоминания в ограниченной фоновой очереди, не блокируя тики и watchdog;
+JSON-сводка `run` дополнена полями `spoken`/`speak_failed`. `schedule_add`
 и `schedule_cancel` требуют подтверждения (ресурс
 политики — заголовок и `id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
 `kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.
@@ -983,6 +988,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |
 | `KEPLER_MEMORY_DIR=DIR` | каталог встроенной памяти (по умолчанию `$XDG_DATA_HOME/kepler/memory` или `~/.local/share/kepler/memory`) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
+| `KEPLER_SCHEDULE_SPEAK=1` | озвучивать сработавшие напоминания в `schedule run`/`daemon` |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | бэкенд ASR и vision (CPU/GPU) |
 | `KEPLER_VISION_MMPROJ=PATH` | vision-проектор по умолчанию |

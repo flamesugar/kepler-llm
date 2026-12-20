@@ -2338,6 +2338,12 @@ done:
 
 int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
                        char **out, char **err) {
+    return agent_schedule_run_ex(now, stats, json, NULL, NULL, out, err);
+}
+
+int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
+                          AgentScheduleAnnounceFn announce, void *announce_ctx,
+                          char **out, char **err) {
     if (stats) memset(stats, 0, sizeof *stats);
     if (out) *out = NULL;
     if (err) *err = NULL;
@@ -2452,6 +2458,20 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             char nerr[SCHED_MAX_ERROR];
             int nr = sched_notify(j->title, j->message, nerr, sizeof nerr);
             if (nr == 0) nerr[0] = 0;
+            char aerr[SCHED_MAX_ERROR];
+            int ar = 0;
+            if (announce) {
+                aerr[0] = 0;
+                ar = announce(j->title, j->message, aerr, sizeof aerr,
+                              announce_ctx);
+                if (ar == 0) {
+                    aerr[0] = 0;
+                } else if (!aerr[0]) {
+                    snprintf(aerr, sizeof aerr, "%s",
+                             ar == 1 ? "no TTS/audio output available"
+                                     : "announcement failed");
+                }
+            }
             HistEvent he;
             memset(&he, 0, sizeof he);
             he.at = now;
@@ -2500,6 +2520,16 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             } else {
                 bad |= kl_buf_addf(&outb, "notify failed: %s", nerr) != 0;
             }
+            if (announce) {
+                if (ar == 0) {
+                    bad |= kl_buf_s(&outb, "; spoken") != 0;
+                } else if (ar == 1) {
+                    bad |= kl_buf_addf(&outb, "; speak unavailable: %s",
+                                       aerr) != 0;
+                } else {
+                    bad |= kl_buf_addf(&outb, "; speak failed: %s", aerr) != 0;
+                }
+            }
             if (missed > 0) {
                 fmt_delta(missed, mb, sizeof mb);
                 bad |= kl_buf_addf(&outb, "; %lld missed collapsed", missed) != 0;
@@ -2518,6 +2548,10 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
             st.missed += missed;
             if (nr == 0) st.notified++;
             else st.notify_failed++;
+            if (announce) {
+                if (ar == 0) st.spoken++;
+                else st.speak_failed++;
+            }
             if (is_trigger) {
                 j->last_fired = now;
                 if (j->fired < SCHED_MAX_ID) j->fired++;
@@ -2560,9 +2594,10 @@ int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
         if (kl_buf_addf(&jb, "{\"format\":\"kepler-schedule-run\",\"version\":1,"
                              "\"fired\":%d,\"notified\":%d,"
                              "\"notify_failed\":%d,\"missed\":%lld,"
-                             "\"next_due\":%lld}\n",
+                             "\"next_due\":%lld,\"spoken\":%d,"
+                             "\"speak_failed\":%d}\n",
                         st.fired, st.notified, st.notify_failed, st.missed,
-                        st.next_due) != 0) {
+                        st.next_due, st.spoken, st.speak_failed) != 0) {
             kl_buf_free(&jb);
             sched_err(err, "ERROR: out of memory.");
             goto run_fail;

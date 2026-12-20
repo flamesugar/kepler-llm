@@ -490,7 +490,12 @@ events carry `; web URL`. An event reminder compares the current source state
 `carrier` when `unknown` for `net:IFACE`) with the stored `event_sig`; a
 state change fires the reminder and re-arms it with the new signature, while
 an unavailable source neither fires nor changes the signature; history
-events carry `; event SPEC`. `schedule_add`
+events carry `; event SPEC`. `kepler schedule run --speak` or `kepler daemon
+--speak` (or `KEPLER_SCHEDULE_SPEAK=1`) also speaks fired reminders through
+the native VITS voice; missing or failing TTS/audio backends are non-fatal
+(notification and history are always delivered), and the daemon announces on
+a bounded background queue so reminder ticks and watchdog heartbeats keep
+flowing; the `run` JSON summary gains `spoken`/`speak_failed`. `schedule_add`
 and `schedule_cancel` need approval (policy resources are the title and
 `id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
@@ -966,6 +971,7 @@ the split path.
 | `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |
 | `KEPLER_MEMORY_DIR=DIR` | built-in memory directory (default `$XDG_DATA_HOME/kepler/memory` or `~/.local/share/kepler/memory`) |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |
+| `KEPLER_SCHEDULE_SPEAK=1` | speak fired reminders in `schedule run`/`daemon` |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |
 | `KEPLER_ASR_GPU=1/0`, `KEPLER_VISION_GPU=1/0` | ASR and vision backend (CPU/GPU) |
 | `KEPLER_VISION_MMPROJ=PATH` | default vision projector |

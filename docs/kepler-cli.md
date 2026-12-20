@@ -41,7 +41,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler memory list|search|set|forget|export|import|path
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
-./tools/kepler daemon [--interval DURATION]
+./tools/kepler daemon [--interval DURATION] [--speak]
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
 ./tools/kepler debug paths|config|agents [--json]
 ```
@@ -659,11 +659,11 @@ kepler schedule add MESSAGE|--message TEXT \
     (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH | --web URL | --event SPEC) \
     [--title TITLE] [--every DURATION] [--json]
 kepler schedule cancel ID [--json]
-kepler schedule run [--json]                 # разово обработать созревшие
+kepler schedule run [--speak] [--json]       # разово обработать созревшие
 kepler schedule log [--limit N] [--json]     # журнал срабатываний
 kepler schedule next [--json]                # ближайший due (0 — пусто)
 kepler schedule path [--json]                # путь к schedule.jsonl
-kepler daemon [--interval DURATION] [--json] # foreground-цикл доставки
+kepler daemon [--interval DURATION] [--speak] [--json] # foreground-цикл доставки
 ```
 
 `add` принимает сообщение позиционно или через `--message`, триггер — ровно
@@ -771,6 +771,19 @@ sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (п
 `interrupted before completion` без расхода попытки. Готовый юнит —
 `contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
 
+`--speak` (или `KEPLER_SCHEDULE_SPEAK=1`) дополнительно озвучивает каждое
+сработавшее напоминание нативным VITS-голосом через `audio_output`:
+заголовок и сообщение очищаются от markdown и делятся на предложения, как
+в голосе чата. Отсутствие или ошибка TTS-модели либо аудио-бэкенда не
+фатальны — напоминание всё равно уходит через `notify-send` и пишется в
+историю. `run --speak` озвучивает синхронно, а `daemon --speak` складывает
+срабатывания в ограниченную фоновую очередь (16 слотов), чтобы синтез и
+проигрывание не задерживали тики напоминаний и `WATCHDOG=1`; при останове
+очередь отменяется, а ожидающие объявления отбрасываются. Человеческий
+вывод `run` помечает срабатывание `; spoken`, `; speak unavailable: ...`
+или `; speak failed: ...`, а JSON-сводка дополняется полями
+`spoken`/`speak_failed`.
+
 ### Визуальный планировщик
 
 ```sh
@@ -815,7 +828,7 @@ web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и
 `jobs` (и `history` при `--history`); `log` — `{"format":"kepler-schedule-log",
 "version":1,"history":[...]}`; `run` — `{"format":"kepler-schedule-run",
 "version":1,"fired":N,"notified":N,"notify_failed":N,"missed":M,
-"next_due":T}`; `next` — `{"next_due":T}`; `path` — `{"path":"..."}`;
+"next_due":T,"spoken":N,"speak_failed":N}`; `next` — `{"next_due":T}`; `path` — `{"path":"..."}`;
 `daemon --json` печатает событие `{"format":"kepler-schedule-daemon",
 "version":1,"event":"started","interval":...,"pid":...,"path":"..."}`,
 затем JSON-сводки `run` при срабатываниях.

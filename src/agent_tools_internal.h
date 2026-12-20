@@ -128,9 +128,18 @@ typedef struct {
     int fired;          // reminders delivered (or logged) this run
     int notified;       // notify-send completed successfully
     int notify_failed;  // notify-send missing or failed; reminder still logged
+    int spoken;         // optional announce callback accepted/played
+    int speak_failed;   // optional announce callback unavailable or failed
     long long missed;   // missed repeat occurrences collapsed into one firing
     long long next_due; // earliest remaining due time after the run (0 = none)
 } AgentScheduleRunStats;
+
+// Optional per-reminder voice hook for agent_schedule_run_ex(). Return 0 when
+// announced/queued, 1 when voice output is unavailable and 2 on failure;
+// `err` is a short reason for nonzero returns. Announcement failures are
+// non-fatal and never suppress notification, history or the reminder update.
+typedef int (*AgentScheduleAnnounceFn)(const char *title, const char *message,
+                                      char *err, size_t errcap, void *ctx);
 
 int agent_schedule_add(const char *title, const char *message, long long due,
                        long long every, long long now, long long *id_out,
@@ -156,6 +165,9 @@ int agent_schedule_list(long long now, int limit, int history, int json,
 int agent_schedule_cancel(long long id, int json, char **out, char **err);
 int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
                        char **out, char **err);
+int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
+                          AgentScheduleAnnounceFn announce, void *announce_ctx,
+                          char **out, char **err);
 int agent_schedule_next(long long *due_out, char **err);
 int agent_schedule_log(int limit, int json, char **out, char **err);
 int agent_schedule_path(char **out, char **err);

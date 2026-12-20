@@ -318,7 +318,10 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 изменении состояния (не сочетается с `--in/--at/--cron/--every/--watch/--web`),
 а `kepler schedule run` или `kepler daemon` доставляют их через
 `notify-send` и пишут историю (для фоновой работы есть юнит
-`contrib/kepler-daemon.service`); подробности — в `docs/kepler-cli.md`.
+`contrib/kepler-daemon.service`); с `--speak` (или
+`KEPLER_SCHEDULE_SPEAK=1`) сработавшие напоминания ещё и проговариваются
+нативным голосом, а без TTS-модели доставка всё равно работает; подробности
+— в `docs/kepler-cli.md`.
 Чтобы увидеть всё напоминания, триггеры, очередь и историю наглядно,
 выполните `kepler planner --open` (или `kepler planner --out - > plan.html`):
 это самодостаточная HTML-страница с календарём месяца, без скриптов и

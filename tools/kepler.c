@@ -74,7 +74,7 @@ static void help(FILE *f) {
 "  memory list|search|set|forget|export|import|path  local agent memory\n"
 "  schedule list|add|cancel|run|log|next|path  local reminders\n"
 "  queue list|add|show|cancel|clear|run|path  persistent task queue\n"
-"  daemon [--interval SEC]  serve reminders and queued tasks in the foreground\n"
+"  daemon [--interval SEC] [--speak]  serve reminders/queue in the foreground\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
 "  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
 "  ps                       what is running: engine, servers, model slots\n"

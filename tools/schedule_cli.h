@@ -10,7 +10,7 @@
 // `json` comes from the global --json flag. Returns a process exit code.
 int schedule_cmd(int argc, char **argv, int json);
 
-// `kepler daemon [--interval SEC] [--json]`; foreground scheduler loop.
+// `kepler daemon [--interval SEC] [--speak] [--json]`; foreground loop.
 int schedule_daemon_cmd(int argc, char **argv, int json);
 
 // `kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]`;

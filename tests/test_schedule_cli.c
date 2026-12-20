@@ -1,6 +1,9 @@
 // test_schedule_cli.c — local reminders: store, catch-up, CLI, daemon lock.
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/schedule_cli.h"
+#include "../tools/schedule_speak.h"
+#include "../include/gpu.h"
+#include "../include/tts.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
@@ -9,6 +12,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +140,70 @@ static int run_fn(CliFn fn, int argc, char **argv, int json,
 static int run_cmd(int argc, char **argv, int json,
                    char **out, char **errout, int *rc_out) {
     return run_fn(schedule_cmd, argc, argv, json, out, errout, rc_out);
+}
+
+
+typedef struct {
+    int calls;
+    int rc;
+    const char *err;
+    char title[128];
+    char message[256];
+} FakeAnnounce;
+
+static int fake_announce(const char *title, const char *message, char *err,
+                         size_t errcap, void *ctx) {
+    FakeAnnounce *f = ctx;
+    f->calls++;
+    if (title) snprintf(f->title, sizeof f->title, "%s", title);
+    if (message) snprintf(f->message, sizeof f->message, "%s", message);
+    if (f->rc != 0 && err && errcap && f->err)
+        snprintf(err, errcap, "%s", f->err);
+    return f->rc;
+}
+
+static int cancel_true(void *ctx) { (void)ctx; return 1; }
+
+typedef struct {
+    pthread_mutex_t mu;
+    int calls;
+    int block;
+    int started;
+    int cancelled;
+    char titles[4][64];
+    char last_message[128];
+} FakeQueueSpeak;
+
+static FakeQueueSpeak *g_fake_queue_ctx;
+
+static int fake_queue_speak(const char *title, const char *message,
+                            char *err, size_t errcap,
+                            int (*cancel)(void *), void *cancel_ctx) {
+    FakeQueueSpeak *f = g_fake_queue_ctx;
+    pthread_mutex_lock(&f->mu);
+    int slot = f->calls < 4 ? f->calls : 3;
+    snprintf(f->titles[slot], sizeof f->titles[slot], "%s",
+             title ? title : "");
+    snprintf(f->last_message, sizeof f->last_message, "%s",
+             message ? message : "");
+    f->calls++;
+    f->started = 1;
+    int block = f->block;
+    pthread_mutex_unlock(&f->mu);
+    if (block) {
+        for (;;) {
+            if (cancel && cancel(cancel_ctx)) {
+                pthread_mutex_lock(&f->mu);
+                f->cancelled = 1;
+                pthread_mutex_unlock(&f->mu);
+                if (err && errcap) snprintf(err, errcap, "stopped");
+                return 3;
+            }
+            struct timespec ts = { 0, 5 * 1000 * 1000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return 0;
 }
 
 static int put_text(const char *path, const char *text) {
@@ -1720,7 +1788,8 @@ int main(void) {
         ok(agent_schedule_run(now + 400, &st, 1, &out, &err) == 0 && out &&
            !strcmp(out, "{\"format\":\"kepler-schedule-run\",\"version\":1,"
                         "\"fired\":1,\"notified\":1,\"notify_failed\":0,"
-                        "\"missed\":5,\"next_due\":1800000460}\n"),
+                        "\"missed\":5,\"next_due\":1800000460,"
+                        "\"spoken\":0,\"speak_failed\":0}\n"),
            "run: JSON summary collapses 5 missed repeats");
         ok(st.fired == 1 && st.notified == 1 && st.missed == 5 &&
            st.next_due == now + 460,
@@ -2441,6 +2510,396 @@ int main(void) {
            has(defhtml, "Ближайшие напоминания"),
            "planner: default output creates parent directories");
         free(defhtml);
+    }
+
+
+    {   // speech hook on fired reminders: statuses, errors, non-fatal delivery
+        char spdir[PATH_MAX];
+        snprintf(spdir, sizeof spdir, "%s/speak-run1", dir);
+        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+        if (logfile[0]) unlink(logfile);
+        unsetenv("KEPLER_SCHEDULE_SPEAK");
+
+        long long said = 0;
+        ok(agent_schedule_add("Tea voice", "drink tea", now + 10, 0, now,
+                              &said, 0, &out, &err) == 0 && said == 1,
+           "speak: schedule reminder for voice hook");
+        free(out); free(err); out = err = NULL;
+
+        FakeAnnounce fa;
+        memset(&fa, 0, sizeof fa);
+        AgentScheduleRunStats st;
+        ok(agent_schedule_run_ex(now + 10, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && out,
+           "speak: run_ex with a successful announce hook");
+        ok(st.fired == 1 && st.notified == 1 && st.notify_failed == 0 &&
+           st.spoken == 1 && st.speak_failed == 0 &&
+           fa.calls == 1 && !strcmp(fa.title, "Tea voice") &&
+           !strcmp(fa.message, "drink tea"),
+           "speak: hook sees title/message and success is counted");
+        ok(has(out, "reminder #1 \"Tea voice\": drink tea (notified; spoken)"),
+           "speak: human output marks the spoken reminder");
+        free(out); free(err); out = err = NULL;
+        char *nlog = read_file_all(logfile, NULL);
+        ok(nlog && has(nlog, "Tea voice") && has(nlog, "drink tea"),
+           "speak: notify-send still receives the reminder");
+        free(nlog);
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           has(out, "#1 Tea voice (notified)"),
+           "speak: history keeps the delivery record");
+        free(out); free(err); out = err = NULL;
+
+        snprintf(spdir, sizeof spdir, "%s/speak-run2", dir);
+        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        ok(agent_schedule_add("Call", "ring mom", now + 10, 0, now, &said, 0,
+                              &out, &err) == 0 && said == 1,
+           "speak: schedule reminder with unavailable voice");
+        free(out); free(err); out = err = NULL;
+        memset(&fa, 0, sizeof fa);
+        fa.rc = 1;
+        fa.err = "no voice backend";
+        ok(agent_schedule_run_ex(now + 10, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && out,
+           "speak: unavailable voice is non-fatal");
+        ok(st.fired == 1 && st.notified == 1 && st.spoken == 0 &&
+           st.speak_failed == 1 && fa.calls == 1,
+           "speak: unavailable voice increments speak_failed only");
+        ok(has(out, "(notified; speak unavailable: no voice backend)"),
+           "speak: human output reports the unavailable reason");
+        free(out); free(err); out = err = NULL;
+
+        snprintf(spdir, sizeof spdir, "%s/speak-run3", dir);
+        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        ok(agent_schedule_add("Alarm", "wake up", now + 10, 0, now, &said, 0,
+                              &out, &err) == 0 && said == 1,
+           "speak: schedule reminder with failing voice");
+        free(out); free(err); out = err = NULL;
+        memset(&fa, 0, sizeof fa);
+        fa.rc = 2;
+        fa.err = NULL;
+        ok(agent_schedule_run_ex(now + 10, &st, 1, fake_announce, &fa,
+                                 &out, &err) == 0 && out,
+           "speak: JSON run with a failing announce hook");
+        ok(st.fired == 1 && st.notified == 1 && st.spoken == 0 &&
+           st.speak_failed == 1 && fa.calls == 1,
+           "speak: failed announce counts as speak_failed");
+        ok(has(out, "\"fired\":1,\"notified\":1,\"notify_failed\":0,"
+                   "\"missed\":0,\"next_due\":0,"
+                   "\"spoken\":0,\"speak_failed\":1"),
+           "speak: JSON summary includes spoken and speak_failed");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add("Next", "silent", now + 20, 0, now, &said, 0,
+                              &out, &err) == 0 && said == 1,
+           "speak: schedule second reminder with successful voice");
+        free(out); free(err); out = err = NULL;
+        memset(&fa, 0, sizeof fa);
+        fa.rc = 0;
+        ok(agent_schedule_run_ex(now + 20, &st, 1, fake_announce, &fa,
+                                 &out, &err) == 0 && out,
+           "speak: JSON run with a successful announce hook");
+        ok(has(out, "\"spoken\":1,\"speak_failed\":0"),
+           "speak: JSON reports a successful spoken reminder");
+        free(out); free(err); out = err = NULL;
+        memset(&fa, 0, sizeof fa);
+        fa.rc = 2;
+        ok(agent_schedule_add("Fail", "no error text", now + 30, 0, now,
+                              &said, 0, &out, &err) == 0 && said == 1,
+           "speak: schedule reminder for generic announcement failure");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run_ex(now + 30, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && out &&
+           has(out, "(notified; speak failed: announcement failed)"),
+           "speak: empty callback error falls back to a generic reason");
+        free(out); free(err); out = err = NULL;
+    }
+
+    {   // speech module without TTS: graceful errors, cancellation, real path if installed
+        char *old_tts = getenv("KEPLER_TTS_ONNX")
+                            ? strdup(getenv("KEPLER_TTS_ONNX")) : NULL;
+        char *old_out = getenv("AUDIO_OUT_CMD")
+                            ? strdup(getenv("AUDIO_OUT_CMD")) : NULL;
+        char *old_lang = getenv("KEPLER_LANG")
+                             ? strdup(getenv("KEPLER_LANG")) : NULL;
+        char *old_gpu = getenv("KEPLER_TTS_GPU")
+                             ? strdup(getenv("KEPLER_TTS_GPU")) : NULL;
+        setenv("KEPLER_LANG", "ru", 1);
+        setenv("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx", 1);
+        char serr[256] = "";
+        ok(schedule_speak_announce("", "", serr, sizeof serr, NULL, NULL) == 2 &&
+           has(serr, "empty reminder"),
+           "speak-tts: empty reminder is rejected before model lookup");
+        ok(schedule_speak_announce("Title", "text", serr, sizeof serr,
+                                   cancel_true, NULL) == 3 &&
+           has(serr, "stopped"),
+           "speak-tts: early cancellation returns stopped");
+        serr[0] = 0;
+        ok(schedule_speak_announce("Tea", "drink tea", serr, sizeof serr,
+                                   NULL, NULL) == 1 &&
+           serr[0] != 0,
+           "speak-tts: missing TTS model reports unavailable");
+        ok(schedule_speak_callback("Tea", "drink tea", serr, sizeof serr,
+                                   NULL) == 1,
+           "speak-tts: schedule callback maps missing voice to unavailable");
+
+        SchedSpeakQueue *dq = schedule_speak_queue_new(2);
+        ok(dq != NULL && schedule_speak_queue_push(dq, "Tea", "drink tea") == 0,
+           "speak-tts: background queue accepts a reminder with no model");
+        int drained = 0;
+        for (int i = 0; i < 200; i++) {
+            if (schedule_speak_queue_pending(dq) == 0) { drained = 1; break; }
+            sleep_ms(5);
+        }
+        ok(drained, "speak-tts: background worker drops a failed reminder");
+        schedule_speak_queue_free(dq);
+
+        unsetenv("KEPLER_TTS_ONNX");
+        const char *dm = tts_default_model();
+        // The CPU fallback executes VITS convolutions very slowly; only run
+        // the real-speech smoke when a CUDA device can drive the graph.
+        if (dm && access(dm, R_OK) == 0 && gpu_device_count() > 0) {
+            setenv("KEPLER_TTS_GPU", "1", 1);
+            char pcm[PATH_MAX], cmd[PATH_MAX + 64];
+            snprintf(pcm, sizeof pcm, "%s/speak.pcm", dir);
+            unlink(pcm);
+            snprintf(cmd, sizeof cmd, "/bin/cat > '%s'", pcm);
+            setenv("AUDIO_OUT_CMD", cmd, 1);
+            serr[0] = 0;
+            int rc = schedule_speak_announce("Чай", "пора пить чай", serr,
+                                             sizeof serr, NULL, NULL);
+            ok(rc == 0, "speak-tts: installed model speaks a reminder");
+            struct stat pst;
+            ok(stat(pcm, &pst) == 0 && pst.st_size > 320,
+               "speak-tts: playback backend receives PCM samples");
+            setenv("AUDIO_OUT_CMD", "/bin/false", 1);
+            serr[0] = 0;
+            int arc = schedule_speak_announce("Чай", "пора пить чай", serr,
+                                              sizeof serr, NULL, NULL);
+            ok(arc == 1 && has(serr, "audio output backend"),
+               "speak-tts: missing audio backend reports unavailable");
+        } else {
+            printf("%-68s SKIP\n", "speak-tts: installed model smoke");
+        }
+        if (old_gpu) { setenv("KEPLER_TTS_GPU", old_gpu, 1); free(old_gpu); }
+        else unsetenv("KEPLER_TTS_GPU");
+        if (old_tts) { setenv("KEPLER_TTS_ONNX", old_tts, 1); free(old_tts); }
+        else unsetenv("KEPLER_TTS_ONNX");
+        if (old_out) { setenv("AUDIO_OUT_CMD", old_out, 1); free(old_out); }
+        else unsetenv("AUDIO_OUT_CMD");
+        if (old_lang) { setenv("KEPLER_LANG", old_lang, 1); free(old_lang); }
+        else unsetenv("KEPLER_LANG");
+    }
+
+    {   // background speech queue: ordering, bounded capacity, cancellation
+        FakeQueueSpeak fq;
+        memset(&fq, 0, sizeof fq);
+        pthread_mutex_init(&fq.mu, NULL);
+        g_fake_queue_ctx = &fq;
+        SchedSpeakQueue *q = schedule_speak_queue_new_ex(4, fake_queue_speak);
+        ok(q != NULL, "speak-queue: create with test callback");
+        if (q) {
+            ok(schedule_speak_queue_push(q, "One", "first") == 0 &&
+               schedule_speak_queue_push(q, "Two", "second") == 0 &&
+               schedule_speak_queue_push(q, "Three", "third") == 0,
+               "speak-queue: push three reminders");
+            int done = 0;
+            for (int i = 0; i < 400; i++) {
+                pthread_mutex_lock(&fq.mu);
+                int calls = fq.calls;
+                pthread_mutex_unlock(&fq.mu);
+                if (calls == 3 && schedule_speak_queue_pending(q) == 0) {
+                    done = 1;
+                    break;
+                }
+                sleep_ms(5);
+            }
+            ok(done && fq.calls == 3 && !strcmp(fq.titles[0], "One") &&
+               !strcmp(fq.titles[1], "Two") && !strcmp(fq.titles[2], "Three"),
+               "speak-queue: worker plays reminders in FIFO order");
+            schedule_speak_queue_free(q);
+        }
+
+        FakeQueueSpeak block;
+        memset(&block, 0, sizeof block);
+        pthread_mutex_init(&block.mu, NULL);
+        block.block = 1;
+        g_fake_queue_ctx = &block;
+        SchedSpeakQueue *bq = schedule_speak_queue_new_ex(1, fake_queue_speak);
+        ok(bq != NULL, "speak-queue: create blocking queue");
+        if (bq) {
+            ok(schedule_speak_queue_push(bq, "Long", "announcement") == 0,
+               "speak-queue: first reminder starts immediately");
+            int started = 0;
+            for (int i = 0; i < 400; i++) {
+                pthread_mutex_lock(&block.mu);
+                started = block.started;
+                pthread_mutex_unlock(&block.mu);
+                if (started) break;
+                sleep_ms(5);
+            }
+            ok(started && schedule_speak_queue_pending(bq) == 1,
+               "speak-queue: in-flight reminder occupies one slot");
+            ok(schedule_speak_queue_push(bq, "Extra", "dropped") == -1,
+               "speak-queue: full queue rejects new reminders");
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            schedule_speak_queue_free(bq);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double sec = (double)(t1.tv_sec - t0.tv_sec) +
+                         (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+            ok(block.cancelled && sec < 2.0,
+               "speak-queue: free cancels an in-flight announcement promptly");
+        }
+    }
+
+    {   // CLI --speak / KEPLER_SCHEDULE_SPEAK degrade cleanly without TTS
+        char spdir[PATH_MAX];
+        char *old_tts = getenv("KEPLER_TTS_ONNX")
+                            ? strdup(getenv("KEPLER_TTS_ONNX")) : NULL;
+        char *old_env = getenv("KEPLER_SCHEDULE_SPEAK")
+                            ? strdup(getenv("KEPLER_SCHEDULE_SPEAK")) : NULL;
+        setenv("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx", 1);
+        unsetenv("KEPLER_SCHEDULE_SPEAK");
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+
+        snprintf(spdir, sizeof spdir, "%s/speak-cli1", dir);
+        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        long long sid = 0;
+        long long realnow = (long long)time(NULL);
+        ok(agent_schedule_add("Voice", "hello", realnow, 0, realnow, &sid, 0,
+                              &out, &err) == 0 && sid == 1,
+           "speak-cli: schedule immediate reminder for --speak");
+        free(out); free(err); out = err = NULL;
+        char *runs[] = { "run", "--speak" };
+        ok(RUN(runs, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "reminder #1 \"Voice\": hello (notified; speak unavailable: "),
+           "speak-cli: run --speak delivers reminder when voice is unavailable");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add("Voice2", "hello again", realnow, 0, realnow,
+                              &sid, 0, &out, &err) == 0 && sid > 0,
+           "speak-cli: schedule reminder for env flag");
+        free(out); free(err); out = err = NULL;
+        setenv("KEPLER_SCHEDULE_SPEAK", "1", 1);
+        char *runj[] = { "run", "--json" };
+        ok(RUN(runj, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "\"fired\":1,\"notified\":1,\"notify_failed\":0,") &&
+           has(out, "\"spoken\":0,\"speak_failed\":1"),
+           "speak-cli: KEPLER_SCHEDULE_SPEAK=1 enables speech for run --json");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add("Voice3", "silent", realnow, 0, realnow, &sid,
+                              0, &out, &err) == 0 && sid > 0,
+           "speak-cli: schedule reminder with env flag off");
+        free(out); free(err); out = err = NULL;
+        setenv("KEPLER_SCHEDULE_SPEAK", "0", 1);
+        ok(RUN(runj, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "\"spoken\":0,\"speak_failed\":0") &&
+           !has(out, "speak unavailable"),
+           "speak-cli: KEPLER_SCHEDULE_SPEAK=0 leaves speech disabled");
+        free(out); free(err); out = err = NULL;
+
+        char *badrun[] = { "run", "--speak", "--bogus" };
+        ok(RUN(badrun, 0, rc, out, err) == 0 && rc == 1 &&
+           has(err, "run: unexpected argument: --bogus"),
+           "speak-cli: run rejects unknown arguments next to --speak");
+        free(out); free(err); out = err = NULL;
+
+        char *dhelp[] = { "daemon", "--help" };
+        ok(RUN(dhelp, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "--speak"),
+           "speak-cli: daemon --help documents --speak");
+        free(out); free(err); out = err = NULL;
+
+        if (old_tts) { setenv("KEPLER_TTS_ONNX", old_tts, 1); free(old_tts); }
+        else unsetenv("KEPLER_TTS_ONNX");
+        if (old_env) { setenv("KEPLER_SCHEDULE_SPEAK", old_env, 1);
+                       free(old_env); }
+        else unsetenv("KEPLER_SCHEDULE_SPEAK");
+    }
+
+    {   // daemon --speak: reminder loop stays alive with unavailable TTS
+        char *old_tts = getenv("KEPLER_TTS_ONNX")
+                            ? strdup(getenv("KEPLER_TTS_ONNX")) : NULL;
+        char *old_env = getenv("KEPLER_SCHEDULE_SPEAK")
+                            ? strdup(getenv("KEPLER_SCHEDULE_SPEAK")) : NULL;
+        setenv("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx", 1);
+        unsetenv("KEPLER_SCHEDULE_SPEAK");
+        char ddir[PATH_MAX];
+        snprintf(ddir, sizeof ddir, "%s/speak-daemon", dir);
+        setenv("KEPLER_SCHEDULE_DIR", ddir, 1);
+        setenv("PATH", db, 1);
+        setenv("NOTIFY_LOG", logfile, 1);
+        long long dnow = (long long)time(NULL);
+        long long did = 0;
+        ok(agent_schedule_add("DaemonVoice", "проверка", dnow, 0, dnow, &did,
+                              0, &out, &err) == 0 && did == 1,
+           "speak-daemon: schedule immediate reminder");
+        free(out); free(err); out = err = NULL;
+        char dout[64] = "/tmp/ksched-sdaemon-XXXXXX";
+        int dofd = mkstemp(dout);
+        ok(dofd >= 0, "speak-daemon: create capture file");
+        if (dofd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                dup2(dofd, STDOUT_FILENO);
+                dup2(dofd, STDERR_FILENO);
+                close(dofd);
+                char *args[] = { "--interval", "1", "--speak", "--json" };
+                _exit(schedule_daemon_cmd(4, args, 0));
+            }
+            close(dofd);
+            char hist[PATH_MAX];
+            snprintf(hist, sizeof hist, "%s/history.jsonl", ddir);
+            int fired = 0;
+            for (int i = 0; i < 500 && pid > 0; i++) {
+                char *h = read_file_all(hist, NULL);
+                if (h && has(h, "\"title\":\"DaemonVoice\"")) fired = 1;
+                free(h);
+                if (fired) break;
+                sleep_ms(20);
+            }
+            ok(pid > 0 && fired, "speak-daemon: loop fires reminder with --speak");
+            if (pid > 0) {
+                kill(pid, SIGTERM);
+                int status = 0, waited = 0;
+                for (int i = 0; i < 250; i++) {
+                    if (waitpid(pid, &status, WNOHANG) == pid) {
+                        waited = 1;
+                        break;
+                    }
+                    sleep_ms(20);
+                }
+                if (!waited) {
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &status, 0);
+                }
+                ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                   "speak-daemon: SIGTERM stops a speaking daemon cleanly");
+            }
+            char *cout = NULL;
+            int cfd = open(dout, O_RDONLY);
+            if (cfd >= 0) {
+                read_fd_all(cfd, &cout);
+                close(cfd);
+            }
+            ok(cout && has(cout, "\"format\":\"kepler-schedule-run\"") &&
+               has(cout, "\"fired\":1,\"notified\":1") &&
+               has(cout, "\"spoken\":1,\"speak_failed\":0"),
+               "speak-daemon: fired summary counts the queued announcement");
+            free(cout);
+            unlink(dout);
+        }
+        if (old_tts) { setenv("KEPLER_TTS_ONNX", old_tts, 1); free(old_tts); }
+        else unsetenv("KEPLER_TTS_ONNX");
+        if (old_env) { setenv("KEPLER_SCHEDULE_SPEAK", old_env, 1);
+                       free(old_env); }
+        else unsetenv("KEPLER_SCHEDULE_SPEAK");
     }
 
     if (old_path) { setenv("PATH", old_path, 1); free(old_path); }
