@@ -97,6 +97,7 @@ static inline float un_apply(int kind, float v, float p) {
     case UN_EXP: return expf(v);
     case UN_NEG: return -v;
     case UN_CEIL: return ceilf(v);
+    case UN_FLOOR: return floorf(v);
     case UN_ERF: return erff(v);
     case UN_RELU: return v > 0 ? v : 0;
     case UN_LEAKY: return v > 0 ? v : v * p;
@@ -1312,6 +1313,154 @@ done:
 oom:
     ox_fail(err, cap, "out of memory");
     goto done;
+}
+
+// ---- LSTM (standard ONNX) -------------------------------------------------
+//
+// Forward, single-direction, layout 0. The streaming GigaAM decoder uses it
+// with one input step and explicit initial h/c carried between calls.
+int ox_exec_lstm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *X = dql_input(x, n, 0);
+    const OtTensor *W = dql_input(x, n, 1);
+    const OtTensor *R = dql_input(x, n, 2);
+    const OtTensor *B = dql_input(x, n, 3);
+    const OtTensor *lens_t = dql_input(x, n, 4);
+    const OtTensor *ih_t = dql_input(x, n, 5);
+    const OtTensor *ic_t = dql_input(x, n, 6);
+    const OtTensor *P = dql_input(x, n, 7);
+
+    if (!X || !W || !R)
+        return ox_fail(err, cap, "LSTM: missing required input");
+    if (X->dtype != ONNX_FLOAT || X->ndim != 3)
+        return ox_fail(err, cap, "LSTM: X must be float32 rank 3");
+    if (W->dtype != ONNX_FLOAT || R->dtype != ONNX_FLOAT ||
+        W->ndim != 3 || R->ndim != 3)
+        return ox_fail(err, cap, "LSTM: W/R must be float32 rank 3");
+    const OnnxAttr *dir = onnx_attr(n, "direction");
+    if (dir && dir->s && *dir->s && strcmp(dir->s, "forward"))
+        return ox_fail(err, cap, "LSTM: direction '%s' unsupported", dir->s);
+    if (onnx_attr(n, "activations"))
+        return ox_fail(err, cap, "LSTM: custom activations unsupported");
+    int64_t layout = 0;
+    ox_attr_i(n, "layout", &layout);
+    if (layout != 0)
+        return ox_fail(err, cap, "LSTM: layout %lld unsupported", (long long)layout);
+    if (P)
+        return ox_fail(err, cap, "LSTM: peephole P unsupported");
+    int64_t hidden = 0;
+    if (!ox_attr_i(n, "hidden_size", &hidden) || hidden <= 0)
+        return ox_fail(err, cap, "LSTM: hidden_size missing");
+    int64_t clip = 0;
+    ox_attr_i(n, "clip", &clip);
+
+    int64_t ndir = W->dim[0];
+    int64_t N = 4 * hidden;
+    if (ndir != 1 || R->dim[0] != 1)
+        return ox_fail(err, cap, "LSTM: only forward single-direction is implemented");
+    int64_t seq = X->dim[0], batch = X->dim[1], input = X->dim[2];
+    if (seq < 0 || batch < 0 || input < 0)
+        return ox_fail(err, cap, "LSTM: negative X dimension");
+    if (W->dim[1] != N || W->dim[2] != input ||
+        R->dim[1] != N || R->dim[2] != hidden)
+        return ox_fail(err, cap, "LSTM: W/R shape does not match X/hidden_size");
+    if (B && (B->dtype != ONNX_FLOAT || B->ndim != 2 ||
+              B->dim[0] != ndir || B->dim[1] != 2 * N))
+        return ox_fail(err, cap, "LSTM: B must be float32 [1,8H]");
+    if (lens_t && ((lens_t->dtype != ONNX_INT32 && lens_t->dtype != ONNX_INT64) ||
+                   lens_t->ndim != 1 || lens_t->dim[0] != batch))
+        return ox_fail(err, cap, "LSTM: sequence_lens shape mismatch");
+    if (ih_t && (ih_t->dtype != ONNX_FLOAT || ih_t->ndim != 3 ||
+                 ih_t->dim[0] != ndir || ih_t->dim[1] != batch ||
+                 ih_t->dim[2] != hidden))
+        return ox_fail(err, cap, "LSTM: initial_h shape mismatch");
+    if (ic_t && (ic_t->dtype != ONNX_FLOAT || ic_t->ndim != 3 ||
+                 ic_t->dim[0] != ndir || ic_t->dim[1] != batch ||
+                 ic_t->dim[2] != hidden))
+        return ox_fail(err, cap, "LSTM: initial_c shape mismatch");
+
+    int64_t yd[4] = { seq, 1, batch, hidden };
+    int64_t hd[3] = { 1, batch, hidden };
+    OtTensor *oy = ox_ot_new(ONNX_FLOAT, 4, yd);
+    OtTensor *oh = ox_ot_new(ONNX_FLOAT, 3, hd);
+    OtTensor *oc = ox_ot_new(ONNX_FLOAT, 3, hd);
+    if (!oy || !oh || !oc) {
+        ox_ot_release(oy); ox_ot_release(oh); ox_ot_release(oc);
+        return ox_fail(err, cap, "out of memory");
+    }
+
+    float *h = NULL, *c = NULL;
+    const float *wd = W->data, *rd = R->data;
+    const float *bd = B ? B->data : NULL;
+    int rc = -1, failed_emit = 0;
+    if (batch > 0 && hidden > 0) {
+        h = calloc((size_t)batch * (size_t)hidden, sizeof *h);
+        c = calloc((size_t)batch * (size_t)hidden, sizeof *c);
+        float *pre = malloc((size_t)N * sizeof *pre);
+        if (!h || !c || !pre) { free(pre); ox_fail(err, cap, "out of memory"); goto done; }
+        if (ih_t) memcpy(h, ih_t->data, (size_t)batch * (size_t)hidden * sizeof(float));
+        if (ic_t) memcpy(c, ic_t->data, (size_t)batch * (size_t)hidden * sizeof(float));
+        for (int64_t step = 0; step < seq; step++) {
+            for (int64_t b = 0; b < batch; b++) {
+                if (lens_t && (int64_t)ox_i64_at(lens_t, (size_t)b) <= step) {
+                    memset(h + (size_t)b * (size_t)hidden, 0,
+                           (size_t)hidden * sizeof(float));
+                    memset(c + (size_t)b * (size_t)hidden, 0,
+                           (size_t)hidden * sizeof(float));
+                    continue;
+                }
+                const float *xr = (const float *)X->data +
+                    (((size_t)step * (size_t)batch + (size_t)b) * (size_t)input);
+                float *hrow = h + (size_t)b * (size_t)hidden;
+                float *crow = c + (size_t)b * (size_t)hidden;
+                for (int64_t j = 0; j < N; j++) {
+                    float acc = bd ? bd[j] + bd[N + j] : 0.0f;
+                    const float *wj = wd + (size_t)j * (size_t)input;
+                    for (int64_t k = 0; k < input; k++) acc += xr[k] * wj[k];
+                    const float *rj = rd + (size_t)j * (size_t)hidden;
+                    for (int64_t k = 0; k < hidden; k++) acc += hrow[k] * rj[k];
+                    pre[j] = acc;
+                }
+                for (int64_t i = 0; i < hidden; i++) {
+                    float pi = pre[i], po = pre[hidden + i];
+                    float pf = pre[2 * hidden + i], pc = pre[3 * hidden + i];
+                    if (clip > 0) {
+                        float cl = (float)clip;
+                        if (pi < -cl) pi = -cl; else if (pi > cl) pi = cl;
+                        if (po < -cl) po = -cl; else if (po > cl) po = cl;
+                        if (pf < -cl) pf = -cl; else if (pf > cl) pf = cl;
+                        if (pc < -cl) pc = -cl; else if (pc > cl) pc = cl;
+                    }
+                    float gi = 1.0f / (1.0f + expf(-pi));
+                    float go = 1.0f / (1.0f + expf(-po));
+                    float gf = 1.0f / (1.0f + expf(-pf));
+                    float gg = tanhf(pc);
+                    float cv = gf * crow[i] + gi * gg;
+                    float hv = go * tanhf(cv);
+                    crow[i] = cv;
+                    hrow[i] = hv;
+                }
+                float *yrow = (float *)oy->data +
+                    (((size_t)step * (size_t)batch + (size_t)b) * (size_t)hidden);
+                memcpy(yrow, hrow, (size_t)hidden * sizeof(float));
+            }
+        }
+        memcpy(oh->data, h, (size_t)batch * (size_t)hidden * sizeof(float));
+        memcpy(oc->data, c, (size_t)batch * (size_t)hidden * sizeof(float));
+        free(pre);
+    }
+    rc = 0;
+
+done:
+    free(h); free(c);
+    if (rc != 0) {
+        ox_ot_release(oy); ox_ot_release(oh); ox_ot_release(oc);
+        return -1;
+    }
+    dql_emit(x, n, 0, &oy, &failed_emit);
+    dql_emit(x, n, 1, &oh, &failed_emit);
+    dql_emit(x, n, 2, &oc, &failed_emit);
+    if (failed_emit) return ox_fail(err, cap, "out of memory");
+    return 0;
 }
 
 // ---- conv -----------------------------------------------------------------

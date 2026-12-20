@@ -878,7 +878,7 @@ static const OxKindOp cpu_un_ops[] = {
     { "Sqrt", UN_SQRT }, { "Reciprocal", UN_RECIP },
     { "Sigmoid", UN_SIGMOID }, { "Not", UN_NOT }, { "IsNaN", UN_ISNAN },
     { "Tanh", UN_TANH }, { "Exp", UN_EXP }, { "Neg", UN_NEG },
-    { "Ceil", UN_CEIL }, { "Erf", UN_ERF }, { "Relu", UN_RELU },
+    { "Ceil", UN_CEIL }, { "Floor", UN_FLOOR }, { "Erf", UN_ERF }, { "Relu", UN_RELU },
     { "LeakyRelu", UN_LEAKY }, { "Softplus", UN_SOFTPLUS },
 };
 static const OxKindOp cpu_reduce_ops[] = {
@@ -893,15 +893,19 @@ static const OxKindOp cpu_logical_ops[] = {
 };
 static const OxSimpleOp cpu_simple_ops[] = {
     { "Cast", ox_exec_cast }, { "Shape", ox_exec_shape },
-    { "Reshape", ox_exec_reshape }, { "Transpose", ox_exec_transpose },
+    { "Reshape", ox_exec_reshape }, { "Flatten", ox_exec_flatten },
+    { "Identity", ox_exec_identity },
+    { "Transpose", ox_exec_transpose },
     { "Concat", ox_exec_concat }, { "Squeeze", ox_exec_squeeze },
     { "Unsqueeze", ox_exec_unsqueeze }, { "Gather", ox_exec_gather },
     { "Slice", ox_exec_slice }, { "Split", ox_exec_split },
     { "Pad", ox_exec_pad }, { "Expand", ox_exec_expand },
+    { "Tile", ox_exec_tile },
     { "Range", ox_exec_range }, { "Clip", ox_exec_clip }, { "Mod", ox_exec_mod },
     { "MatMul", ox_exec_matmul }, { "MatMulInteger", ox_exec_matmulinteger },
     { "DynamicQuantizeLinear", ox_exec_dynquant },
     { "DynamicQuantizeLSTM", ox_exec_dynamic_quantize_lstm },
+    { "LSTM", ox_exec_lstm },
     { "Conv", ox_exec_conv }, { "ConvTranspose", ox_exec_convt },
     { "Constant", ox_exec_constant },
     { "ConstantOfShape", ox_exec_constant_of_shape },

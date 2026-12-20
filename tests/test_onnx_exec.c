@@ -908,6 +908,202 @@ static void check_dqlstm(void) {
     free(path);
 }
 
+// Standard ONNX LSTM: forward, gate order i/o/f/c, explicit initial h/c.
+// Expected outputs come from onnxruntime for the same initializers/inputs.
+static void check_lstm(void) {
+    static const float xd[6] = {
+        0.00123015337f, 0.298745543f, -0.274137855f,
+        -0.89059186f, -0.454670787f, -0.991646528f
+    };
+    static const float wd[24] = {
+        0.0601436011f, 1.34021521f, -0.492206514f,
+        -0.620474875f, 0.489842057f, 0.356887013f,
+        0.105414249f, -0.930468023f, -0.0292518232f,
+        0.695303202f, -1.34421456f, -0.457615763f,
+        -1.90122271f, -1.28953779f, -1.84173501f,
+        -0.235091135f, -1.26744652f, 0.271264344f,
+        0.156751081f, -0.18693094f, -2.51675963f,
+        -0.538692892f, -0.0485009439f, 0.113308989f
+    };
+    static const float rd[16] = {
+        -1.53013575f, -0.477753282f, -0.978519082f, -0.808837235f,
+        1.06089866f, -0.807534695f, -0.0325217061f, 0.884389877f,
+        -0.583600461f, -0.11170195f, 0.110464141f, 0.0637817755f,
+        -1.22505581f, 0.0761402324f, 1.35882342f, -1.54714465f
+    };
+    static const float bd[16] = {
+        0.859382689f, 0.119354025f, -0.641470373f, 2.00041652f,
+        0.762259722f, -1.19928885f, 0.0745162293f, 0.576689601f,
+        -0.188782126f, 0.682910264f, -0.0665173233f, 0.667247534f,
+        1.43852258f, -0.675662279f, 0.203138605f, -0.463307589f
+    };
+    static const float h0[2] = { 0.127268419f, -1.18719459f };
+    static const float c0[2] = { -0.579301596f, -0.196195975f };
+    Shape sx = {{2, 1, 3}, 3}, sw = {{1, 8, 3}, 3}, sr = {{1, 8, 2}, 3};
+    Shape sb = {{1, 16}, 2}, sh = {{1, 1, 2}, 3};
+    Shape sy = {{2, 1, 1, 2}, 4};
+    Buf tx = tensor_proto("X", ONNX_FLOAT, &sx, xd, sizeof xd);
+    Buf tw = tensor_proto("W", ONNX_FLOAT, &sw, wd, sizeof wd);
+    Buf tr = tensor_proto("R", ONNX_FLOAT, &sr, rd, sizeof rd);
+    Buf tb = tensor_proto("B", ONNX_FLOAT, &sb, bd, sizeof bd);
+    Buf in_x = value_info("X", ONNX_FLOAT, &sx);
+    Buf in_h = value_info("h0", ONNX_FLOAT, &sh);
+    Buf in_c = value_info("c0", ONNX_FLOAT, &sh);
+    Buf out_y = value_info("Y", ONNX_FLOAT, &sy);
+    Buf out_h = value_info("Yh", ONNX_FLOAT, &sh);
+    Buf out_c = value_info("Yc", ONNX_FLOAT, &sh);
+
+    Buf n = {0}, attr = {0};
+    static const char *ins[7] = { "X", "W", "R", "B", "", "h0", "c0" };
+    for (int i = 0; i < 7; i++) fld_str(&n, 1, ins[i]);
+    fld_str(&n, 2, "Y");
+    fld_str(&n, 2, "Yh");
+    fld_str(&n, 2, "Yc");
+    fld_str(&n, 3, "lstm");
+    fld_str(&n, 4, "LSTM");
+    fld_str(&attr, 1, "hidden_size");
+    fld_varint(&attr, 3, 2);
+    fld_varint(&attr, 20, 2);
+    fld_msg(&n, 5, &attr);
+    free(attr.p);
+
+    Buf graph = {0}, model = {0}, opset = {0};
+    fld_msg(&graph, 1, &n);
+    Buf inits[4] = { tx, tw, tr, tb };
+    for (int i = 0; i < 4; i++) fld_msg(&graph, 5, &inits[i]);
+    Buf gins[3] = { in_x, in_h, in_c };
+    for (int i = 0; i < 3; i++) fld_msg(&graph, 11, &gins[i]);
+    Buf gouts[3] = { out_y, out_h, out_c };
+    for (int i = 0; i < 3; i++) fld_msg(&graph, 12, &gouts[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 17);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "lstm: temp file");
+    if (!path) return;
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    check(g != NULL, "lstm: model loads");
+    OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+    check(ex != NULL, "lstm: exec create");
+    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    int64_t dx[3] = { 2, 1, 3 }, dh[3] = { 1, 1, 2 };
+    check(ox_set_input(ex, "X", ONNX_FLOAT, dx, 3, xd) == 0, "lstm: input X");
+    check(ox_set_input(ex, "h0", ONNX_FLOAT, dh, 3, h0) == 0, "lstm: input h0");
+    check(ox_set_input(ex, "c0", ONNX_FLOAT, dh, 3, c0) == 0, "lstm: input c0");
+    check(ox_run(ex, err, sizeof err) == 0, "lstm: run");
+
+    static const float want_y[4] = {
+        -0.0251134615f, 0.526544213f, 0.147567436f, -0.0286773425f
+    };
+    static const float want_h[2] = { 0.147567436f, -0.0286773425f };
+    static const float want_c[2] = { 0.518481493f, -0.0294853747f };
+    const OtTensor *y = ox_get(ex, "Y"), *oh = ox_get(ex, "Yh");
+    const OtTensor *oc = ox_get(ex, "Yc");
+    check(y && y->ndim == 4 && y->dim[0] == 2 && y->dim[1] == 1 &&
+          y->dim[2] == 1 && y->dim[3] == 2 && y->nelem == 4,
+          "lstm: Y shape");
+    check(y && close_enough(y->data, want_y, 4), "lstm: Y values");
+    check(oh && oh->ndim == 3 && oh->nelem == 2 &&
+          close_enough(oh->data, want_h, 2), "lstm: Y_h values");
+    check(oc && oc->nelem == 2 && close_enough(oc->data, want_c, 2),
+          "lstm: Y_c values");
+    ox_free(ex);
+    onnx_free(g);
+    unlink(path);
+    free(path);
+}
+
+// Flatten, Identity, Floor, Tile and broadcasting Expand in one graph.
+static void check_extra_ops(void) {
+    static const float xd[24] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+    };
+    static const float fd[4] = { -1.2f, 1.8f, -0.1f, 5.0f };
+    static const float td[4] = { 1, 2, 3, 4 };
+    static const float ed[2] = { 7, 8 };
+    static const int64_t trep[2] = { 2, 1 };
+    static const int64_t eshp[4] = { 1, 1, 1, 3 };
+    Shape sx = {{2, 3, 4}, 3}, sf = {{4}, 1}, st = {{2, 2}, 2};
+    Shape se = {{1, 1, 2, 1}, 4}, sr = {{2}, 1}, ss = {{4}, 1};
+    Shape sflat = {{2, 12}, 2}, sid = {{2, 12}, 2}, sfloor = {{4}, 1};
+    Shape stile = {{4, 2}, 2}, sexp = {{1, 1, 2, 3}, 4};
+
+    Buf tx = tensor_proto("x", ONNX_FLOAT, &sx, xd, sizeof xd);
+    Buf tf = tensor_proto("f", ONNX_FLOAT, &sf, fd, sizeof fd);
+    Buf tt = tensor_proto("t", ONNX_FLOAT, &st, td, sizeof td);
+    Buf te = tensor_proto("e", ONNX_FLOAT, &se, ed, sizeof ed);
+    Buf trep_t = tensor_proto("trep", ONNX_INT64, &sr, trep, sizeof trep);
+    Buf eshp_t = tensor_proto("eshp", ONNX_INT64, &ss, eshp, sizeof eshp);
+    Buf in_x = value_info("x", ONNX_FLOAT, &sx);
+    Buf in_f = value_info("f", ONNX_FLOAT, &sf);
+    Buf in_t = value_info("t", ONNX_FLOAT, &st);
+    Buf in_e = value_info("e", ONNX_FLOAT, &se);
+    Buf o_flat = value_info("flat", ONNX_FLOAT, &sflat);
+    Buf o_id = value_info("id", ONNX_FLOAT, &sid);
+    Buf o_floor = value_info("floor", ONNX_FLOAT, &sfloor);
+    Buf o_tile = value_info("tile", ONNX_FLOAT, &stile);
+    Buf o_exp = value_info("exp", ONNX_FLOAT, &sexp);
+
+    Buf flat = node_int_attr("Flatten", "x", NULL, "flat", "axis", 1);
+    Buf idn = node_ins("Identity", (const char *[]){ "flat" }, 1, "id");
+    Buf flr = node_ins("Floor", (const char *[]){ "f" }, 1, "floor");
+    Buf tile = node_ins("Tile", (const char *[]){ "t", "trep" }, 2, "tile");
+    Buf exp = node_ins("Expand", (const char *[]){ "e", "eshp" }, 2, "exp");
+
+    Buf graph = {0}, model = {0}, opset = {0};
+    Buf nodes[5] = { flat, idn, flr, tile, exp };
+    for (int i = 0; i < 5; i++) fld_msg(&graph, 1, &nodes[i]);
+    Buf inits[6] = { tx, tf, tt, te, trep_t, eshp_t };
+    for (int i = 0; i < 6; i++) fld_msg(&graph, 5, &inits[i]);
+    Buf gins[4] = { in_x, in_f, in_t, in_e };
+    for (int i = 0; i < 4; i++) fld_msg(&graph, 11, &gins[i]);
+    Buf gouts[5] = { o_flat, o_id, o_floor, o_tile, o_exp };
+    for (int i = 0; i < 5; i++) fld_msg(&graph, 12, &gouts[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 17);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "extra ops: temp file");
+    if (!path) return;
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+    check(ex != NULL, "extra ops: model loads");
+    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    check(ox_run(ex, err, sizeof err) == 0, "extra ops: run");
+    const OtTensor *flat_t = ox_get(ex, "flat");
+    const OtTensor *id_t = ox_get(ex, "id");
+    const OtTensor *flr_t = ox_get(ex, "floor");
+    const OtTensor *tile_t = ox_get(ex, "tile");
+    const OtTensor *exp_t = ox_get(ex, "exp");
+    check(flat_t && flat_t->ndim == 2 && flat_t->dim[0] == 2 &&
+          flat_t->dim[1] == 12 && close_enough(flat_t->data, xd, 24),
+          "extra ops: Flatten axis=1");
+    check(id_t && id_t->ndim == 2 && id_t->dim[0] == 2 && id_t->nelem == 24 &&
+          close_enough(id_t->data, xd, 24), "extra ops: Identity");
+    static const float want_floor[4] = { -2.0f, 1.0f, -1.0f, 5.0f };
+    check(flr_t && flr_t->nelem == 4 &&
+          close_enough(flr_t->data, want_floor, 4), "extra ops: Floor");
+    static const float want_tile[8] = { 1, 2, 3, 4, 1, 2, 3, 4 };
+    check(tile_t && tile_t->ndim == 2 && tile_t->dim[0] == 4 &&
+          tile_t->dim[1] == 2 && close_enough(tile_t->data, want_tile, 8),
+          "extra ops: Tile");
+    static const float want_exp[6] = { 7, 7, 7, 8, 8, 8 };
+    check(exp_t && exp_t->ndim == 4 && exp_t->dim[2] == 2 &&
+          exp_t->dim[3] == 3 && close_enough(exp_t->data, want_exp, 6),
+          "extra ops: Expand broadcast shape=1");
+    ox_free(ex);
+    onnx_free(g);
+    unlink(path);
+    free(path);
+}
+
 int main(void) {
     mi_fill();
     Buf m = build_model();
@@ -1311,6 +1507,8 @@ int main(void) {
     check_regressions();
     check_math_regressions();
     check_dqlstm();
+    check_lstm();
+    check_extra_ops();
     printf(fails ? "test_onnx_exec: %d failure(s)\n" : "test_onnx_exec: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

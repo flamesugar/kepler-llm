@@ -98,7 +98,7 @@ enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS,
        EW_GE, EW_LE, EW_GT, EW_POW };
 enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32,
        UN_TANH, UN_EXP, UN_NEG, UN_CEIL, UN_ERF, UN_RELU, UN_LEAKY,
-       UN_SOFTPLUS };
+       UN_SOFTPLUS, UN_FLOOR };
 enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
 enum { SM_SOFTMAX, SM_LOGSOFTMAX };
 
@@ -108,6 +108,9 @@ int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param, char *e
 int ox_exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_flatten(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_identity(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_tile(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_concat(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_squeeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
@@ -126,6 +129,7 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_dynamic_quantize_lstm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_lstm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_constant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_constant_of_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
