@@ -599,6 +599,18 @@ static void clear_state(QwGpuState *s) {
     s->d_arg_val = s->d_arg_idx = 0;
 }
 
+// Decode-only split-KV chunk size (keys per CTA). Prefill keeps kv_chunk=128
+// so its batch threshold and arithmetic stay untouched; finer decode chunks
+// expose more CTA parallelism at moderate context lengths (ctx 512..2048).
+static int kv_dchunk_env(void) {
+    const char *e = getenv("KLLM_KV_DCHUNK");
+    int c = (e && *e) ? atoi(e) : 32;
+    if (c < 16) c = 16;
+    if (c > 512) c = 512;
+    c = (c / 16) * 16;
+    return c > 0 ? c : 32;
+}
+
 static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_t) {
     const QwHparams *h = &m->hp;
     const int E = h->n_embd, F = h->n_ff;
@@ -618,8 +630,9 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
     const size_t vb = rows * kv_row_bytes(vv, (size_t)h->head_dim);
     const size_t ksb = rows * kv_scale_bytes(kk, (size_t)h->head_dim);
     const size_t vsb = rows * kv_scale_bytes(vv, (size_t)h->head_dim);
-    const size_t pbytes = (size_t)s->kv_nchunk * h->n_head * h->head_dim * 4;
-    const size_t mbytes = (size_t)s->kv_nchunk * h->n_head * 2 * 4;
+    const int nch = s->kv_nchunk > s->kv_ndchunk ? s->kv_nchunk : s->kv_ndchunk;
+    const size_t pbytes = (size_t)nch * h->n_head * h->head_dim * 4;
+    const size_t mbytes = (size_t)nch * h->n_head * 2 * 4;
 
     int bad = 0;
     for (int il = 0; il < h->n_layer && il < w->n_layer && !bad; il++) {
@@ -726,8 +739,11 @@ static size_t state_range_bytes(const QwModel *m, const QwGpu *w,
     const size_t vsb = rows * kv_scale_bytes(vv, (size_t)h->head_dim);
     const int kv_chunk = 128;
     const int kv_nchunk = (max_t + kv_chunk - 1) / kv_chunk;
-    const size_t pbytes = (size_t)kv_nchunk * h->n_head * h->head_dim * 4;
-    const size_t mbytes = (size_t)kv_nchunk * h->n_head * 2 * 4;
+    const int kv_dchunk = kv_dchunk_env();
+    const int kv_ndchunk = (max_t + kv_dchunk - 1) / kv_dchunk;
+    const int nch = kv_nchunk > kv_ndchunk ? kv_nchunk : kv_ndchunk;
+    const size_t pbytes = (size_t)nch * h->n_head * h->head_dim * 4;
+    const size_t mbytes = (size_t)nch * h->n_head * 2 * 4;
     int paged_kind = -1;
     if (il0 == 0 && il1 == h->n_layer) {
         if (w) {
@@ -840,6 +856,8 @@ QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t) {
     // (16 KB limited occupancy to 3 and was 2.3x slower).
     s->kv_chunk = 128;
     s->kv_nchunk = (max_t + s->kv_chunk - 1) / s->kv_chunk;
+    s->kv_dchunk = kv_dchunk_env();
+    s->kv_ndchunk = (max_t + s->kv_dchunk - 1) / s->kv_dchunk;
     s->attn_ng = attn_ng(m->hp.n_head, max_t);
     if (state_paged_wanted(m, w, &s->paged_kind)) {
         s->paged = 1;

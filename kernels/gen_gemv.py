@@ -73,6 +73,12 @@ NIB_OFFSET = FMT == "q4" and R == 4
 # bytes per (row, block) of the fp16 scale record: q4k/q5k pack s and min into
 # one u32 so the kernel does a single coalesced load per chunk.
 SSC = 4 if HASMIN else 2
+# SWAR nibble unpack for Q4/Q4_K (R <= 4): one u32 weight word holds 8 nibbles;
+# two and/shr ops separate the low/high nibble lanes, then bfe.u32 extracts each
+# byte's nibble with fewer integer ops per weight than per-nibble shifts/masks.
+# Accumulation order matches the legacy body so greedy outputs stay bit-exact.
+# Set KLLM_SWAR=0 to emit the legacy nibble unpack for A/B comparison.
+SWAR = NIBFMT and R <= 4 and os.environ.get("KLLM_SWAR", "1") == "1"
 # Cache hint on the weight loads. Weights are streamed once per token and never
 # re-read, so L1 is pure pollution; cg/cs let the L2 decide and keep L1 for x.
 # Q4_K benefits from .lu (+4%: 12.0 -> 12.5 GB/s) because its weight stream is
@@ -252,6 +258,7 @@ for r in range(R):
         e(f"    mul.lo.s64 %rd29, %rd31, {r};")
         e(f"    add.s64 %rd{80 + r}, %rd12, %rd29;")
 
+MARK = len(L)   # end of prologue; SWAR path truncates back to here
 for r in range(R):
     e(f"    mov.f32 %f{r}, 0f00000000;")
     if NIB_OFFSET:
@@ -388,6 +395,100 @@ for u in range(UNROLL):
     L.extend(ADV)
 e("    bra LOOP;")
 e("")
+# ---- SWAR nibble-unpack path (Q4/Q4_K, R <= 4) ---------------------------
+if SWAR:
+    del L[MARK:]
+    QW = [f"%r{16 + r}" for r in range(R)]
+    SW = [f"%r{16 + R + r}" for r in range(R)]
+    NL, NH, ST, LO, HI = (f"%r{16 + 2 * R + i}" for i in range(5))
+    SLDFMT = "u32" if HASMIN else "u16"
+    for r in range(R):
+        e(f"    mov.f32 %f{r}, 0f00000000;")
+        if NIB_OFFSET:
+            e(f"    mov.f32 %f{112 + r}, 0f00000000;")
+        if HASMIN:
+            e(f"    mov.f32 %f{72 + r}, 0f00000000;")
+    NBODY = []
+    eb = NBODY.append
+    for r in range(R):
+        eb(f"    ld.global{QMOD}.u32 {QW[r]}, [%rd{64 + r}];")
+        eb(f"    ld.global.{SLDFMT} {SW[r]}, [%rd{80 + r}];")
+    eb("    ld.global.v4.f32 {%f16,%f17,%f18,%f19}, [%rd20];")
+    eb("    ld.global.v4.f32 {%f20,%f21,%f22,%f23}, [%rd20+64];")
+    if HASMIN:
+        eb("    add.f32 %f32, %f16, %f17;")
+        eb("    add.f32 %f33, %f18, %f19;")
+        eb("    add.f32 %f34, %f20, %f21;")
+        eb("    add.f32 %f35, %f22, %f23;")
+        eb("    add.f32 %f32, %f32, %f33;")
+        eb("    add.f32 %f34, %f34, %f35;")
+        eb("    add.f32 %f32, %f32, %f34;")
+    if NIB_OFFSET:
+        eb("    add.f32 %f26, %f16, %f17;")
+        eb("    add.f32 %f27, %f18, %f19;")
+        eb("    add.f32 %f26, %f26, %f27;")
+        eb("    add.f32 %f27, %f20, %f21;")
+        eb("    add.f32 %f28, %f22, %f23;")
+        eb("    add.f32 %f27, %f27, %f28;")
+        eb("    add.f32 %f26, %f26, %f27;")
+    # decode_half emits via module-level `e`, so rebind to NBODY for the row loop.
+    e = NBODY.append
+    for r in range(R):
+        sc, mn, ab = f"%f{48 + r}", f"%f{56 + r}", f"%f{64 + r}"
+        acc = [f"%f{80 + r * 4 + b}" for b in range(4)]
+        eb(f"    // row {r}")
+        if HASMIN:
+            decode_half(SW[r], sc)
+            eb(f"    shr.u32 {ST}, {SW[r]}, 16;")
+            decode_half(ST, mn)
+        else:
+            decode_half(SW[r], sc)
+        eb(f"    mov.f32 {ab}, 0f00000000;")
+        for a in acc:
+            eb(f"    mov.f32 {a}, 0f00000000;")
+        eb(f"    and.b32 {NL}, {QW[r]}, 0x0f0f0f0f;")
+        eb(f"    shr.u32 {NH}, {QW[r]}, 4;")
+        eb(f"    and.b32 {NH}, {NH}, 0x0f0f0f0f;")
+        for b in range(4):
+            eb(f"    bfe.u32 {LO}, {NL}, {8 * b}, 8;")
+            eb(f"    bfe.u32 {HI}, {NH}, {8 * b}, 8;")
+            if FMT == "q4" and not NIB_OFFSET:
+                # nib-8: exact in f32 for 0..15, matching the legacy integer sub
+                eb("    cvt.rn.f32.u32 %f24, " + LO + ";")
+                eb("    cvt.rn.f32.u32 %f25, " + HI + ";")
+                eb("    sub.f32 %f24, %f24, 0f41000000;")
+                eb("    sub.f32 %f25, %f25, 0f41000000;")
+            else:
+                eb("    cvt.rn.f32.s32 %f24, " + LO + ";")
+                eb("    cvt.rn.f32.s32 %f25, " + HI + ";")
+            eb(f"    fma.rn.f32 {acc[b]}, %f24, %f{XB[b]}, {acc[b]};")
+            eb(f"    fma.rn.f32 {acc[b]}, %f25, %f{XH[b]}, {acc[b]};")
+        eb(f"    add.f32 {acc[0]}, {acc[0]}, {acc[1]};")
+        eb(f"    add.f32 {acc[2]}, {acc[2]}, {acc[3]};")
+        eb(f"    add.f32 {ab}, {acc[0]}, {acc[2]};")
+        if HASMIN:
+            eb(f"    fma.rn.f32 %f{r}, {sc}, {ab}, %f{r};")
+            eb(f"    fma.rn.f32 %f{72 + r}, {mn}, %f32, %f{72 + r};")
+        else:
+            eb(f"    fma.rn.f32 %f{r}, {sc}, {ab}, %f{r};")
+            if NIB_OFFSET:
+                eb(f"    fma.rn.f32 %f{112 + r}, {sc}, %f26, %f{112 + r};")
+    e = L.append
+    e("")
+    e("LOOP:")
+    e("    setp.ne.u32 %p2, %r9, 0;")
+    e("    @!%p2 bra REDUCE;")
+    for u in range(UNROLL):
+        if u:
+            e("    setp.eq.u32 %p3, %r9, 0;")
+            e("    @%p3 bra REDUCE;")
+        if u:
+            L.extend(re.sub(r"\b(LSUB|LDONE)(\d+)", rf"\g<1>\g<2>_{u}", line) for line in NBODY)
+        else:
+            L.extend(NBODY)
+        L.extend(ADV)
+    e("    bra LOOP;")
+    e("")
 # ---- reduce + store ------------------------------------------------------
 e("REDUCE:")
 for r in range(R):

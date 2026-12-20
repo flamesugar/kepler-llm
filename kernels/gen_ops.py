@@ -19,6 +19,7 @@ Layouts follow ggml / the CPU reference in src/forward_cpu.c.
 """
 import hashlib
 import os
+import re
 import sys
 from arch import ptx_version
 
@@ -369,6 +370,94 @@ e("}")
 e("")
 
 
+# ----------------------------------------------------- add_rmsnorm ----------
+# x += a, then out = rmsnorm(x) * w, in one CTA. Same thread mapping, fma
+# order and butterfly/shared reduction as rmsnorm_w, so both the updated x
+# and the normalised output are bit-identical to vadd followed by rmsnorm_w.
+e(".visible .entry add_rmsnorm(")
+e("    .param .u64 x_ptr,")
+e("    .param .u64 a_ptr,")
+e("    .param .u64 w_ptr,")
+e("    .param .u64 o_ptr,")
+e("    .param .u32 n,")
+e("    .param .f32 eps")
+e(")")
+e("{")
+e("    .shared .align 4 .b8 sh[32];")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<20>;")
+e("    .reg .pred %p<8>;")
+e("    ld.param.u32 %r0, [n];")
+e("    mov.u32 %r1, %tid.x;")
+e("    shr.u32 %r2, %r1, 5;")
+e("    and.b32 %r3, %r1, 31;")
+e("    ld.param.u64 %rd0, [x_ptr];")
+e("    ld.param.u64 %rd1, [a_ptr];")
+e("    ld.param.u64 %rd2, [w_ptr];")
+e("    ld.param.u64 %rd7, [o_ptr];")
+e("    mov.f32 %f0, 0f00000000;")
+e("    mov.u32 %r4, %r1;")
+e("ARL:")
+e("    setp.ge.u32 %p0, %r4, %r0;")
+e("    @%p0 bra ARD;")
+e("    mul.wide.u32 %rd3, %r4, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    add.s64 %rd5, %rd1, %rd3;")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    ld.global.f32 %f9, [%rd5];")
+e("    add.f32 %f1, %f1, %f9;")
+e("    st.global.f32 [%rd4], %f1;")
+e("    fma.rn.f32 %f0, %f1, %f1, %f0;")
+e("    add.u32 %r4, %r4, 256;")
+e("    bra ARL;")
+e("ARD:")
+bfly(0, 2, 10, 11)
+e("    setp.eq.u32 %p1, %r3, 0;")
+e("    mov.u32 %r5, sh;")
+e("    mad.lo.u32 %r6, %r2, 4, %r5;")
+e("    @%p1 st.shared.f32 [%r6], %f0;")
+e("    bar.sync 0;")
+e("    setp.ne.u32 %p2, %r2, 0;")
+e("    @%p2 bra ARW;")
+e("    mov.f32 %f3, 0f00000000;")
+e("    mad.lo.u32 %r6, %r3, 4, %r5;")
+e("    setp.lt.u32 %p3, %r3, 8;")
+e("    @%p3 ld.shared.f32 %f3, [%r6];")
+bfly(3, 2, 10, 11)
+e("    setp.eq.u32 %p4, %r3, 0;")
+e("    mov.u32 %r7, sh;")
+e("    @%p4 st.shared.f32 [%r7], %f3;")
+e("ARW:")
+e("    bar.sync 0;")
+e("    mov.u32 %r8, sh;")
+e("    ld.shared.f32 %f4, [%r8];")
+e("    cvt.rn.f32.u32 %f5, %r0;")
+e("    div.rn.f32 %f6, %f4, %f5;")
+e("    ld.param.f32 %f7, [eps];")
+e("    add.f32 %f6, %f6, %f7;")
+e("    rsqrt.approx.f32 %f6, %f6;")
+e("    mov.u32 %r9, %r1;")
+e("ARL2:")
+e("    setp.ge.u32 %p5, %r9, %r0;")
+e("    @%p5 bra ARD2;")
+e("    mul.wide.u32 %rd3, %r9, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    add.s64 %rd5, %rd2, %rd3;")
+e("    add.s64 %rd6, %rd7, %rd3;")
+e("    ld.global.f32 %f8, [%rd4];")
+e("    ld.global.f32 %f10, [%rd5];")
+e("    mul.f32 %f8, %f8, %f6;")
+e("    mul.f32 %f8, %f8, %f10;")
+e("    st.global.f32 [%rd6], %f8;")
+e("    add.u32 %r9, %r9, 256;")
+e("    bra ARL2;")
+e("ARD2:")
+e("    ret;")
+e("}")
+e("")
+
+
 # ------------------------------------------------------------ conv_silu -----
 e(".visible .entry conv_silu(")
 e("    .param .u64 o_ptr,")
@@ -546,6 +635,73 @@ e("GPE:")
 e("    ret;")
 e("}")
 e("")
+
+
+# ------------------------------------------------- gdn_conv_prep (decode) ---
+# conv_silu and gdn_prep in one launch. They are independent (conv reads the
+# qkv projection, prep reads the normed input), so the fused kernel runs
+# gdn_prep in warps whose head index (8*ctaid.x + warp) < m, then runs
+# conv_silu across all 256 threads per CTA. Each warp executes gdn_prep's
+# 32-lane arithmetic unchanged, so both outputs are bit-identical to running
+# the two kernels separately.
+def _entry_body(name):
+    i = L.index(f".visible .entry {name}(")
+    j = L.index("{", i)
+    k = L.index("}", j)
+    return L[j + 1:k]
+
+def _fuse_rename(line):
+    line = re.sub(r"%rd(\d+)", lambda m: "%rd" + str(int(m.group(1)) + 32), line)
+    line = re.sub(r"%r(\d+)", lambda m: "%r" + str(int(m.group(1)) + 32), line)
+    line = re.sub(r"%f(\d+)", lambda m: "%f" + str(int(m.group(1)) + 16), line)
+    line = re.sub(r"%p(\d+)", lambda m: "%p" + str(int(m.group(1)) + 4), line)
+    line = re.sub(r"\bxstride\b", "pxstride", line)
+    line = re.sub(r"\bGP([LDSE])\b", r"PP\1", line)
+    return line
+
+_conv_body = [l for l in _entry_body("conv_silu") if not l.strip().startswith(".reg")]
+_prep_raw = _entry_body("gdn_prep")
+_prep_body = []
+for l in _prep_raw:
+    if l.strip().startswith(".reg") or l.strip() == "ret;":
+        continue
+    if l.strip() in ("mov.u32 %r1, %tid.x;", "mov.u32 %r2, %ctaid.x;"):
+        continue
+    _prep_body.append(_fuse_rename(l))
+# The GPE label (lane-0 skip target and end of the prep section) becomes PGE.
+_prep_body = [l.replace("PPE:", "PGE:").replace("bra PPE;", "bra PGE;") for l in _prep_body]
+_head = [
+    "    mov.u32 %r79, %tid.x;",
+    "    shr.u32 %r78, %r79, 5;",
+    "    and.b32 %r33, %r79, 31;",            # lane (was %r1 in gdn_prep)
+    "    mov.u32 %r34, %ctaid.x;",
+    "    shl.b32 %r34, %r34, 3;",
+    "    add.u32 %r34, %r34, %r78;",          # head = 8*ctaid.x + warp (was %r2)
+    "    ld.param.u32 %r77, [m];",
+    "    setp.ge.u32 %p15, %r34, %r77;",
+    "    @%p15 bra PGE;",
+]
+_fused = [".visible .entry gdn_conv_prep("]
+for p in [".param .u64 o_ptr,", ".param .u64 x_ptr,", ".param .u64 w_ptr,", ".param .u64 h_ptr,",
+          ".param .u32 cd,", ".param .u32 ntok,", ".param .u64 xstride,", ".param .u64 ostride,",
+          ".param .u64 wa,", ".param .u64 wb,", ".param .u64 x,", ".param .u64 dt,",
+          ".param .u64 sa,", ".param .u64 decay,", ".param .u64 bt,", ".param .u32 m,",
+          ".param .u32 k,", ".param .u64 pxstride,", ".param .u64 dstride"]:
+    _fused.append("    " + p)
+_fused[-1] = _fused[-1].rstrip(",")
+_fused.extend([
+    ")",
+    "{",
+    "    .reg .u32 %r<80>;",
+    "    .reg .u64 %rd<64>;",
+    "    .reg .f32 %f<64>;",
+    "    .reg .pred %p<16>;",
+])
+_fused += _head
+_fused += _prep_body
+_fused += _conv_body
+_fused.extend(["}", ""])
+L.extend(_fused)
 
 
 # --------------------------------------------------------- gated_rmsnorm ----
@@ -2905,6 +3061,162 @@ e("    @!%p0 bra AREND;")
 e("    st.global.f32 [%rd1], %f0;")
 e("    st.global.u32 [%rd2], %r2;")
 e("AREND:")
+e("    ret;")
+e("}")
+e("")
+
+# Two-stage argmax for large vocabularies, bit-identical to argmax_f32:
+# stage 1 reduces one strided slice per CTA (NP CTAs x 256 threads) to a
+# single (val, idx) partial; stage 2 merges the partials in one warp. Every
+# level applies the same rule as argmax_f32 — strictly-greater scan keeps
+# the smallest index among equal values, and the butterfly merge takes a
+# partner only when its value is larger or equal with a smaller index — so
+# the winner is always the global maximum with the smallest index.
+e(".visible .entry argmax_part_f32(")
+e("    .param .u64 x_ptr,")
+e("    .param .u64 part_ptr,")
+e("    .param .u32 n")
+e(")")
+e("{")
+e("    .shared .align 4 .f32 amv[8];")
+e("    .shared .align 4 .u32 ami[8];")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<16>;")
+e("    .reg .pred %p<16>;")
+e("    ld.param.u32 %r0, [n];")
+e("    ld.param.u64 %rd0, [x_ptr];")
+e("    ld.param.u64 %rd1, [part_ptr];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    mov.u32 %r3, %ntid.x;")
+e("    mov.u32 %r4, %nctaid.x;")
+e("    mul.lo.u32 %r5, %r3, %r4;")           # global stride
+e("    mad.lo.u32 %r6, %r2, %r3, %r1;")      # i = cta * 256 + tid
+e("    mov.f32 %f0, 0fFF800000;")
+e("    mov.u32 %r7, 0;")
+e("AML:")
+e("    setp.ge.u32 %p1, %r6, %r0;")
+e("    @%p1 bra AMD;")
+e("    mul.wide.u32 %rd3, %r6, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    setp.gt.f32 %p2, %f1, %f0;")
+e("    @%p2 mov.f32 %f0, %f1;")
+e("    @%p2 mov.u32 %r7, %r6;")
+e("    add.u32 %r6, %r6, %r5;")
+e("    bra AML;")
+e("AMD:")
+for off in (16, 8, 4, 2, 1):
+    e("    mov.b32 %r8, %f0;")
+    e(f"    shfl.sync.bfly.b32 %r9, %r8, {off}, 0x1f, 0xffffffff;")
+    e("    mov.b32 %f2, %r9;")
+    e(f"    shfl.sync.bfly.b32 %r10, %r7, {off}, 0x1f, 0xffffffff;")
+    e("    setp.gt.f32 %p3, %f2, %f0;")
+    e("    setp.eq.f32 %p4, %f2, %f0;")
+    e("    setp.lt.u32 %p5, %r10, %r7;")
+    e("    and.pred %p4, %p4, %p5;")
+    e("    or.pred %p3, %p3, %p4;")
+    e("    @%p3 mov.f32 %f0, %f2;")
+    e("    @%p3 mov.u32 %r7, %r10;")
+e("    shr.u32 %r9, %r1, 5;")                # warp id
+e("    and.b32 %r11, %r1, 31;")              # lane
+e("    mov.u32 %r12, amv;")
+e("    mad.lo.u32 %r13, %r9, 4, %r12;")
+e("    setp.eq.u32 %p6, %r11, 0;")
+e("    @%p6 st.shared.f32 [%r13], %f0;")
+e("    mov.u32 %r14, ami;")
+e("    mad.lo.u32 %r15, %r9, 4, %r14;")
+e("    @%p6 st.shared.u32 [%r15], %r7;")
+e("    bar.sync 0;")
+e("    setp.ne.u32 %p7, %r1, 0;")
+e("    @%p7 bra AME;")
+# thread 0 merges the 8 warp partials with the same rule, then writes this
+# CTA's partial (8 bytes: f32 value, u32 index)
+e("    mov.f32 %f3, 0fFF800000;")
+e("    mov.u32 %r16, 0;")
+e("    mov.u32 %r17, 0;")
+e("AMW:")
+e("    setp.ge.u32 %p8, %r17, 8;")
+e("    @%p8 bra AMWD;")
+e("    mov.u32 %r12, amv;")
+e("    mad.lo.u32 %r13, %r17, 4, %r12;")
+e("    ld.shared.f32 %f4, [%r13];")
+e("    mov.u32 %r14, ami;")
+e("    mad.lo.u32 %r15, %r17, 4, %r14;")
+e("    ld.shared.u32 %r18, [%r15];")
+e("    setp.gt.f32 %p9, %f4, %f3;")
+e("    setp.eq.f32 %p10, %f4, %f3;")
+e("    setp.lt.u32 %p11, %r18, %r16;")
+e("    and.pred %p10, %p10, %p11;")
+e("    or.pred %p9, %p9, %p10;")
+e("    @%p9 mov.f32 %f3, %f4;")
+e("    @%p9 mov.u32 %r16, %r18;")
+e("    add.u32 %r17, %r17, 1;")
+e("    bra AMW;")
+e("AMWD:")
+e("    mul.wide.u32 %rd5, %r2, 8;")
+e("    add.s64 %rd6, %rd1, %rd5;")
+e("    st.global.f32 [%rd6], %f3;")
+e("    st.global.u32 [%rd6+4], %r16;")
+e("AME:")
+e("    ret;")
+e("}")
+e("")
+
+e(".visible .entry argmax_merge_f32(")
+e("    .param .u64 part_ptr,")
+e("    .param .u64 val_ptr,")
+e("    .param .u64 idx_ptr,")
+e("    .param .u32 n")
+e(")")
+e("{")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<16>;")
+e("    .reg .pred %p<8>;")
+e("    ld.param.u32 %r0, [n];")
+e("    ld.param.u64 %rd0, [part_ptr];")
+e("    ld.param.u64 %rd1, [val_ptr];")
+e("    ld.param.u64 %rd2, [idx_ptr];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.f32 %f0, 0fFF800000;")
+e("    mov.u32 %r2, -1;")                    # sentinel idx: never wins a tie
+e("    mov.u32 %r3, %r1;")
+e("MGL:")
+e("    setp.ge.u32 %p1, %r3, %r0;")
+e("    @%p1 bra MGD;")
+e("    mul.wide.u32 %rd3, %r3, 8;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    ld.global.u32 %r4, [%rd4+4];")
+e("    setp.gt.f32 %p2, %f1, %f0;")
+e("    setp.eq.f32 %p3, %f1, %f0;")
+e("    setp.lt.u32 %p4, %r4, %r2;")
+e("    and.pred %p3, %p3, %p4;")
+e("    or.pred %p2, %p2, %p3;")
+e("    @%p2 mov.f32 %f0, %f1;")
+e("    @%p2 mov.u32 %r2, %r4;")
+e("    add.u32 %r3, %r3, 32;")
+e("    bra MGL;")
+e("MGD:")
+for off in (16, 8, 4, 2, 1):
+    e("    mov.b32 %r5, %f0;")
+    e(f"    shfl.sync.bfly.b32 %r6, %r5, {off}, 0x1f, 0xffffffff;")
+    e("    mov.b32 %f2, %r6;")
+    e(f"    shfl.sync.bfly.b32 %r7, %r2, {off}, 0x1f, 0xffffffff;")
+    e("    setp.gt.f32 %p5, %f2, %f0;")
+    e("    setp.eq.f32 %p6, %f2, %f0;")
+    e("    setp.lt.u32 %p7, %r7, %r2;")
+    e("    and.pred %p6, %p6, %p7;")
+    e("    or.pred %p5, %p5, %p6;")
+    e("    @%p5 mov.f32 %f0, %f2;")
+    e("    @%p5 mov.u32 %r2, %r7;")
+e("    setp.eq.u32 %p0, %r1, 0;")
+e("    @!%p0 bra MGEND;")
+e("    st.global.f32 [%rd1], %f0;")
+e("    st.global.u32 [%rd2], %r2;")
+e("MGEND:")
 e("    ret;")
 e("}")
 e("")

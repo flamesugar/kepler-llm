@@ -14,11 +14,20 @@ void gpu_ops_free(unsigned long long p);
 // device-resident kernels (no host transfers, no implicit sync)
 int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long long out,
                     int n, float eps);
+// x += a, then out = rmsnorm(x) * w in one launch (bit-identical to add + rmsnorm)
+int gpu_ops_add_rmsnorm(unsigned long long x, unsigned long long a, unsigned long long w,
+                        unsigned long long out, int n, float eps);
 int gpu_ops_conv_silu(unsigned long long out, unsigned long long xin,
                       unsigned long long w, unsigned long long hist, int cd);
 int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long long x,
                      unsigned long long dt, unsigned long long sa,
                      unsigned long long decay, unsigned long long bt, int m, int k);
+// Decode only: conv_silu + gdn_prep in one launch (bit-identical to the two).
+int gpu_ops_conv_prep_dec(unsigned long long out, unsigned long long xin,
+                          unsigned long long w, unsigned long long hist, int cd,
+                          unsigned long long wa, unsigned long long wb, unsigned long long x,
+                          unsigned long long dt, unsigned long long sa, unsigned long long decay,
+                          unsigned long long bt, int m, int k);
 int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps);
 int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
                     unsigned long long v, unsigned long long decay, unsigned long long bt,
