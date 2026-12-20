@@ -722,7 +722,11 @@ day-of-week` в локальном времени: `*`, списки через 
 ошибку), остановка по `Ctrl-C`/`SIGTERM`. `daemon` в human-режиме печатает
 строку запуска и вывод `run` только при срабатываниях; `run` без
 срабатываний печатает `(no reminders due)`, а с `--json` всегда отдаёт
-сводку.
+сводку. При запуске из systemd (`NOTIFY_SOCKET` задан) `daemon` отправляет
+`READY=1` после захвата блокировки, `WATCHDOG=1` на каждом тике и во время
+сна (шаг — половина `WATCHDOG_USEC`, не меньше 10 мс) и `STOPPING=1` перед
+выходом; ошибка отправки не фатальна. Готовый юнит —
+`contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
 
 JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;

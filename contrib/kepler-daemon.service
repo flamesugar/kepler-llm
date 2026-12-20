@@ -1,0 +1,19 @@
+[Unit]
+Description=kepler-llm local reminder daemon
+After=network.target
+
+[Service]
+Type=notify
+# Runs the reminder loop for the schedule store in the user's data directory
+# ($XDG_DATA_HOME/kepler/schedule or ~/.local/share/kepler/schedule). Add
+# --interval 10s to ExecStart to check more often than the default 30s.
+ExecStart=%h/.local/bin/kepler daemon
+# The daemon sends READY=1 on startup, STOPPING=1 on exit and WATCHDOG=1
+# heartbeats that respect WATCHDOG_USEC, including while sleeping between
+# ticks, so any --interval is safe with this watchdog timeout.
+WatchdogSec=120
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

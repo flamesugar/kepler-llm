@@ -309,7 +309,8 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 перевзводится с новым отпечатком (не сочетается с
 `--in/--at/--cron/--watch/--every`), а
 `kepler schedule run` или `kepler daemon` доставляют их через
-`notify-send` и пишут историю; подробности — в `docs/kepler-cli.md`.
+`notify-send` и пишут историю (для фоновой работы есть юнит
+`contrib/kepler-daemon.service`); подробности — в `docs/kepler-cli.md`.
 
 Вызов инструмента печатается карточкой, например:
 

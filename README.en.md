@@ -665,6 +665,25 @@ first. Check its status and logs with
 `host = 0.0.0.0` in `kepler.conf` or pass `--host 0.0.0.0`; only do that on a
 trusted network and restrict the port with a firewall.
 
+Local reminders have their own unit,
+[`contrib/kepler-daemon.service`](contrib/kepler-daemon.service): it runs
+`kepler daemon` (`Type=notify`, `WatchdogSec=120`, restarts after a failure)
+and delivers due reminders in the background without an open terminal.
+Install it the same way:
+
+```sh
+cp contrib/kepler-daemon.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now kepler-daemon
+```
+
+The daemon reports `READY=1` once `daemon.lock` is held, sends `WATCHDOG=1`
+including while sleeping between ticks, and `STOPPING=1` on exit; change the
+poll interval in `ExecStart` (`--interval 10s`). `notify-send` delivers
+notifications when a D-Bus session bus is available. Status and logs:
+`systemctl --user status kepler-daemon`,
+`journalctl --user -u kepler-daemon -f`.
+
 ## Bigger models than VRAM
 
 When the model fits, the whole forward pass stays on the GPU. When it does

@@ -8,11 +8,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,6 +28,21 @@ static void ok(int cond, const char *what) {
 
 static int has(const char *s, const char *sub) {
     return s && strstr(s, sub) != NULL;
+}
+
+static int recv_notify(int fd, char *buf, size_t cap, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr;
+    do pr = poll(&pfd, 1, timeout_ms);
+    while (pr < 0 && errno == EINTR);
+    if (pr <= 0) return -1;
+    ssize_t n = recv(fd, buf, cap - 1, 0);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    return 0;
 }
 
 static void sleep_ms(long ms) {
@@ -1807,6 +1825,81 @@ int main(void) {
             free(cout);
             unlink(dout);
         }
+    }
+
+    {   // daemon systemd sd_notify protocol: READY=1, WATCHDOG=1, STOPPING=1
+        const char *old_ns = getenv("NOTIFY_SOCKET");
+        char *saved_ns = old_ns ? strdup(old_ns) : NULL;
+        const char *old_wd = getenv("WATCHDOG_USEC");
+        char *saved_wd = old_wd ? strdup(old_wd) : NULL;
+        char sddir[PATH_MAX], spath[128];
+        snprintf(sddir, sizeof sddir, "%s/daemonsd", dir);
+        snprintf(spath, sizeof spath, "/tmp/ksched-notify-%ld", (long)getpid());
+        unlink(spath);
+        int sfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", spath);
+        int bound = sfd >= 0 &&
+                    bind(sfd, (struct sockaddr *)&sa, sizeof sa) == 0;
+        ok(bound, "daemon: bind fake systemd NOTIFY_SOCKET");
+        if (bound) {
+            chmod(spath, 0600);
+            setenv("KEPLER_SCHEDULE_DIR", sddir, 1);
+            setenv("NOTIFY_SOCKET", spath, 1);
+            setenv("WATCHDOG_USEC", "200000", 1);
+            pid_t pid = fork();
+            if (pid == 0) {
+                int dn = open("/dev/null", O_WRONLY);
+                if (dn >= 0) {
+                    dup2(dn, STDOUT_FILENO);
+                    dup2(dn, STDERR_FILENO);
+                    if (dn > STDERR_FILENO) close(dn);
+                }
+                close(sfd);
+                char *args[] = { "--interval", "1", "--json" };
+                _exit(schedule_daemon_cmd(3, args, 0));
+            }
+            int got_ready = 0, got_wd = 0, got_stop = 0;
+            char msg[128];
+            for (int i = 0; i < 40 && !(got_ready && got_wd); i++) {
+                if (recv_notify(sfd, msg, sizeof msg, 150) != 0) continue;
+                if (!strcmp(msg, "READY=1")) got_ready = 1;
+                else if (!strcmp(msg, "WATCHDOG=1")) got_wd = 1;
+            }
+            ok(pid > 0 && got_ready,
+               "daemon: sends READY=1 to NOTIFY_SOCKET");
+            ok(got_wd, "daemon: sends WATCHDOG=1 heartbeats for WATCHDOG_USEC");
+            if (pid > 0) kill(pid, SIGTERM);
+            for (int i = 0; i < 40 && !got_stop; i++) {
+                if (recv_notify(sfd, msg, sizeof msg, 100) != 0) continue;
+                if (!strcmp(msg, "STOPPING=1")) got_stop = 1;
+            }
+            ok(got_stop, "daemon: sends STOPPING=1 to NOTIFY_SOCKET");
+            if (pid > 0) {
+                int status = 0, waited = 0;
+                for (int i = 0; i < 250; i++) {
+                    pid_t w = waitpid(pid, &status, WNOHANG);
+                    if (w == pid) { waited = 1; break; }
+                    sleep_ms(20);
+                }
+                if (!waited) {
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &status, 0);
+                }
+                ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                   "daemon: exits cleanly after the systemd stop request");
+            }
+        }
+        if (sfd >= 0) close(sfd);
+        unlink(spath);
+        if (saved_ns) setenv("NOTIFY_SOCKET", saved_ns, 1);
+        else unsetenv("NOTIFY_SOCKET");
+        if (saved_wd) setenv("WATCHDOG_USEC", saved_wd, 1);
+        else unsetenv("WATCHDOG_USEC");
+        free(saved_ns);
+        free(saved_wd);
     }
 
     if (old_path) { setenv("PATH", old_path, 1); free(old_path); }

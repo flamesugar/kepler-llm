@@ -11,9 +11,12 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -512,11 +515,68 @@ static void sched_stop_handler(int sig) {
     g_sched_stop = 1;
 }
 
+// Best-effort sd_notify(3) equivalent: send one datagram state line to the
+// $NOTIFY_SOCKET unix socket (filesystem path or "@abstract" name) without
+// linking libsystemd. Returns 0 when no socket is configured or on success.
+static int sd_notify_send(const char *state) {
+    const char *sock = getenv("NOTIFY_SOCKET");
+    if (!sock || !*sock) return 0;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    size_t len = strlen(sock);
+    socklen_t alen;
+    if (sock[0] == '@') {
+        if (len > sizeof sa.sun_path) { errno = EINVAL; return -1; }
+        sa.sun_path[0] = '\0';
+        memcpy(sa.sun_path + 1, sock + 1, len - 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
+    } else {
+        if (len >= sizeof sa.sun_path) { errno = EINVAL; return -1; }
+        memcpy(sa.sun_path, sock, len + 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    }
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    ssize_t n;
+    do {
+        n = sendto(fd, state, strlen(state), MSG_NOSIGNAL,
+                   (struct sockaddr *)&sa, alen);
+    } while (n < 0 && errno == EINTR);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return n < 0 ? -1 : 0;
+}
+
+// Half the watchdog period from $WATCHDOG_USEC, in milliseconds, or 0 when
+// systemd did not request a watchdog. Invalid or tiny values are ignored.
+static long long watchdog_half_ms(void) {
+    const char *s = getenv("WATCHDOG_USEC");
+    if (!s || !*s) return 0;
+    errno = 0;
+    char *end = NULL;
+    long long usec = strtoll(s, &end, 10);
+    if (errno || end == s || *end || usec <= 0) return 0;
+    long long ms = usec / 2000;
+    if (ms < 10) ms = 10;
+    return ms;
+}
+
 static void daemon_sleep(long long seconds) {
-    struct timespec ts;
-    ts.tv_sec = (time_t)seconds;
-    ts.tv_nsec = 0;
-    while (!g_sched_stop && nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    long long remain_ms = seconds * 1000;
+    long long hb_ms = watchdog_half_ms();
+    while (!g_sched_stop && remain_ms > 0) {
+        long long chunk = remain_ms;
+        if (hb_ms > 0 && chunk > hb_ms) chunk = hb_ms;
+        struct timespec ts;
+        ts.tv_sec = (time_t)(chunk / 1000);
+        ts.tv_nsec = (long)((chunk % 1000) * 1000000L);
+        while (!g_sched_stop && nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        if (g_sched_stop) break;
+        remain_ms -= chunk;
+        if (hb_ms > 0 && remain_ms > 0) sd_notify_send("WATCHDOG=1");
+    }
 }
 
 static int daemon_usage_error(const char *msg, const char *arg) {
@@ -536,7 +596,9 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                   "\n"
                   "Runs due reminders in a foreground loop (default interval 30s,\n"
                   "min 1s, max 24h). Stop with Ctrl-C/SIGTERM. Only one daemon\n"
-                  "can run per schedule directory (daemon.lock).\n", stdout);
+                  "can run per schedule directory (daemon.lock). Under systemd\n"
+                  "(NOTIFY_SOCKET set) it sends READY=1, WATCHDOG=1 heartbeats\n"
+                  "honoring WATCHDOG_USEC, and STOPPING=1 on exit.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -588,6 +650,9 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                "Ctrl-C to stop\n", path ? path : "?", interval, pid);
     }
     fflush(stdout);
+    if (sd_notify_send("READY=1") != 0 && getenv("NOTIFY_SOCKET"))
+        fprintf(stderr, "kepler daemon: cannot send READY=1 to "
+                        "NOTIFY_SOCKET: %s\n", strerror(errno));
 
     int rc = 0;
     while (!g_sched_stop) {
@@ -609,8 +674,12 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
             fflush(stdout);
         }
         free(out);
-        if (!g_sched_stop) daemon_sleep(interval);
+        if (!g_sched_stop) {
+            sd_notify_send("WATCHDOG=1");
+            daemon_sleep(interval);
+        }
     }
+    sd_notify_send("STOPPING=1");
     free(path);
     free(err);
     close(lock);

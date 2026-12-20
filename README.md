@@ -669,6 +669,25 @@ Ollama. Статус и логи:
 задайте `host = 0.0.0.0` в `kepler.conf` или `--host 0.0.0.0`; делайте это
 только в доверенной сети и ограничивайте порт файрволом.
 
+Для локальных напоминаний есть отдельный юнит
+[`contrib/kepler-daemon.service`](contrib/kepler-daemon.service): он
+запускает `kepler daemon` (`Type=notify`, `WatchdogSec=120`, перезапуск при
+сбое) и доставляет созревшие напоминания в фоне, без открытого терминала.
+Установка такая же:
+
+```sh
+cp contrib/kepler-daemon.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now kepler-daemon
+```
+
+Демон сообщает systemd `READY=1` после захвата `daemon.lock`, шлёт
+`WATCHDOG=1` в том числе во время сна между тиками и `STOPPING=1` при
+остановке; интервал опроса можно поменять в `ExecStart` (`--interval 10s`).
+`notify-send` доставляет уведомления при наличии пользовательской шины
+D-Bus. Статус и журнал: `systemctl --user status kepler-daemon`,
+`journalctl --user -u kepler-daemon -f`.
+
 ## Модели больше VRAM
 
 Если модель влезает, весь forward идёт на GPU. Если нет — движок сам выбирает
