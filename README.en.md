@@ -667,7 +667,13 @@ spoken). Tool approval in this mode is spoken too: say "yes", "no" or
 "always" instead of pressing a key (an unclear answer counts as no). Say
 `стоп`/`stop` or press `Ctrl+C` to return to the prompt, `выход`/`exit`
 leaves the session, and `повтори`/`repeat` replays the last answer without a
-new model request; a configured `wake_word` (for example
+new model request. Hands-free mode also understands deterministic spoken
+planner commands — `remind me in 5 minutes to drink tea`, `set a reminder
+every day at 9 to drink water`, `show reminders` or `show reminder history`,
+`cancel reminder number 3`, plus Russian equivalents and relative spellings
+such as «напомни через 5 минут ...» — which update the reminder store and
+speak a confirmation without a model call; requests without a time fall
+through to ordinary chat. A configured `wake_word` (for example
 `--wake-word кеплер`) must start each request, while an empty wake word
 accepts any speech. `Ctrl+T` or `/speak last` speaks the last answer, and
 `--speak-auto` speaks every reply (sentence by sentence as the reply streams,

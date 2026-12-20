@@ -112,6 +112,10 @@ int main(void) {
     ChatConfig cfg;
     chatc_defaults(&cfg);
     snprintf(cfg.asr_cmd, sizeof cfg.asr_cmd, "%s", asr);
+    snprintf(cfg.speak_model, sizeof cfg.speak_model, "%s/no-voice-model", dir);
+    unsetenv("KEPLER_TTS_ONNX");
+    unsetenv("KEPLER_TTS_VOCAB");
+    unsetenv("KEPLER_TTS_CONFIG");
 
     // Direct listen: one silence-terminated turn reaches ASR and comes back.
     put_text(queue, "Кеплер, открой браузер\n");
@@ -175,7 +179,149 @@ int main(void) {
           "loop: capture failure disables hands-free instead of looping");
     setenv("PATH", newpath, 1);
 
+    // Spoken scheduler commands: parser execution, store updates, errors and
+    // the end-to-end hands-free path.
+    char scheddir[PATH_MAX];
+    snprintf(scheddir, sizeof scheddir, "%s/schedule", dir);
+    check(mkdir(scheddir, 0700) == 0, "schedule: temporary store created");
+    setenv("KEPLER_SCHEDULE_DIR", scheddir, 1);
+    setenv("TZ", "UTC", 1);
+    tzset();
+
+    Chat sc;
+    memset(&sc, 0, sizeof sc);
+    sc.cfg = cfg;
+    snprintf(sc.cfg.lang, sizeof sc.cfg.lang, "ru");
+    char *reply = NULL;
+    long long t0 = (long long)time(NULL);
+    int handled = hf_schedule_run(&sc, "Покажи напоминания", &reply);
+    check(handled == 1 && reply && strstr(reply, "Напоминаний нет."),
+          "schedule: empty list is confirmed in russian");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "Напомни через 30 минут проверить духовку",
+                              &reply);
+    check(handled == 1 && reply && strstr(reply, "Напоминание #1") &&
+          strstr(reply, "проверить духовку"),
+          "schedule: relative reminder is stored and confirmed");
+    free(reply); reply = NULL;
+
+    AgentScheduleSnapshot snap;
+    char *serr = NULL;
+    memset(&snap, 0, sizeof snap);
+    int src = agent_schedule_snapshot(t0, 0, &snap, &serr);
+    check(src == 0 && snap.njobs == 1 && snap.jobs[0].id == 1 &&
+          snap.jobs[0].message && !strcmp(snap.jobs[0].message, "проверить духовку") &&
+          snap.jobs[0].due >= t0 + 1800 && snap.jobs[0].due <= t0 + 1830,
+          "schedule: snapshot matches the spoken due time");
+    agent_schedule_snapshot_free(&snap);
+    free(serr); serr = NULL;
+
+    handled = hf_schedule_run(&sc, "Напоминай каждые 5 минут проверять чат",
+                              &reply);
+    check(handled == 1 && reply && strstr(reply, "Напоминание #2") &&
+          strstr(reply, "каждые 5 минут") && strstr(reply, "проверять чат"),
+          "schedule: repeating reminder is confirmed with its interval");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "Покажи напоминания", &reply);
+    check(handled == 1 && reply && strstr(reply, "Напоминания: ") &&
+          strstr(reply, "#1 проверить духовку") &&
+          strstr(reply, "#2 проверять чат"),
+          "schedule: list reads both reminders from the store");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "Покажи историю напоминаний", &reply);
+    check(handled == 1 && reply && strstr(reply, "История: ") &&
+          strstr(reply, "пусто."),
+          "schedule: history request is recognised");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "Напомни через 5 минут", &reply);
+    check(handled == 1 && reply && !strcmp(reply, "Что напомнить?"),
+          "schedule: missing task asks a deterministic clarification");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "Отмени напоминание 1", &reply);
+    check(handled == 1 && reply && !strcmp(reply, "Напоминание #1 отменено."),
+          "schedule: cancel removes the reminder by spoken number");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "Отмени напоминание 99", &reply);
+    check(handled == 1 && reply &&
+          strstr(reply, "Не удалось отменить напоминание") &&
+          strstr(reply, "no reminder #99"),
+          "schedule: missing reminder id reports the store error");
+    free(reply); reply = NULL;
+
+    snprintf(sc.cfg.lang, sizeof sc.cfg.lang, "en");
+    handled = hf_schedule_run(&sc, "show reminders", &reply);
+    check(handled == 1 && reply && strstr(reply, "Reminders: ") &&
+          strstr(reply, "#2 проверять чат"),
+          "schedule: english list reads the remaining reminder");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "cancel reminder number 2", &reply);
+    check(handled == 1 && reply && !strcmp(reply, "Reminder #2 cancelled."),
+          "schedule: english cancel confirms removal");
+    free(reply); reply = NULL;
+
+    handled = hf_schedule_run(&sc, "show my reminders", &reply);
+    check(handled == 1 && reply && !strcmp(reply, "No reminders."),
+          "schedule: empty list is confirmed in english");
+    free(reply); reply = NULL;
+
+    memset(&snap, 0, sizeof snap);
+    src = agent_schedule_snapshot(t0, 0, &snap, &serr);
+    check(src == 0 && snap.njobs == 0,
+          "schedule: store is empty after both cancellations");
+    agent_schedule_snapshot_free(&snap);
+    free(serr); serr = NULL;
+
+    handled = hf_schedule_run(&sc, "открой браузер", &reply);
+    check(handled == 0 && reply == NULL,
+          "schedule: ordinary request falls through to the model");
+    handled = hf_schedule_run(&sc, "remind me to buy milk", &reply);
+    check(handled == 0 && reply == NULL,
+          "schedule: reminder without time falls through to the model");
+
+    // End-to-end: spoken add/list/cancel bypass run_turn, other requests do not.
+    run_turn_calls = 0;
+    run_turn_last[0] = 0;
+    g_intr = 0;
+    put_text(queue,
+             "Кеплер, напомни через 10 минут выпить чай\n"
+             "Кеплер, покажи напоминания\n"
+             "Кеплер, отмени напоминание 1\n"
+             "Кеплер, открой браузер\n"
+             "Кеплер, стоп\n");
+    memset(&c, 0, sizeof c);
+    c.cfg = cfg;
+    c.cfg.hands_free = 1;
+    snprintf(c.cfg.lang, sizeof c.cfg.lang, "ru");
+    snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
+    ex = chat_hands_free_loop(&c);
+    check(ex == 0 && run_turn_calls == 1 &&
+          !strcmp(run_turn_last, "открой браузер"),
+          "loop: spoken scheduler commands bypass the model");
+    memset(&snap, 0, sizeof snap);
+    src = agent_schedule_snapshot(t0, 0, &snap, &serr);
+    check(src == 0 && snap.njobs == 0,
+          "loop: the cancelled spoken reminder is gone from the store");
+    agent_schedule_snapshot_free(&snap);
+    free(serr); serr = NULL;
+
     // Cleanup.
+    unsetenv("KEPLER_SCHEDULE_DIR");
+    const char *sched_files[] = { "schedule.jsonl", "history.jsonl",
+                                  "schedule.lock" };
+    for (size_t i = 0; i < sizeof sched_files / sizeof sched_files[0]; i++) {
+        char sp[PATH_MAX];
+        snprintf(sp, sizeof sp, "%s/%s", scheddir, sched_files[i]);
+        unlink(sp);
+    }
+    rmdir(scheddir);
+
     char path[PATH_MAX];
     const char *files[] = { pcm, queue, asr, arec };
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {

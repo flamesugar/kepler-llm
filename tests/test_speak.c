@@ -243,6 +243,203 @@ static void test_hands_free_text(void) {
           "approval: unknown/ambiguous is not a yes");
 }
 
+static void test_schedule_commands(void) {
+    setenv("TZ", "UTC", 1);
+    tzset();
+    const long long now = 1797760800LL;   // 2026-12-20 10:00:00 UTC
+    SpeechScheduleCmd c;
+    int ok;
+
+    ok = speech_schedule_command("Напомни через 5 минут выпить чай",
+                                 now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.due == now + 300 &&
+          c.every == 0 && c.message && !strcmp(c.message, "выпить чай"),
+          "schedule: russian relative reminder");
+    speech_schedule_free(&c);
+    check(c.action == SPEECH_SCHED_NONE && c.message == NULL,
+          "schedule: free clears the result");
+
+    ok = speech_schedule_command("напомни мне через 1 час 30 минут позвонить маме",
+                                 now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.due == now + 5400 &&
+          c.message && !strcmp(c.message, "позвонить маме"),
+          "schedule: compound russian duration");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("напомни через час проверить духовку",
+                                 now, &c);
+    check(ok && c.due == now + 3600 && c.message &&
+          !strcmp(c.message, "проверить духовку"),
+          "schedule: bare unit means one hour");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("напомни через двадцать пять минут "
+                                 "проверить духовку", now, &c);
+    check(ok && c.due == now + 1500 && c.message &&
+          !strcmp(c.message, "проверить духовку"),
+          "schedule: spoken russian number");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни купить хлеб через 10 минут",
+                                 now, &c);
+    check(ok && c.due == now + 600 && c.message &&
+          !strcmp(c.message, "купить хлеб"),
+          "schedule: trailing duration leaves the message intact");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни о встрече через 10 минут",
+                                 now, &c);
+    check(ok && c.due == now + 600 && c.message &&
+          !strcmp(c.message, "встрече"),
+          "schedule: leading connector is stripped from the message");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Поставь напоминание на 2 часа "
+                                 "выключить плиту", now, &c);
+    check(ok && c.due == now + 7200 && c.message &&
+          !strcmp(c.message, "выключить плиту"),
+          "schedule: russian 'на DURATION' relative reminder");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни завтра в 9 утра принять лекарство",
+                                 now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.due == 1797843600LL &&
+          c.every == 0 && c.message &&
+          !strcmp(c.message, "принять лекарство"),
+          "schedule: tomorrow morning uses local time");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни в 18:30 позвонить маме", now, &c);
+    check(ok && c.due == 1797791400LL && c.message &&
+          !strcmp(c.message, "позвонить маме"),
+          "schedule: evening clock time today");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни в 9 часов 30 минут полить цветы",
+                                 now, &c);
+    check(ok && c.due == 1797845400LL && c.message &&
+          !strcmp(c.message, "полить цветы"),
+          "schedule: clock with hours/minutes rolls to tomorrow");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни через 5 минут", now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.message &&
+          !*c.message && c.due == now + 300,
+          "schedule: time without a task is recognised as empty");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напоминай каждый день в 9 утра пить воду",
+                                 now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.due == 1797843600LL &&
+          c.every == 86400 && c.message && !strcmp(c.message, "пить воду"),
+          "schedule: daily reminder at a local time");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напоминай каждые 5 минут проверять чат",
+                                 now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.due == now + 300 &&
+          c.every == 300 && c.message &&
+          !strcmp(c.message, "проверять чат"),
+          "schedule: russian interval repeat");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Remind me in 5 minutes to drink tea",
+                                 now, &c);
+    check(ok && c.action == SPEECH_SCHED_ADD && c.due == now + 300 &&
+          c.every == 0 && c.message && !strcmp(c.message, "drink tea"),
+          "schedule: english relative reminder");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("remind me to call mom in 10 minutes",
+                                 now, &c);
+    check(ok && c.due == now + 600 && c.message &&
+          !strcmp(c.message, "call mom"),
+          "schedule: english trailing duration");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Remind me at 6:30pm to call mom", now, &c);
+    check(ok && c.due == 1797791400LL && c.message &&
+          !strcmp(c.message, "call mom"),
+          "schedule: compact english pm time");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Remind me tomorrow at 9am to take medicine",
+                                 now, &c);
+    check(ok && c.due == 1797843600LL && c.message &&
+          !strcmp(c.message, "take medicine"),
+          "schedule: compact english am time");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("set a reminder every day at 9 to drink water",
+                                 now, &c);
+    check(ok && c.due == 1797843600LL && c.every == 86400 && c.message &&
+          !strcmp(c.message, "drink water"),
+          "schedule: english daily repeat");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Напомни завтра в 9 принять лекарство", now, &c);
+    check(ok && c.due == 1797843600LL && c.message &&
+          !strcmp(c.message, "принять лекарство"),
+          "schedule: explicit tomorrow disambiguates the hour");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Покажи напоминания", now, &c);
+    check(ok && c.action == SPEECH_SCHED_LIST && !c.history,
+          "schedule: list reminders in russian");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("напоминания", now, &c);
+    check(ok && c.action == SPEECH_SCHED_LIST && !c.history,
+          "schedule: bare reminders word lists the store");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("show my reminders, please", now, &c);
+    check(ok && c.action == SPEECH_SCHED_LIST && !c.history,
+          "schedule: list reminders in english");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Покажи историю напоминаний", now, &c);
+    check(ok && c.action == SPEECH_SCHED_LIST && c.history,
+          "schedule: list reminder history in russian");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("show reminder history", now, &c);
+    check(ok && c.action == SPEECH_SCHED_LIST && c.history,
+          "schedule: list reminder history in english");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("Отмени напоминание 3", now, &c);
+    check(ok && c.action == SPEECH_SCHED_CANCEL && c.id == 3,
+          "schedule: cancel reminder by id");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("удали напоминание номер три", now, &c);
+    check(ok && c.action == SPEECH_SCHED_CANCEL && c.id == 3,
+          "schedule: cancel with spoken number");
+    speech_schedule_free(&c);
+
+    ok = speech_schedule_command("cancel reminder number 12", now, &c);
+    check(ok && c.action == SPEECH_SCHED_CANCEL && c.id == 12,
+          "schedule: english cancel by number");
+    speech_schedule_free(&c);
+
+    check(!speech_schedule_command("напомни мне купить хлеб", now, &c),
+          "schedule: reminder without time falls through");
+    check(!speech_schedule_command("напоминания о встрече", now, &c),
+          "schedule: plural phrase with a subject is not a list command");
+    check(!speech_schedule_command("напомни сегодня в 8 утра проверить", now, &c),
+          "schedule: explicit past time falls through");
+    check(!speech_schedule_command("напомни в 25 часов проверить", now, &c),
+          "schedule: invalid clock hour falls through");
+    check(!speech_schedule_command("напомни в 5 позвонить", now, &c),
+          "schedule: bare ambiguous hour without a day falls through");
+    check(!speech_schedule_command("открой браузер", now, &c) &&
+          !speech_schedule_command("cancel 3", now, &c) &&
+          !speech_schedule_command("отмени заказ 3", now, &c) &&
+          !speech_schedule_command(NULL, now, &c),
+          "schedule: ordinary requests and ambiguous cancels fall through");
+}
+
 static void test_stream_cut(void) {
     // Wait for the dot lookahead, then cut at a full sentence boundary.
     const char *a = "Привет, это тест. Второе предложение.";
@@ -316,6 +513,7 @@ int main(void) {
     test_prepare();
     test_sentences();
     test_hands_free_text();
+    test_schedule_commands();
     test_stream_cut();
     test_playback_api();
     printf(fails ? "test_speak: %d failure(s)\n" : "test_speak: all checks passed\n",

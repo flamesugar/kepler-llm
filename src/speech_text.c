@@ -2,12 +2,15 @@
 //
 // Pure text: no model and no audio. The chat frontend and the HTTP server
 // share it so "/v1/audio/speech" and "speak" cut sentences the same way.
+#define _POSIX_C_SOURCE 200809L
 #include "speech_text.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // ---- small string buffer ---------------------------------------------------
 
@@ -756,4 +759,856 @@ void speech_merge_short(char **v, int *pn, int min) {
         }
     }
     *pn = n;
+}
+
+// ---- spoken scheduler commands --------------------------------------------
+
+typedef struct {
+    int off;
+    int len;
+    char w[64];
+} SchedTok;
+
+#define SCHED_TOK_MAX 256
+
+static int sched_tok_eq(const SchedTok *t, const char *w) {
+    size_t n = strlen(w);
+    return n < sizeof t->w && (size_t)t->len == n &&
+           !memcmp(t->w, w, n) && t->w[n] == 0;
+}
+
+static int sched_tok_in(const SchedTok *t, const char *const *v, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (sched_tok_eq(t, v[i])) return 1;
+    return 0;
+}
+
+static int sched_digit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+static int sched_is_word_start(const char *s, size_t i, size_t n) {
+    unsigned char c = (unsigned char)s[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_')
+        return 1;
+    return (c == 0xd0 || c == 0xd1) && i + 1 < n &&
+           (unsigned char)s[i + 1] >= 0x80 &&
+           (unsigned char)s[i + 1] <= 0xbf;
+}
+
+// Tokenise folded text into words while keeping byte offsets into the
+// original string (folding preserves byte lengths). Colons and dots inside
+// numbers stay part of the token so "18:30" remains one clock token.
+static int sched_tokenize(const char *orig, SchedTok *t, int max, int *nt_out) {
+    char *folded = NULL;
+    size_t fl = 0;
+    Buf f = {0};
+    fold_utf8(orig, &f);
+    folded = f.p;
+    if (!folded) return 0;
+    fl = f.n;
+    for (size_t k = 0; k + 1 < fl; k++) {
+        if ((unsigned char)folded[k] == 0xd1 &&
+            (unsigned char)folded[k + 1] == 0x91) {
+            folded[k] = (char)0xd0;
+            folded[k + 1] = (char)0xb5;
+            k++;
+        }
+    }
+    int nt = 0;
+    size_t i = 0;
+    while (i < fl) {
+        while (i < fl && !sched_is_word_start(folded, i, fl)) i++;
+        if (i >= fl) break;
+        if (nt >= max) { free(folded); return -1; }
+        size_t start = i;
+        while (i < fl) {
+            unsigned char c = (unsigned char)folded[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_') {
+                i++;
+                continue;
+            }
+            if ((c == 0xd0 || c == 0xd1) && i + 1 < fl &&
+                (unsigned char)folded[i + 1] >= 0x80 &&
+                (unsigned char)folded[i + 1] <= 0xbf) {
+                i += 2;
+                continue;
+            }
+            if ((c == ':' || c == '.') && i > start && i + 1 < fl &&
+                sched_digit((unsigned char)folded[i - 1]) &&
+                sched_digit((unsigned char)folded[i + 1])) {
+                i++;
+                continue;
+            }
+            break;
+        }
+        size_t len = i - start;
+        SchedTok *tk = &t[nt++];
+        tk->off = (int)start;
+        tk->len = (int)len;
+        size_t copy = len < sizeof tk->w - 1 ? len : sizeof tk->w - 1;
+        memcpy(tk->w, folded + start, copy);
+        tk->w[copy] = 0;
+    }
+    free(folded);
+    *nt_out = nt;
+    return 0;
+}
+
+static int sched_num_word(const SchedTok *t, long long *out) {
+    static const struct { const char *w; int v; } tbl[] = {
+        { "ноль", 0 }, { "нуль", 0 }, { "zero", 0 },
+        { "один", 1 }, { "одна", 1 }, { "одну", 1 }, { "одно", 1 },
+        { "one", 1 },
+        { "два", 2 }, { "две", 2 }, { "two", 2 },
+        { "три", 3 }, { "three", 3 },
+        { "четыре", 4 }, { "four", 4 },
+        { "пять", 5 }, { "five", 5 },
+        { "шесть", 6 }, { "six", 6 },
+        { "семь", 7 }, { "seven", 7 },
+        { "восемь", 8 }, { "eight", 8 },
+        { "девять", 9 }, { "nine", 9 },
+        { "десять", 10 }, { "ten", 10 },
+        { "одиннадцать", 11 }, { "eleven", 11 },
+        { "двенадцать", 12 }, { "twelve", 12 },
+        { "тринадцать", 13 }, { "thirteen", 13 },
+        { "четырнадцать", 14 }, { "fourteen", 14 },
+        { "пятнадцать", 15 }, { "fifteen", 15 },
+        { "шестнадцать", 16 }, { "sixteen", 16 },
+        { "семнадцать", 17 }, { "seventeen", 17 },
+        { "восемнадцать", 18 }, { "eighteen", 18 },
+        { "девятнадцать", 19 }, { "nineteen", 19 },
+        { "двадцать", 20 }, { "twenty", 20 },
+        { "тридцать", 30 }, { "thirty", 30 },
+        { "сорок", 40 }, { "forty", 40 },
+        { "пятьдесят", 50 }, { "fifty", 50 },
+        { "шестьдесят", 60 }, { "sixty", 60 },
+        { "семьдесят", 70 }, { "seventy", 70 },
+        { "восемьдесят", 80 }, { "eighty", 80 },
+        { "девяносто", 90 }, { "ninety", 90 },
+        { "сто", 100 }, { "hundred", 100 },
+    };
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
+        if (sched_tok_eq(t, tbl[i].w)) { *out = tbl[i].v; return 1; }
+    return 0;
+}
+
+static int sched_parse_number_single(const SchedTok *t, long long *out) {
+    if (t->len > 0 && t->len < (int)sizeof t->w) {
+        int all = 1;
+        long long v = 0;
+        for (int i = 0; i < t->len; i++) {
+            if (!sched_digit((unsigned char)t->w[i])) { all = 0; break; }
+            v = v * 10 + (t->w[i] - '0');
+            if (v > 1000000000LL) return 0;
+        }
+        if (all) { *out = v; return 1; }
+    }
+    return sched_num_word(t, out);
+}
+
+static int sched_parse_number_at(const SchedTok *t, int nt, int i,
+                                 long long *out, int *used) {
+    long long v = 0;
+    if (i >= nt || !sched_parse_number_single(&t[i], &v)) return 0;
+    *out = v;
+    *used = 1;
+    if (i + 1 < nt && ((v >= 20 && v <= 90 && v % 10 == 0) ||
+                       v == 100)) {
+        long long v2 = 0;
+        if (sched_parse_number_single(&t[i + 1], &v2) &&
+            ((v == 100 && v2 > 0 && v2 < 100) ||
+             (v >= 20 && v <= 90 && v2 > 0 && v2 < 10))) {
+            *out = v + v2;
+            *used = 2;
+        }
+    }
+    return 1;
+}
+
+static int sched_unit_seconds(const SchedTok *t, long long *sec) {
+    static const struct { const char *w; long long sec; } tbl[] = {
+        { "секунда", 1 }, { "секунду", 1 }, { "секунды", 1 },
+        { "секунд", 1 }, { "second", 1 }, { "seconds", 1 },
+        { "sec", 1 }, { "secs", 1 },
+        { "минута", 60 }, { "минуту", 60 }, { "минуты", 60 },
+        { "минут", 60 }, { "minute", 60 }, { "minutes", 60 },
+        { "min", 60 }, { "mins", 60 },
+        { "час", 3600 }, { "часа", 3600 }, { "часов", 3600 },
+        { "hour", 3600 }, { "hours", 3600 }, { "hr", 3600 },
+        { "hrs", 3600 },
+        { "день", 86400 }, { "дня", 86400 }, { "дней", 86400 },
+        { "сутки", 86400 }, { "суток", 86400 },
+        { "day", 86400 }, { "days", 86400 },
+        { "неделя", 604800 }, { "неделю", 604800 },
+        { "недели", 604800 }, { "недель", 604800 },
+        { "week", 604800 }, { "weeks", 604800 },
+    };
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
+        if (sched_tok_eq(t, tbl[i].w)) { *sec = tbl[i].sec; return 1; }
+    return 0;
+}
+
+static int sched_parse_relative(const SchedTok *t, int nt, int i,
+                                long long now, int *next, long long *due) {
+    long long total = 0;
+    int pos = i, pairs = 0;
+    while (pos < nt) {
+        if (pairs > 0 && (sched_tok_eq(&t[pos], "и") ||
+                          sched_tok_eq(&t[pos], "and"))) {
+            long long dummy = 0, mul = 0;
+            int used = 0;
+            if (pos + 1 < nt &&
+                sched_parse_number_at(t, nt, pos + 1, &dummy, &used) &&
+                pos + 1 + used < nt &&
+                sched_unit_seconds(&t[pos + 1 + used], &mul))
+                pos++;
+            else
+                break;
+        }
+        long long num = 0, mul = 0;
+        int used = 0, gotnum = 0;
+        if (sched_tok_eq(&t[pos], "a") || sched_tok_eq(&t[pos], "an")) {
+            num = 1;
+            used = 1;
+            gotnum = 1;
+        } else if (sched_parse_number_at(t, nt, pos, &num, &used)) {
+            gotnum = 1;
+        }
+        int upos = pos + (gotnum ? used : 0);
+        if (upos >= nt || !sched_unit_seconds(&t[upos], &mul)) break;
+        if (!gotnum) {
+            if (pairs > 0) break;
+            num = 1;
+        }
+        if (num <= 0 || mul <= 0) break;
+        if (num > (LLONG_MAX - total) / mul) return 0;
+        total += num * mul;
+        pos = upos + 1;
+        pairs++;
+    }
+    if (pairs == 0 || total <= 0 || now > LLONG_MAX - total) return 0;
+    *due = now + total;
+    *next = pos;
+    return 1;
+}
+
+static int sched_marker_at(const SchedTok *t, int nt, int pos,
+                           int *kind, int *adv) {
+    if (pos >= nt) return 0;
+    if (pos + 1 < nt && sched_tok_eq(&t[pos], "a") &&
+        sched_tok_eq(&t[pos + 1], "m")) {
+        *kind = 1; *adv = 2; return 1;
+    }
+    if (pos + 1 < nt && sched_tok_eq(&t[pos], "p") &&
+        sched_tok_eq(&t[pos + 1], "m")) {
+        *kind = 2; *adv = 2; return 1;
+    }
+    static const struct { const char *w; int kind; } tbl[] = {
+        { "am", 1 }, { "pm", 2 },
+        { "утра", 3 }, { "утром", 3 },
+        { "дня", 4 }, { "днем", 4 },
+        { "вечера", 5 }, { "вечером", 5 },
+        { "ночи", 6 }, { "ночью", 6 },
+    };
+    for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++) {
+        if (sched_tok_eq(&t[pos], tbl[i].w)) {
+            *kind = tbl[i].kind;
+            *adv = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sched_clock_token(const SchedTok *t, int *hour, int *minute) {
+    if (t->len < 3 || t->len >= (int)sizeof t->w) return 0;
+    const char *s = t->w;
+    const char *sep = strpbrk(s, ":.");
+    if (!sep || sep == s) return 0;
+    if (sep - s > 2 || !*sep || sep[1] == 0) return 0;
+    const char *m = sep + 1;
+    if (strpbrk(m, ":.")) return 0;
+    size_t ml = strlen(m);
+    if (ml < 1 || ml > 2) return 0;
+    int h = 0, mn = 0;
+    for (const char *p = s; p < sep; p++) {
+        if (!sched_digit((unsigned char)*p)) return 0;
+        h = h * 10 + (*p - '0');
+    }
+    for (const char *p = m; *p; p++) {
+        if (!sched_digit((unsigned char)*p)) return 0;
+        mn = mn * 10 + (*p - '0');
+    }
+    if (h < 0 || h > 23 || mn < 0 || mn > 59) return 0;
+    *hour = h;
+    *minute = mn;
+    return 1;
+}
+
+typedef struct {
+    int hour, minute;
+    int strong;
+    int end;
+} SchedClock;
+
+// Split a compact "9am"/"6:30pm" token into its clock part and marker.
+static int sched_clock_suffix(const SchedTok *t, SchedTok *base) {
+    if (t->len < 3 || t->len >= (int)sizeof t->w) return 0;
+    size_t l = (size_t)t->len;
+    int kind = 0;
+    if (!memcmp(t->w + l - 2, "am", 2)) kind = 1;
+    else if (!memcmp(t->w + l - 2, "pm", 2)) kind = 2;
+    else return 0;
+    *base = *t;
+    base->len -= 2;
+    base->w[base->len] = 0;
+    return kind;
+}
+
+static int sched_parse_clock(const SchedTok *t, int nt, int i,
+                             SchedClock *out) {
+    if (i >= nt) return 0;
+    int hour = 0, minute = 0, pos = i, strong = 0;
+    SchedTok base;
+    int suffix = sched_clock_suffix(&t[i], &base);
+    const SchedTok *cur = suffix ? &base : &t[i];
+    if (sched_tok_eq(cur, "полдень") || sched_tok_eq(cur, "noon")) {
+        hour = 12;
+        pos = i + 1;
+        strong = 1;
+    } else if (sched_tok_eq(cur, "полночь") ||
+               sched_tok_eq(cur, "midnight")) {
+        hour = 0;
+        pos = i + 1;
+        strong = 1;
+    } else if (sched_clock_token(cur, &hour, &minute)) {
+        pos = i + 1;
+        strong = 1;
+    } else {
+        long long hv = 0;
+        if (sched_parse_number_single(cur, &hv)) {
+            if (hv < 0 || hv > 23) return 0;
+            hour = (int)hv;
+            pos = i + 1;
+            if (hour >= 13) strong = 1;
+        } else if (sched_tok_eq(cur, "час") ||
+                   sched_tok_eq(cur, "часа")) {
+            hour = 1;
+            pos = i + 1;
+            strong = 1;
+        } else {
+            return 0;
+        }
+        if (!suffix) {
+            if (pos < nt && (sched_tok_eq(&t[pos], "час") ||
+                             sched_tok_eq(&t[pos], "часа") ||
+                             sched_tok_eq(&t[pos], "часов"))) {
+                pos++;
+                strong = 1;
+            } else if (pos + 1 < nt && sched_tok_eq(&t[pos], "o") &&
+                       sched_tok_eq(&t[pos + 1], "clock")) {
+                pos += 2;
+                strong = 1;
+            } else if (pos < nt && (sched_tok_eq(&t[pos], "oclock") ||
+                                    sched_tok_eq(&t[pos], "o'clock"))) {
+                pos++;
+                strong = 1;
+            }
+            if (pos + 1 < nt) {
+                long long mv = 0;
+                int mused = 0;
+                if (sched_parse_number_at(t, nt, pos, &mv, &mused) &&
+                    pos + mused < nt) {
+                    long long msec = 0;
+                    if (sched_unit_seconds(&t[pos + mused], &msec) &&
+                        msec == 60) {
+                        if (mv < 0 || mv > 59) return 0;
+                        minute = (int)mv;
+                        pos += mused + 1;
+                    }
+                }
+            }
+        }
+    }
+    int marker = 0, adv = 0;
+    if (suffix) {
+        marker = suffix;
+    } else if (sched_marker_at(t, nt, pos, &marker, &adv)) {
+        pos += adv;
+    }
+    if (marker) {
+        if (suffix && pos < nt) {
+            int m2 = 0, a2 = 0;
+            if (sched_marker_at(t, nt, pos, &m2, &a2)) return 0;
+        }
+        strong = 1;
+        switch (marker) {
+        case 1:
+            if (hour > 12) return 0;
+            if (hour == 12) hour = 0;
+            break;
+        case 2:
+            if (hour > 12) return 0;
+            if (hour < 12) hour += 12;
+            break;
+        case 3:
+            if (hour > 12) return 0;
+            if (hour == 12) hour = 0;
+            break;
+        case 4:
+            if (hour > 12) return 0;
+            if (hour >= 1 && hour < 12) hour += 12;
+            break;
+        case 5:
+            if (hour > 12) return 0;
+            if (hour == 12) hour = 0;
+            else if (hour < 12) hour += 12;
+            break;
+        case 6:
+            if (hour > 12) return 0;
+            if (hour == 12) hour = 0;
+            else if (hour >= 6 && hour < 12) hour += 12;
+            break;
+        default:
+            break;
+        }
+    }
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return 0;
+    out->hour = hour;
+    out->minute = minute;
+    out->strong = strong;
+    out->end = pos;
+    return 1;
+}
+
+static long long sched_local_due(long long now, int day_offset, int has_day,
+                                 int hour, int minute, int *ok) {
+    *ok = 0;
+    time_t tt = (time_t)now;
+    struct tm base;
+    if (!localtime_r(&tt, &base)) return 0;
+    struct tm tm = base;
+    if (has_day) tm.tm_mday += day_offset;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    time_t when = mktime(&tm);
+    if (when == (time_t)-1) return 0;
+    long long due = (long long)when;
+    if (due <= now) {
+        if (has_day) return 0;
+        tm = base;
+        tm.tm_mday += 1;
+        tm.tm_hour = hour;
+        tm.tm_min = minute;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        when = mktime(&tm);
+        if (when == (time_t)-1) return 0;
+        due = (long long)when;
+        if (due <= now) return 0;
+    }
+    *ok = 1;
+    return due;
+}
+
+static int sched_parse_repeat(const SchedTok *t, int nt, int i, long long now,
+                              int *next, long long *due, long long *every) {
+    const long long max_every = 10LL * 365 * 24 * 3600;
+    long long interval = 0;
+    int pos = i;
+    if (sched_tok_eq(&t[i], "ежедневно")) {
+        interval = 86400;
+        pos = i + 1;
+    } else if (sched_tok_eq(&t[i], "еженедельно")) {
+        interval = 604800;
+        pos = i + 1;
+    } else if (sched_tok_eq(&t[i], "каждые")) {
+        pos = i + 1;
+        long long num = 0, mul = 0;
+        int used = 0;
+        if (pos < nt &&
+            sched_parse_number_at(t, nt, pos, &num, &used) &&
+            pos + used < nt &&
+            sched_unit_seconds(&t[pos + used], &mul)) {
+            if (num <= 0 || num > max_every / mul) return 0;
+            interval = num * mul;
+            pos += used + 1;
+        } else if (pos < nt && sched_unit_seconds(&t[pos], &mul)) {
+            interval = mul;
+            pos++;
+        } else {
+            return 0;
+        }
+    } else if (sched_tok_eq(&t[i], "каждый") ||
+               sched_tok_eq(&t[i], "каждая") ||
+               sched_tok_eq(&t[i], "каждую") ||
+               sched_tok_eq(&t[i], "каждое")) {
+        pos = i + 1;
+        if (pos >= nt) return 0;
+        long long mul = 0;
+        if (sched_unit_seconds(&t[pos], &mul)) {
+            interval = mul;
+            pos++;
+        } else if (sched_tok_eq(&t[pos], "утро") ||
+                   sched_tok_eq(&t[pos], "утром") ||
+                   sched_tok_eq(&t[pos], "утра") ||
+                   sched_tok_eq(&t[pos], "вечер") ||
+                   sched_tok_eq(&t[pos], "вечером") ||
+                   sched_tok_eq(&t[pos], "ночь") ||
+                   sched_tok_eq(&t[pos], "ночью")) {
+            interval = 86400;
+            pos++;
+        } else {
+            return 0;
+        }
+    } else if (sched_tok_eq(&t[i], "every")) {
+        pos = i + 1;
+        if (pos >= nt) return 0;
+        long long num = 0, mul = 0;
+        int used = 0;
+        if (sched_parse_number_at(t, nt, pos, &num, &used) &&
+            pos + used < nt &&
+            sched_unit_seconds(&t[pos + used], &mul)) {
+            if (num <= 0 || num > max_every / mul) return 0;
+            interval = num * mul;
+            pos += used + 1;
+        } else if (sched_tok_eq(&t[pos], "day") ||
+                   sched_tok_eq(&t[pos], "morning") ||
+                   sched_tok_eq(&t[pos], "evening") ||
+                   sched_tok_eq(&t[pos], "night")) {
+            interval = 86400;
+            pos++;
+        } else if (sched_tok_eq(&t[pos], "hour")) {
+            interval = 3600;
+            pos++;
+        } else if (sched_tok_eq(&t[pos], "minute")) {
+            interval = 60;
+            pos++;
+        } else if (sched_tok_eq(&t[pos], "week")) {
+            interval = 604800;
+            pos++;
+        } else {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    if (interval <= 0 || interval > max_every) return 0;
+    long long when = 0;
+    if (interval % 86400 == 0 && pos < nt &&
+        (sched_tok_eq(&t[pos], "в") || sched_tok_eq(&t[pos], "во") ||
+         sched_tok_eq(&t[pos], "at"))) {
+        SchedClock cp;
+        if (pos + 1 < nt && sched_parse_clock(t, nt, pos + 1, &cp)) {
+            int ok = 0;
+            long long d = sched_local_due(now, 0, 0, cp.hour, cp.minute, &ok);
+            if (!ok) return 0;
+            when = d;
+            pos = cp.end;
+        }
+    }
+    if (when == 0) {
+        if (now > LLONG_MAX - interval) return 0;
+        when = now + interval;
+    }
+    *due = when;
+    *every = interval;
+    *next = pos;
+    return 1;
+}
+
+static int sched_parse_when(const SchedTok *t, int nt, int i, long long now,
+                            int *next, long long *due, long long *every) {
+    if (i >= nt) return 0;
+    *every = 0;
+    if (sched_tok_eq(&t[i], "через") || sched_tok_eq(&t[i], "in")) {
+        int end = 0;
+        long long d = 0;
+        if (!sched_parse_relative(t, nt, i + 1, now, &end, &d)) return 0;
+        *due = d;
+        *next = end;
+        return 1;
+    }
+    if (sched_tok_eq(&t[i], "на")) {
+        int end = 0;
+        long long d = 0;
+        if (sched_parse_relative(t, nt, i + 1, now, &end, &d)) {
+            int nem = 0, adv = 0;
+            if (end >= nt ||
+                !sched_marker_at(t, nt, end, &nem, &adv)) {
+                *due = d;
+                *next = end;
+                return 1;
+            }
+        }
+    }
+    if (sched_tok_eq(&t[i], "каждые") || sched_tok_eq(&t[i], "каждый") ||
+        sched_tok_eq(&t[i], "каждая") || sched_tok_eq(&t[i], "каждую") ||
+        sched_tok_eq(&t[i], "каждое") || sched_tok_eq(&t[i], "ежедневно") ||
+        sched_tok_eq(&t[i], "еженедельно") || sched_tok_eq(&t[i], "every")) {
+        int end = 0;
+        long long d = 0, e = 0;
+        if (!sched_parse_repeat(t, nt, i, now, &end, &d, &e)) return 0;
+        *due = d;
+        *every = e;
+        *next = end;
+        return 1;
+    }
+
+    int day_seen = 0, day_offset = 0, pos = i;
+    if (sched_tok_eq(&t[pos], "сегодня") || sched_tok_eq(&t[pos], "today")) {
+        day_seen = 1;
+        pos++;
+    } else if (sched_tok_eq(&t[pos], "завтра") ||
+               sched_tok_eq(&t[pos], "tomorrow")) {
+        day_seen = 1;
+        day_offset = 1;
+        pos++;
+    } else if (sched_tok_eq(&t[pos], "послезавтра")) {
+        day_seen = 1;
+        day_offset = 2;
+        pos++;
+    } else if (sched_tok_eq(&t[pos], "day") && pos + 2 < nt &&
+               sched_tok_eq(&t[pos + 1], "after") &&
+               sched_tok_eq(&t[pos + 2], "tomorrow")) {
+        day_seen = 1;
+        day_offset = 2;
+        pos += 3;
+    }
+    if (pos >= nt) return 0;
+    int intro = 0;
+    if (sched_tok_eq(&t[pos], "в") || sched_tok_eq(&t[pos], "во") ||
+        sched_tok_eq(&t[pos], "на") || sched_tok_eq(&t[pos], "at") ||
+        sched_tok_eq(&t[pos], "к")) {
+        intro = 1;
+        pos++;
+    }
+    if (!day_seen && !intro) return 0;
+    if (pos >= nt) return 0;
+    SchedClock cp;
+    if (!sched_parse_clock(t, nt, pos, &cp)) return 0;
+    if (!day_seen && !cp.strong) return 0;
+    int ok = 0;
+    long long d = sched_local_due(now, day_offset, day_seen, cp.hour,
+                                  cp.minute, &ok);
+    if (!ok) return 0;
+    *due = d;
+    *every = 0;
+    *next = cp.end;
+    return 1;
+}
+
+static int sched_is_connector(const SchedTok *t) {
+    static const char *const v[] = {
+        "о", "об", "обо", "про", "что", "чтобы", "to", "about", "that",
+        "мне", "me", "пожалуйста", "please"
+    };
+    return sched_tok_in(t, v, sizeof v / sizeof v[0]);
+}
+
+static int sched_is_polite(const SchedTok *t) {
+    return sched_tok_eq(t, "пожалуйста") || sched_tok_eq(t, "please");
+}
+
+static int sched_add_prefix(const SchedTok *t, int nt) {
+    if (nt <= 0) return 0;
+    static const char *const single[] = {
+        "напомни", "напомните", "напоминай", "напоминайте", "напомнить",
+        "напоминание", "remind", "reminder"
+    };
+    if (sched_tok_in(&t[0], single, sizeof single / sizeof single[0]))
+        return 1;
+    static const char *const make_ru[] = {
+        "поставь", "поставьте", "создай", "создайте", "добавь", "добавьте",
+        "заведи", "заведите", "новое"
+    };
+    if (sched_tok_in(&t[0], make_ru, sizeof make_ru / sizeof make_ru[0]) &&
+        nt > 1 && sched_tok_eq(&t[1], "напоминание"))
+        return 2;
+    static const char *const make_en[] = { "set", "create", "add", "new" };
+    if (sched_tok_in(&t[0], make_en, sizeof make_en / sizeof make_en[0])) {
+        if (nt > 1 && sched_tok_eq(&t[1], "reminder")) return 2;
+        if (nt > 2 && sched_tok_eq(&t[1], "a") &&
+            sched_tok_eq(&t[2], "reminder"))
+            return 3;
+    }
+    return 0;
+}
+
+static int sched_join_eq(const SchedTok *t, int nt, const char *phrase) {
+    int a = 0, b = nt;
+    if (a < b && sched_is_polite(&t[a])) a++;
+    if (b > a && sched_is_polite(&t[b - 1])) b--;
+    char buf[512];
+    size_t pos = 0;
+    for (int i = a; i < b; i++) {
+        size_t l = strlen(t[i].w);
+        if ((size_t)t[i].len != l) return 0;
+        if (pos + l + (i > a ? 1 : 0) + 1 > sizeof buf) return 0;
+        if (i > a) buf[pos++] = ' ';
+        memcpy(buf + pos, t[i].w, l);
+        pos += l;
+    }
+    buf[pos] = 0;
+    return !strcmp(buf, phrase);
+}
+
+static int sched_list_match(const SchedTok *t, int nt, int *history) {
+    static const char *const normal[] = {
+        "напоминания", "мои напоминания", "список напоминаний",
+        "покажи напоминания", "покажи список напоминаний",
+        "покажи мои напоминания", "какие напоминания",
+        "какие у меня напоминания", "что в напоминаниях",
+        "что у меня в напоминаниях", "reminders", "my reminders",
+        "list reminders", "show reminders", "show my reminders",
+        "show list of reminders", "check reminders",
+        "what are my reminders", "what reminders do i have",
+    };
+    static const char *const hist[] = {
+        "история напоминаний", "покажи историю напоминаний",
+        "журнал напоминаний", "покажи журнал напоминаний",
+        "reminder history", "show reminder history", "reminder log",
+        "show reminder log",
+    };
+    for (size_t i = 0; i < sizeof normal / sizeof normal[0]; i++)
+        if (sched_join_eq(t, nt, normal[i])) { *history = 0; return 1; }
+    for (size_t i = 0; i < sizeof hist / sizeof hist[0]; i++)
+        if (sched_join_eq(t, nt, hist[i])) { *history = 1; return 1; }
+    return 0;
+}
+
+static int sched_parse_cancel(const SchedTok *t, int nt, long long *id_out) {
+    static const char *const verbs[] = {
+        "отмени", "отмените", "удали", "удалите", "убери", "уберите",
+        "сними", "снимите", "отменить", "cancel", "delete", "remove", "drop"
+    };
+    if (nt < 3 || !sched_tok_in(&t[0], verbs, sizeof verbs / sizeof verbs[0]))
+        return 0;
+    int pos = 1;
+    if (pos < nt && (sched_tok_eq(&t[pos], "the") ||
+                     sched_tok_eq(&t[pos], "my") ||
+                     sched_tok_eq(&t[pos], "это") ||
+                     sched_tok_eq(&t[pos], "мое") ||
+                     sched_tok_eq(&t[pos], "мои")))
+        pos++;
+    if (pos >= nt || !(sched_tok_eq(&t[pos], "напоминание") ||
+                       sched_tok_eq(&t[pos], "reminder")))
+        return 0;
+    pos++;
+    static const char *const cue[] = {
+        "номер", "номером", "под", "с", "no", "number", "id", "the"
+    };
+    while (pos < nt && sched_tok_in(&t[pos], cue, sizeof cue / sizeof cue[0]))
+        pos++;
+    if (pos >= nt) return 0;
+    long long val = 0;
+    int used = 0;
+    if (!sched_parse_number_at(t, nt, pos, &val, &used)) return 0;
+    pos += used;
+    while (pos < nt && sched_is_polite(&t[pos])) pos++;
+    if (pos != nt || val <= 0) return 0;
+    *id_out = val;
+    return 1;
+}
+
+void speech_schedule_free(SpeechScheduleCmd *cmd) {
+    if (!cmd) return;
+    free(cmd->message);
+    memset(cmd, 0, sizeof *cmd);
+}
+
+int speech_schedule_command(const char *text, long long now,
+                            SpeechScheduleCmd *out) {
+    if (out) memset(out, 0, sizeof *out);
+    if (!out || !text || !*text || now <= 0) return 0;
+    SchedTok tok[SCHED_TOK_MAX];
+    int nt = 0;
+    if (sched_tokenize(text, tok, SCHED_TOK_MAX, &nt) != 0 || nt <= 0)
+        return 0;
+
+    int history = 0;
+    if (sched_list_match(tok, nt, &history)) {
+        out->action = SPEECH_SCHED_LIST;
+        out->history = history;
+        return 1;
+    }
+    long long id = 0;
+    if (sched_parse_cancel(tok, nt, &id)) {
+        out->action = SPEECH_SCHED_CANCEL;
+        out->id = id;
+        return 1;
+    }
+
+    int prefix = sched_add_prefix(tok, nt);
+    if (!prefix) return 0;
+    int start = prefix;
+    if (start < nt && (sched_tok_eq(&tok[start], "мне") ||
+                       sched_tok_eq(&tok[start], "me")))
+        start++;
+    if (start < nt && sched_is_polite(&tok[start])) start++;
+    if (start >= nt) return 0;
+
+    int where = -1, when_end = -1;
+    long long due = 0, every = 0;
+    int end = 0;
+    if (sched_parse_when(tok, nt, start, now, &end, &due, &every)) {
+        where = start;
+        when_end = end;
+    } else {
+        int explicit_day =
+            sched_tok_eq(&tok[start], "сегодня") ||
+            sched_tok_eq(&tok[start], "завтра") ||
+            sched_tok_eq(&tok[start], "послезавтра") ||
+            sched_tok_eq(&tok[start], "today") ||
+            sched_tok_eq(&tok[start], "tomorrow") ||
+            (sched_tok_eq(&tok[start], "day") && start + 2 < nt &&
+             sched_tok_eq(&tok[start + 1], "after") &&
+             sched_tok_eq(&tok[start + 2], "tomorrow"));
+        if (!explicit_day) {
+            for (int k = start + 1; k < nt; k++) {
+                if (sched_parse_when(tok, nt, k, now, &end, &due,
+                                     &every)) {
+                    where = k;
+                    when_end = end;
+                    break;
+                }
+            }
+        }
+    }
+    if (where < 0) return 0;
+
+    int idx[SCHED_TOK_MAX];
+    int m = 0;
+    int bs = start, be = where;
+    while (bs < be && sched_is_connector(&tok[bs])) bs++;
+    for (int i = bs; i < be; i++) idx[m++] = i;
+    int as = when_end, ae = nt;
+    while (as < ae && sched_is_connector(&tok[as])) as++;
+    for (int i = as; i < ae; i++) idx[m++] = i;
+    while (m > 0 && sched_is_polite(&tok[idx[m - 1]])) m--;
+
+    Buf msg = {0};
+    for (int i = 0; i < m; i++) {
+        const SchedTok *tk = &tok[idx[i]];
+        if (i && buf_ch(&msg, ' ')) goto oom;
+        if (buf_add(&msg, text + tk->off, (size_t)tk->len)) goto oom;
+    }
+    if (!msg.p) {
+        msg.p = calloc(1, 1);
+        if (!msg.p) goto oom;
+    }
+    out->action = SPEECH_SCHED_ADD;
+    out->message = msg.p;
+    out->due = due;
+    out->every = every;
+    return 1;
+oom:
+    free(msg.p);
+    speech_schedule_free(out);
+    return 0;
 }

@@ -49,6 +49,33 @@ int speech_voice_command(const char *text);
 // counts as not understood.
 int speech_approval(const char *text);
 
+// ---- spoken scheduler commands --------------------------------------------
+
+typedef enum {
+    SPEECH_SCHED_NONE = 0,
+    SPEECH_SCHED_ADD,     // reminder: message at due, optional repeat every
+    SPEECH_SCHED_LIST,    // list current reminders (and optionally history)
+    SPEECH_SCHED_CANCEL   // cancel reminder id
+} SpeechScheduleAction;
+
+typedef struct {
+    SpeechScheduleAction action;
+    char *message;        // ADD: reminder text (malloc'd; may be empty)
+    long long due;        // ADD: absolute deadline, Unix seconds
+    long long every;      // ADD: repeat interval seconds, 0 = once
+    long long id;         // CANCEL: reminder id
+    int history;          // LIST: include firing history
+} SpeechScheduleCmd;
+
+// Parse a deterministic spoken reminder command (ru/en): add a reminder with
+// a relative duration or a local time of day (including repeats), list
+// reminders/history, or cancel by number. Returns 1 and fills *out when the
+// text is recognised; 0 (with *out zeroed) lets unsupported or ambiguous
+// phrasing fall through to the model. Pure text: `now` is the local clock.
+int speech_schedule_command(const char *text, long long now,
+                            SpeechScheduleCmd *out);
+void speech_schedule_free(SpeechScheduleCmd *cmd);
+
 // Merge chunks shorter than `min` characters into a neighbour, in place.
 // The voice model clips or silences very short fragments even when the
 // reference runtime is fed the same ids, so short pieces are joined before

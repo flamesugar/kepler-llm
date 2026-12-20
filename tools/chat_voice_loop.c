@@ -8,6 +8,8 @@
 // Spoken controls also include "повтори"/"repeat" to replay the last answer.
 #include "chat_internal.h"
 #include "speech_text.h"
+#include "kl_util.h"
+#include "../src/agent_tools_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +36,288 @@ static int hf_wait_speech(void) {
         nanosleep(&ts, NULL);
     }
     return g_intr ? 1 : 0;
+}
+
+// ---- spoken scheduler commands --------------------------------------------
+
+static const char *hf_api_err(const char *err) {
+    if (!err || !*err) return "unknown error";
+    return !strncmp(err, "ERROR: ", 7) ? err + 7 : err;
+}
+
+static char *hf_title_from_message(const char *msg) {
+    if (!msg) return NULL;
+    size_t n = strlen(msg);
+    size_t cap = AGENT_SCHEDULE_MAX_TITLE;
+    if (n < cap) {
+        char *t = malloc(n + 1);
+        if (!t) return NULL;
+        memcpy(t, msg, n + 1);
+        return t;
+    }
+    size_t cut = cap > 4 ? cap - 4 : 0;
+    cut = kl_utf8_floor(msg, cut);
+    while (cut > 0 && msg[cut - 1] == ' ') cut--;
+    char *t = malloc(cut + 4);
+    if (!t) return NULL;
+    memcpy(t, msg, cut);
+    memcpy(t + cut, "\xe2\x80\xa6", 4);
+    return t;
+}
+
+static void hf_fmt_local_time(long long ts, int ru, char *out, size_t cap) {
+    static const char *const ru_mon[] = {
+        "января", "февраля", "марта", "апреля", "мая", "июня",
+        "июля", "августа", "сентября", "октября", "ноября", "декабря"
+    };
+    static const char *const en_mon[] = {
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    };
+    time_t tt = (time_t)ts;
+    struct tm tm;
+    if (!localtime_r(&tt, &tm) || tm.tm_mon < 0 || tm.tm_mon > 11) {
+        snprintf(out, cap, "?");
+        return;
+    }
+    if (ru)
+        snprintf(out, cap, "%d %s %d, %02d:%02d", tm.tm_mday,
+                 ru_mon[tm.tm_mon], tm.tm_year + 1900, tm.tm_hour, tm.tm_min);
+    else
+        snprintf(out, cap, "%s %d, %d, %02d:%02d", en_mon[tm.tm_mon],
+                 tm.tm_mday, tm.tm_year + 1900, tm.tm_hour, tm.tm_min);
+}
+
+static const char *hf_ru_plural(long long n, const char *one,
+                                const char *few, const char *many) {
+    long long n10 = n % 10, n100 = n % 100;
+    if (n10 == 1 && n100 != 11) return one;
+    if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return few;
+    return many;
+}
+
+static void hf_duration(long long sec, int ru, char *out, size_t cap) {
+    static const struct {
+        long long unit;
+        const char *ru_one, *ru_few, *ru_many;
+        const char *en_one, *en_many;
+    } parts[] = {
+        { 86400, "день", "дня", "дней", "day", "days" },
+        { 3600, "час", "часа", "часов", "hour", "hours" },
+        { 60, "минута", "минуты", "минут", "minute", "minutes" },
+        { 1, "секунда", "секунды", "секунд", "second", "seconds" },
+    };
+    if (cap == 0) return;
+    out[0] = 0;
+    size_t off = 0;
+    int shown = 0;
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0] && shown < 2; i++) {
+        long long v = sec / parts[i].unit;
+        if (v == 0 && (shown > 0 || i + 1 < sizeof parts / sizeof parts[0]))
+            continue;
+        sec %= parts[i].unit;
+        const char *unit = ru ? hf_ru_plural(v, parts[i].ru_one,
+                                             parts[i].ru_few, parts[i].ru_many)
+                              : (v == 1 ? parts[i].en_one : parts[i].en_many);
+        int n = snprintf(out + off, cap - off, "%s%lld %s",
+                         shown ? " " : "", v, unit);
+        if (n < 0 || (size_t)n >= cap - off) break;
+        off += (size_t)n;
+        shown++;
+    }
+}
+
+static void hf_fmt_every(long long every, int ru, char *out, size_t cap) {
+    if (ru) {
+        if (every == 3600) snprintf(out, cap, "каждый час");
+        else if (every == 86400) snprintf(out, cap, "каждый день");
+        else if (every == 604800) snprintf(out, cap, "каждую неделю");
+        else if (every == 60) snprintf(out, cap, "каждую минуту");
+        else {
+            char d[128];
+            hf_duration(every, 1, d, sizeof d);
+            snprintf(out, cap, "каждые %s", d);
+        }
+    } else {
+        if (every == 3600) snprintf(out, cap, "every hour");
+        else if (every == 86400) snprintf(out, cap, "every day");
+        else if (every == 604800) snprintf(out, cap, "every week");
+        else if (every == 60) snprintf(out, cap, "every minute");
+        else {
+            char d[128];
+            hf_duration(every, 0, d, sizeof d);
+            snprintf(out, cap, "every %s", d);
+        }
+    }
+}
+
+static void hf_fmt_list(KlBuf *b, const AgentScheduleSnapshot *s,
+                        int ru, int history) {
+    const int max_shown = 10;
+    if (s->njobs == 0) {
+        kl_buf_s(b, ru ? "Напоминаний нет." : "No reminders.");
+    } else {
+        kl_buf_s(b, ru ? "Напоминания: " : "Reminders: ");
+        int shown = s->njobs < max_shown ? s->njobs : max_shown;
+        for (int i = 0; i < shown; i++) {
+            const AgentScheduleJobInfo *j = &s->jobs[i];
+            if (i) kl_buf_s(b, "; ");
+            const char *text = j->message && *j->message
+                                   ? j->message
+                                   : (j->title ? j->title : "");
+            kl_buf_addf(b, "#%lld %s", j->id, text);
+            if (j->cron && *j->cron) {
+                if (ru) kl_buf_addf(b, ", по расписанию %s", j->cron);
+                else kl_buf_addf(b, ", cron %s", j->cron);
+            } else if (j->watch && *j->watch) {
+                if (ru) kl_buf_addf(b, ", файл %s", j->watch);
+                else kl_buf_addf(b, ", watching %s", j->watch);
+            } else if (j->web && *j->web) {
+                if (ru) kl_buf_addf(b, ", сайт %s", j->web);
+                else kl_buf_addf(b, ", watching %s", j->web);
+            } else if (j->event && *j->event) {
+                if (ru) kl_buf_addf(b, ", событие %s", j->event);
+                else kl_buf_addf(b, ", watching event %s", j->event);
+            } else {
+                char when[128], rep[160];
+                hf_fmt_local_time(j->due, ru, when, sizeof when);
+                if (j->every > 0) {
+                    hf_fmt_every(j->every, ru, rep, sizeof rep);
+                    if (ru)
+                        kl_buf_addf(b, ", следующее %s, %s", when, rep);
+                    else
+                        kl_buf_addf(b, ", next %s, %s", when, rep);
+                } else if (ru) {
+                    kl_buf_addf(b, ", %s", when);
+                } else {
+                    kl_buf_addf(b, ", %s", when);
+                }
+            }
+        }
+        if (s->njobs > shown) {
+            if (ru)
+                kl_buf_addf(b, ". И ещё %d напоминаний.", s->njobs - shown);
+            else
+                kl_buf_addf(b, ". And %d more reminders.", s->njobs - shown);
+        } else {
+            kl_buf_s(b, ".");
+        }
+    }
+    if (history) {
+        kl_buf_s(b, ru ? " История: " : " History: ");
+        if (s->nhistory == 0) {
+            kl_buf_s(b, ru ? "пусто." : "empty.");
+        } else {
+            for (int i = 0; i < s->nhistory; i++) {
+                const AgentScheduleHistInfo *h = &s->history[i];
+                if (i) kl_buf_s(b, "; ");
+                const char *text = h->message && *h->message
+                                       ? h->message
+                                       : (h->title ? h->title : "");
+                char when[128];
+                hf_fmt_local_time(h->at, ru, when, sizeof when);
+                kl_buf_addf(b, "#%lld %s — %s", h->id, text, when);
+            }
+            kl_buf_s(b, ".");
+        }
+    }
+}
+
+// Run one spoken planner command. Returns 1 when `request` was recognised (and
+// stores the confirmation/error to log and speak in *reply), 0 to let the
+// ordinary chat turn handle it.
+static int hf_schedule_run(Chat *c, const char *request, char **reply) {
+    if (reply) *reply = NULL;
+    long long now = (long long)time(NULL);
+    SpeechScheduleCmd cmd;
+    if (!speech_schedule_command(request, now, &cmd)) return 0;
+    int ru = hf_ru(c);
+    KlBuf b = {0};
+    int handled = 1;
+    if (cmd.action == SPEECH_SCHED_ADD) {
+        if (!cmd.message || !*cmd.message) {
+            kl_buf_s(&b, ru ? "Что напомнить?" : "What should I remind you about?");
+        } else {
+            char *title = hf_title_from_message(cmd.message);
+            long long id = 0;
+            char *out = NULL, *err = NULL;
+            int rc = agent_schedule_add(title, cmd.message, cmd.due, cmd.every,
+                                        now, &id, 0, &out, &err);
+            free(out);
+            if (rc != 0) {
+                const char *e = hf_api_err(err);
+                if (ru)
+                    kl_buf_addf(&b, "Не удалось добавить напоминание: %s", e);
+                else
+                    kl_buf_addf(&b, "Could not add reminder: %s", e);
+            } else {
+                char when[128], rep[160];
+                hf_fmt_local_time(cmd.due, ru, when, sizeof when);
+                if (cmd.every > 0) {
+                    hf_fmt_every(cmd.every, ru, rep, sizeof rep);
+                    if (ru)
+                        kl_buf_addf(&b, "Напоминание #%lld добавлено на %s, %s: %s",
+                                    id, when, rep, cmd.message);
+                    else
+                        kl_buf_addf(&b, "Reminder #%lld set for %s, %s: %s",
+                                    id, when, rep, cmd.message);
+                } else if (ru) {
+                    kl_buf_addf(&b, "Напоминание #%lld добавлено на %s: %s",
+                                id, when, cmd.message);
+                } else {
+                    kl_buf_addf(&b, "Reminder #%lld set for %s: %s",
+                                id, when, cmd.message);
+                }
+            }
+            free(title);
+            free(err);
+        }
+    } else if (cmd.action == SPEECH_SCHED_LIST) {
+        AgentScheduleSnapshot snap;
+        memset(&snap, 0, sizeof snap);
+        char *err = NULL;
+        if (agent_schedule_snapshot(now, cmd.history ? 5 : 0, &snap, &err) != 0) {
+            const char *e = hf_api_err(err);
+            if (ru)
+                kl_buf_addf(&b, "Не удалось прочитать напоминания: %s", e);
+            else
+                kl_buf_addf(&b, "Could not read reminders: %s", e);
+        } else {
+            hf_fmt_list(&b, &snap, ru, cmd.history);
+        }
+        agent_schedule_snapshot_free(&snap);
+        free(err);
+    } else if (cmd.action == SPEECH_SCHED_CANCEL) {
+        char *out = NULL, *err = NULL;
+        int rc = agent_schedule_cancel(cmd.id, 0, &out, &err);
+        free(out);
+        if (rc != 0) {
+            const char *e = hf_api_err(err);
+            if (ru)
+                kl_buf_addf(&b, "Не удалось отменить напоминание: %s", e);
+            else
+                kl_buf_addf(&b, "Could not cancel reminder: %s", e);
+        } else if (ru) {
+            kl_buf_addf(&b, "Напоминание #%lld отменено.", cmd.id);
+        } else {
+            kl_buf_addf(&b, "Reminder #%lld cancelled.", cmd.id);
+        }
+        free(err);
+    } else {
+        handled = 0;
+    }
+    speech_schedule_free(&cmd);
+    if (!handled) {
+        kl_buf_free(&b);
+        return 0;
+    }
+    if (!b.p && kl_buf_s(&b, "") != 0) {
+        kl_buf_free(&b);
+        return 0;
+    }
+    if (reply) *reply = b.p;
+    else kl_buf_free(&b);
+    return 1;
 }
 
 // Run the continuous voice loop. Returns 1 when the user asked to leave the
@@ -111,6 +395,17 @@ int chat_hands_free_loop(Chat *c) {
         }
 
         chat_log(ru ? "[hands-free: «%s»]\n" : "[hands-free: \"%s\"]\n", request);
+        char *sched_reply = NULL;
+        if (hf_schedule_run(c, request, &sched_reply)) {
+            if (sched_reply) {
+                chat_log("%s\n", sched_reply);
+                if (c->cfg.speak) chat_speak_play(&c->cfg, sched_reply);
+                free(sched_reply);
+            }
+            free(request);
+            if (g_intr) break;
+            continue;
+        }
         run_turn(c, request);
         free(request);
         if (g_intr) break;
