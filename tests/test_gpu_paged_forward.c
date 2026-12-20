@@ -91,6 +91,7 @@ static int paged_accounting_tests(void) {
     w->kv_vtype = KV_Q8;
 
     const int ctx = 65;   // crosses a 64-token page boundary on purpose
+    unsetenv("KLLM_KV_DCHUNK");   // exercise the default decode chunk (32)
     setenv("KLLM_PAGED", "1", 1);
     unsetenv("KLLM_PAGED_F32");
     size_t paged = qw_gpu_state_plan_bytes(m, w, 0, 2, ctx);
@@ -101,9 +102,12 @@ static int paged_accounting_tests(void) {
     const size_t nkv = (size_t)m->hp.n_head_kv, hd = (size_t)m->hp.head_dim;
     const size_t rows = (size_t)ctx * nkv;
     const size_t row = (nkv * 4 + nkv * hd + 3) & ~(size_t)3;
+    // Split-KV decode chunks (default 32) outnumber the 128-token prefill
+    // chunks at ctx=65, so the partial/max scratch is sized for 3 chunks.
+    const size_t nch = (size_t)((ctx + 31) / 32);
     const size_t dense_layer = rows * hd * 2 + rows * 4 * 2 +
-                               1 * (size_t)m->hp.n_head * hd * 4 +
-                               1 * (size_t)m->hp.n_head * 2 * 4;
+                               nch * (size_t)m->hp.n_head * hd * 4 +
+                               nch * (size_t)m->hp.n_head * 2 * 4;
     const size_t paged_layer = 2 * (size_t)((ctx + 63) / 64) * 64 * row +
                                2 * (size_t)((ctx + 63) / 64) * 4;
     check(paged - dense == 2 * (paged_layer - dense_layer),
