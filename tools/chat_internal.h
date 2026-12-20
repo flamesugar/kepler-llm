@@ -113,6 +113,15 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
 // unavailable so the caller can stop the listening loop.
 char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
                         int (*stop_poll)(void *), void *ctx, int *failed);
+// Hands-free loop variant with wake-word gating: when cfg->wake_word is set
+// and the stateful streaming ASR package is available, partials gate the turn
+// and the final streaming transcript is returned without a second full pass;
+// with no wake word heard it returns NULL and sets *wake_missed = 1. Without
+// streaming ASR it falls back to chat_voice_listen (full pass, then the loop
+// strips/checks the wake word).
+char *chat_voice_listen_wake(int max_ms, const ChatConfig *cfg,
+                             int (*stop_poll)(void *), void *ctx,
+                             int *failed, int *wake_missed);
 // Continuous half-duplex voice loop (tools/chat_voice_loop.c): listen, run a
 // turn, wait for TTS, repeat. Returns 1 when the user asked to leave the
 // session by voice, 0 when hands-free was switched off.

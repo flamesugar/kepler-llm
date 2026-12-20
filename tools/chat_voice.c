@@ -260,18 +260,28 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
 
 typedef struct {
     AsrEngine *asr;
-    int started, failed, quit, done;
+    int started, failed, quit, finish, done;
     pthread_t th;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     short *q;
     int qn, qcap;
     char *partial;
+    char *final_text;
     unsigned gen, seen;
     char err[512];
     void (*on_partial)(void *, const char *);
     void *pctx;
+    char wake[64];             // non-empty: gate on streaming partials
+    int wake_heard;
 } VoiceStream;
+
+// Caller holds `v->mu`. Sticky: once a partial/final matches the wake word,
+// later revisions cannot unhear it.
+static void voice_stream_mark_wake(VoiceStream *v, const char *text) {
+    if (!v->wake[0] || v->wake_heard || !text) return;
+    if (speech_wake_match(text, v->wake)) v->wake_heard = 1;
+}
 
 static void *voice_stream_worker(void *arg) {
     VoiceStream *v = arg;
@@ -290,7 +300,10 @@ static void *voice_stream_worker(void *arg) {
         pthread_mutex_lock(&v->mu);
         while (!v->quit && v->qn == 0)
             pthread_cond_wait(&v->cv, &v->mu);
-        if (v->quit) { pthread_mutex_unlock(&v->mu); break; }
+        if (v->qn == 0) {
+            pthread_mutex_unlock(&v->mu);
+            break;
+        }
         int n = v->qn;
         int prc = asr_stream_push(st, v->q, n);
         v->qn = 0;
@@ -317,6 +330,23 @@ static void *voice_stream_worker(void *arg) {
         free(v->partial);
         v->partial = txt;
         v->gen++;
+        voice_stream_mark_wake(v, txt);
+        pthread_mutex_unlock(&v->mu);
+    }
+    pthread_mutex_lock(&v->mu);
+    int finish = v->quit && v->finish && !v->failed;
+    pthread_mutex_unlock(&v->mu);
+    if (finish) {
+        err[0] = 0;
+        char *txt = asr_stream_update(st, 1, err, sizeof err);
+        pthread_mutex_lock(&v->mu);
+        if (!txt) {
+            snprintf(v->err, sizeof v->err, "%s", err);
+            v->failed = 1;
+        } else {
+            v->final_text = txt;
+            voice_stream_mark_wake(v, txt);
+        }
         pthread_mutex_unlock(&v->mu);
     }
     asr_stream_close(st);
@@ -328,11 +358,13 @@ static void *voice_stream_worker(void *arg) {
 
 static int voice_stream_start(VoiceStream *v, AsrEngine *asr,
                               void (*on_partial)(void *, const char *),
-                              void *pctx) {
+                              void *pctx, const char *wake) {
     memset(v, 0, sizeof *v);
     v->asr = asr;
     v->on_partial = on_partial;
     v->pctx = pctx;
+    if (wake && *wake)
+        snprintf(v->wake, sizeof v->wake, "%s", wake);
     pthread_mutex_init(&v->mu, NULL);
     pthread_cond_init(&v->cv, NULL);
     if (pthread_create(&v->th, NULL, voice_stream_worker, v)) {
@@ -344,18 +376,63 @@ static int voice_stream_start(VoiceStream *v, AsrEngine *asr,
     return 0;
 }
 
-static void voice_stream_stop(VoiceStream *v) {
-    if (!v->started) return;
-    pthread_mutex_lock(&v->mu);
-    v->quit = 1;
-    pthread_cond_signal(&v->cv);
-    pthread_mutex_unlock(&v->mu);
-    pthread_join(v->th, NULL);
+static void voice_stream_release(VoiceStream *v) {
     pthread_cond_destroy(&v->cv);
     pthread_mutex_destroy(&v->mu);
     free(v->q);
     free(v->partial);
+    free(v->final_text);
+    v->q = NULL;
+    v->partial = NULL;
+    v->final_text = NULL;
     v->started = 0;
+}
+
+static void voice_stream_stop(VoiceStream *v) {
+    if (!v->started) return;
+    pthread_mutex_lock(&v->mu);
+    v->quit = 1;
+    v->finish = 0;
+    pthread_cond_signal(&v->cv);
+    pthread_mutex_unlock(&v->mu);
+    pthread_join(v->th, NULL);
+    voice_stream_release(v);
+}
+
+// Graceful finish used by the wake gate: drain queued blocks, flush the
+// streaming tail and return the final cumulative transcript. Returns 0 on
+// success, -1 on a worker/model failure (the caller then falls back to the
+// full-clip ASR pass).
+static int voice_stream_finish(VoiceStream *v, char **final, int *wake_heard,
+                               char *err, size_t cap) {
+    if (final) *final = NULL;
+    if (wake_heard) *wake_heard = 0;
+    if (!v->started) {
+        if (err && cap) snprintf(err, cap, "streaming ASR not started");
+        return -1;
+    }
+    pthread_mutex_lock(&v->mu);
+    v->quit = 1;
+    v->finish = 1;
+    pthread_cond_signal(&v->cv);
+    pthread_mutex_unlock(&v->mu);
+    pthread_join(v->th, NULL);
+    pthread_mutex_lock(&v->mu);
+    int failed = v->failed;
+    if (failed) {
+        if (err && cap)
+            snprintf(err, cap, "%s",
+                     v->err[0] ? v->err : "streaming ASR failed");
+    } else {
+        if (final) {
+            *final = v->final_text;
+            v->final_text = NULL;
+        }
+        if (wake_heard) *wake_heard = v->wake_heard;
+    }
+    pthread_mutex_unlock(&v->mu);
+    voice_stream_release(v);
+    return failed ? -1 : 0;
 }
 
 // Capture-thread side: queue the block, and if the worker published a newer
@@ -384,15 +461,39 @@ static void voice_stream_feed(void *ctx, const short *pcm, int n) {
     free(fresh);
 }
 
+// Silence-terminated capture probe combining the early native VAD with the
+// streaming wake gate. Every block (including the calibration preamble) goes
+// to the gate: the stateful streaming frontend needs a short leading silence
+// to encode the first frames without clipping the first syllable.
+typedef struct {
+    VoiceEarlyVad *early;
+    VoiceStream *vs;
+} VoiceProbeCtx;
+
+static int voice_probe_block(void *ctx, const short *pcm, int n,
+                             int speech, int silence_ms) {
+    VoiceProbeCtx *p = ctx;
+    if (p->vs) voice_stream_feed(p->vs, pcm, n);
+    if (p->early && p->early->stream)
+        return voice_early_vad_block(p->early, pcm, n, speech, silence_ms);
+    return 0;
+}
+
 // Record one voice turn from the default microphone and transcribe it.
 // With `stop_poll` the REPL holds the turn open for as long as the
 // push-to-talk key is held; `on_partial` receives live windowed text.
+// `wake_gate` enables hands-free wake-word gating on the stateful streaming
+// engine: partials decide whether the wake word was spoken, the final
+// streaming transcript is returned directly, and a missing wake word sets
+// `wake_missed` without running the full pass.
 static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                                int (*stop_poll)(void *), void *ctx,
                                int push_to_talk,
                                void (*on_partial)(void *, const char *),
-                               void *pctx, int *failed) {
+                               void *pctx, int *failed,
+                               const char *wake_gate, int *wake_missed) {
     if (failed) *failed = 0;
+    if (wake_missed) *wake_missed = 0;
     AudioCapture *cap = audio_capture_open(16000);
     const int ru = voice_ru(cfg);
     if (!cap) {
@@ -402,13 +503,20 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         return NULL;
     }
     VoiceStream vs;
-    int streaming = 0;
+    int streaming = 0, wake_gated = 0;
     // Live windows are only meaningful while the user holds the key; the
     // one-shot --mic path keeps its single silence-terminated recording.
+    // Hands-free uses the stateful streaming package to gate on the wake
+    // word before any full-clip transcription.
     if (push_to_talk && stop_poll) {
         AsrEngine *asr = native_get(cfg, ru, 1);
-        if (asr && voice_stream_start(&vs, asr, on_partial, pctx) == 0)
+        if (asr && voice_stream_start(&vs, asr, on_partial, pctx, NULL) == 0)
             streaming = 1;
+    } else if (!push_to_talk && wake_gate && *wake_gate) {
+        AsrEngine *asr = native_get(cfg, ru, 1);
+        if (asr && asr_streaming(asr) &&
+            voice_stream_start(&vs, asr, NULL, NULL, wake_gate) == 0)
+            wake_gated = 1;
     }
     const char *src = getenv("KEPLER_AUDIO_SRC");
     const char *srcarg = src ? src : "";
@@ -452,20 +560,29 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                             : "[voice: streaming VAD unavailable: %s]\n",
                          verr);
         }
-        if (early.stream)
+        VoiceProbeCtx probe = { &early, wake_gated ? &vs : NULL };
+        if (early.stream || wake_gated)
             rc = audio_record_until_silence_probe(cap, 16000, max_ms, hang,
                                                   &clip, stop_poll, ctx,
-                                                  voice_early_vad_block,
-                                                  &early);
+                                                  voice_probe_block, &probe);
         else
             rc = audio_record_until_silence_ex(cap, 16000, max_ms, hang,
                                                &clip, stop_poll, ctx);
         if (early.stream) vad_stream_close(early.stream);
     }
-    if (streaming) voice_stream_stop(&vs);
+    char *stream_text = NULL;
+    int wake_heard = 0, stream_failed = 0;
+    char stream_err[512] = {0};
+    if (wake_gated) {
+        if (voice_stream_finish(&vs, &stream_text, &wake_heard,
+                                stream_err, sizeof stream_err) != 0)
+            stream_failed = 1;
+    } else if (streaming) {
+        voice_stream_stop(&vs);
+    }
     audio_capture_close(cap);
-    if (!rc && clip.n > 0) native_vad_trim(&clip, cfg);
     if (rc || clip.n == 0) {
+        free(stream_text);
         if (rc && failed) *failed = 1;
         else
             chat_log(ru ? "[voice: речь не обнаружена]\n"
@@ -473,6 +590,29 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         audio_clip_free(&clip);
         return NULL;
     }
+    if (wake_gated && !stream_failed) {
+        audio_clip_free(&clip);
+        if (!wake_heard) {
+            free(stream_text);
+            if (wake_missed) *wake_missed = 1;
+            return NULL;
+        }
+        if (!stream_text || !*stream_text) {
+            chat_log(ru ? "[voice: (пустая расшифровка)]\n"
+                        : "[voice: (empty transcript)]\n");
+            free(stream_text);
+            return NULL;
+        }
+        chat_log("[voice: %s]\n", stream_text);
+        return stream_text;
+    }
+    if (stream_failed) {
+        chat_log(ru ? "[voice: потоковый ASR: %s; полный проход]\n"
+                    : "[voice: streaming ASR: %s; falling back to full pass]\n",
+                 stream_err);
+        free(stream_text);
+    }
+    if (!rc && clip.n > 0) native_vad_trim(&clip, cfg);
     const char *dir = getenv("XDG_RUNTIME_DIR");
     if (!dir || !*dir) dir = "/tmp";
     char wav[PATH_MAX];
@@ -495,7 +635,7 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
                                void (*on_partial)(void *, const char *),
                                void *pctx) {
     return record_transcribe(max_ms, cfg, stop_poll, ctx, 1,
-                             on_partial, pctx, NULL);
+                             on_partial, pctx, NULL, NULL, NULL);
 }
 
 // Hands-free: one silence-terminated turn, no push-to-talk timing. `failed`
@@ -503,7 +643,16 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
 // can stop instead of retrying forever.
 char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
                         int (*stop_poll)(void *), void *ctx, int *failed) {
-    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL, failed);
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
+                             failed, NULL, NULL);
+}
+
+char *chat_voice_listen_wake(int max_ms, const ChatConfig *cfg,
+                             int (*stop_poll)(void *), void *ctx,
+                             int *failed, int *wake_missed) {
+    const char *wake = cfg && cfg->wake_word[0] ? cfg->wake_word : NULL;
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
+                             failed, wake, wake_missed);
 }
 
 char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,

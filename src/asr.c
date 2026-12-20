@@ -1994,6 +1994,17 @@ static char *stream_transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                                    char *err, size_t cap) {
     AsrStream *st = asr_stream_open(a, err, cap);
     if (!st) return NULL;
+    // The stateful frontend needs a short leading silence, like a live
+    // microphone capture: clips trimmed to speech onset otherwise lose the
+    // first syllable (e.g. the wake word).
+    long lead = (long)ASR_RATE * 200 / 1000;
+    if (stream_pcm_reserve(st, lead + n)) {
+        asr_stream_close(st);
+        snprintf(err, cap, "asr: oom");
+        return NULL;
+    }
+    memset(st->pcm + st->n, 0, sizeof(float) * (size_t)lead);
+    st->n += lead;
     if (stream_pcm_push_float(st, pcm, n)) {
         asr_stream_close(st);
         snprintf(err, cap, "asr: oom");

@@ -345,8 +345,9 @@ int chat_hands_free_loop(Chat *c) {
 
     while (!g_intr) {
         if (hf_wait_speech()) break;
-        int failed = 0;
-        char *heard = chat_voice_listen(20000, &c->cfg, hf_stop, NULL, &failed);
+        int failed = 0, wake_missed = 0;
+        char *heard = chat_voice_listen_wake(20000, &c->cfg, hf_stop, NULL,
+                                             &failed, &wake_missed);
         if (g_intr) break;
         if (failed) {
             chat_log(ru ? "[hands-free: микрофон или распознаватель недоступен; "
@@ -355,6 +356,12 @@ int chat_hands_free_loop(Chat *c) {
                           "mode off]\n");
             c->cfg.hands_free = 0;
             return 0;
+        }
+        if (wake_missed) {
+            if (c->cfg.wake_word[0])
+                chat_log(ru ? "[hands-free: не услышал wake word]\n"
+                            : "[hands-free: wake word not heard]\n");
+            continue;
         }
         if (!heard) continue;
 

@@ -630,6 +630,19 @@ char *speech_wake_strip(const char *text, const char *wake) {
     return strdup(rest);
 }
 
+int speech_wake_match(const char *text, const char *wake) {
+    const char *s = skip_voice_space(text ? text : "");
+    if (!*s) return 0;
+    if (!wake || !*wake) return 1;
+    Buf folded = {0}, wf = {0};
+    fold_utf8(s, &folded);
+    fold_utf8(skip_voice_space(wake), &wf);
+    int hit = folded.p && wf.p && wake_prefix(folded.p, wf.p);
+    free(folded.p);
+    free(wf.p);
+    return hit;
+}
+
 static int voice_eq(const char *folded, const char *phrase) {
     size_t n = strlen(phrase);
     return !strncmp(folded, phrase, n) && folded[n] == 0;

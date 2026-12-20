@@ -38,6 +38,12 @@ size_t speech_stream_cut(const char *buf, size_t len, int finish);
 // word (or, for a non-empty `wake`, does not start with it).
 char *speech_wake_strip(const char *text, const char *wake);
 
+// True when `text` begins with the configured wake word (same case folding,
+// leading punctuation and word-boundary rules as speech_wake_strip), even if
+// no request follows the word. An empty/NULL `wake` accepts any non-empty
+// speech. Used to gate streaming hands-free partials before the full pass.
+int speech_wake_match(const char *text, const char *wake);
+
 // Classify an already stripped hands-free transcript: 0 = ordinary request,
 // 1 = leave hands-free listening (стоп/stop/...), 2 = leave the session
 // (выход/quit/...), 3 = replay the last answer (повтори/repeat/...).

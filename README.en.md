@@ -678,7 +678,11 @@ such as «напомни через 5 минут ...» — which update the remi
 speak a confirmation without a model call; requests without a time fall
 through to ordinary chat. A configured `wake_word` (for example
 `--wake-word кеплер`) must start each request, while an empty wake word
-accepts any speech. `Ctrl+T` or `/speak last` speaks the last answer, and
+accepts any speech. When a streaming ASR model is available the wake word is
+checked in streaming partials while recording: a turn without it is dropped
+without a full transcription pass, and the final streaming transcript is
+returned directly; without streaming ASR the previous check after the full
+transcription is kept. `Ctrl+T` or `/speak last` speaks the last answer, and
 `--speak-auto` speaks every reply (sentence by sentence as the reply streams,
 so TTS starts before the answer is complete). `--asr-list`
 shows recognisers and `--asr-auto-pull` allows downloading a missing model.

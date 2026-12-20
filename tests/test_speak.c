@@ -188,6 +188,23 @@ static void test_hands_free_text(void) {
     check(!s, "wake: requires a word boundary");
     free(s);
 
+    // Fast wake match used by the streaming hands-free gate: the word alone
+    // counts, and the same folding/boundary rules apply.
+    check(speech_wake_match("Кеплер", "кеплер") == 1 &&
+          speech_wake_match("«КЕПЛЕР», открой браузер", "Кеплер") == 1 &&
+          speech_wake_match("Кеплер, открой браузер", "кеплер") == 1,
+          "wake match: configured word alone or with a request");
+    check(speech_wake_match("кеплеровец тут", "кеплер") == 0 &&
+          speech_wake_match("Джарвис, привет", "кеплер") == 0 &&
+          speech_wake_match("", "кеплер") == 0 &&
+          speech_wake_match("   ", "кеплер") == 0 &&
+          speech_wake_match(NULL, "кеплер") == 0,
+          "wake match: boundaries, wrong words and empty text rejected");
+    check(speech_wake_match("любой вопрос", "") == 1 &&
+          speech_wake_match("любой вопрос", NULL) == 1 &&
+          speech_wake_match("   ", "") == 0,
+          "wake match: empty wake accepts any non-empty speech");
+
     // Empty wake word: any speech is a request; built-in calls are optional.
     s = speech_wake_strip("просто вопрос", "");
     check(s && !strcmp(s, "просто вопрос"), "wake: empty accepts any speech");

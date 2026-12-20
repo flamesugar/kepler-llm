@@ -126,6 +126,20 @@ int main(void) {
           "listen: silence-terminated capture is transcribed");
     free(heard);
 
+    // Without the streaming package the wake-gated variant falls back to the
+    // full pass; the loop still checks/strips the wake word itself.
+    put_text(queue, "Кеплер, покажи экран\n");
+    failed = 0;
+    int wake_missed = 1;
+    snprintf(cfg.wake_word, sizeof cfg.wake_word, "кеплер");
+    heard = chat_voice_listen_wake(5000, &cfg, NULL, NULL, &failed,
+                                   &wake_missed);
+    check(failed == 0 && wake_missed == 0 && heard &&
+          !strcmp(heard, "Кеплер, покажи экран"),
+          "listen: wake-gated variant falls back to full transcription");
+    free(heard);
+    cfg.wake_word[0] = 0;
+
     // Missing microphone: listening reports failure so the loop can stop.
     setenv("PATH", empty, 1);
     failed = 0;
