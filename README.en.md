@@ -484,7 +484,29 @@ events carry `; web URL`. `schedule_add`
 and `schedule_cancel` need approval (policy resources are the title and
 `id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
 `kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
-`docs/kepler-cli.md`. `open` launches
+`docs/kepler-cli.md`.
+
+A persistent local command queue lives at `kepler queue
+list|add|show|cancel|clear|run|path`: JSONL store
+`$KEPLER_QUEUE_DIR/queue.jsonl` (default `$XDG_DATA_HOME/kepler/queue` or
+`~/.local/share/kepler/queue`; directory `0700`, files `0600`, atomic writes,
+up to 500 tasks and 4 MiB). A task stores an argv vector (1..64 entries, run
+through `execvp` without a shell, stdin from `/dev/null`), `due` time,
+`attempts`/`max_attempts` counters (1..20), per-attempt `timeout` (1s..24h)
+and status `pending|running|done|failed`; stdout+stderr are captured into a
+bounded tail (64 KiB, prefixed with `[...truncated...]` on overflow). `queue
+add` takes `--in DURATION` or `--at UNIX_TIME` (default: now), `--attempts`
+(default 3), `--timeout` (default 60s) and the command after `--` (or starting
+at the first non-option argument). `queue run` executes due tasks one at a
+time in their own process group: a non-zero exit, signal or timeout (SIGTERM,
+then SIGKILL) schedules a retry with exponential backoff 5s, 10s, ... up to
+1h until attempts run out; only one worker per store runs at a time
+(`worker.lock`). A task left `running` by a crashed worker is recovered on the
+next `run`: it is rescheduled or marked `failed` with `interrupted before
+completion`. `kepler daemon` holds `worker.lock` and processes the queue on
+every tick alongside reminders; when another worker already owns the lock it
+logs a warning and keeps delivering reminders. The queue persists on disk
+across daemon restarts. `open` launches
 a URL, file or directory with the
 default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
 `Desktop/...` paths. `volume` reads or changes the default output volume
@@ -668,8 +690,8 @@ trusted network and restrict the port with a firewall.
 Local reminders have their own unit,
 [`contrib/kepler-daemon.service`](contrib/kepler-daemon.service): it runs
 `kepler daemon` (`Type=notify`, `WatchdogSec=120`, restarts after a failure)
-and delivers due reminders in the background without an open terminal.
-Install it the same way:
+and delivers due reminders and runs `kepler queue` tasks in the background
+without an open terminal. Install it the same way:
 
 ```sh
 cp contrib/kepler-daemon.service ~/.config/systemd/user/
@@ -791,7 +813,7 @@ What works today:
   MCP tools, automatic context compaction, session journal/`/resume` and a
   remote llama.cpp engine; saved sessions and local reminders are also
   available from the CLI (`kepler sessions list|export|delete`,
-  `kepler schedule ...`, `kepler daemon`, `--json`) and one-shot prompts can
+  `kepler schedule ...`, `kepler queue ...`, `kepler daemon`, `--json`) and one-shot prompts can
   return a single JSON document (`kepler chat -p ... --format json --file ...`);
 - native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
   Qwen3.5-VL / Gemma 4 vision preview via `--image`;

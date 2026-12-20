@@ -157,6 +157,47 @@ int agent_schedule_path(char **out, char **err);
 // Exclusive non-blocking daemon lock; returns the held fd (>= 0) or -1.
 int agent_schedule_daemon_lock(char **err);
 
+// Persistent local task queue (agent_queue.c): argv commands without a shell,
+// bounded output tails, per-attempt timeouts, retry backoff, crash recovery
+// and a single-worker lock. Stored in local JSONL under
+// $KEPLER_QUEUE_DIR / $XDG_DATA_HOME/kepler/queue / ~/.local/share/kepler/queue.
+#define AGENT_QUEUE_MAX_TASKS 500
+#define AGENT_QUEUE_MAX_ARGS 64
+#define AGENT_QUEUE_MAX_ARG 4096
+#define AGENT_QUEUE_MAX_CMD 16384
+#define AGENT_QUEUE_MAX_ATTEMPTS 20
+#define AGENT_QUEUE_MAX_TIMEOUT 86400LL
+#define AGENT_QUEUE_MAX_OUTPUT (64 * 1024)
+#define AGENT_QUEUE_MAX_DUE (10LL * 365 * 24 * 3600)
+
+typedef struct {
+    int ran;            // tasks executed this run
+    int succeeded;      // finished with exit status 0
+    int retried;        // failed attempts rescheduled for retry
+    int failed;         // exhausted attempts or recovered failed
+    int cancelled;      // result discarded because the task disappeared
+    int recovered;      // stale \"running\" tasks recovered after a crash
+    long long next_due; // earliest pending due time after the run (0 = none)
+} AgentQueueRunStats;
+
+int agent_queue_add(char *const *argv, int argc, long long due,
+                    int max_attempts, long long timeout, long long now,
+                    long long *id_out, int json, char **out, char **err);
+int agent_queue_list(int limit, const char *status_filter, long long now,
+                     int json, char **out, char **err);
+int agent_queue_show(long long id, int json, char **out, char **err);
+int agent_queue_cancel(long long id, int json, char **out, char **err);
+int agent_queue_clear(int json, char **out, char **err);
+int agent_queue_path(char **out, char **err);
+int agent_queue_run(long long now, int max_tasks, int json,
+                    AgentQueueRunStats *stats, char **out, char **err);
+// Same as agent_queue_run when the caller already holds worker.lock from
+// agent_queue_worker_lock() for the whole worker lifetime (daemon loop).
+int agent_queue_run_locked(long long now, int max_tasks, int json,
+                           AgentQueueRunStats *stats, char **out, char **err);
+// Exclusive non-blocking queue worker lock; returns the held fd (>= 0) or -1.
+int agent_queue_worker_lock(char **err);
+
 // Native process table and signalling (agent_processes.c).
 int agent_list_processes(int limit, char **out);
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err);

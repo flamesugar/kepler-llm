@@ -10,7 +10,8 @@
 //   kepler sessions [list|export|delete]   saved chat journals
 //   kepler memory [list|search|set|forget|export|import|path]  local memory
 //   kepler schedule [list|add|cancel|run|log|next|path]  local reminders
-//   kepler daemon               foreground reminder delivery loop
+//   kepler queue [list|add|show|cancel|clear|run|path]   persistent tasks
+//   kepler daemon               foreground reminders + queue worker loop
 //
 // Instances are tracked in ~/.local/share/kepler/runs/<name>.json and logs
 // live next to them.
@@ -22,6 +23,7 @@
 #include "sessions_cli.h"
 #include "memory_cli.h"
 #include "schedule_cli.h"
+#include "queue_cli.h"
 #include "debug_cli.h"
 #include "kepler_pull.h"
 #include "kepler_internal.h"
@@ -70,7 +72,8 @@ static void help(FILE *f) {
 "  sessions [list|export|delete]  saved chat journals (newest first)\n"
 "  memory list|search|set|forget|export|import|path  local agent memory\n"
 "  schedule list|add|cancel|run|log|next|path  local reminders\n"
-"  daemon [--interval SEC]  serve scheduled reminders in the foreground\n"
+"  queue list|add|show|cancel|clear|run|path  persistent task queue\n"
+"  daemon [--interval SEC]  serve reminders and queued tasks in the foreground\n"
 "  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
@@ -520,6 +523,8 @@ int main(int argc, char **argv) {
         return memory_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "schedule") || !strcmp(cmd, "sched"))
         return schedule_cmd(argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "queue") || !strcmp(cmd, "tasks"))
+        return queue_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "daemon"))
         return schedule_daemon_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "ps")) return kepler_cmd_ps();

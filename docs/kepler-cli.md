@@ -40,6 +40,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler sessions list|export|delete
 ./tools/kepler memory list|search|set|forget|export|import|path
 ./tools/kepler schedule list|add|cancel|run|log|next|path
+./tools/kepler queue list|add|show|cancel|clear|run|path
 ./tools/kepler daemon [--interval DURATION]
 ./tools/kepler debug paths|config|agents [--json]
 ```
@@ -725,8 +726,12 @@ day-of-week` в локальном времени: `*`, списки через 
 сводку. При запуске из systemd (`NOTIFY_SOCKET` задан) `daemon` отправляет
 `READY=1` после захвата блокировки, `WATCHDOG=1` на каждом тике и во время
 сна (шаг — половина `WATCHDOG_USEC`, не меньше 10 мс) и `STOPPING=1` перед
-выходом; ошибка отправки не фатальна. Готовый юнит —
-`contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
+выходом; ошибка отправки не фатальна. Кроме напоминаний `daemon` удерживает
+блокировку очереди `worker.lock` и на каждом тике вызывает обработку
+`kepler queue run` (см. ниже); если лок уже занят другим воркером, он пишет
+в stderr `kepler daemon: queue disabled: ...` и продолжает работать только
+с напоминаниями. Готовый юнит — `contrib/kepler-daemon.service`
+(`Type=notify`, `WatchdogSec=120`).
 
 JSON-формы: `add` — `{"format":"kepler-schedule","version":1,"action":"add",
 "job":{id,title,message,due,every,created,updated,last_fired,fired}}`;
@@ -756,6 +761,81 @@ web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и
 `schedule_add(TITLE, watch PATH)`, при `web` —
 `schedule_add(TITLE, web URL)`. `plan` содержит весь read-only набор
 (включая `schedule_list`, но без изменения напоминаний).
+
+### Очередь задач
+
+```sh
+kepler queue list [--limit N] [--status pending|running|done|failed] [--json]
+kepler queue add [--in DURATION | --at UNIX_TIME] [--attempts N] \
+    [--timeout DURATION] [--json] -- COMMAND [ARG...]
+kepler queue show ID [--json]             # детали и хвост вывода
+kepler queue cancel ID [--json]           # убрать задачу из очереди
+kepler queue clear [--json]               # удалить завершённые (done/failed)
+kepler queue run [--max-tasks N] [--json] # разово выполнить созревшие
+kepler queue path [--json]                # путь к queue.jsonl
+```
+
+`queue add` по умолчанию ставит задачу на сейчас, с 3 попытками и таймаутом
+60 с на попытку; `--in` — задержка от текущего момента (секунды или суффикс
+`s/m/h/d/w`, `0` — сразу), `--at` — положительный Unix timestamp;
+`--attempts` — 1..20, `--timeout` — 1 с..24 ч (86400 с). Опции разбираются
+только до `--` или до первого не-опционного аргумента: всё остальное —
+argv команды как есть (включая аргументы, начинающиеся с `-`). Команда
+запускается напрямую через `execvp`, без shell, stdin — `/dev/null`;
+stdout и stderr объединяются и захватываются в хвост до 64 КиБ (при
+переполнении начало отбрасывается и добавляется маркер
+`[...truncated...]`). Лимиты: 1..64 аргумента, каждый до 4096 байт, суммарно
+до 16384 байт, без управляющих символов, первый аргумент непустой; `due`
+положительный и не дальше 10 лет вперёд.
+
+Хранилище — `$KEPLER_QUEUE_DIR/queue.jsonl`, иначе абсолютный
+`$XDG_DATA_HOME/kepler/queue/queue.jsonl`, иначе
+`~/.local/share/kepler/queue/queue.jsonl` (каталог `0700`, файлы `0600`,
+атомарная запись temp+rename, до 500 задач и 4 МиБ). Мутации сериализуются
+`queue.lock`, а выполнение — эксклюзивным `worker.lock` (второй `queue run`
+или воркер получает ошибку `another kepler queue worker is already
+running`). Задача хранит `id`, `argv`, `due`, `attempts`, `max_attempts`,
+`timeout`, `status` (`pending`, `running`, `done`, `failed`), `exit_code`,
+`output`, `error`, `created`, `updated`, `last_run`. `list` сортирует
+активные (`pending`/`running`) по `due` и `id`, завершённые — по времени
+обновления; `show` печатает команду в shell-подобном виде (только для
+чтения), счётчики, коды и хвост вывода; `cancel` удаляет задачу (если она
+выполнялась, результат будет отброшен, а в сводке `run` увеличится
+`cancelled`); `clear` оставляет только активные.
+
+`queue run` (и `kepler daemon`, удерживающий `worker.lock` на всё время
+работы) выполняет созревшие задачи (`due <= now`) по одной в собственной
+процессной группе. Ненулевой выход, смерть от сигнала, ошибка `exec`
+(`exit_code` 127, `exec failed: ...`) или таймаут (SIGTERM всей группе,
+через 200 мс SIGKILL; `error` — `timed out after Ns`, `exit_code` —
+отрицательный номер сигнала либо 124) считаются неудачной попыткой: пока
+`attempts < max_attempts`, задача возвращается в `pending` с задержкой
+5 с, 10 с, 20 с, ... (экспоненциально, максимум 1 ч), иначе переходит в
+`failed`. Успешный выход 0 — `done`, `error` пуст, `output` содержит хвост
+вывода. Задача, оставшаяся в `running` после падения воркера,
+восстанавливается при следующем `run` (проверка владения `worker.lock`):
+если попытки исчерпаны — `failed` с `error="interrupted before
+completion"`, иначе `pending` с `due=now` и той же ошибкой, после чего
+может выполниться в этом же запуске; счётчик `recovered` показывает число
+таких задач. `run --max-tasks N` ограничивает число выполнений за запуск.
+Если задачи нет в хранилище к моменту завершения команды (её отменили во
+время работы), результат отбрасывается.
+
+CLI `queue run` без `--json` печатает `(no tasks due)`, если ничего не
+выполнялось и не восстанавливалось; `daemon` при `--json` печатает
+сводку `kepler-queue-run` только на тиках с `ran > 0` или `recovered > 0`.
+JSON-формы: `add` — `{"format":"kepler-queue","version":1,"action":"add",
+"task":{...}}`; `list` — `{"format":"kepler-queue","version":1,"now":T,
+"total":N,"tasks":[...]}`; `show` — `{"format":"kepler-queue","version":1,
+"task":{...}}`; `cancel` — `action:"cancel"` с `id` и `command`; `clear` —
+`{"format":"kepler-queue","version":1,"action":"clear","removed":N,
+"remaining":M}`; `run` — `{"format":"kepler-queue-run","version":1,
+"ran":N,"succeeded":N,"retried":N,"failed":N,"cancelled":N,"recovered":N,
+"next_due":T}`; `path` — `{"path":"..."}`. Повреждённая строка JSONL,
+неизвестный статус, дубликат `id`, превышение размера/числа задач или
+символическая ссылка вместо `queue.jsonl` отклоняются конкретной ошибкой
+без перезаписи хранилища. Инструментов агента для очереди пока нет — она
+управляется из CLI и демона.
 
 ### MCP-серверы
 

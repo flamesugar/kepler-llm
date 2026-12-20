@@ -57,7 +57,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # tools/chat only and stays out of libkepler.
 LINEEDIT_OBJ := src/lineedit.o
 # Local agent tools (filesystem and shell) for tools/chat; also frontend-only.
-AGENT_OBJ := src/agent_tools.o src/agent_interrupt.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o src/agent_browser.o src/agent_docs.o src/agent_pdf.o src/agent_pdf_read.o src/agent_memory.o src/agent_report.o src/agent_schedule.o src/agent_check.o
+AGENT_OBJ := src/agent_tools.o src/agent_interrupt.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o src/agent_browser.o src/agent_docs.o src/agent_pdf.o src/agent_pdf_read.o src/agent_memory.o src/agent_report.o src/agent_schedule.o src/agent_queue.o src/agent_check.o
 # Declarative tool permissions (allow/ask/deny); frontend-only.
 TOOLPOLICY_OBJ := src/tool_policy.o
 # kepler debug paths/config/agents; manager CLI only.
@@ -77,6 +77,8 @@ SESSIONS_OBJ := tools/sessions_cli.o
 MEMORY_CLI_OBJ := tools/memory_cli.o
 # `kepler schedule`/`kepler daemon` frontend over agent_schedule.o; frontend-only.
 SCHEDULE_CLI_OBJ := tools/schedule_cli.o
+# `kepler queue` frontend over agent_queue.o; frontend-only.
+QUEUE_CLI_OBJ := tools/queue_cli.o
 # GitHub release check and self-update; frontend-only.
 UPDATE_OBJ := src/update_check.o
 # Vision projector discovery/compatibility for local chat models; frontend-only.
@@ -260,7 +262,10 @@ tools/memory_cli.o: tools/memory_cli.c tools/memory_cli.h src/agent_tools_intern
 tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) src/agent_memory.o src/agent_schedule.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.h include/kl_util.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -396,7 +401,7 @@ tools/fuzz_jstr: tools/fuzz_jstr.c tools/serve_http.c
 MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
                   tests/test_agent_tools tests/test_mcp tests/test_think tests/test_jsongram \
                   tests/test_sampler tests/test_jstr tests/test_ngram tests/test_audio tests/test_front \
-                  tests/test_memory_cli tests/test_schedule_cli
+                  tests/test_memory_cli tests/test_schedule_cli tests/test_queue_cli
 memcheck: $(MEMCHECK_TESTS)
 	@command -v valgrind >/dev/null || { \
 	    echo "memcheck: valgrind is not installed"; exit 1; }
@@ -514,7 +519,7 @@ TEST_LIB    := build/libkepler-tests.a
 TEST_LIB_OBJ := $(OBJ_MODEL) $(OBJ_CORE) src/kepler.o \
                 $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) \
                 $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) \
-                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) \
+                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) \
                 src/audio_capture.o src/audio_output.o src/audio_front.o \
                 src/engine_worker.o tools/serve_http.o tools/chat_speak.o \
                 tools/chat_voice.o
@@ -670,6 +675,6 @@ clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
 	rm -rf build/tests
 	rm -f src/kepler.o src/tool_guard.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o
-	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
+	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(QUEUE_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

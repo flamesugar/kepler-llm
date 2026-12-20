@@ -1,0 +1,446 @@
+// queue_cli.c — `kepler queue` add/list/show/cancel/clear/run/path.
+#define _POSIX_C_SOURCE 200809L
+
+#include "queue_cli.h"
+#include "../src/agent_tools_internal.h"
+#include "kl_util.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static void cli_err(const char *fmt, ...) {
+    fputs("kepler queue: ", stderr);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+static void api_err(const char *err) {
+    const char *s = err ? err : "unknown error";
+    if (!strncmp(s, "ERROR: ", 7)) s += 7;
+    cli_err("%s", s);
+}
+
+static void json_string(FILE *f, const char *s) {
+    fputc('"', f);
+    kl_json_fput(f, s ? s : "");
+    fputc('"', f);
+}
+
+static void print_message(const char *msg) {
+    fputs(msg ? msg : "", stdout);
+    size_t n = msg ? strlen(msg) : 0;
+    if (n == 0 || msg[n - 1] != '\n') fputc('\n', stdout);
+}
+
+static int parse_ll(const char *s, long long *out) {
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end) return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_limit(const char *s, int max, int *out, const char *cmd) {
+    long long v = 0;
+    if (parse_ll(s, &v) != 0 || v < 1 || v > max) {
+        cli_err("%s: limit must be an integer between 1 and %d: %s",
+                cmd, max, s ? s : "");
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+// Parse a duration like 30, 30s, 5m, 2h, 1d or 1w into seconds.
+static int parse_duration(const char *s, int allow_zero, long long *out) {
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || v < 0) return -1;
+    long long mul = 1;
+    if (*end) {
+        if (end[1]) return -1;
+        switch (tolower((unsigned char)*end)) {
+        case 's': mul = 1; break;
+        case 'm': mul = 60; break;
+        case 'h': mul = 3600; break;
+        case 'd': mul = 86400; break;
+        case 'w': mul = 604800; break;
+        default: return -1;
+        }
+    }
+    if (v > LLONG_MAX / mul) return -1;
+    v *= mul;
+    if (!allow_zero && v <= 0) return -1;
+    *out = v;
+    return 0;
+}
+
+static int cmd_add(int argc, char **argv, int json) {
+    long long in = 0, at = 0, timeout = 60;
+    int attempts = 3;
+    int have_in = 0, have_at = 0, have_attempts = 0, have_timeout = 0;
+    int i = 0;
+    for (; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--")) { i++; break; }
+        if (!strcmp(a, "--json")) { json = 1; continue; }
+        if (!strcmp(a, "--in")) {
+            if (++i >= argc) { cli_err("add: --in needs a value"); return 1; }
+            if (have_in) { cli_err("add: --in given twice"); return 1; }
+            if (parse_duration(argv[i], 1, &in) != 0) {
+                cli_err("add: invalid --in duration: %s "
+                        "(use seconds or s/m/h/d/w)", argv[i]);
+                return 1;
+            }
+            have_in = 1;
+            continue;
+        }
+        if (!strcmp(a, "--at")) {
+            if (++i >= argc) { cli_err("add: --at needs a value"); return 1; }
+            if (have_at) { cli_err("add: --at given twice"); return 1; }
+            if (parse_ll(argv[i], &at) != 0 || at <= 0) {
+                cli_err("add: --at must be a positive Unix timestamp: %s",
+                        argv[i]);
+                return 1;
+            }
+            have_at = 1;
+            continue;
+        }
+        if (!strcmp(a, "--attempts")) {
+            if (++i >= argc) {
+                cli_err("add: --attempts needs a value");
+                return 1;
+            }
+            long long v = 0;
+            if (have_attempts) {
+                cli_err("add: --attempts given twice");
+                return 1;
+            }
+            if (parse_ll(argv[i], &v) != 0 || v < 1 ||
+                v > AGENT_QUEUE_MAX_ATTEMPTS) {
+                cli_err("add: --attempts must be between 1 and %d: %s",
+                        AGENT_QUEUE_MAX_ATTEMPTS, argv[i]);
+                return 1;
+            }
+            attempts = (int)v;
+            have_attempts = 1;
+            continue;
+        }
+        if (!strcmp(a, "--timeout")) {
+            if (++i >= argc) {
+                cli_err("add: --timeout needs a value");
+                return 1;
+            }
+            if (have_timeout) {
+                cli_err("add: --timeout given twice");
+                return 1;
+            }
+            if (parse_duration(argv[i], 0, &timeout) != 0 || timeout < 1 ||
+                timeout > AGENT_QUEUE_MAX_TIMEOUT) {
+                cli_err("add: --timeout must be between 1s and %llds: %s",
+                        AGENT_QUEUE_MAX_TIMEOUT, argv[i]);
+                return 1;
+            }
+            have_timeout = 1;
+            continue;
+        }
+        if (a[0] == '-' && a[1]) {
+            cli_err("add: unknown option: %s", a);
+            return 1;
+        }
+        break;
+    }
+    if (have_in && have_at) {
+        cli_err("add: use either --in or --at, not both");
+        return 1;
+    }
+    int arc = argc - i;
+    if (arc <= 0) {
+        cli_err("add needs a COMMAND (use `--` before options that start "
+                "with `-`)");
+        return 1;
+    }
+    long long now = (long long)time(NULL);
+    long long due = now;
+    if (have_in) {
+        if (in > LLONG_MAX - now) {
+            cli_err("add: --in is too large");
+            return 1;
+        }
+        due = now + in;
+    }
+    if (have_at) due = at;
+    char *out = NULL, *err = NULL;
+    long long id = 0;
+    if (agent_queue_add(argv + i, arc, due, attempts, timeout, now, &id, json,
+                        &out, &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    print_message(out);
+    free(out);
+    return 0;
+}
+
+static int cmd_list(int argc, char **argv, int json) {
+    int limit = 0;
+    const char *status = NULL;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--limit") || !strcmp(a, "-n")) {
+            if (++i >= argc) {
+                cli_err("list: --limit needs a value");
+                return 1;
+            }
+            if (parse_limit(argv[i], AGENT_QUEUE_MAX_TASKS, &limit,
+                            "list") != 0)
+                return 1;
+        } else if (!strcmp(a, "--status")) {
+            if (++i >= argc) {
+                cli_err("list: --status needs a value");
+                return 1;
+            }
+            if (status) {
+                cli_err("list: --status given twice");
+                return 1;
+            }
+            status = argv[i];
+        } else if (a[0] == '-' && a[1]) {
+            cli_err("list: unknown option: %s", a);
+            return 1;
+        } else {
+            cli_err("list: unexpected argument: %s", a);
+            return 1;
+        }
+    }
+    char *out = NULL, *err = NULL;
+    if (agent_queue_list(limit, status, (long long)time(NULL), json, &out,
+                         &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    print_message(out);
+    free(out);
+    return 0;
+}
+
+static int parse_id_arg(int argc, char **argv, int json, const char *cmd,
+                        long long *id_out) {
+    const char *ids = NULL;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--id") || !strcmp(a, "-i")) {
+            if (++i >= argc) { cli_err("%s: --id needs a value", cmd); return -1; }
+            if (ids) { cli_err("%s: task id given twice", cmd); return -1; }
+            ids = argv[i];
+        } else if (a[0] == '-' && a[1]) {
+            cli_err("%s: unknown option: %s", cmd, a);
+            return -1;
+        } else if (!ids) {
+            ids = a;
+        } else {
+            cli_err("%s: unexpected argument: %s", cmd, a);
+            return -1;
+        }
+    }
+    if (!ids) {
+        cli_err("%s needs a task ID (see `kepler queue list`)", cmd);
+        return -1;
+    }
+    long long id = 0;
+    if (parse_ll(ids, &id) != 0 || id <= 0) {
+        cli_err("%s: task id must be a positive integer: %s", cmd, ids);
+        return -1;
+    }
+    *id_out = id;
+    return json;
+}
+
+static int cmd_show(int argc, char **argv, int json) {
+    long long id = 0;
+    json = parse_id_arg(argc, argv, json, "show", &id);
+    if (json < 0) return 1;
+    char *out = NULL, *err = NULL;
+    if (agent_queue_show(id, json, &out, &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    print_message(out);
+    free(out);
+    return 0;
+}
+
+static int cmd_cancel(int argc, char **argv, int json) {
+    long long id = 0;
+    json = parse_id_arg(argc, argv, json, "cancel", &id);
+    if (json < 0) return 1;
+    char *out = NULL, *err = NULL;
+    if (agent_queue_cancel(id, json, &out, &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    print_message(out);
+    free(out);
+    return 0;
+}
+
+static int cmd_clear(int argc, char **argv, int json) {
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--json")) json = 1;
+        else {
+            cli_err("clear: unexpected argument: %s", argv[i]);
+            return 1;
+        }
+    }
+    char *out = NULL, *err = NULL;
+    if (agent_queue_clear(json, &out, &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    print_message(out);
+    free(out);
+    return 0;
+}
+
+static int cmd_run(int argc, char **argv, int json) {
+    int max_tasks = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--max-tasks")) {
+            if (++i >= argc) {
+                cli_err("run: --max-tasks needs a value");
+                return 1;
+            }
+            if (parse_limit(argv[i], AGENT_QUEUE_MAX_TASKS, &max_tasks,
+                            "run") != 0)
+                return 1;
+        } else {
+            cli_err("run: unexpected argument: %s", a);
+            return 1;
+        }
+    }
+    char *out = NULL, *err = NULL;
+    AgentQueueRunStats st;
+    if (agent_queue_run((long long)time(NULL), max_tasks, json, &st, &out,
+                        &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    if (!json && st.ran == 0 && st.recovered == 0) {
+        fputs("(no tasks due)\n", stdout);
+    } else {
+        print_message(out);
+    }
+    free(out);
+    return 0;
+}
+
+static int cmd_path(int argc, char **argv, int json) {
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--json")) json = 1;
+        else {
+            cli_err("path: unexpected argument: %s", argv[i]);
+            return 1;
+        }
+    }
+    char *path = NULL, *err = NULL;
+    if (agent_queue_path(&path, &err) != 0) {
+        api_err(err);
+        free(err);
+        return 1;
+    }
+    free(err);
+    if (json) {
+        fputs("{\"path\":", stdout);
+        json_string(stdout, path);
+        fputs("}\n", stdout);
+    } else {
+        printf("%s\n", path);
+    }
+    free(path);
+    return 0;
+}
+
+static void usage(FILE *f) {
+    fputs(
+        "usage: kepler queue <command> [options]\n"
+        "  list [--limit N] [--status pending|running|done|failed] [--json]\n"
+        "  add [--in DURATION | --at UNIX_TIME] [--attempts N]\n"
+        "      [--timeout DURATION] [--json] -- COMMAND [ARG...]\n"
+        "  show ID [--json]                  task details and output tail\n"
+        "  cancel ID [--json]                remove a task from the queue\n"
+        "  clear [--json]                    drop finished tasks\n"
+        "  run [--max-tasks N] [--json]      run due tasks once\n"
+        "  path [--json]\n"
+        "  help\n"
+        "\n"
+        "Tasks run COMMAND directly via execvp (never through a shell), with\n"
+        "stdin from /dev/null and stdout+stderr captured to a bounded tail.\n"
+        "Defaults: due now, 3 attempts, 60s timeout per attempt. A failed\n"
+        "attempt is retried with exponential backoff (5s, 10s, ... up to 1h)\n"
+        "until --attempts is exhausted. Durations accept seconds or s/m/h/d/w\n"
+        "suffixes. Tasks live in local JSONL (default\n"
+        "~/.local/share/kepler/queue/queue.jsonl, override KEPLER_QUEUE_DIR);\n"
+        "only one worker runs at a time (worker.lock), and a task left\n"
+        "`running` by a crashed worker is recovered on the next run.\n"
+        "Options before `--` belong to `queue add`; everything after is the\n"
+        "command (or start the command at the first non-option argument).\n",
+        f);
+}
+
+int queue_cmd(int argc, char **argv, int json) {
+    if (argc <= 0) return cmd_list(0, NULL, json);
+    if (!strcmp(argv[0], "--json")) return queue_cmd(argc - 1, argv + 1, 1);
+    const char *sub = argv[0];
+    if (!strcmp(sub, "list") || !strcmp(sub, "ls"))
+        return cmd_list(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "add") || !strcmp(sub, "enqueue"))
+        return cmd_add(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "show") || !strcmp(sub, "inspect"))
+        return cmd_show(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "cancel") || !strcmp(sub, "rm") ||
+        !strcmp(sub, "delete"))
+        return cmd_cancel(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "clear") || !strcmp(sub, "clean"))
+        return cmd_clear(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "run") || !strcmp(sub, "tick") ||
+        !strcmp(sub, "work"))
+        return cmd_run(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "path") || !strcmp(sub, "where"))
+        return cmd_path(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "help") || !strcmp(sub, "-h") || !strcmp(sub, "--help")) {
+        usage(stdout);
+        return 0;
+    }
+    cli_err("unknown command: %s", sub);
+    usage(stderr);
+    return 1;
+}

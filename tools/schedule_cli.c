@@ -594,11 +594,14 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             fputs("usage: kepler daemon [--interval DURATION] [--json]\n"
                   "\n"
-                  "Runs due reminders in a foreground loop (default interval 30s,\n"
-                  "min 1s, max 24h). Stop with Ctrl-C/SIGTERM. Only one daemon\n"
-                  "can run per schedule directory (daemon.lock). Under systemd\n"
-                  "(NOTIFY_SOCKET set) it sends READY=1, WATCHDOG=1 heartbeats\n"
-                  "honoring WATCHDOG_USEC, and STOPPING=1 on exit.\n", stdout);
+                  "Runs due reminders and queued tasks in a foreground loop\n"
+                  "(default interval 30s, min 1s, max 24h). Stop with\n"
+                  "Ctrl-C/SIGTERM. Only one daemon can run per schedule\n"
+                  "directory (daemon.lock); while running it also holds the\n"
+                  "queue worker lock (worker.lock) and recovers tasks left\n"
+                  "running by a crashed worker. Under systemd (NOTIFY_SOCKET\n"
+                  "set) it sends READY=1, WATCHDOG=1 heartbeats honoring\n"
+                  "WATCHDOG_USEC, and STOPPING=1 on exit.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -618,10 +621,22 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         free(err);
         return 1;
     }
+    // Hold the queue worker lock for the daemon lifetime so explicit one-shot
+    // `kepler queue run` workers do not race us. If another worker already
+    // owns it, keep serving reminders and report why the queue is disabled.
+    int qlock = agent_queue_worker_lock(&err);
+    if (qlock < 0) {
+        const char *qs = err ? err : "unknown error";
+        if (!strncmp(qs, "ERROR: ", 7)) qs += 7;
+        fprintf(stderr, "kepler daemon: queue disabled: %s\n", qs);
+        free(err);
+        err = NULL;
+    }
     char *path = NULL;
     if (agent_schedule_path(&path, &err) != 0) {
         api_err(err);
         free(err);
+        if (qlock >= 0) close(qlock);
         close(lock);
         return 1;
     }
@@ -635,6 +650,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         sigaction(SIGTERM, &sa, NULL) != 0) {
         cli_err("cannot install signal handlers: %s", strerror(errno));
         free(path);
+        if (qlock >= 0) close(qlock);
         close(lock);
         return 1;
     }
@@ -674,6 +690,26 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
             fflush(stdout);
         }
         free(out);
+        if (qlock >= 0 && !g_sched_stop) {
+            char *qout = NULL, *qerr = NULL;
+            AgentQueueRunStats qst;
+            if (agent_queue_run_locked(now, 0, json, &qst, &qout,
+                                       &qerr) != 0) {
+                const char *qs = qerr ? qerr : "unknown error";
+                if (!strncmp(qs, "ERROR: ", 7)) qs += 7;
+                fprintf(stderr, "kepler daemon: queue: %s\n", qs);
+                free(qerr);
+                free(qout);
+                rc = 1;
+                break;
+            }
+            free(qerr);
+            if (qout && (qst.ran > 0 || qst.recovered > 0)) {
+                fputs(qout, stdout);
+                fflush(stdout);
+            }
+            free(qout);
+        }
         if (!g_sched_stop) {
             sd_notify_send("WATCHDOG=1");
             daemon_sleep(interval);
@@ -682,6 +718,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     sd_notify_send("STOPPING=1");
     free(path);
     free(err);
+    if (qlock >= 0) close(qlock);
     close(lock);
     return rc;
 }

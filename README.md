@@ -483,7 +483,31 @@ DURATION]` доставляют созревшие напоминания чер
 и `schedule_cancel` требуют подтверждения (ресурс
 политики — заголовок и `id:<N>`), `schedule_list` только читает. Управление и просмотр — через CLI
 `kepler schedule list|add|cancel|run|log|next|path` и `kepler daemon`, см.
-`docs/kepler-cli.md`. `open`
+`docs/kepler-cli.md`.
+
+Локальная очередь команд — `kepler queue list|add|show|cancel|clear|run|path`:
+JSONL-хранилище `$KEPLER_QUEUE_DIR/queue.jsonl` (по умолчанию
+`$XDG_DATA_HOME/kepler/queue` или `~/.local/share/kepler/queue`; каталог
+`0700`, файлы `0600`, атомарная запись, до 500 задач и 4 МиБ). Задача хранит
+argv (1..64 аргумента, запуск через `execvp` без shell, stdin из
+`/dev/null`), время `due`, счётчики `attempts`/`max_attempts` (1..20),
+таймаут попытки `timeout` (1 с..24 ч) и статус
+`pending|running|done|failed`; stdout+stderr захватываются в ограниченный
+хвост (64 КиБ, при переполнении маркер `[...truncated...]`). `queue add`
+принимает `--in DURATION` или `--at UNIX_TIME` (по умолчанию — сразу),
+`--attempts` (по умолчанию 3), `--timeout` (по умолчанию 60 с) и команду
+после `--` (или с первого не-опционного аргумента). `queue run` выполняет
+созревшие задачи по одной в отдельной процессной группе: ненулевой выход,
+сигнал или таймаут (SIGTERM, затем SIGKILL) планируют повтор с
+экспоненциальной задержкой 5 с, 10 с, … до 1 ч, пока не кончатся попытки;
+одновременно работает один воркер на хранилище (блокировка `worker.lock`).
+Задача, оставшаяся `running` после падения воркера, восстанавливается на
+следующем `run`: повторно ставится в очередь или помечается `failed` с
+ошибкой `interrupted before completion`. `kepler daemon` удерживает
+`worker.lock` и на каждом тике обрабатывает очередь вместе с напоминаниями;
+если лок уже занят другим воркером, демон пишет предупреждение и продолжает
+доставлять напоминания. Очередь сохраняется на диске и переживает
+перезапуск демона. `open`
 открывает URL/файл/каталог приложением по умолчанию (`xdg-open`/`gio`, без
 shell; пути `~/...` и `Desktop/...` раскрываются). `volume` читает и меняет
 громкость вывода (`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`)
@@ -672,8 +696,8 @@ Ollama. Статус и логи:
 Для локальных напоминаний есть отдельный юнит
 [`contrib/kepler-daemon.service`](contrib/kepler-daemon.service): он
 запускает `kepler daemon` (`Type=notify`, `WatchdogSec=120`, перезапуск при
-сбое) и доставляет созревшие напоминания в фоне, без открытого терминала.
-Установка такая же:
+сбое) и доставляет созревшие напоминания и выполняет задачи `kepler queue`
+в фоне, без открытого терминала. Установка такая же:
 
 ```sh
 cp contrib/kepler-daemon.service ~/.config/systemd/user/
@@ -802,7 +826,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   MCP-инструменты, автосжатие контекста, журнал/`/resume` и удалённый
   llama.cpp; сохранённые сессии и локальные напоминания доступны из CLI
   (`kepler sessions list|export|delete`, `kepler schedule ...`,
-  `kepler daemon`, `--json`), а одноразовый запрос — в JSON
+  `kepler queue ...`, `kepler daemon`, `--json`), а одноразовый запрос — в JSON
   (`kepler chat -p ... --format json --file ...`);
 - нативные TTS/ASR (озвучка ответов и диктовка `Ctrl+G` потоком) и
   preview-зрение Qwen3.5-VL и Gemma 4 через `--image`;

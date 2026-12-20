@@ -56,6 +56,7 @@
     {"bin": "tests/test_sessions_cli"},
     {"bin": "tests/test_memory_cli"},
     {"bin": "tests/test_schedule_cli"},
+    {"bin": "tests/test_queue_cli"},
     {"bin": "tests/test_chat_oneshot"},
     {"bin": "tests/test_debug_cli"},
     {"bin": "tests/test_kepler_cpp"},

@@ -312,6 +312,20 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 `notify-send` и пишут историю (для фоновой работы есть юнит
 `contrib/kepler-daemon.service`); подробности — в `docs/kepler-cli.md`.
 
+Фоновые команды можно ставить в персистентную очередь: `kepler queue add
+--in 5m -- /path/to/script args...` (или сразу, без `--in`), смотреть —
+`kepler queue list` / `kepler queue show ID`, убрать — `kepler queue
+cancel ID`, удалить завершённые — `kepler queue clear`. `kepler queue run`
+выполняет созревшие задачи без shell (argv напрямую, stdin из
+`/dev/null`), захватывает хвост stdout+stderr, повторяет неудачные попытки с
+задержкой 5 с, 10 с, ... до лимита `--attempts` (по умолчанию 3) и
+убивает зависшие по `--timeout` (по умолчанию 60 с). Задача переживает
+перезапуск, а `kepler daemon` из юнита выше обрабатывает очередь на каждом
+тике; если воркер уже запущен, демон предупреждает и продолжает работать с
+напоминаниями. Хранилище — `~/.local/share/kepler/queue/queue.jsonl`
+(переопределение `KEPLER_QUEUE_DIR`), до 500 задач; подробности — в
+`docs/kepler-cli.md`.
+
 Вызов инструмента печатается карточкой, например:
 
 ```text
