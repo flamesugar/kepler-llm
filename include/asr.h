@@ -25,7 +25,9 @@ typedef enum {
 // ~/.local/share/kepler/asr/gigaam_v4_mel.f32. The model path may also be a
 // directory (the manifest picks the graph, default v4_ctc.int8.onnx).
 // A kepler.json with "decoder" and "joint" (or an encoder graph whose name
-// contains "rnnt") selects the RNN-T pipeline instead of CTC.
+// contains "rnnt") selects the RNN-T pipeline instead of CTC. A manifest with
+// "frontend" names the stateful streaming package (frontend/step/decoder/joint
+// + pieces.txt); asr_stream_update() then runs true incremental inference.
 AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
                     char *err, size_t cap);
 
@@ -42,6 +44,11 @@ const char *asr_decoder_path(const AsrEngine *a);
 const char *asr_joint_path(const AsrEngine *a);
 const char *asr_vocab_path(const AsrEngine *a);
 const char *asr_mel_path(const AsrEngine *a);
+// 1 when the engine is the stateful streaming RNN-T package, with the
+// frontend path and the chunk context in milliseconds (0 for non-streaming).
+int  asr_streaming(const AsrEngine *a);
+const char *asr_frontend_path(const AsrEngine *a);
+int  asr_stream_context_ms(const AsrEngine *a);
 
 // Resident cost of this engine: weights on the host and device buffers the
 // graph keeps between runs (0 until the first run uploads them).
@@ -52,11 +59,12 @@ long long asr_vram_mb(const AsrEngine *a);
 // a malloc'd UTF-8 string (possibly empty) or NULL with err set.
 char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap);
 
-// Windowed streaming dictation. The current stream slides a 4 s window every
-// 1.5 s and joins hypotheses over the overlap; no audio is lost and only one
-// window is resident in the graph.
-// Push 16 kHz mono PCM, call asr_stream_ready() to decide when to run another
-// window, and asr_stream_update(..., final=1) to flush the tail. update()
+// Streaming dictation. With a streaming package, audio is processed in
+// context-sized chunks through the stateful frontend/step graphs and text is
+// decoded incrementally with persistent decoder state; otherwise the stream
+// slides a 4 s window every 1.5 s and joins hypotheses over the overlap.
+// Push 16 kHz mono PCM, call asr_stream_ready() to decide when to run more
+// work, and asr_stream_update(..., final=1) to flush the tail. update()
 // returns the cumulative transcript (malloc'd, possibly empty) or NULL.
 typedef struct AsrStream AsrStream;
 AsrStream *asr_stream_open(AsrEngine *a, char *err, size_t cap);

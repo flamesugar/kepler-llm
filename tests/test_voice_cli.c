@@ -190,6 +190,7 @@ int main(void) {
     out = run("%s voice list", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "gigaam-v4-ctc") &&
+       strstr(out_body(out), "gigaam-v4-rnnt-stream") &&
        strstr(out_body(out), "ru-vits") &&
        strstr(out_body(out), "missing") &&
        strstr(out_body(out), "asr: (none)") &&
@@ -223,6 +224,12 @@ int main(void) {
                              "utrobinmv/tts_ru_free_hf_vits_low_multispeaker/"
                              "resolve/0e9a39581aac24f21487004f7e4f6c4c8c441de2/"
                              "model.onnx") &&
+       strstr(out_body(out), "would fetch https://huggingface.co/"
+                             "Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx/"
+                             "resolve/8bfa195d60dac36259ad86d1a5ac0e2d9e1a0bad/"
+                             "gigaam-v4-rnnt-stream-int8.tar") &&
+       strstr(out_body(out), "frontend.onnx") &&
+       strstr(out_body(out), "would extract from archive") &&
        strstr(out_body(out), "would write manifest") &&
        !strstr(out_body(out), "would be"),
        "empty: pull --dry-run maps pinned URLs and manifests");
@@ -347,6 +354,58 @@ int main(void) {
     write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
                   "\"vocab\":\"words.txt\"}\n");
 
+    // A streaming RNN-T manifest names frontend/step/decoder/joint. The
+    // stateful package is reported with its frontend, context and streaming flag.
+    char stream_fix[PATH_MAX];
+    snprintf(stream_fix, sizeof stream_fix,
+             "%s/.local/share/kepler/asr/gigaam-v4-rnnt-stream", fix_home);
+    mkdir_p(stream_fix);
+    snprintf(p, sizeof p, "%s/step.onnx", stream_fix);
+    write_file(p, "step");
+    snprintf(p, sizeof p, "%s/decoder.onnx", stream_fix);
+    write_file(p, "dec");
+    snprintf(p, sizeof p, "%s/joint.onnx", stream_fix);
+    write_file(p, "jnt");
+    snprintf(p, sizeof p, "%s/pieces.txt", stream_fix);
+    write_file(p, "▁a\n");
+    snprintf(p, sizeof p, "%s/kepler.json", stream_fix);
+    write_file(p, "{\"kind\":\"asr\",\"graph\":\"step.onnx\","
+                  "\"frontend\":\"frontend.onnx\","
+                  "\"decoder\":\"decoder.onnx\",\"joint\":\"joint.onnx\","
+                  "\"vocab\":\"pieces.txt\",\"future_context_ms\":640}\n");
+    out = run("KEPLER_ASR_ONNX=%s %s voice status --json", stream_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":false") &&
+       strstr(out_body(out), "\"streaming\":true") &&
+       strstr(out_body(out), "\"context_ms\":640") &&
+       strstr(out_body(out), "frontend graph missing"),
+       "fixture: streaming manifest reports a missing frontend");
+    free(out);
+    snprintf(p, sizeof p, "%s/frontend.onnx", stream_fix);
+    write_file(p, "front");
+    out = run("KEPLER_ASR_ONNX=%s %s voice status --json", stream_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"asr\":{\"ready\":true") &&
+       strstr(out_body(out), "\"mode\":\"rnnt\"") &&
+       strstr(out_body(out), "\"streaming\":true") &&
+       strstr(out_body(out), "frontend.onnx") &&
+       strstr(out_body(out), "step.onnx") &&
+       strstr(out_body(out), "\"context_ms\":640"),
+       "fixture: complete streaming package reports ready in streaming mode");
+    free(out);
+    out = run("KEPLER_ASR_ONNX=%s %s voice status", stream_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "ASR (native GigaAM RNN-T): ready") &&
+       strstr(out_body(out), "RNN-T streaming (frontend+step+decoder+joint, 640 ms)") &&
+       strstr(out_body(out), "frontend:"),
+       "fixture: streaming human status names frontend and context");
+    free(out);
+    out = run("KEPLER_ASR_ONNX=%s %s voice check asr --json", stream_fix, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"ready\":true,\"mode\":\"rnnt\",\"streaming\":true"),
+       "fixture: streaming check passes with streaming flag");
+    free(out);
+
     // An RNN-T manifest names decoder/joint; missing helpers are reported
     // before the engine is opened, and a complete install reports mode rnnt.
     char rnnt_fix[PATH_MAX];
@@ -449,12 +508,13 @@ int main(void) {
     setenv("HOME", pull_home, 1);
     char mirror_url[PATH_MAX + 16];
     snprintf(mirror_url, sizeof mirror_url, "file://%s", mirror);
-    out = run("%s voice pull all --mirror %s", bin, mirror_url);
+    out = run("%s voice pull gigaam-v4-ctc gigaam-v4-rnnt ru-vits --mirror %s",
+              bin, mirror_url);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "gigaam-v4-ctc: ready") &&
        strstr(out_body(out), "gigaam-v4-rnnt: ready") &&
        strstr(out_body(out), "ru-vits: ready"),
-       "pull: all packages install and report ready");
+       "pull: packages install and report ready");
     free(out);
 
     char asr_dir[PATH_MAX], rnnt_dir[PATH_MAX], tts_dir[PATH_MAX];
@@ -565,7 +625,8 @@ int main(void) {
        "pull: RNN-T install reports ready in rnnt mode");
     free(out);
 
-    out = run("%s voice pull all --mirror %s", bin, mirror_url);
+    out = run("%s voice pull gigaam-v4-ctc gigaam-v4-rnnt ru-vits --mirror %s",
+              bin, mirror_url);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "already installed") &&
        strstr(out_body(out), "kept existing"),
@@ -623,6 +684,64 @@ int main(void) {
     ok(access(p, F_OK) != 0, "pull: size mismatch removes the .part file");
     snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
     ok(file_size(p) == asr_model_b, "pull: size mismatch keeps the old file");
+
+    // Streaming package: archive URL/size/SHA are pinned; a missing or wrong
+    // archive is rejected without creating any installed member or .part.
+    const char *stream_repo = "Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx";
+    const char *stream_rev = "8bfa195d60dac36259ad86d1a5ac0e2d9e1a0bad";
+    const unsigned long long stream_tar_b = 250695680ULL;
+    char stream_pull_home[PATH_MAX], stream_pull_dir[PATH_MAX];
+    snprintf(stream_pull_home, sizeof stream_pull_home, "%s/streampull", root);
+    mkdir_p(stream_pull_home);
+    snprintf(stream_pull_dir, sizeof stream_pull_dir,
+             "%s/.local/share/kepler/asr/gigaam-v4-rnnt-stream",
+             stream_pull_home);
+    out = run("HOME=%s %s voice pull stream --dry-run", stream_pull_home, bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "gigaam-v4-rnnt-stream") &&
+       strstr(out_body(out), "would fetch https://huggingface.co/"
+                             "Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx/"
+                             "resolve/8bfa195d60dac36259ad86d1a5ac0e2d9e1a0bad/"
+                             "gigaam-v4-rnnt-stream-int8.tar") &&
+       strstr(out_body(out), "step.onnx") &&
+       strstr(out_body(out), "would extract from archive"),
+       "pull: streaming package alias and archive plan are shown");
+    free(out);
+    ok(access(stream_pull_dir, F_OK) != 0,
+       "pull: streaming dry-run creates no install directory");
+
+    out = run("HOME=%s %s voice pull gigaam-v4-rnnt-stream --mirror %s",
+              stream_pull_home, bin, mirror_url);
+    ok(out && out_rc(out) == 1 && strstr(out_body(out), "cannot open"),
+       "pull: missing streaming archive fails with a clear error");
+    free(out);
+
+    snprintf(p, sizeof p, "%s/%s/resolve/%s", badmirror, stream_repo,
+             stream_rev);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/gigaam-v4-rnnt-stream-int8.tar",
+             badmirror, stream_repo, stream_rev);
+    write_file(p, "short");
+    out = run("HOME=%s %s voice pull gigaam-v4-rnnt-stream --mirror file://%s",
+              stream_pull_home, bin, badmirror);
+    ok(out && out_rc(out) == 1 && strstr(out_body(out), "archive size mismatch"),
+       "pull: wrong-size streaming archive is rejected");
+    free(out);
+    ok(make_sparse(p, stream_tar_b) == 0,
+       "mirror: create sparse streaming archive");
+    out = run("HOME=%s %s voice pull gigaam-v4-rnnt-stream --mirror file://%s",
+              stream_pull_home, bin, badmirror);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "archive sha256 mismatch"),
+       "pull: wrong-SHA streaming archive is rejected");
+    free(out);
+    snprintf(p, sizeof p, "%s/.gigaam-v4-rnnt-stream-int8.tar.part",
+             stream_pull_dir);
+    ok(access(p, F_OK) != 0,
+       "pull: rejected streaming archive leaves no .part file");
+    snprintf(p, sizeof p, "%s/step.onnx", stream_pull_dir);
+    ok(access(p, F_OK) != 0,
+       "pull: rejected streaming archive installs no members");
 
     // KEPLER_VOICE_MIRROR works when --mirror is omitted.
     char fresh_home[PATH_MAX];

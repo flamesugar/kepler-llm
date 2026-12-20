@@ -4,7 +4,7 @@
 //   asr_native --model M --vocab V --mel B FILE.wav
 //   asr_native --info                   print discovered paths and engine state
 //   asr_native --repeat N FILE.wav      transcribe N times (warm-cache timing)
-//   asr_native --stream FILE.wav        windowed streaming transcription
+//   asr_native --stream FILE.wav        stateful streaming (or windowed) transcription
 //
 // Prints the transcript on stdout. onnxruntime is never involved.
 #include "asr.h"
@@ -60,6 +60,10 @@ int main(int argc, char **argv) {
         const char *jnt = asr_joint_path(a);
         if (dec) printf("decoder: %s\n", dec);
         if (jnt) printf("joint: %s\n", jnt);
+        if (asr_streaming(a)) {
+            printf("frontend: %s\n", asr_frontend_path(a));
+            printf("context: %d ms\n", asr_stream_context_ms(a));
+        }
     }
     if (!wav) {
         printf("engine ready in %.2f s\n", t1 - t0);

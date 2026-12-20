@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,9 +36,10 @@
 // ---- package catalogue ----------------------------------------------------
 
 typedef struct {
-    const char *path;              // path inside the repository
+    const char *path;              // path inside the repository / archive
     const char *dest;              // file name in the installed directory
     unsigned long long bytes;      // exact size at the pinned revision
+    const char *sha256;            // optional archive-member digest
 } VoiceFile;
 
 typedef struct {
@@ -49,7 +51,13 @@ typedef struct {
     const char *note;
     const char *manifest;          // kepler.json body, or NULL
     int nfiles;
-    VoiceFile files[4];
+    VoiceFile files[5];
+    // Single ustar archive whose members are listed in files[]. When set the
+    // archive (not each member) is downloaded, verified by size and SHA-256,
+    // then safely extracted into pinned destination names.
+    const char *archive;
+    unsigned long long archive_bytes;
+    const char *archive_sha256;
 } VoicePackage;
 
 static const char k_asr_manifest[] =
@@ -78,6 +86,24 @@ static const char k_rnnt_manifest[] =
     "  \"max_tokens_per_step\": 10\n"
     "}\n";
 
+static const char k_rnnt_stream_manifest[] =
+    "{\n"
+    "  \"kind\": \"asr\",\n"
+    "  \"family\": \"gigaam\",\n"
+    "  \"graph\": \"step.onnx\",\n"
+    "  \"frontend\": \"frontend.onnx\",\n"
+    "  \"decoder\": \"decoder.onnx\",\n"
+    "  \"joint\": \"joint.onnx\",\n"
+    "  \"vocab\": \"pieces.txt\",\n"
+    "  \"vocab_format\": \"lines\",\n"
+    "  \"audio_input\": \"features\",\n"
+    "  \"length_input\": \"feature_lengths\",\n"
+    "  \"encoded_output\": \"encoded\",\n"
+    "  \"lengths_output\": \"encoded_lengths\",\n"
+    "  \"future_context_ms\": 640,\n"
+    "  \"max_tokens_per_step\": 3\n"
+    "}\n";
+
 static const char k_tts_manifest[] =
     "{\n"
     "  \"kind\": \"tts\",\n"
@@ -95,9 +121,10 @@ static const VoicePackage g_packages[] = {
         "GigaAM-v4 CTC int8, 64-mel built in, 16 kHz",
         k_asr_manifest, 2,
         {
-            { "v4_ctc.int8.onnx", "model.onnx", 250327515ULL },
-            { "v4_ctc_e2e_vocab.txt", "v4_ctc_e2e_vocab.txt", 843ULL },
+            { "v4_ctc.int8.onnx", "model.onnx", 250327515ULL, NULL },
+            { "v4_ctc_e2e_vocab.txt", "v4_ctc_e2e_vocab.txt", 843ULL, NULL },
         },
+        NULL, 0, NULL,
     },
     {
         "gigaam-v4-rnnt", "asr", "gigaam-v4-rnnt",
@@ -106,13 +133,35 @@ static const VoicePackage g_packages[] = {
         "GigaAM-v4 RNN-T int8 (encoder+decoder+joint), 64-mel built in, 16 kHz",
         k_rnnt_manifest, 4,
         {
-            { "v4_rnnt_encoder.int8.onnx", "model.onnx", 249687548ULL },
+            { "v4_rnnt_encoder.int8.onnx", "model.onnx", 249687548ULL, NULL },
             { "v4_rnnt_e2e_decoder.int8.onnx",
-              "v4_rnnt_e2e_decoder.int8.onnx", 2156674ULL },
+              "v4_rnnt_e2e_decoder.int8.onnx", 2156674ULL, NULL },
             { "v4_rnnt_e2e_joint.int8.onnx", "v4_rnnt_e2e_joint.int8.onnx",
-              704031ULL },
-            { "v4_rnnt_e2e_vocab.txt", "v4_rnnt_e2e_vocab.txt", 9982ULL },
+              704031ULL, NULL },
+            { "v4_rnnt_e2e_vocab.txt", "v4_rnnt_e2e_vocab.txt", 9982ULL, NULL },
         },
+        NULL, 0, NULL,
+    },
+    {
+        "gigaam-v4-rnnt-stream", "asr", "gigaam-v4-rnnt-stream",
+        "Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx",
+        "8bfa195d60dac36259ad86d1a5ac0e2d9e1a0bad",
+        "GigaAM-v4 streaming RNN-T int8 (stateful frontend+step+decoder+joint), 64-mel built in, 16 kHz",
+        k_rnnt_stream_manifest, 5,
+        {
+            { "frontend.onnx", "frontend.onnx", 3228802ULL,
+              "5fd2b06f0a83b1206d88b2a32c5785bcdf261005cc176aa65b74c4d94ca3ac84" },
+            { "step.onnx", "step.onnx", 240140760ULL,
+              "edbf6dea84cdf5fc769026db8ea2ed9cdb095c30b06d9543576d8e7b28596d30" },
+            { "decoder.onnx", "decoder.onnx", 4599970ULL,
+              "087ea392f825547ecc707e37f091d31ab211ec3ca2ee23dd86298d07621d4545" },
+            { "joint.onnx", "joint.onnx", 2712938ULL,
+              "4964b0a350f35c78da1d100705b83fe05dfdf95e8535b970192985385f366ed7" },
+            { "pieces.txt", "pieces.txt", 5961ULL,
+              "73b3f2e0d0eca5d15cf153d5611108ac8f3552926c2c58df16679ec6829a2c3d" },
+        },
+        "gigaam-v4-rnnt-stream-int8.tar", 250695680ULL,
+        "819f8f3bf414c6316543119b3658c8d30d5eac038205f961d08c19518ade13a5",
     },
     {
         "ru-vits", "tts", "ru_vits",
@@ -121,10 +170,11 @@ static const VoicePackage g_packages[] = {
         "Russian VITS, two speakers, 16 kHz",
         k_tts_manifest, 3,
         {
-            { "model.onnx", "model.onnx", 50849741ULL },
-            { "vocab.json", "vocab.json", 507ULL },
-            { "config.json", "config.json", 1741ULL },
+            { "model.onnx", "model.onnx", 50849741ULL, NULL },
+            { "vocab.json", "vocab.json", 507ULL, NULL },
+            { "config.json", "config.json", 1741ULL, NULL },
         },
+        NULL, 0, NULL,
     },
 };
 #define N_PACKAGES ((int)(sizeof g_packages / sizeof g_packages[0]))
@@ -144,6 +194,8 @@ static const VoicePackage *package_find(const char *arg) {
     if (!arg) return NULL;
     if (name_eq(arg, "asr")) arg = "gigaam-v4-ctc";
     else if (name_eq(arg, "rnnt")) arg = "gigaam-v4-rnnt";
+    else if (name_eq(arg, "rnnt-stream") || name_eq(arg, "stream"))
+        arg = "gigaam-v4-rnnt-stream";
     else if (name_eq(arg, "tts")) arg = "ru-vits";
     for (int i = 0; i < N_PACKAGES; i++)
         if (name_eq(arg, g_packages[i].name) ||
@@ -153,6 +205,7 @@ static const VoicePackage *package_find(const char *arg) {
 }
 
 static unsigned long long package_bytes(const VoicePackage *p) {
+    if (p->archive && p->archive_bytes) return p->archive_bytes;
     unsigned long long total = 0;
     for (int i = 0; i < p->nfiles; i++) total += p->files[i].bytes;
     return total;
@@ -243,11 +296,14 @@ typedef struct {
     int found;                     // a candidate model path exists at all
     int ready;                     // graph(s) + vocab + mel are present
     int rnnt;                      // RNN-T (encoder+decoder+joint) vs CTC
+    int streaming;                 // stateful streaming RNN-T package
+    int context_ms;                // streaming future context (0 otherwise)
     int mel_builtin;               // the embedded 161x64 matrix will be used
     int mel_file;                  // explicit/default mel file is present
     char model[PATH_MAX];          // what asr_default_model() returned
     char dir[PATH_MAX];            // installed directory when model is a dir
     char graph[PATH_MAX];
+    char frontend[PATH_MAX];
     char decoder[PATH_MAX];
     char joint[PATH_MAX];
     char vocab[PATH_MAX];
@@ -333,9 +389,17 @@ static void resolve_asr_at(const char *forced_model, AsrStatus *s) {
         snprintf(s->graph, sizeof s->graph, "%s", m);
     }
 
+    const char *mfront = manifest_get(&mf, "frontend");
     const char *md = manifest_get(&mf, "decoder");
     const char *mj = manifest_get(&mf, "joint");
-    s->rnnt = (md && *md) || (mj && *mj) || asr_rnnt_name(s->graph);
+    s->rnnt = (mfront && *mfront) || (md && *md) || (mj && *mj) ||
+              asr_rnnt_name(s->graph);
+    if (mfront && *mfront) {
+        s->streaming = 1;
+        s->rnnt = 1;
+        model_side_path(m, mfront, s->frontend, sizeof s->frontend);
+        s->context_ms = manifest_int(&mf, "future_context_ms", 640);
+    }
     if (s->rnnt) {
         if (md && *md)
             model_side_path(m, md, s->decoder, sizeof s->decoder);
@@ -386,6 +450,11 @@ static void resolve_asr_at(const char *forced_model, AsrStatus *s) {
 
     if (!have_file(s->graph, NULL)) {
         snprintf(s->problem, sizeof s->problem, "graph missing: %s", s->graph);
+        return;
+    }
+    if (s->streaming && !have_file(s->frontend, NULL)) {
+        snprintf(s->problem, sizeof s->problem, "frontend graph missing: %s",
+                 s->frontend);
         return;
     }
     if (s->rnnt && !have_file(s->decoder, NULL)) {
@@ -514,12 +583,19 @@ static void print_asr_human(const AsrStatus *a) {
            a->ready ? "ready" : (a->found ? "incomplete" : "not installed"));
     if (!a->found) {
         printf("  %s\n", a->problem);
-        printf("  hint:   kepler voice pull gigaam-v4-ctc|gigaam-v4-rnnt\n");
+        printf("  hint:   kepler voice pull gigaam-v4-ctc|gigaam-v4-rnnt"
+               "|gigaam-v4-rnnt-stream\n");
         return;
     }
     if (a->dir[0]) printf("  dir:    %s/\n", a->dir);
-    printf("  mode:   %s\n", a->rnnt ? "RNN-T (encoder+decoder+joint)" : "CTC");
+    if (a->streaming)
+        printf("  mode:   RNN-T streaming (frontend+step+decoder+joint, %d ms)\n",
+               a->context_ms);
+    else
+        printf("  mode:   %s\n",
+               a->rnnt ? "RNN-T (encoder+decoder+joint)" : "CTC");
     print_path_line("graph:", a->graph, 0);
+    if (a->streaming) print_path_line("frontend:", a->frontend, 0);
     if (a->rnnt) {
         print_path_line("decoder:", a->decoder, 0);
         print_path_line("joint:", a->joint, 0);
@@ -581,6 +657,10 @@ static int status_cmd(int argc, char **argv, int json) {
         fputc(',', f);
         print_json_path(f, "joint", a.rnnt ? a.joint : NULL);
         fputc(',', f);
+        print_json_path(f, "frontend", a.streaming ? a.frontend : NULL);
+        fputs(",\"streaming\":", f);
+        fputs(a.streaming ? "true" : "false", f);
+        fprintf(f, ",\"context_ms\":%d,", a.context_ms);
         print_json_path(f, "vocab", a.vocab);
         fputs(",\"mel\":", f);
         if (a.mel_builtin) fputs("\"builtin\"", f);
@@ -650,6 +730,8 @@ static int check_cmd(int argc, char **argv, int json) {
             fputs("\"asr\":{\"ready\":", f);
             fprintf(f, "%s,\"mode\":", a.ready ? "true" : "false");
             json_print_str(f, a.rnnt ? "rnnt" : "ctc");
+            fputs(",\"streaming\":", f);
+            fputs(a.streaming ? "true" : "false", f);
             fputs(",\"problem\":", f);
             if (a.problem[0]) json_print_str(f, a.problem);
             else fputs("null", f);
@@ -905,6 +987,357 @@ static int write_atomic(const char *path, const char *data, size_t len,
     return 0;
 }
 
+// ---- SHA-256 + safe ustar extraction --------------------------------------
+
+typedef struct {
+    uint32_t s[8];
+    uint64_t total;
+    unsigned char buf[64];
+    size_t n;
+} Sha256;
+
+static uint32_t sha_rotr(uint32_t x, int n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+static void sha256_block(Sha256 *c, const unsigned char *p) {
+    static const uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^
+                      (w[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^
+                      (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = c->s[0], b = c->s[1], cc = c->s[2], d = c->s[3];
+    uint32_t e = c->s[4], f = c->s[5], g = c->s[6], h = c->s[7];
+    for (int k = 0; k < 64; k++) {
+        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + K[k] + w[k];
+        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->s[0] += a; c->s[1] += b; c->s[2] += cc; c->s[3] += d;
+    c->s[4] += e; c->s[5] += f; c->s[6] += g; c->s[7] += h;
+}
+
+static void sha256_init(Sha256 *c) {
+    c->s[0] = 0x6a09e667u; c->s[1] = 0xbb67ae85u;
+    c->s[2] = 0x3c6ef372u; c->s[3] = 0xa54ff53au;
+    c->s[4] = 0x510e527fu; c->s[5] = 0x9b05688cu;
+    c->s[6] = 0x1f83d9abu; c->s[7] = 0x5be0cd19u;
+    c->total = 0;
+    c->n = 0;
+}
+
+static void sha256_update(Sha256 *c, const void *data, size_t len) {
+    const unsigned char *p = data;
+    c->total += len;
+    while (len) {
+        size_t take = 64 - c->n;
+        if (take > len) take = len;
+        memcpy(c->buf + c->n, p, take);
+        c->n += take;
+        p += take;
+        len -= take;
+        if (c->n == 64) { sha256_block(c, c->buf); c->n = 0; }
+    }
+}
+
+static void sha256_final(Sha256 *c, char hex[65]) {
+    uint64_t bits = c->total * 8;
+    unsigned char pad = 0x80;
+    sha256_update(c, &pad, 1);
+    unsigned char zero = 0;
+    while (c->n != 56) sha256_update(c, &zero, 1);
+    unsigned char len[8];
+    for (int i = 0; i < 8; i++)
+        len[i] = (unsigned char)(bits >> (56 - i * 8));
+    // Append length without recounting it into total (total is no longer used).
+    for (int i = 0; i < 8; i++) c->buf[c->n++] = len[i];
+    sha256_block(c, c->buf);
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 4; j++) {
+            unsigned v = (c->s[i] >> (24 - j * 8)) & 0xff;
+            hex[i * 8 + j * 2] = hx[v >> 4];
+            hex[i * 8 + j * 2 + 1] = hx[v & 15];
+        }
+    hex[64] = 0;
+}
+
+static int sha256_file_hex(const char *path, char hex[65]) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    Sha256 c;
+    sha256_init(&c);
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        sha256_update(&c, buf, n);
+    int bad = ferror(f);
+    fclose(f);
+    if (bad) return -1;
+    sha256_final(&c, hex);
+    return 0;
+}
+
+static int tar_octal(const unsigned char *f, size_t n,
+                     unsigned long long *out) {
+    if (n && (f[0] & 0x80)) {
+        // GNU base-256 (only positive values ≤ 63 bits are meaningful here).
+        if (f[0] != 0x80) return -1;
+        unsigned long long v = 0;
+        for (size_t i = 1; i < n; i++) {
+            if (v >> 56) return -1;
+            v = (v << 8) | f[i];
+        }
+        *out = v;
+        return 0;
+    }
+    size_t i = 0;
+    while (i < n && (f[i] == ' ' || f[i] == '\0')) i++;
+    unsigned long long v = 0;
+    int any = 0;
+    for (; i < n && f[i] >= '0' && f[i] <= '7'; i++) {
+        if (v >> 60) return -1;
+        v = (v << 3) + (unsigned)(f[i] - '0');
+        any = 1;
+    }
+    while (i < n && (f[i] == ' ' || f[i] == '\0')) i++;
+    if (i != n || (!any && i)) {
+        // A completely zeroed numeric field is valid and means 0.
+        int allzero = 1;
+        for (size_t k = 0; k < n; k++)
+            if (f[k] != '\0' && f[k] != ' ') allzero = 0;
+        if (!allzero) return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static int tar_header_check(const unsigned char *h) {
+    if (memcmp(h + 257, "ustar", 5) != 0) return -1;
+    unsigned long long want = 0;
+    if (tar_octal(h + 148, 8, &want)) return -1;
+    unsigned long long sum = 0;
+    for (int i = 0; i < 512; i++)
+        sum += (i >= 148 && i < 156) ? (unsigned char)' ' : h[i];
+    return sum == want ? 0 : -1;
+}
+
+static int tar_member_path(const unsigned char *h, char *out, size_t cap) {
+    char name[101], prefix[156];
+    memcpy(name, h, 100);
+    name[100] = 0;
+    memcpy(prefix, h + 345, 155);
+    prefix[155] = 0;
+    if (name[0] == '\0') return -1;
+    if (name[0] == '/' || prefix[0] == '/') return -1;
+    const char *parts[2] = { prefix, name };
+    int first = 1;
+    size_t n = 0;
+    for (int p = 0; p < 2; p++) {
+        if (!parts[p][0]) continue;
+        size_t l = strlen(parts[p]);
+        if (!first) {
+            if (n + 1 >= cap) return -1;
+            out[n++] = '/';
+        }
+        if (n + l >= cap) return -1;
+        memcpy(out + n, parts[p], l);
+        n += l;
+        first = 0;
+    }
+    out[n] = 0;
+    // Reject any .. path component.
+    const char *p = out;
+    while (*p) {
+        const char *q = strchr(p, '/');
+        size_t l = q ? (size_t)(q - p) : strlen(p);
+        if (l == 2 && p[0] == '.' && p[1] == '.') return -1;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+// Extract the pinned members needed into `dir` atomically: every member is
+// first written to a .part file, its size and SHA-256 (when pinned) checked,
+// and only then renamed into place. Unknown members, links and traversal
+// paths are rejected; the archive as a whole has already been SHA-verified.
+static int tar_extract_members(const char *tar_path, const char *dir,
+                               const VoicePackage *p, const int *need,
+                               char *err, size_t cap) {
+    FILE *in = fopen(tar_path, "rb");
+    if (!in) {
+        snprintf(err, cap, "cannot open archive %s: %s", tar_path,
+                 strerror(errno));
+        return -1;
+    }
+    int n = p->nfiles;
+    int seen[5] = {0};
+    int part[5] = {0};
+    int rc = -1;
+    unsigned char h[512], buf[65536];
+    for (;;) {
+        size_t hgot = fread(h, 1, sizeof h, in);
+        if (hgot == 0) {
+            int all = 1;
+            for (int i = 0; i < n; i++) if (!seen[i]) all = 0;
+            if (all) { rc = 0; break; }
+            snprintf(err, cap, "archive ended before all members were seen");
+            goto done;
+        }
+        if (hgot != sizeof h) {
+            snprintf(err, cap, "truncated archive header");
+            goto done;
+        }
+        int empty = 1;
+        for (int i = 0; i < 512; i++) if (h[i]) { empty = 0; break; }
+        if (empty) { rc = 0; break; }
+        if (tar_header_check(h)) {
+            snprintf(err, cap, "invalid ustar header");
+            goto done;
+        }
+        unsigned char type = h[156];
+        if (type != '0' && type != 0) {
+            snprintf(err, cap, "archive contains a non-regular member");
+            goto done;
+        }
+        char name[256];
+        if (tar_member_path(h, name, sizeof name)) {
+            snprintf(err, cap, "archive contains an unsafe member path");
+            goto done;
+        }
+        unsigned long long size = 0;
+        if (tar_octal(h + 124, 12, &size)) {
+            snprintf(err, cap, "archive member has an invalid size");
+            goto done;
+        }
+        int idx = -1;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(name, p->files[i].path)) { idx = i; break; }
+        if (idx < 0) {
+            snprintf(err, cap, "archive contains unexpected member '%s'", name);
+            goto done;
+        }
+        if (seen[idx]) {
+            snprintf(err, cap, "archive repeats member '%s'", name);
+            goto done;
+        }
+        if (size != p->files[idx].bytes) {
+            snprintf(err, cap, "member %s size mismatch (got %llu, expected "
+                               "%llu bytes)", name, size, p->files[idx].bytes);
+            goto done;
+        }
+        seen[idx] = 1;
+        unsigned long long pad = (512ULL - (size % 512ULL)) % 512ULL;
+        if (!need[idx]) {
+            if (fseeko(in, (off_t)(size + pad), SEEK_CUR) != 0) {
+                snprintf(err, cap, "cannot skip archive member '%s'", name);
+                goto done;
+            }
+            continue;
+        }
+        char dest[PATH_MAX], partpath[PATH_MAX];
+        snprintf(dest, sizeof dest, "%s/%s", dir, p->files[idx].dest);
+        snprintf(partpath, sizeof partpath, "%s.part", dest);
+        FILE *out = fopen(partpath, "wb");
+        if (!out) {
+            snprintf(err, cap, "cannot create %s: %s", partpath,
+                     strerror(errno));
+            goto done;
+        }
+        part[idx] = 1;
+        Sha256 sha;
+        sha256_init(&sha);
+        unsigned long long left = size;
+        int io_bad = 0;
+        while (left) {
+            size_t want = left < sizeof buf ? (size_t)left : sizeof buf;
+            size_t got = fread(buf, 1, want, in);
+            if (got != want) { io_bad = 1; break; }
+            if (fwrite(buf, 1, got, out) != got) { io_bad = 1; break; }
+            sha256_update(&sha, buf, got);
+            left -= got;
+        }
+        if (fclose(out) != 0) io_bad = 1;
+        if (io_bad) {
+            snprintf(err, cap, "cannot extract archive member '%s'", name);
+            goto done;
+        }
+        char hex[65];
+        sha256_final(&sha, hex);
+        if (p->files[idx].sha256 &&
+            strcasecmp(hex, p->files[idx].sha256) != 0) {
+            snprintf(err, cap, "member %s sha256 mismatch (got %s)", name, hex);
+            goto done;
+        }
+        if (pad && fseeko(in, (off_t)pad, SEEK_CUR) != 0) {
+            snprintf(err, cap, "truncated archive member '%s'", name);
+            goto done;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (!seen[i]) { rc = -1; snprintf(err, cap, "archive is missing member '%s'",
+                                         p->files[i].path); goto done; }
+    }
+    {
+        int all_ok = 1;
+        for (int i = 0; i < n; i++) {
+            if (!part[i]) continue;
+            char dest[PATH_MAX], partpath[PATH_MAX];
+            snprintf(dest, sizeof dest, "%s/%s", dir, p->files[i].dest);
+            snprintf(partpath, sizeof partpath, "%s.part", dest);
+            if (rename(partpath, dest) != 0) {
+                snprintf(err, cap, "cannot install %s: %s", dest,
+                         strerror(errno));
+                all_ok = 0;
+                break;
+            }
+            part[i] = 0;
+        }
+        if (!all_ok) goto done;
+    }
+    rc = 0;
+done:
+    for (int i = 0; i < n; i++) {
+        if (!part[i]) continue;
+        char dest[PATH_MAX], partpath[PATH_MAX];
+        snprintf(dest, sizeof dest, "%s/%s", dir, p->files[i].dest);
+        snprintf(partpath, sizeof partpath, "%s.part", dest);
+        unlink(partpath);
+    }
+    fclose(in);
+    return rc;
+}
+
 static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
                     int force) {
     char base[PATH_MAX], dir[PATH_MAX], path[PATH_MAX], url[4096];
@@ -916,53 +1349,127 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
     if (!dry_run) kl_mkdir_p(dir);
 
     int failed = 0;
-    for (int i = 0; i < p->nfiles && !failed; i++) {
-        const VoiceFile *vf = &p->files[i];
-        snprintf(path, sizeof path, "%s/%s", dir, vf->dest);
-        if (!force && file_matches(path, vf->bytes)) {
-            printf("  %-28s already installed\n", vf->dest);
-            continue;
+    if (p->archive) {
+        int need[5] = {0};
+        int any = 0;
+        for (int i = 0; i < p->nfiles; i++) {
+            const VoiceFile *vf = &p->files[i];
+            snprintf(path, sizeof path, "%s/%s", dir, vf->dest);
+            if (!force && file_matches(path, vf->bytes)) {
+                printf("  %-28s already installed\n", vf->dest);
+            } else {
+                need[i] = 1;
+                any = 1;
+            }
         }
-        snprintf(url, sizeof url, "%s/%s/resolve/%s/%s", mirror, p->repo,
-                 p->rev, vf->path);
-        if (dry_run) {
-            printf("  %-28s would fetch %s\n", vf->dest, url);
-            continue;
+        if (any) {
+            snprintf(url, sizeof url, "%s/%s/resolve/%s/%s", mirror, p->repo,
+                     p->rev, p->archive);
+            if (dry_run) {
+                char hs[32];
+                fmt_size(p->archive_bytes, hs, sizeof hs);
+                printf("  %-28s would fetch %s (%s)\n", p->archive, url, hs);
+                for (int i = 0; i < p->nfiles; i++)
+                    if (need[i])
+                        printf("  %-28s would extract from archive\n",
+                               p->files[i].dest);
+            } else {
+                char tar[PATH_MAX];
+                snprintf(tar, sizeof tar, "%s/.%s.part", dir, p->archive);
+                unlink(tar);
+                if (fetch_url(url, tar, err, sizeof err)) {
+                    fprintf(stderr, "kepler voice pull: %s: %s\n", p->name,
+                            err);
+                    failed = 1;
+                } else {
+                    unsigned long long got = 0;
+                    char hex[65] = {0};
+                    if (!have_file(tar, &got)) {
+                        fprintf(stderr, "kepler voice pull: %s: %s was not "
+                                        "created\n", p->name, tar);
+                        failed = 1;
+                    } else if (p->archive_bytes && got != p->archive_bytes) {
+                        fprintf(stderr, "kepler voice pull: %s: archive size "
+                                        "mismatch (got %llu, expected %llu "
+                                        "bytes)\n", p->name, got,
+                                p->archive_bytes);
+                        failed = 1;
+                    } else if (p->archive_sha256 &&
+                               (sha256_file_hex(tar, hex) ||
+                                strcasecmp(hex, p->archive_sha256) != 0)) {
+                        fprintf(stderr, "kepler voice pull: %s: archive "
+                                        "sha256 mismatch (got %s, expected "
+                                        "%s)\n", p->name,
+                                hex[0] ? hex : "(unreadable)",
+                                p->archive_sha256);
+                        failed = 1;
+                    } else if (tar_extract_members(tar, dir, p, need, err,
+                                                   sizeof err)) {
+                        fprintf(stderr, "kepler voice pull: %s: archive: %s\n",
+                                p->name, err);
+                        failed = 1;
+                    } else {
+                        for (int i = 0; i < p->nfiles; i++) {
+                            if (!need[i]) continue;
+                            char hs[32];
+                            fmt_size(p->files[i].bytes, hs, sizeof hs);
+                            printf("  %-28s extracted  %s\n",
+                                   p->files[i].dest, hs);
+                        }
+                    }
+                }
+                unlink(tar);
+            }
         }
-        char part[PATH_MAX];
-        snprintf(part, sizeof part, "%s.part", path);
-        if (force) unlink(part);
-        if (fetch_url(url, part, err, sizeof err)) {
-            fprintf(stderr, "kepler voice pull: %s: %s\n", p->name, err);
-            failed = 1;
-            break;
+    } else {
+        for (int i = 0; i < p->nfiles && !failed; i++) {
+            const VoiceFile *vf = &p->files[i];
+            snprintf(path, sizeof path, "%s/%s", dir, vf->dest);
+            if (!force && file_matches(path, vf->bytes)) {
+                printf("  %-28s already installed\n", vf->dest);
+                continue;
+            }
+            snprintf(url, sizeof url, "%s/%s/resolve/%s/%s", mirror, p->repo,
+                     p->rev, vf->path);
+            if (dry_run) {
+                printf("  %-28s would fetch %s\n", vf->dest, url);
+                continue;
+            }
+            char part[PATH_MAX];
+            snprintf(part, sizeof part, "%s.part", path);
+            if (force) unlink(part);
+            if (fetch_url(url, part, err, sizeof err)) {
+                fprintf(stderr, "kepler voice pull: %s: %s\n", p->name, err);
+                failed = 1;
+                break;
+            }
+            unsigned long long got = 0;
+            if (!have_file(part, &got)) {
+                fprintf(stderr, "kepler voice pull: %s: %s was not created\n",
+                        p->name, part);
+                failed = 1;
+                break;
+            }
+            if (vf->bytes && got != vf->bytes) {
+                fprintf(stderr, "kepler voice pull: %s: %s: size mismatch "
+                                "(got %llu, expected %llu bytes)\n",
+                        p->name, vf->dest, got, vf->bytes);
+                unlink(part);
+                failed = 1;
+                break;
+            }
+            if (rename(part, path) != 0) {
+                fprintf(stderr, "kepler voice pull: %s: rename %s: %s\n",
+                        p->name, path, strerror(errno));
+                unlink(part);
+                failed = 1;
+                break;
+            }
+            char hs[32];
+            fmt_size(got, hs, sizeof hs);
+            printf("  %-28s %s  %s\n", vf->dest,
+                   dry_run ? "would be" : "fetched", hs);
         }
-        unsigned long long got = 0;
-        if (!have_file(part, &got)) {
-            fprintf(stderr, "kepler voice pull: %s: %s was not created\n",
-                    p->name, part);
-            failed = 1;
-            break;
-        }
-        if (vf->bytes && got != vf->bytes) {
-            fprintf(stderr, "kepler voice pull: %s: %s: size mismatch "
-                            "(got %llu, expected %llu bytes)\n",
-                    p->name, vf->dest, got, vf->bytes);
-            unlink(part);
-            failed = 1;
-            break;
-        }
-        if (rename(part, path) != 0) {
-            fprintf(stderr, "kepler voice pull: %s: rename %s: %s\n",
-                    p->name, path, strerror(errno));
-            unlink(part);
-            failed = 1;
-            break;
-        }
-        char hs[32];
-        fmt_size(got, hs, sizeof hs);
-        printf("  %-28s %s  %s\n", vf->dest, dry_run ? "would be" : "fetched",
-               hs);
     }
     if (!failed && p->manifest) {
         char mpath[PATH_MAX];
@@ -1013,8 +1520,8 @@ static int pull_cmd(int argc, char **argv, int json) {
         if ((!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))) {
             printf("usage: kepler voice pull [--dry-run] [--force] "
                    "[--mirror URL] <package|all>...\n"
-                   "packages: gigaam-v4-ctc, gigaam-v4-rnnt (asr), "
-                   "ru-vits (tts), all\n"
+                   "packages: gigaam-v4-ctc, gigaam-v4-rnnt, "
+                   "gigaam-v4-rnnt-stream (asr), ru-vits (tts), all\n"
                    "mirror defaults to $KEPLER_VOICE_MIRROR or "
                    "https://huggingface.co\n");
             return 0;
@@ -1027,7 +1534,8 @@ static int pull_cmd(int argc, char **argv, int json) {
         const VoicePackage *p = package_find(argv[i]);
         if (!p) {
             fprintf(stderr, "kepler voice pull: unknown package '%s' "
-                            "(try: gigaam-v4-ctc, gigaam-v4-rnnt, ru-vits, all)\n",
+                            "(try: gigaam-v4-ctc, gigaam-v4-rnnt, "
+                            "gigaam-v4-rnnt-stream, ru-vits, all)\n",
                     argv[i]);
             return 1;
         }
@@ -1068,8 +1576,8 @@ static void voice_help(FILE *f) {
 "  check [asr|tts]        verify both engines (or one) are ready\n"
 "  pull [--dry-run] [--force] [--mirror URL] <pkg|all>...\n"
 "                         fetch pinned packages into ~/.local/share/kepler\n"
-"                         packages: gigaam-v4-ctc, gigaam-v4-rnnt (asr),\n"
-"                                   ru-vits (tts)\n"
+"                         packages: gigaam-v4-ctc, gigaam-v4-rnnt,\n"
+"                                   gigaam-v4-rnnt-stream (asr), ru-vits (tts)\n"
 "\n"
 "Global --json is honoured by status, list and check.\n");
 }

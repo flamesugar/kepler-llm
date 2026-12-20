@@ -83,6 +83,9 @@ TTS возвращает найденный каталог, поэтому гр�
 | `encoded_output` | asr | выход энкодера RNN-T (`[1,H,T]` f32; запасной ключ — `logits_output`) | `encoded` |
 | `lengths_output` | asr | выход длин энкодера RNN-T (int32/int64) | `encoded_len` |
 | `max_tokens_per_step` | asr | предел непустых токенов на один кадр RNN-T (1…1024) | `10` |
+| `frontend` | asr | граф потокового фронтенда (включает stateful streaming) | нет |
+| `vocab_format` | asr | `indexed` (`токен N`) или `lines` (один токен на строку) | авто по первой строке |
+| `future_context_ms` | asr | контекст потокового шага, кратно 40 (40…8000) | `640` |
 | `text_input` | tts | вход токенов | `input_ids` |
 | `mask_input` | tts | вход маски | `attention_mask` |
 | `sid_input` | tts | вход идентификатора голоса | `sid` |
@@ -145,6 +148,42 @@ GigaAM-v4 RNN-T (трансдьюсер: энкодер + decoder + joint; ре�
 f32 `[batch, hidden, time]`), а у decoder/joint — ожидаемые рёбра и
 согласованные размерности; `▁` в RNN-T словаре превращается в пробел, как
 в эталоне onnx-asr.
+
+Потоковый RNN-T (`frontend` в манифесте; `step` задаётся `graph`):
+
+```json
+{
+  "kind": "asr",
+  "family": "gigaam",
+  "graph": "step.onnx",
+  "frontend": "frontend.onnx",
+  "decoder": "decoder.onnx",
+  "joint": "joint.onnx",
+  "vocab": "pieces.txt",
+  "vocab_format": "lines",
+  "audio_input": "features",
+  "length_input": "feature_lengths",
+  "encoded_output": "encoded",
+  "lengths_output": "encoded_lengths",
+  "future_context_ms": 640,
+  "max_tokens_per_step": 3
+}
+```
+
+Контракт потокового пакета: `frontend` принимает `[1,64,T]` f32
+(`features`), длины (`feature_lengths` i64) и состояния `front_*`, отдаёт
+`pre_encoded` `[1,T/4,H]`, `encoded_lengths` и `next_front_*`; `step`
+принимает `pre_encoded`, длины, `context_frames` (=`future_context_ms/40`),
+`position`, `cache_valid`, `cache_0..53` и отдаёт `encoded` `[1,H,T/4]`,
+`encoded_lengths`, `next_position`, `next_cache_valid`, `next_cache_*`;
+`decoder` принимает `x` i64 `[?,1]`, `hi`/`ci` f32 `[1,1,320]` и отдаёт
+`dec`/`ho`/`co`; `joint` принимает `enc` `[?,768,1]`, `dec` `[?,320,1]` и
+отдаёт `joint` `[?,?,1,V]` (blank — последний класс, 1024). `pieces.txt`
+содержит по одному токену на строку без индексов (0..1023, blank=1024);
+пустая строка после завершающего перевода строки не создаёт лишний класс.
+Каждый `next_*` после шага перезаписывает соответствующий вход состояния;
+финальный неполный чанк дополняется нулями до кратного размера, а в
+`feature_lengths` передаётся фактическое число кадров.
 
 Vision-модель:
 

@@ -254,7 +254,7 @@ in [docs/kepler-cli.md](docs/kepler-cli.md) and
 Voice packages are installed and verified with `kepler voice`: `status
 [--json]` reports discovered ASR/TTS engines and readiness without loading
 them, `list` shows the package catalogue and installed directories, `check
-[asr|tts]` returns exit code 0/1, and `pull gigaam-v4-ctc|gigaam-v4-rnnt|
+[asr|tts]` returns exit code 0/1, and `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|
 ru-vits|all [--dry-run] [--force] [--mirror URL]` fetches pinned Hugging
 Face revisions (resumable, via `.part` and `rename`, with size checks and
 `kepler.json`) into `~/.local/share/kepler/{asr,tts}/`. The ASR 64-mel
@@ -265,8 +265,14 @@ the encoder as `model.onnx` plus `decoder`/`joint` graphs and its own vocab;
 `status`/`check --json` report the selected mode (`ctc`/`rnnt`), and an
 installed RNN-T model is selected with
 `KEPLER_ASR_ONNX=~/.local/share/kepler/asr/gigaam-v4-rnnt` (otherwise
-discovery prefers `gigaam-v4-ctc`). `tools/asr_native --info` prints the
-resolved mode and helper graph paths.
+discovery prefers `gigaam-v4-ctc`). The `gigaam-v4-rnnt-stream` package
+(`Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx@8bfa195d…`) ships one tar archive
+pinned by size and SHA-256 (frontend/step/decoder/joint + `pieces.txt`),
+extracts only the pinned regular members with per-member SHA-256 checks into
+the package directory, and writes a manifest with `frontend`/
+`future_context_ms`; `voice status|check --json` expose `streaming`,
+`frontend` and `context_ms`. `tools/asr_native --info` prints the resolved
+mode, helper graph paths and streaming context.
 
 The same file can be fetched with the Hugging Face CLI:
 
@@ -819,7 +825,12 @@ same machine).
   transducer) with its own 64-mel frontend; the mel filterbank is embedded in
   the binary, so no Python/numpy side files are needed; on this card a 4.5 s
   phrase transcribes in about 1 s (CPU ~5 s), no onnxruntime. The tiny RNN-T
-  decoder/joint graphs always run on CPU and use no VRAM. `Ctrl+G` in chat
+  decoder/joint graphs always run on CPU and use no VRAM. The
+  `gigaam-v4-rnnt-stream` package provides true streaming RNN-T: stateful
+  `frontend`/`step` caches and persistent decoder state process chunks of
+  4×context mel frames (64 frames at 640 ms context); `AsrStream` publishes
+  cumulative partials after each chunk and flushes the tail with the actual
+  `feature_lengths` (CPU step ~1.3 s/chunk, 2.35 s phrase ~5.1 s). `Ctrl+G` in chat
   (streamed dictation), `--mic`/`--mic-file`, hands-free
   `--hands-free` (`/hands-free`, optional `--wake-word`),
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,

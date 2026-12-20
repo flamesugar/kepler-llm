@@ -243,9 +243,9 @@ embedding текстовой модели и её архитектурой (`qwe
 Голосовые пакеты ставит и проверяет `kepler voice`: `status [--json]`
 показывает найденные ASR/TTS и готовность (без загрузки движков), `list` —
 каталог пакетов и установленные каталоги, `check [asr|tts]` возвращает
-exit code 0/1, а `pull gigaam-v4-ctc|gigaam-v4-rnnt|ru-vits|all [--dry-run]
-[--force] [--mirror URL]` скачивает закреплённые ревизии с Hugging Face
-(резюмируемо, через `.part` и `rename`, с проверкой размера и
+exit code 0/1, а `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|ru-vits|all
+[--dry-run] [--force] [--mirror URL]` скачивает закреплённые ревизии с
+Hugging Face (резюмируемо, через `.part` и `rename`, с проверкой размера и
 `kepler.json`) в `~/.local/share/kepler/{asr,tts}/`. Для ASR матрица
 64-mel встроена в бинарник, поэтому Python/numpy и `asr_export.py` для
 установки не нужны; файл `KEPLER_ASR_MEL`/`gigaam_v4_mel.f32` по-прежнему
@@ -253,7 +253,13 @@ exit code 0/1, а `pull gigaam-v4-ctc|gigaam-v4-rnnt|ru-vits|all [--dry-run]
 плюс `decoder`/`joint` и свой словарь; режим (`ctc`/`rnnt`) виден в
 `status`/`check --json`, а выбрать установленный RNN-T можно каталогом
 `KEPLER_ASR_ONNX=~/.local/share/kepler/asr/gigaam-v4-rnnt` (без него
-автопоиск предпочитает `gigaam-v4-ctc`).
+автопоиск предпочитает `gigaam-v4-ctc`). Пакет `gigaam-v4-rnnt-stream`
+(`Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx@8bfa195d…`) ставит один
+закреплённый по размеру и SHA-256 tar-архив (frontend/step/decoder/joint +
+`pieces.txt`), безопасно распаковывает его в каталог пакета с проверкой
+SHA-256 каждого члена и пишет манифест с `frontend`/`future_context_ms`;
+`voice status|check --json` показывают `streaming`, `frontend` и
+`context_ms`.
 Проверить найденные пайплайны: `tools/model_info --scan
 ~/.local/share/kepler`; пошагово — [docs/kepler-cli.md](docs/kepler-cli.md)
 и [docs/model-manifest.md](docs/model-manifest.md).
@@ -835,6 +841,11 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   фраза 4.5 с распознаётся примерно за 1 с (CPU ~5 с), без onnxruntime.
   Маленькие decoder/joint RNN-T всегда считаются на CPU и не занимают
   VRAM; `tools/asr_native --info` показывает выбранный режим и пути.
+  Пакет `gigaam-v4-rnnt-stream` даёт настоящий потоковый RNN-T: stateful
+  `frontend`/`step` с кэшами и постоянным состоянием decoder обрабатывают
+  чанки по 4×context кадров мел (64 кадра = 640 мс контекста), `AsrStream`
+  выдаёт накопительные партиалы после каждого чанка и финальный хвост с
+  `feature_lengths`; на CPU шаг ~1.3 с/чанк, фраза 2.35 с целиком ~5.1 с.
   `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
   режим без рук `--hands-free` (`/hands-free`, слово вызова `--wake-word`),
   `/v1/audio/transcriptions` и `input_audio` в `/v1/chat/completions`,

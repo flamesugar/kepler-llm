@@ -18,6 +18,7 @@
 #include "clocksub.h"
 #include "slots.h"
 
+#include <ctype.h>
 #include <glob.h>
 #include <math.h>
 #include <stdint.h>
@@ -41,10 +42,13 @@
 #define ASR_CEIL    1e9f
 
 struct AsrEngine {
-    OnnxPipeline pipe;       // CTC graph, or the RNN-T encoder graph
+    OnnxPipeline pipe;       // CTC graph, RNN-T encoder, or streaming step
+    OnnxPipeline front_pipe; // streaming frontend graph
     OnnxPipeline dec_pipe;   // RNN-T prediction network (CPU only)
     OnnxPipeline joint_pipe; // RNN-T joint network (CPU only)
     AsrMode mode;
+    int streaming;           // stateful streaming RNN-T package
+    int stream_context_frames; // streaming step context_frames input
     int max_tokens_per_step; // RNN-T: cap on tokens emitted at one frame
     int dec_hidden;          // RNN-T: prediction hidden size (320)
     int enc_hidden;          // RNN-T: encoder hidden size (0 if dynamic)
@@ -139,10 +143,84 @@ static char *vocab_normalize(const char *line) {
     return out;
 }
 
+static int line_looks_indexed(const char *line) {
+    const char *sp = strrchr(line, ' ');
+    if (!sp || !sp[1]) return 0;
+    for (const char *q = sp + 1; *q; q++)
+        if (!isdigit((unsigned char)*q)) return 0;
+    return 1;
+}
+
+// Two vocabulary layouts are accepted: the GigaAM indexed list ("piece 0" per
+// line) and the streaming package's plain pieces.txt (one piece per line, no
+// indices; the final class is the blank). `vocab_format` in kepler.json can
+// force either; otherwise the first non-empty line decides.
 static int load_vocab(AsrEngine *a, const char *path, char *err, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(err, cap, "asr: cannot open vocab %s", path); return -1; }
+    const char *vf = manifest_get(&a->pipe.mf, "vocab_format");
+    int lines = -1;
+    if (vf && !strcmp(vf, "lines")) lines = 1;
+    else if (vf && !strcmp(vf, "indexed")) lines = 0;
     char line[512];
+    if (lines < 0) {
+        while (fgets(line, sizeof line, f)) {
+            size_t n = strlen(line);
+            while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+            if (!n) continue;
+            lines = !line_looks_indexed(line);
+            break;
+        }
+        rewind(f);
+    }
+    if (lines == 1) {
+        char **tok = NULL;
+        int n = 0, cp = 0;
+        while (fgets(line, sizeof line, f)) {
+            size_t ln = strlen(line);
+            while (ln && (line[ln - 1] == '\n' || line[ln - 1] == '\r'))
+                line[--ln] = 0;
+            if (!ln) continue;
+            if (n == cp) {
+                int nc = cp ? cp * 2 : 64;
+                char **nt = realloc(tok, sizeof(char *) * (size_t)nc);
+                if (!nt) { fclose(f); free(tok); snprintf(err, cap, "asr: oom vocab"); return -1; }
+                tok = nt; cp = nc;
+            }
+            tok[n] = vocab_normalize(line);
+            if (!tok[n]) {
+                fclose(f);
+                for (int i = 0; i < n; i++) free(tok[i]);
+                free(tok);
+                snprintf(err, cap, "asr: oom vocab");
+                return -1;
+            }
+            n++;
+        }
+        fclose(f);
+        if (n <= 0) {
+            free(tok);
+            snprintf(err, cap, "asr: empty vocab");
+            return -1;
+        }
+        int blank = n;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(tok[i], "<blk>")) { blank = i; break; }
+        int ntok = blank == n ? n + 1 : n;
+        a->tok = calloc((size_t)ntok, sizeof *a->tok);
+        if (!a->tok) {
+            for (int i = 0; i < n; i++) free(tok[i]);
+            free(tok);
+            snprintf(err, cap, "asr: oom vocab");
+            return -1;
+        }
+        for (int i = 0; i < n; i++) a->tok[i] = tok[i];
+        free(tok);
+        a->ntok = ntok;
+        a->blank = blank;
+        return 0;
+    }
+
     int maxidx = -1;
     // First pass: size the table.
     while (fgets(line, sizeof line, f)) {
@@ -164,6 +242,7 @@ static int load_vocab(AsrEngine *a, const char *path, char *err, size_t cap) {
         *sp = 0;
         int idx = atoi(sp + 1);
         if (idx < 0 || idx > maxidx) continue;
+        free(a->tok[idx]);
         a->tok[idx] = vocab_normalize(line);
     }
     fclose(f);
@@ -444,20 +523,156 @@ static int validate_encoder(AsrEngine *a, char *err, size_t cap) {
     return 0;
 }
 
+static int validate_state_contract(const OnnxModel *m,
+                                    const char *const *skip, int nskip,
+                                    const char *role, char *err, size_t cap) {
+    int nstate = 0;
+    for (int i = 0; i < m->n_inputs; i++) {
+        const OnnxValue *v = &m->inputs[i];
+        int dyn = 0;
+        for (int k = 0; k < nskip; k++)
+            if (v->name && skip[k] && !strcmp(v->name, skip[k])) dyn = 1;
+        if (dyn) continue;
+        if (!v->name || onnx_dtype_size(v->dtype) <= 0) {
+            snprintf(err, cap, "asr: %s graph has an unsupported state input",
+                     role);
+            return -1;
+        }
+        for (int d = 0; d < v->n_dims; d++)
+            if (!positive_dim(v->dims[d])) {
+                snprintf(err, cap, "asr: %s state input '%s' has a dynamic "
+                                   "dimension", role, v->name);
+                return -1;
+            }
+        char on[96];
+        if (snprintf(on, sizeof on, "next_%s", v->name) >= (int)sizeof on) {
+            snprintf(err, cap, "asr: %s state input name is too long", role);
+            return -1;
+        }
+        const OnnxValue *ov = find_value(m->outputs, m->n_outputs, on);
+        if (!ov) {
+            snprintf(err, cap, "asr: %s graph has no '%s' state output",
+                     role, on);
+            return -1;
+        }
+        if (ov->dtype != v->dtype) {
+            snprintf(err, cap, "asr: %s state '%s' changes dtype", role,
+                     v->name);
+            return -1;
+        }
+        nstate++;
+    }
+    if (!nstate) {
+        snprintf(err, cap, "asr: %s graph carries no streaming state", role);
+        return -1;
+    }
+    return 0;
+}
+
+static int validate_stream_frontend(AsrEngine *a, char *err, size_t cap) {
+    const OnnxModel *m = a->front_pipe.model;
+    const OnnxValue *ifeat = find_value(m->inputs, m->n_inputs, a->in_feat);
+    const OnnxValue *ilen = find_value(m->inputs, m->n_inputs, a->in_len);
+    if (!ifeat || !ilen) {
+        snprintf(err, cap, "asr: streaming frontend has no '%s'/'%s' inputs",
+                 a->in_feat, a->in_len);
+        return -1;
+    }
+    if (ifeat->dtype != ONNX_FLOAT || ifeat->n_dims != 3 ||
+        (positive_dim(ifeat->dims[1]) && ifeat->dims[1] != ASR_NMEL)) {
+        snprintf(err, cap, "asr: streaming frontend expects f32 [1,%d,T] "
+                           "'%s'", ASR_NMEL, a->in_feat);
+        return -1;
+    }
+    if (ilen->dtype != ONNX_INT64) {
+        snprintf(err, cap, "asr: streaming frontend '%s' must be i64",
+                 a->in_len);
+        return -1;
+    }
+    const OnnxValue *pe = find_value(m->outputs, m->n_outputs, "pre_encoded");
+    const OnnxValue *el = find_value(m->outputs, m->n_outputs,
+                                     "encoded_lengths");
+    if (!pe || pe->dtype != ONNX_FLOAT || pe->n_dims != 3) {
+        snprintf(err, cap, "asr: streaming frontend has no f32 pre_encoded "
+                           "output");
+        return -1;
+    }
+    if (!el || (el->dtype != ONNX_INT64 && el->dtype != ONNX_INT32)) {
+        snprintf(err, cap, "asr: streaming frontend has no encoded_lengths "
+                           "output");
+        return -1;
+    }
+    if (positive_dim(pe->dims[2])) {
+        if (a->enc_hidden && a->enc_hidden != (int)pe->dims[2]) {
+            snprintf(err, cap, "asr: frontend hidden %lld disagrees with %d",
+                     (long long)pe->dims[2], a->enc_hidden);
+            return -1;
+        }
+        a->enc_hidden = (int)pe->dims[2];
+    }
+    const char *skip[2] = { a->in_feat, a->in_len };
+    return validate_state_contract(m, skip, 2, "frontend", err, cap);
+}
+
+static int validate_stream_step(AsrEngine *a, char *err, size_t cap) {
+    const OnnxModel *m = a->pipe.model;
+    const OnnxValue *ifeat = find_value(m->inputs, m->n_inputs, a->in_feat);
+    const OnnxValue *ilen = find_value(m->inputs, m->n_inputs, a->in_len);
+    const OnnxValue *ictx = find_value(m->inputs, m->n_inputs,
+                                       "context_frames");
+    if (!ifeat || !ilen || !ictx) {
+        snprintf(err, cap, "asr: streaming step has no '%s'/'%s'/"
+                           "'context_frames' inputs",
+                 a->in_feat, a->in_len);
+        return -1;
+    }
+    if (ifeat->dtype != ONNX_FLOAT || ifeat->n_dims != 3 ||
+        ilen->dtype != ONNX_INT64 || ictx->dtype != ONNX_INT64) {
+        snprintf(err, cap, "asr: streaming step has unexpected input dtypes");
+        return -1;
+    }
+    if (positive_dim(ifeat->dims[2]) && a->enc_hidden &&
+        ifeat->dims[2] != a->enc_hidden) {
+        snprintf(err, cap, "asr: step input hidden %lld disagrees with %d",
+                 (long long)ifeat->dims[2], a->enc_hidden);
+        return -1;
+    }
+    const OnnxValue *eo = find_value(m->outputs, m->n_outputs, a->out_logits);
+    const OnnxValue *el = find_value(m->outputs, m->n_outputs, a->out_len);
+    if (!eo || eo->dtype != ONNX_FLOAT || eo->n_dims != 3) {
+        snprintf(err, cap, "asr: streaming step has no f32 3-D '%s' output",
+                 a->out_logits);
+        return -1;
+    }
+    if (!el || (el->dtype != ONNX_INT64 && el->dtype != ONNX_INT32)) {
+        snprintf(err, cap, "asr: streaming step has no '%s' length output",
+                 a->out_len);
+        return -1;
+    }
+    const char *skip[3] = { a->in_feat, a->in_len, "context_frames" };
+    return validate_state_contract(m, skip, 3, "step", err, cap);
+}
+
 static int validate_decoder(AsrEngine *a, char *err, size_t cap) {
     const OnnxModel *m = a->dec_pipe.model;
+    const char *h_in = a->streaming ? "hi" : "h.1";
+    const char *c_in = a->streaming ? "ci" : "c.1";
+    const char *h_out = a->streaming ? "ho" : "h";
+    const char *c_out = a->streaming ? "co" : "c";
     const OnnxValue *ix = find_value(m->inputs, m->n_inputs, "x");
-    const OnnxValue *ih = find_value(m->inputs, m->n_inputs, "h.1");
-    const OnnxValue *ic = find_value(m->inputs, m->n_inputs, "c.1");
+    const OnnxValue *ih = find_value(m->inputs, m->n_inputs, h_in);
+    const OnnxValue *ic = find_value(m->inputs, m->n_inputs, c_in);
     const OnnxValue *od = find_value(m->outputs, m->n_outputs, "dec");
-    const OnnxValue *oh = find_value(m->outputs, m->n_outputs, "h");
-    const OnnxValue *oc = find_value(m->outputs, m->n_outputs, "c");
+    const OnnxValue *oh = find_value(m->outputs, m->n_outputs, h_out);
+    const OnnxValue *oc = find_value(m->outputs, m->n_outputs, c_out);
     if (!ix || !ih || !ic) {
-        snprintf(err, cap, "asr: RNN-T decoder graph has no 'x'/'h.1'/'c.1' inputs");
+        snprintf(err, cap, "asr: RNN-T decoder graph has no 'x'/'%s'/'%s' "
+                           "inputs", h_in, c_in);
         return -1;
     }
     if (!od || !oh || !oc) {
-        snprintf(err, cap, "asr: RNN-T decoder graph has no 'dec'/'h'/'c' outputs");
+        snprintf(err, cap, "asr: RNN-T decoder graph has no 'dec'/'%s'/'%s' "
+                           "outputs", h_out, c_out);
         return -1;
     }
     if (ix->dtype != ONNX_INT64 || ih->dtype != ONNX_FLOAT ||
@@ -472,11 +687,11 @@ static int validate_decoder(AsrEngine *a, char *err, size_t cap) {
         return -1;
     }
     int hd = 0;
-    if (unify_dim("decoder h.1 hidden", hd, ih->dims[2], &hd, err, cap) ||
-        unify_dim("decoder c.1 hidden", hd, ic->dims[2], &hd, err, cap) ||
+    if (unify_dim("decoder h input hidden", hd, ih->dims[2], &hd, err, cap) ||
+        unify_dim("decoder c input hidden", hd, ic->dims[2], &hd, err, cap) ||
         unify_dim("decoder dec hidden", hd, od->dims[2], &hd, err, cap) ||
-        unify_dim("decoder h hidden", hd, oh->dims[2], &hd, err, cap) ||
-        unify_dim("decoder c hidden", hd, oc->dims[2], &hd, err, cap))
+        unify_dim("decoder h output hidden", hd, oh->dims[2], &hd, err, cap) ||
+        unify_dim("decoder c output hidden", hd, oc->dims[2], &hd, err, cap))
         return -1;
     // GigaAM-v4's prediction network uses 320; keep that fallback for graphs
     // exported with every dimension symbolic.
@@ -545,9 +760,20 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     // it the historical GigaAM names apply, so existing installs are untouched.
     if (pipeline_resolve_kind(&a->pipe, "asr", m, err, cap)) goto bad;
     m = a->pipe.graph;
+    const char *mfront = manifest_get(&a->pipe.mf, "frontend");
+    if (mfront && *mfront) {
+        a->streaming = 1;
+        model_side_path(a->pipe.root, mfront, a->front_pipe.graph,
+                        sizeof a->front_pipe.graph);
+        if (!model_exists(a->front_pipe.graph)) {
+            snprintf(err, cap, "asr: no streaming frontend graph at %s",
+                     a->front_pipe.graph);
+            goto bad;
+        }
+    }
     const char *md = manifest_get(&a->pipe.mf, "decoder");
     const char *mj = manifest_get(&a->pipe.mf, "joint");
-    if ((md && *md) || (mj && *mj) || base_has_rnnt(m))
+    if (a->streaming || (md && *md) || (mj && *mj) || base_has_rnnt(m))
         a->mode = ASR_MODE_RNNT;
     else
         a->mode = ASR_MODE_CTC;
@@ -565,29 +791,47 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     } else {
         v_ = manifest_get(&a->pipe.mf, "audio_input");
         snprintf(a->in_feat, sizeof a->in_feat, "%s",
-                 v_ && *v_ ? v_ : "audio_signal");
+                 v_ && *v_ ? v_ : (a->streaming ? "features" : "audio_signal"));
         v_ = manifest_get(&a->pipe.mf, "length_input");
-        snprintf(a->in_len, sizeof a->in_len, "%s", v_ && *v_ ? v_ : "length");
+        snprintf(a->in_len, sizeof a->in_len, "%s",
+                 v_ && *v_ ? v_ :
+                 (a->streaming ? "feature_lengths" : "length"));
         v_ = manifest_get(&a->pipe.mf, "encoded_output");
         if (!v_ || !*v_) v_ = manifest_get(&a->pipe.mf, "logits_output");
         snprintf(a->out_logits, sizeof a->out_logits, "%s",
                  v_ && *v_ ? v_ : "encoded");
         v_ = manifest_get(&a->pipe.mf, "lengths_output");
         snprintf(a->out_len, sizeof a->out_len, "%s",
-                 v_ && *v_ ? v_ : "encoded_len");
+                 v_ && *v_ ? v_ : (a->streaming ? "encoded_lengths"
+                                                : "encoded_len"));
         int mt = manifest_int(&a->pipe.mf, "max_tokens_per_step", 10);
         if (mt < 1) mt = 1;
         if (mt > 1024) mt = 1024;
         a->max_tokens_per_step = mt;
+        if (a->streaming) {
+            int ms = manifest_int(&a->pipe.mf, "future_context_ms", 640);
+            if (ms < 40 || ms > 8000 || ms % 40) {
+                snprintf(err, cap, "asr: future_context_ms %d must be a "
+                                   "positive multiple of 40 (40..8000)", ms);
+                goto bad;
+            }
+            a->stream_context_frames = ms / 40;
+        }
 
         if (md && *md)
             model_side_path(a->pipe.root, md, a->dec_pipe.graph,
+                            sizeof a->dec_pipe.graph);
+        else if (a->streaming)
+            model_side_path(a->pipe.root, "decoder.onnx", a->dec_pipe.graph,
                             sizeof a->dec_pipe.graph);
         else
             model_side_path(a->pipe.root, "v4_rnnt_e2e_decoder.int8.onnx",
                             a->dec_pipe.graph, sizeof a->dec_pipe.graph);
         if (mj && *mj)
             model_side_path(a->pipe.root, mj, a->joint_pipe.graph,
+                            sizeof a->joint_pipe.graph);
+        else if (a->streaming)
+            model_side_path(a->pipe.root, "joint.onnx", a->joint_pipe.graph,
                             sizeof a->joint_pipe.graph);
         else
             model_side_path(a->pipe.root, "v4_rnnt_e2e_joint.int8.onnx",
@@ -617,6 +861,13 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         const char *ev = getenv("KEPLER_ASR_VOCAB");
         if (ev && *ev) {
             v = ev;
+        } else if (a->streaming) {
+            char sib[512];
+            model_side_path(a->pipe.root, "pieces.txt", sib, sizeof sib);
+            if (model_exists(sib)) {
+                snprintf(fpath, sizeof fpath, "%s", sib);
+                v = fpath;
+            }
         } else if (a->mode == ASR_MODE_RNNT) {
             char sib[512];
             model_side_path(a->pipe.root, "v4_rnnt_e2e_vocab.txt", sib,
@@ -660,6 +911,11 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
 
     if (pipeline_open_kind(&a->pipe, "asr", err, cap)) goto bad;
     if (validate_encoder(a, err, cap)) goto bad;
+    if (a->streaming) {
+        if (pipeline_open_kind(&a->front_pipe, "asr", err, cap)) goto bad;
+        if (validate_stream_frontend(a, err, cap)) goto bad;
+        if (validate_stream_step(a, err, cap)) goto bad;
+    }
     if (load_vocab(a, v, err, cap)) goto bad;
     if (builtin_mel ? load_mel_builtin(a, err, cap)
                     : load_mel(a, melp, err, cap)) goto bad;
@@ -677,12 +933,14 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
         snprintf(s.file, sizeof s.file, "%s", m);
         snprintf(s.backend, sizeof s.backend, "%s",
                  ox_backend_name(a->pipe.exec) ? "gpu" : "cpu");
-        snprintf(s.caps, sizeof s.caps, "transcribe");
+        snprintf(s.caps, sizeof s.caps, "%s",
+                 a->streaming ? "transcribe,stream" : "transcribe");
         s.weights_mb = slot_file_mb(m);
         if (a->mode == ASR_MODE_RNNT) {
             s.weights_mb += slot_file_mb(a->dec_pipe.graph);
             s.weights_mb += slot_file_mb(a->joint_pipe.graph);
         }
+        if (a->streaming) s.weights_mb += slot_file_mb(a->front_pipe.graph);
         s.ram_mb = s.weights_mb;
         s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
         a->ram_mb = s.ram_mb;
@@ -707,6 +965,7 @@ void asr_close(AsrEngine *a) {
     free(a->mel);
     pipeline_close(&a->joint_pipe);
     pipeline_close(&a->dec_pipe);
+    pipeline_close(&a->front_pipe);
     pipeline_close(&a->pipe);
     free(a);
 }
@@ -715,6 +974,7 @@ int asr_ready(const AsrEngine *a) {
     if (!a || !a->pipe.exec || !a->mel || !a->tok || a->ntok <= 0) return 0;
     if (a->mode == ASR_MODE_RNNT &&
         (!a->dec_pipe.exec || !a->joint_pipe.exec)) return 0;
+    if (a->streaming && !a->front_pipe.exec) return 0;
     return 1;
 }
 
@@ -744,12 +1004,24 @@ const char *asr_mel_path(const AsrEngine *a) {
     return a && a->mel_path[0] ? a->mel_path : NULL;
 }
 
+int asr_streaming(const AsrEngine *a) { return a ? a->streaming : 0; }
+
+const char *asr_frontend_path(const AsrEngine *a) {
+    return a && a->streaming && a->front_pipe.graph[0]
+           ? a->front_pipe.graph : NULL;
+}
+
+int asr_stream_context_ms(const AsrEngine *a) {
+    return a && a->streaming ? a->stream_context_frames * 40 : 0;
+}
+
 long long asr_ram_mb(const AsrEngine *a) { return a ? a->ram_mb : 0; }
 
 long long asr_vram_mb(const AsrEngine *a) {
     if (!a || !a->pipe.exec) return 0;
     long long mb = a->vram_peak_mb;
     size_t bytes = ox_dev_bytes(a->pipe.exec);
+    if (a->front_pipe.exec) bytes += ox_dev_bytes(a->front_pipe.exec);
     long long live = (long long)((bytes + ((1ull << 20) - 1)) >> 20);
     return mb > live ? mb : live;
 }
@@ -933,12 +1205,24 @@ fail:
     return NULL;
 }
 
+// Implemented after the AsrStream state machine below.
+static char *stream_transcribe_pcm(AsrEngine *a, const float *pcm, long n,
+                                   char *err, size_t cap);
+
 // Run the encoder graph (and for RNN-T the transducer loop) on 16 kHz mono
 // float PCM. Shared by the WAV path and the windowed streaming path.
 static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                             char *err, size_t cap) {
     if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
     int timing = getenv("ASR_TIMING") != NULL;
+    if (a->streaming) {
+        double t0 = kllm_now_ms();
+        char *txt = stream_transcribe_pcm(a, pcm, n, err, cap);
+        if (txt && timing)
+            fprintf(stderr, "[asr_t] stream %.3f s\n",
+                    (kllm_now_ms() - t0) / 1000.0);
+        return txt;
+    }
     struct timespec t0, t1, t2, t3, t4;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int T = 0;
@@ -1057,6 +1341,12 @@ char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {
 #define ASR_STREAM_MATCH_MAX  12
 #define ASR_STREAM_HOLD_WORDS 2
 
+typedef struct AsrStreamNative AsrStreamNative;
+static void stream_native_free(AsrStreamNative *n);
+static int  stream_native_init(AsrStream *s, char *err, size_t cap);
+static int  stream_native_ready(const AsrStream *s, int final);
+static char *stream_native_update(AsrStream *s, int final, char *err, size_t cap);
+
 struct AsrStream {
     AsrEngine *a;
     float *pcm;
@@ -1064,6 +1354,7 @@ struct AsrStream {
     long next_end;             // sample count that triggers the next window
     char **words;              // committed complete words (owned strings)
     int nwords, wcap;
+    AsrStreamNative *nat;      // stateful streaming state, when supported
 };
 
 AsrStream *asr_stream_open(AsrEngine *a, char *err, size_t cap) {
@@ -1072,6 +1363,10 @@ AsrStream *asr_stream_open(AsrEngine *a, char *err, size_t cap) {
     if (!s) { snprintf(err, cap, "asr: oom"); return NULL; }
     s->a = a;
     s->next_end = (long)ASR_RATE * ASR_STREAM_FIRST_MS / 1000;
+    if (a->streaming && stream_native_init(s, err, cap)) {
+        free(s);
+        return NULL;
+    }
     return s;
 }
 
@@ -1079,20 +1374,33 @@ void asr_stream_close(AsrStream *s) {
     if (!s) return;
     for (int i = 0; i < s->nwords; i++) free(s->words[i]);
     free(s->words);
+    stream_native_free(s->nat);
     free(s->pcm);
     free(s);
 }
 
+static int stream_pcm_reserve(AsrStream *s, long add) {
+    if (s->n + add <= s->cap) return 0;
+    long cap = s->cap ? s->cap : (long)ASR_RATE * 8;
+    while (cap < s->n + add) cap *= 2;
+    float *np = realloc(s->pcm, sizeof(float) * (size_t)cap);
+    if (!np) return -1;
+    s->pcm = np;
+    s->cap = cap;
+    return 0;
+}
+
+static int stream_pcm_push_float(AsrStream *s, const float *pcm, long n) {
+    if (!s || !pcm || n <= 0) return 0;
+    if (stream_pcm_reserve(s, n)) return -1;
+    memcpy(s->pcm + s->n, pcm, sizeof(float) * (size_t)n);
+    s->n += n;
+    return 0;
+}
+
 int asr_stream_push(AsrStream *s, const short *pcm, int n) {
     if (!s || !pcm || n <= 0) return 0;
-    if (s->n + n > s->cap) {
-        long cap = s->cap ? s->cap : (long)ASR_RATE * 8;
-        while (cap < s->n + n) cap *= 2;
-        float *np = realloc(s->pcm, sizeof(float) * (size_t)cap);
-        if (!np) return -1;
-        s->pcm = np;
-        s->cap = cap;
-    }
+    if (stream_pcm_reserve(s, n)) return -1;
     for (int i = 0; i < n; i++) s->pcm[s->n + i] = (float)pcm[i] / 32768.0f;
     s->n += n;
     return 0;
@@ -1100,6 +1408,7 @@ int asr_stream_push(AsrStream *s, const short *pcm, int n) {
 
 int asr_stream_ready(const AsrStream *s, int final) {
     if (!s) return 0;
+    if (s->a->streaming) return stream_native_ready(s, final);
     if (final) return s->n > 0;
     return s->n >= s->next_end;
 }
@@ -1210,6 +1519,8 @@ static char *stream_render(const AsrStream *s, char **tail, int ntail) {
 // overlapping window can replace it if the window edge cut the word.
 char *asr_stream_update(AsrStream *s, int final, char *err, size_t cap) {
     if (!s) { snprintf(err, cap, "asr: no stream"); return NULL; }
+    if (s->a->streaming)
+        return stream_native_update(s, final, err, cap);
     if (s->n <= 0) return strdup("");
     long end = s->n;
     long win = (long)ASR_RATE * ASR_STREAM_WINDOW_MS / 1000;
@@ -1276,4 +1587,500 @@ char *asr_stream_update(AsrStream *s, int final, char *err, size_t cap) {
         s->next_end = end + (long)ASR_RATE * ASR_STREAM_STRIDE_MS / 1000;
     }
     return out;
+}
+
+// ---- stateful streaming RNN-T ---------------------------------------------
+//
+// The streaming package splits GigaAM-v4 into a stateful feature frontend, a
+// cached encoder step and a persistent decoder/joint. Audio mel frames are
+// collected to whole chunks of 4 * context frames (64 mel frames at the
+// 640 ms context); each chunk runs frontend -> step -> greedy transducer over
+// its encoded frames, carrying every next_* state back into the next call.
+// On the final flush any remaining frames go through as one padded chunk with
+// the actual length in feature_lengths.
+
+typedef struct StreamSlot {
+    char in[96];
+    char out[96];
+    int dtype;
+    int ndim;
+    int64_t dims[8];
+    size_t bytes;
+    void *buf;
+} StreamSlot;
+
+struct AsrStreamNative {
+    StreamSlot *front;
+    int nfront;
+    StreamSlot *step;
+    int nstep;
+    float *dec_h, *dec_c, *dec_out;
+    float *enc_frame;
+    size_t enc_cap;
+    int dec_have;
+    int64_t last_token;
+    float *pending;            // [ASR_NMEL][pending_cap] mel-major
+    int pending_n, pending_cap;
+    int mel_next;              // next mel frame index to extract from pcm
+    char *text;                // raw cumulative decoded text
+    size_t text_n, text_cap;
+    int done;                  // final flush already performed
+};
+
+static int stream_slots_build(StreamSlot **out, int *nout, const OnnxModel *m,
+                              const char *const *skip, int nskip,
+                              char *err, size_t cap) {
+    StreamSlot *v = calloc((size_t)m->n_inputs, sizeof *v);
+    if (!v) { snprintf(err, cap, "asr: oom"); return -1; }
+    int n = 0;
+    for (int i = 0; i < m->n_inputs; i++) {
+        const OnnxValue *iv = &m->inputs[i];
+        int is_skip = 0;
+        for (int k = 0; k < nskip; k++)
+            if (skip[k] && iv->name && !strcmp(iv->name, skip[k])) is_skip = 1;
+        if (is_skip) continue;
+        StreamSlot *s = &v[n];
+        if (!iv->name || snprintf(s->in, sizeof s->in, "%s", iv->name) >=
+                         (int)sizeof s->in ||
+            snprintf(s->out, sizeof s->out, "next_%s", iv->name) >=
+                         (int)sizeof s->out) {
+            snprintf(err, cap, "asr: streaming state name is too long");
+            goto bad;
+        }
+        s->dtype = iv->dtype;
+        s->ndim = iv->n_dims;
+        size_t nelem = 1;
+        for (int d = 0; d < iv->n_dims; d++) {
+            if (iv->dims[d] <= 0) {
+                snprintf(err, cap, "asr: streaming state '%s' has a dynamic "
+                                   "dimension", iv->name);
+                goto bad;
+            }
+            s->dims[d] = iv->dims[d];
+            nelem *= (size_t)iv->dims[d];
+        }
+        s->bytes = nelem * (size_t)onnx_dtype_size(iv->dtype);
+        s->buf = calloc(1, s->bytes ? s->bytes : 1);
+        if (!s->buf) { snprintf(err, cap, "asr: oom"); goto bad; }
+        n++;
+    }
+    *out = v;
+    *nout = n;
+    return 0;
+bad:
+    for (int i = 0; i < n; i++) free(v[i].buf);
+    free(v);
+    return -1;
+}
+
+static void stream_slots_free(StreamSlot *v, int n) {
+    if (!v) return;
+    for (int i = 0; i < n; i++) free(v[i].buf);
+    free(v);
+}
+
+static int stream_bind_slots(OnnxExec *x, StreamSlot *v, int n,
+                             char *err, size_t cap) {
+    for (int i = 0; i < n; i++) {
+        if (ox_set_input(x, v[i].in, v[i].dtype, v[i].dims, v[i].ndim,
+                         v[i].buf)) {
+            snprintf(err, cap, "asr: cannot bind streaming state '%s'",
+                     v[i].in);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int stream_copy_next(OnnxExec *x, StreamSlot *v, int n,
+                            char *err, size_t cap) {
+    for (int i = 0; i < n; i++) {
+        const OtTensor *t = ox_get(x, v[i].out);
+        if (!t || t->dtype != v[i].dtype || t->nelem == 0 ||
+            t->nelem * (size_t)onnx_dtype_size(t->dtype) != v[i].bytes) {
+            snprintf(err, cap, "asr: streaming state output '%s' has an "
+                               "unexpected shape", v[i].out);
+            return -1;
+        }
+        memcpy(v[i].buf, t->data, v[i].bytes);
+    }
+    return 0;
+}
+
+static int stream_text_append(AsrStreamNative *n, const char *s) {
+    size_t add = strlen(s);
+    if (n->text_n + add + 1 > n->text_cap) {
+        size_t nc = n->text_cap ? n->text_cap : 256;
+        while (nc < n->text_n + add + 1) nc *= 2;
+        char *nt = realloc(n->text, nc);
+        if (!nt) return -1;
+        n->text = nt;
+        n->text_cap = nc;
+    }
+    memcpy(n->text + n->text_n, s, add);
+    n->text_n += add;
+    n->text[n->text_n] = 0;
+    return 0;
+}
+
+static char *stream_text_render(const AsrStreamNative *n) {
+    const char *p = n->text ? n->text : "";
+    while (*p == ' ') p++;
+    return strdup(p);
+}
+
+static int stream_pending_reserve(AsrStreamNative *n, int need) {
+    if (need <= n->pending_cap) return 0;
+    int nc = n->pending_cap ? n->pending_cap : 64;
+    while (nc < need) nc *= 2;
+    float *np = calloc((size_t)ASR_NMEL * (size_t)nc, sizeof(float));
+    if (!np) return -1;
+    for (int m = 0; m < ASR_NMEL; m++)
+        if (n->pending_n)
+            memcpy(np + (size_t)m * (size_t)nc,
+                   n->pending + (size_t)m * (size_t)n->pending_cap,
+                   sizeof(float) * (size_t)n->pending_n);
+    free(n->pending);
+    n->pending = np;
+    n->pending_cap = nc;
+    return 0;
+}
+
+static int stream_pending_add(AsrStreamNative *n, const float *feat, int T) {
+    if (T <= 0) return 0;
+    if (stream_pending_reserve(n, n->pending_n + T)) return -1;
+    for (int m = 0; m < ASR_NMEL; m++)
+        memcpy(n->pending + (size_t)m * (size_t)n->pending_cap +
+                   (size_t)n->pending_n,
+               feat + (size_t)m * (size_t)T,
+               sizeof(float) * (size_t)T);
+    n->pending_n += T;
+    return 0;
+}
+
+static void stream_pending_shift(AsrStreamNative *n, int take) {
+    int remain = n->pending_n - take;
+    if (remain < 0) remain = 0;
+    for (int m = 0; m < ASR_NMEL; m++)
+        if (remain)
+            memmove(n->pending + (size_t)m * (size_t)n->pending_cap,
+                    n->pending + (size_t)m * (size_t)n->pending_cap +
+                        (size_t)take,
+                    sizeof(float) * (size_t)remain);
+    n->pending_n = remain;
+}
+
+static int stream_extract_mel(AsrStream *s) {
+    AsrStreamNative *nat = s->nat;
+    if (s->n < ASR_NFFT) return 0;
+    int T_now = (int)((s->n - ASR_NFFT) / ASR_HOP + 1);
+    if (T_now <= nat->mel_next) return 0;
+    long off = (long)nat->mel_next * ASR_HOP;
+    long avail = s->n - off;
+    int Tnew = 0;
+    float *feat = features(s->a, s->pcm + off, avail, &Tnew);
+    if (!feat || Tnew <= 0) { free(feat); return -1; }
+    int rc = stream_pending_add(nat, feat, Tnew);
+    free(feat);
+    if (rc) return -1;
+    nat->mel_next += Tnew;
+    return 0;
+}
+
+static int stream_run_chunk(AsrStream *s, int n, int physical,
+                            char *err, size_t cap) {
+    AsrStream *st = s;
+    AsrEngine *a = st->a;
+    AsrStreamNative *nat = st->nat;
+    int chunk = a->stream_context_frames;
+    int Hd = a->dec_hidden;
+    float *fbuf = calloc((size_t)ASR_NMEL * (size_t)physical, sizeof(float));
+    if (!fbuf) { snprintf(err, cap, "asr: oom"); return -1; }
+    for (int m = 0; m < ASR_NMEL; m++)
+        memcpy(fbuf + (size_t)m * (size_t)physical,
+               nat->pending + (size_t)m * (size_t)nat->pending_cap,
+               sizeof(float) * (size_t)n);
+    stream_pending_shift(nat, n);
+
+    // ---- frontend: padded chunk + actual frame count -> pre_encoded ------
+    int64_t df[3] = { 1, ASR_NMEL, physical };
+    int64_t dl[1] = { 1 };
+    int64_t len = n;
+    OnnxExec *fx = a->front_pipe.exec;
+    if (ox_set_input(fx, a->in_feat, ONNX_FLOAT, df, 3, fbuf) ||
+        ox_set_input(fx, a->in_len, ONNX_INT64, dl, 1, &len) ||
+        stream_bind_slots(fx, nat->front, nat->nfront, err, cap)) {
+        free(fbuf);
+        if (err[0] == 0)
+            snprintf(err, cap, "asr: cannot bind streaming frontend inputs");
+        return -1;
+    }
+    free(fbuf);
+    ox_reset_peak(fx);
+    og_dev_peak_reset();
+    if (ox_run(fx, err, cap)) return -1;
+    const OtTensor *pe = ox_get(fx, "pre_encoded");
+    const OtTensor *fl = ox_get(fx, "encoded_lengths");
+    if (!pe || pe->dtype != ONNX_FLOAT || pe->ndim != 3 ||
+        !fl || (fl->dtype != ONNX_INT32 && fl->dtype != ONNX_INT64) ||
+        fl->nelem < 1) {
+        snprintf(err, cap, "asr: streaming frontend returned unexpected outputs");
+        return -1;
+    }
+    int64_t flen = fl->dtype == ONNX_INT32
+                   ? (int64_t)*(const int32_t *)fl->data
+                   : *(const int64_t *)fl->data;
+    int64_t front_len_val = flen;
+    // Preserve the encoded tensor shape/data while binding to the step graph:
+    // ox_set_input copies, so collect shape and copy before rebinding.
+    int64_t fdims[8];
+    int fndim = pe->ndim;
+    if (fndim > 8) fndim = 8;
+    for (int d = 0; d < fndim; d++) fdims[d] = pe->dim[d];
+    size_t felem = pe->nelem;
+    float *fdata = malloc(felem * sizeof(float));
+    if (!fdata) { snprintf(err, cap, "asr: oom"); return -1; }
+    memcpy(fdata, pe->data, felem * sizeof(float));
+    if (stream_copy_next(fx, nat->front, nat->nfront, err, cap)) {
+        free(fdata);
+        return -1;
+    }
+
+    // ---- cached encoder step ----------------------------------------------
+    int64_t ctx = chunk;
+    OnnxExec *sx = a->pipe.exec;
+    if (ox_set_input(sx, a->in_feat, ONNX_FLOAT, fdims, fndim, fdata) ||
+        ox_set_input(sx, a->in_len, ONNX_INT64, dl, 1, &front_len_val) ||
+        ox_set_input(sx, "context_frames", ONNX_INT64, dl, 1, &ctx)) {
+        free(fdata);
+        snprintf(err, cap, "asr: cannot bind streaming step inputs");
+        return -1;
+    }
+    free(fdata);
+    if (stream_bind_slots(sx, nat->step, nat->nstep, err, cap)) return -1;
+    ox_reset_peak(sx);
+    og_dev_peak_reset();
+    if (ox_run(sx, err, cap)) return -1;
+    const OtTensor *enc = ox_get(sx, a->out_logits);
+    const OtTensor *elen = ox_get(sx, a->out_len);
+    if (!enc || enc->dtype != ONNX_FLOAT || enc->ndim != 3 ||
+        !elen || (elen->dtype != ONNX_INT32 && elen->dtype != ONNX_INT64) ||
+        elen->nelem < 1) {
+        snprintf(err, cap, "asr: streaming step returned unexpected outputs");
+        return -1;
+    }
+    int H = (int)enc->dim[1], Te = (int)enc->dim[2];
+    if (H <= 0 || Te < 0) {
+        snprintf(err, cap, "asr: streaming step returned invalid shape");
+        return -1;
+    }
+    int64_t L = elen->dtype == ONNX_INT32
+                ? (int64_t)*(const int32_t *)elen->data
+                : *(const int64_t *)elen->data;
+    if (L < 0) L = 0;
+    if (L > Te) L = Te;
+    if (enc->nelem < (size_t)H * (size_t)Te) {
+        snprintf(err, cap, "asr: streaming step output shape disagrees with "
+                           "its buffer");
+        return -1;
+    }
+    // Keep the encoder output before overwriting next_* state? State outputs
+    // are separate tensors; copying them does not touch `encoded`.
+    float *enc_copy = malloc((size_t)H * (size_t)(L ? L : 1) * sizeof(float));
+    if (!enc_copy) { snprintf(err, cap, "asr: oom"); return -1; }
+    for (int t = 0; t < (int)L; t++)
+        for (int i = 0; i < H; i++)
+            enc_copy[(size_t)t * (size_t)H + (size_t)i] =
+                ((const float *)enc->data)[(size_t)i * (size_t)Te + (size_t)t];
+    if (stream_copy_next(sx, nat->step, nat->nstep, err, cap)) {
+        free(enc_copy);
+        return -1;
+    }
+
+    // ---- greedy transducer with persistent decoder state -----------------
+    OnnxExec *dx = a->dec_pipe.exec;
+    OnnxExec *jx = a->joint_pipe.exec;
+    if (nat->enc_cap < (size_t)H) {
+        float *ne = realloc(nat->enc_frame, sizeof(float) * (size_t)H);
+        if (!ne) { free(enc_copy); snprintf(err, cap, "asr: oom"); return -1; }
+        nat->enc_frame = ne;
+        nat->enc_cap = (size_t)H;
+    }
+    int64_t xd[2] = { 1, 1 };
+    int64_t sd[3] = { 1, 1, Hd };
+    int64_t ed[3] = { 1, H, 1 };
+    int64_t dd[3] = { 1, Hd, 1 };
+    for (int t = 0; t < (int)L; t++) {
+        memcpy(nat->enc_frame, enc_copy + (size_t)t * (size_t)H,
+               sizeof(float) * (size_t)H);
+        int emitted = 0;
+        for (;;) {
+            if (!nat->dec_have) {
+                int64_t xval = nat->last_token;
+                if (ox_set_input(dx, "x", ONNX_INT64, xd, 2, &xval) ||
+                    ox_set_input(dx, "hi", ONNX_FLOAT, sd, 3, nat->dec_h) ||
+                    ox_set_input(dx, "ci", ONNX_FLOAT, sd, 3, nat->dec_c)) {
+                    free(enc_copy);
+                    snprintf(err, cap, "asr: cannot bind stream decoder inputs");
+                    return -1;
+                }
+                if (ox_run(dx, err, cap)) { free(enc_copy); return -1; }
+                const OtTensor *o0 = ox_get(dx, "dec");
+                const OtTensor *o1 = ox_get(dx, "ho");
+                const OtTensor *o2 = ox_get(dx, "co");
+                if (!o0 || !o1 || !o2 || o0->dtype != ONNX_FLOAT ||
+                    o1->dtype != ONNX_FLOAT || o2->dtype != ONNX_FLOAT ||
+                    o0->nelem != (size_t)Hd || o1->nelem != (size_t)Hd ||
+                    o2->nelem != (size_t)Hd) {
+                    free(enc_copy);
+                    snprintf(err, cap, "asr: stream decoder returned "
+                                       "unexpected tensors");
+                    return -1;
+                }
+                memcpy(nat->dec_out, o0->data, sizeof(float) * (size_t)Hd);
+                memcpy(nat->dec_h, o1->data, sizeof(float) * (size_t)Hd);
+                memcpy(nat->dec_c, o2->data, sizeof(float) * (size_t)Hd);
+                nat->dec_have = 1;
+            }
+            if (ox_set_input(jx, "enc", ONNX_FLOAT, ed, 3, nat->enc_frame) ||
+                ox_set_input(jx, "dec", ONNX_FLOAT, dd, 3, nat->dec_out)) {
+                free(enc_copy);
+                snprintf(err, cap, "asr: cannot bind stream joint inputs");
+                return -1;
+            }
+            if (ox_run(jx, err, cap)) { free(enc_copy); return -1; }
+            const OtTensor *jt = ox_get(jx, "joint");
+            if (!jt || jt->dtype != ONNX_FLOAT || jt->ndim != 4 ||
+                jt->nelem == 0) {
+                free(enc_copy);
+                snprintf(err, cap, "asr: stream joint returned unexpected output");
+                return -1;
+            }
+            int V = (int)jt->dim[3];
+            if (V <= 0 || (size_t)V > jt->nelem) {
+                free(enc_copy);
+                snprintf(err, cap, "asr: stream joint has invalid classes");
+                return -1;
+            }
+            if (a->blank < 0 || a->blank >= V) {
+                free(enc_copy);
+                snprintf(err, cap, "asr: stream blank %d outside classes %d",
+                         a->blank, V);
+                return -1;
+            }
+            const float *lp = jt->data;
+            int best = 0;
+            float bv = lp[0];
+            for (int k = 1; k < V; k++)
+                if (lp[k] > bv) { bv = lp[k]; best = k; }
+            if (best == a->blank) break;
+            const char *tok = (best < a->ntok && a->tok[best])
+                              ? a->tok[best] : "";
+            if (stream_text_append(nat, tok)) {
+                free(enc_copy);
+                snprintf(err, cap, "asr: oom");
+                return -1;
+            }
+            nat->last_token = best;
+            nat->dec_have = 0;
+            emitted++;
+            if (emitted >= a->max_tokens_per_step) break;
+        }
+    }
+    free(enc_copy);
+    return 0;
+}
+
+static int stream_native_init(AsrStream *s, char *err, size_t cap) {
+    AsrEngine *a = s->a;
+    AsrStreamNative *n = calloc(1, sizeof *n);
+    if (!n) { snprintf(err, cap, "asr: oom"); return -1; }
+    const char *fskip[2] = { a->in_feat, a->in_len };
+    const char *sskip[3] = { a->in_feat, a->in_len, "context_frames" };
+    if (stream_slots_build(&n->front, &n->nfront, a->front_pipe.model,
+                           fskip, 2, err, cap) ||
+        stream_slots_build(&n->step, &n->nstep, a->pipe.model,
+                           sskip, 3, err, cap)) {
+        stream_slots_free(n->front, n->nfront);
+        stream_slots_free(n->step, n->nstep);
+        free(n);
+        return -1;
+    }
+    int Hd = a->dec_hidden;
+    n->dec_h = calloc((size_t)Hd, sizeof(float));
+    n->dec_c = calloc((size_t)Hd, sizeof(float));
+    n->dec_out = calloc((size_t)Hd, sizeof(float));
+    n->last_token = a->blank;
+    n->text = calloc(1, 256);
+    n->text_cap = 256;
+    if (!n->dec_h || !n->dec_c || !n->dec_out || !n->text) {
+        stream_native_free(n);
+        snprintf(err, cap, "asr: oom");
+        return -1;
+    }
+    s->nat = n;
+    return 0;
+}
+
+static void stream_native_free(AsrStreamNative *n) {
+    if (!n) return;
+    stream_slots_free(n->front, n->nfront);
+    stream_slots_free(n->step, n->nstep);
+    free(n->dec_h); free(n->dec_c); free(n->dec_out);
+    free(n->enc_frame);
+    free(n->pending);
+    free(n->text);
+    free(n);
+}
+
+static int stream_native_ready(const AsrStream *s, int final) {
+    if (!s || !s->nat) return 0;
+    if (final) return !s->nat->done && s->n > 0;
+    int T_now = s->n >= ASR_NFFT
+                ? (int)((s->n - ASR_NFFT) / ASR_HOP + 1) : 0;
+    int available = s->nat->pending_n + (T_now - s->nat->mel_next);
+    int size = 4 * s->a->stream_context_frames;
+    return available >= size;
+}
+
+static char *stream_native_update(AsrStream *s, int final,
+                                  char *err, size_t cap) {
+    AsrEngine *a = s->a;
+    AsrStreamNative *nat = s->nat;
+    if (final && nat->done) return stream_text_render(nat);
+    if (stream_extract_mel(s)) {
+        snprintf(err, cap, "asr: oom");
+        return NULL;
+    }
+    int size = 4 * a->stream_context_frames;
+    while (nat->pending_n >= size) {
+        if (stream_run_chunk(s, size, size, err, cap)) return NULL;
+    }
+    if (final) {
+        if (nat->pending_n > 0) {
+            int n = nat->pending_n;
+            int physical = ((n + size - 1) / size) * size;
+            if (stream_run_chunk(s, n, physical, err, cap)) return NULL;
+        }
+        nat->done = 1;
+    }
+    char *out = stream_text_render(nat);
+    if (!out) snprintf(err, cap, "asr: oom");
+    return out;
+}
+
+// Whole-PCM helper for the WAV path when the engine is the streaming package:
+// run all chunks in order and return the final cumulative transcript.
+static char *stream_transcribe_pcm(AsrEngine *a, const float *pcm, long n,
+                                   char *err, size_t cap) {
+    AsrStream *st = asr_stream_open(a, err, cap);
+    if (!st) return NULL;
+    if (stream_pcm_push_float(st, pcm, n)) {
+        asr_stream_close(st);
+        snprintf(err, cap, "asr: oom");
+        return NULL;
+    }
+    char *txt = asr_stream_update(st, 1, err, cap);
+    asr_stream_close(st);
+    return txt;
 }

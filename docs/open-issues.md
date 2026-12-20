@@ -264,9 +264,31 @@
    живой `asr_native --model /tmp/rnnt-pkg-test` → `Привет, Мир, как
    дела?` (CNN/RNN-T, 2.84 с CPU, пик RSS 258 МБ), CTC-регрессия та же
    фраза, `test_voice_cli` + `test_pipeline` + `test_manifest` +
-   `test_model_dir` OK, `make test-fast` 63/63. Остались: потоковый
-   RNN-T/VAD GigaAM-v4 (инкрементальный декодер/стриминговые графы),
-   голосовые триггеры планировщика, плюс оставшиеся пункты ниже.
+   `test_model_dir` OK, `make test-fast` 63/63. Десятый срез — истинно
+   потоковый GigaAM-v4 RNN-T: в `src/asr.c`/`include/asr.h` добавлен
+   stateful-движок для четырёх графов (`frontend`/`step`/`decoder`/`joint`)
+   с переносом всех `next_*` состояний (`front_*`, `cache_0..53`,
+   `position`, `cache_valid`), постоянным состоянием decoder и накоплением
+   чанков `4×context` кадров мел (64 кадра = 640 мс контекста), финальным
+   дополненным хвостом с фактической `feature_lengths` и накопительными
+   партиалами из `AsrStream`; `asr_native --info` печатает `frontend` и
+   `context`. В `kepler voice` добавлен пакет `gigaam-v4-rnnt-stream`
+   (`Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx@8bfa195d…`): один tar-архив
+   250 695 680 Б, SHA-256 `819f8f3b…9ade13a5`, безопасная распаковка
+   ожидаемых обычных ustar-членов с проверкой SHA-256 каждого
+   (`frontend.onnx` 3 228 802 Б, `step.onnx` 240 140 760 Б, `decoder.onnx`
+   4 599 970 Б, `joint.onnx` 2 712 938 Б, `pieces.txt` 5 961 Б), атомарные
+   `.part`+`rename`, манифест с `frontend`/`future_context_ms: 640`/
+   `max_tokens_per_step: 3`/`vocab_format: lines`; `status`/`check`
+   показывают `streaming`/`frontend`/`context_ms`, алиасы
+   `stream`/`rnnt-stream`. Проверено: живой pull с локального зеркала
+   распаковал файлы с эталонными SHA, `asr_native --stream` на фразе
+   2.35 с выдал партиалы `""` → `Привет, мир` → `Привет, мир, как дела`
+   → `Привет, мир, как дела?` и итог `Привет, мир, как дела?` (~5.1 с CPU,
+   ~1.3 с/чанк), `test_voice_cli` все OK (dry-run архива, ошибки размера
+   и SHA, фикстуры streaming-статуса). Остались: нативный GigaAM VAD и
+   голосовые триггеры планировщика, ускорение CPU-шага потокового RNN-T,
+   плюс оставшиеся пункты ниже.
 5. **Контекст ОС и браузера.** Чтение дерева доступности ОС (AT-SPI2/D-Bus
    на Linux) и содержимого активного окна/элементов интерфейса как
    дополнение к скриншотам; развитие CDP-чтения (`read_page` уже читает

@@ -80,6 +80,7 @@ kepler voice list [--json]         # пакеты, размеры/статус �
 kepler voice check [asr|tts] [--json]  # 0 — готово, 1 — нет (причина в problem)
 kepler voice pull gigaam-v4-ctc    # GigaAM-v4 CTC int8 + словарь (ASR, ~250 МБ)
 kepler voice pull gigaam-v4-rnnt   # GigaAM-v4 RNN-T: encoder+decoder+joint (~252 МБ)
+kepler voice pull gigaam-v4-rnnt-stream  # потоковый RNN-T: tar ~251 МБ
 kepler voice pull ru-vits          # русский VITS, два голоса (TTS, ~51 МБ)
 kepler voice pull all [--dry-run] [--force] [--mirror URL]
 ```
@@ -90,6 +91,18 @@ kepler voice pull all [--dry-run] [--force] [--mirror URL]
 `v4_rnnt_encoder.int8.onnx` → `model.onnx`, отдельные
 `v4_rnnt_e2e_decoder.int8.onnx` (2.16 МБ), `v4_rnnt_e2e_joint.int8.onnx`
 (704 КБ) и словарь `v4_rnnt_e2e_vocab.txt` (1025 меток, `<blk>` = 1024).
+`gigaam-v4-rnnt-stream` — `Tdhdcd/gigaam-v4-rnnt-stream-int8-onnx@8bfa195d…`:
+один ustar-архив `gigaam-v4-rnnt-stream-int8.tar` (250 695 680 Б, SHA-256
+`819f8f3bf414c6316543119b3658c8d30d5eac038205f961d08c19518ade13a5`) с
+членами `frontend.onnx` (3 228 802 Б, `5fd2b06f…`), `step.onnx`
+(240 140 760 Б, `edbf6dea…`), `decoder.onnx` (4 599 970 Б, `087ea392…`),
+`joint.onnx` (2 712 938 Б, `4964b0a3…`), `pieces.txt` (5 961 Б, `73b3f2e0…`).
+`pull` скачивает архив во временный `.part`, проверяет его размер и
+SHA-256, распаковывает только ожидаемые обычные файлы (без путей наружу,
+ссылок и чужих членов) с проверкой SHA-256 каждого члена во временные
+`.part` и лишь затем переименовывает их; манифест пишет `frontend`,
+`graph: step.onnx`, `decoder`, `joint`, `vocab: pieces.txt`,
+`vocab_format: lines`, `future_context_ms: 640`, `max_tokens_per_step: 3`.
 `ru-vits` — `utrobinmv/tts_ru_free_hf_vits_low_multispeaker` (`0e9a3958…`,
 `model.onnx`, `vocab.json`, `config.json`). `pull` пишет `kepler.json`
 (`kind`, `family`, `graph`, `vocab`, `rate`/`text_profile`, а для RNN-T ещё
@@ -105,7 +118,10 @@ kepler voice pull all [--dry-run] [--force] [--mirror URL]
 матрица 64-mel (161×64) компилируется в бинарник, а `KEPLER_ASR_MEL` или
 `~/.local/share/kepler/asr/gigaam_v4_mel.f32` перекрывают её, если заданы.
 `kepler voice status`/`check` показывают режим (`mode`: `ctc` или `rnnt`) и
-для RNN-T проверяют ещё decoder и joint; `check` не запускает инференс.
+для RNN-T проверяют ещё decoder и joint; у потокового пакета также
+`streaming: true`, `frontend` и `context_ms`, а отсутствие любого из
+frontend/decoder/joint — понятная ошибка готовности; `check` не запускает
+инференс.
 `status`/`list` не загружают движки; готовность бэкендов (`KEPLER_ASR_GPU`,
 `KEPLER_TTS_GPU`) смотрите в `kepler debug`/`tools/onnx_probe`. Автопоиск
 установленного ASR выбирает `gigaam-v4-ctc` раньше `gigaam-v4-rnnt`;
@@ -113,7 +129,7 @@ kepler voice pull all [--dry-run] [--force] [--mirror URL]
 `KEPLER_ASR_ONNX=~/.local/share/kepler/asr/gigaam-v4-rnnt` или
 `tools/asr_native --model ~/.local/share/kepler/asr/gigaam-v4-rnnt`. Алиасы
 `pull`: `asr` = `gigaam-v4-ctc`, `rnnt` = `gigaam-v4-rnnt`,
-`tts` = `ru-vits`.
+`stream`/`rnnt-stream` = `gigaam-v4-rnnt-stream`, `tts` = `ru-vits`.
 
 ## Диагностика: `kepler debug`
 
@@ -1203,13 +1219,26 @@ seed        1234
   onnx-asr (состояние `h/c` и кэш выхода decoder переживают кадры, blank
   переиспользует кэш, не более `max_tokens_per_step` токенов на кадр,
   `▁` в словаре → пробел). Decoder и joint всегда открываются на CPU
-  (`pipeline_open_cpu`), энкодер следует `KEPLER_ASR_GPU`. В слот-реестр
+  (`pipeline_open_cpu`), энкодер следует `KEPLER_ASR_GPU`.
+  Потоковый пакет (`frontend` + `step` + `decoder` + `joint`, `vocab_format:
+  lines`, `future_context_ms`: 640) даёт настоящий инкрементальный тракт:
+  `AsrStream` копит 4×context кадров мел (64 кадра на чанк), гоняет
+  `frontend` (`front_*` состояния) → `step` (`cache_0..53`, `position`,
+  `cache_valid`, `context_frames`), переносит все `next_*`, затем жадно
+  декодирует кадры `encoded` с постоянными `hi/ci/dec` и публикует
+  накопительный текст; финальный хвост дополняется до кратного размера
+  чанка с фактической длиной в `feature_lengths`. `tools/asr_native --info`
+  печатает `frontend` и `context`; `asr_stream_update(..., final=1)` у
+  потокового движка проходит тот же тракт и возвращает итоговый текст. В слот-реестр
   пишется суммарный размер трёх графов. `kepler voice status|check`
   проверяет этот набор до запуска движка. `tools/asr_native FILE.wav
   [--stream] [--info]`, `ASR_STREAM_SHOW=1`; `KEPLER_ASR_GPU=1/0` (иначе
   `KEPLER_ONNX_GPU`), `OX_PROF=1`, `ASR_TIMING=1` (для RNN-T печатает
   `T`, `Tenc`, `len`, `tokens`). На GT 740M фраза 4.5 с — ~1 с GPU / ~5 с
-  CPU (было ~173 с); RNN-T CPU на фразе 2.35 с — ~2.9 с, пик RSS ~258 МБ.
+  CPU (было ~173 с); RNN-T CPU на фразе 2.35 с — ~2.9 с, пик RSS ~258 МБ;
+  потоковый RNN-T CPU (640 мс контекст, 4 чанка) — ~5.1 с, партиалы
+  `""` → `Привет, мир` → `Привет, мир, как дела` → `Привет, мир, как дела?`
+  на 0.7/1.3/1.9/2.4 с аудио.
 - Нативный TTS: VITS на том же ONNX-исполнителе. По умолчанию
   мультиспикерный `ru_vits` (`model.onnx`, `vocab.json`, `config.json` в
   `~/.local/share/kepler/tts/ru_vits` или `KEPLER_TTS_ONNX/VOCAB/CONFIG`);
