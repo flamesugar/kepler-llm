@@ -49,7 +49,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/asr.c src/tts.c src/tts_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
+SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/gigaam_mel.c src/asr.c src/vad.c src/tts.c src/tts_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
 SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/runtime_gpu.c src/runtime_snap.c src/runtime_spec.c src/runtime_media.c src/ngram.c src/chat.c src/chat_render.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/gpu_stream.c src/gpu_split.c src/vision.c src/vision_image.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c src/audio_gemma4_mel.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -115,7 +115,7 @@ SMRW     ?= 2:32
 
 # Production binaries built by default. Tests are built on demand by
 # `make test-fast`, `make test`, `make tests` or a specific tests/test_* target.
-TOOLS      := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tools/lint_ptx tools/bench_bw tools/sweep_model tools/budget tools/asr_native tools/tts_native
+TOOLS      := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tools/lint_ptx tools/bench_bw tools/sweep_model tools/budget tools/asr_native tools/tts_native tools/vad_probe
 TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
               tests/test_kepler_cpp tests/bench_prefill
 
@@ -241,6 +241,9 @@ tools/onnx_run: tools/onnx_run.c src/onnx.o src/onnx_exec.o src/onnx_exec_cpu.o 
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/asr_native: tools/asr_native.c $(OBJ_CORE) src/audio_capture.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/vad_probe: tools/vad_probe.c $(OBJ_CORE) src/audio_capture.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine_worker: tools/engine_worker.c src/engine_worker.o $(OBJ_MODEL) $(OBJ_CORE)

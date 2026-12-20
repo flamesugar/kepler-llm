@@ -5,7 +5,7 @@
 // graph on src/onnx_exec.c -> greedy CTC decode with the model vocabulary.
 // No onnxruntime, no Python in the working path.
 #include "asr.h"
-#include "asr_mel_data.h"
+#include "gigaam_mel.h"
 #include "wav_util.h"
 #include "manifest.h"
 #include "families.h"
@@ -34,12 +34,12 @@
 #endif
 
 #define ASR_RATE    16000
-#define ASR_NFFT    320      // 16000/50: GigaAM-v4 window, also FFT length
-#define ASR_HOP     160
-#define ASR_NBINS   161      // ASR_NFFT/2 + 1
-#define ASR_NMEL    64
-#define ASR_FLOOR   1e-9f
-#define ASR_CEIL    1e9f
+#define ASR_NFFT    GIGAAM_NFFT    // 16000/50: GigaAM-v4 window, also FFT length
+#define ASR_HOP     GIGAAM_HOP
+#define ASR_NBINS   GIGAAM_NBINS   // ASR_NFFT/2 + 1
+#define ASR_NMEL    GIGAAM_NMEL
+#define ASR_FLOOR   GIGAAM_FLOOR
+#define ASR_CEIL    GIGAAM_CEIL
 
 struct AsrEngine {
     OnnxPipeline pipe;       // CTC graph, RNN-T encoder, or streaming step
@@ -52,12 +52,10 @@ struct AsrEngine {
     int max_tokens_per_step; // RNN-T: cap on tokens emitted at one frame
     int dec_hidden;          // RNN-T: prediction hidden size (320)
     int enc_hidden;          // RNN-T: encoder hidden size (0 if dynamic)
-    float *mel;              // [ASR_NBINS][ASR_NMEL], k-major
+    GigaamMel melbank;       // embedded/explicit 161x64 filterbank + DFT tables
     char **tok;              // vocabulary, index -> UTF-8 string
     int ntok;
     int blank;               // CTC/RNN-T blank index
-    double *ct[ASR_NFFT];    // cos/sin twiddles for a 320-point DFT
-    double *st[ASR_NFFT];
     char in_feat[64];        // graph edge names (kepler.json or default)
     char in_len[64];
     char out_logits[64];     // CTC log-probs, or RNN-T encoder output
@@ -254,64 +252,16 @@ static int load_vocab(AsrEngine *a, const char *path, char *err, size_t cap) {
 
 // ---- mel matrix + DFT tables ----------------------------------------------
 
-static int load_mel(AsrEngine *a, const char *path, char *err, size_t cap) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        snprintf(err, cap,
-                 "asr: cannot open mel matrix %s (run tools/asr_export.py, or "
-                 "leave KEPLER_ASR_MEL unset for the built-in matrix)", path);
-        return -1;
-    }
-    size_t want = (size_t)ASR_NBINS * ASR_NMEL;
-    a->mel = malloc(want * sizeof(float));
-    if (!a->mel) { fclose(f); snprintf(err, cap, "asr: oom mel"); return -1; }
-    if (fread(a->mel, sizeof(float), want, f) != want) {
-        fclose(f);
-        snprintf(err, cap, "asr: mel matrix %s is truncated", path);
-        return -1;
-    }
-    fclose(f);
-    return 0;
-}
-
 // The GigaAM-v4 64-mel filterbank is embedded (src/asr_mel_data.h), so a
 // model directory with only the graph and vocabulary is installable without
-// Python or a generated side file. An existing file still wins.
-static int load_mel_builtin(AsrEngine *a, char *err, size_t cap) {
-    size_t want = (size_t)ASR_NBINS * ASR_NMEL;
-    a->mel = calloc(want, sizeof(float));
-    if (!a->mel) { snprintf(err, cap, "asr: oom mel"); return -1; }
-    size_t idx = 0;
-    for (int m = 0; m < ASR_NMEL; m++) {
-        int base = k_asr_mel_base[m];
-        int cnt = k_asr_mel_count[m];
-        for (int j = 0; j < cnt; j++, idx++) {
-            if (idx >= sizeof k_asr_mel_bits / sizeof k_asr_mel_bits[0]) {
-                snprintf(err, cap, "asr: built-in mel table is truncated");
-                return -1;
-            }
-            uint32_t bits = k_asr_mel_bits[idx];
-            float f;
-            memcpy(&f, &bits, sizeof f);
-            int k = base + j;
-            if (k >= 0 && k < ASR_NBINS) a->mel[k * ASR_NMEL + m] = f;
-        }
-    }
+// Python or a generated side file. An explicit file still wins.
+static int load_mel(AsrEngine *a, const char *path, char *err, size_t cap) {
+    if (gigam_mel_load_file(&a->melbank, path, err, cap)) return -1;
     return 0;
 }
 
-static int build_dft(AsrEngine *a, char *err, size_t cap) {
-    for (int k = 0; k < ASR_NFFT; k++) {
-        a->ct[k] = malloc(sizeof(double) * ASR_NFFT);
-        a->st[k] = malloc(sizeof(double) * ASR_NFFT);
-        if (!a->ct[k] || !a->st[k]) { snprintf(err, cap, "asr: oom dft"); return -1; }
-        for (int n = 0; n < ASR_NFFT; n++) {
-            double ang = 2.0 * M_PI * ((double)((k * n) % ASR_NFFT)) / ASR_NFFT;
-            a->ct[k][n] = cos(ang);
-            a->st[k][n] = -sin(ang);
-        }
-    }
-    return 0;
+static int load_mel_builtin(AsrEngine *a, char *err, size_t cap) {
+    return gigam_mel_load_builtin(&a->melbank, err, cap);
 }
 
 // ---- WAV ------------------------------------------------------------------
@@ -435,37 +385,7 @@ static int unify_dim(const char *what, int cur, int64_t dim, int *out,
 
 // GigaAM-v4 log-mel, returned as [ASR_NMEL][T] (mel-major), malloc'd.
 static float *features(const AsrEngine *a, const float *pcm, long n, int *T_out) {
-    if (n < ASR_NFFT) { *T_out = 0; return NULL; }
-    int T = (int)((n - ASR_NFFT) / ASR_HOP + 1);
-    float *feat = malloc((size_t)ASR_NMEL * T * sizeof(float));
-    double *win = malloc(sizeof(double) * ASR_NFFT);
-    double *xp = malloc(sizeof(double) * ASR_NFFT);
-    if (!feat || !win || !xp) { free(feat); free(win); free(xp); return NULL; }
-    for (int i = 0; i < ASR_NFFT; i++)
-        win[i] = 0.5 - 0.5 * cos(2.0 * M_PI * i / ASR_NFFT);   // periodic Hann
-    double power[ASR_NBINS];
-    for (int t = 0; t < T; t++) {
-        const float *src = pcm + (size_t)t * ASR_HOP;
-        for (int i = 0; i < ASR_NFFT; i++) xp[i] = src[i] * win[i];
-        // Power spectrum at bins 0..160 (real input).
-        for (int k = 0; k < ASR_NBINS; k++) {
-            double re = 0, im = 0;
-            const double *c = a->ct[k], *s = a->st[k];
-            for (int i = 0; i < ASR_NFFT; i++) { re += xp[i] * c[i]; im += xp[i] * s[i]; }
-            power[k] = re * re + im * im;
-        }
-        for (int m = 0; m < ASR_NMEL; m++) {
-            double e = 0;
-            for (int k = 0; k < ASR_NBINS; k++)
-                e += power[k] * (double)a->mel[k * ASR_NMEL + m];
-            if (e < ASR_FLOOR) e = ASR_FLOOR;
-            if (e > ASR_CEIL) e = ASR_CEIL;
-            feat[(size_t)m * T + t] = (float)log(e);
-        }
-    }
-    free(win); free(xp);
-    *T_out = T;
-    return feat;
+    return gigam_mel_features(&a->melbank, pcm, n, T_out);
 }
 
 // ---- engine ---------------------------------------------------------------
@@ -919,7 +839,6 @@ AsrEngine *asr_open(const char *model, const char *vocab, const char *mel,
     if (load_vocab(a, v, err, cap)) goto bad;
     if (builtin_mel ? load_mel_builtin(a, err, cap)
                     : load_mel(a, melp, err, cap)) goto bad;
-    if (build_dft(a, err, cap)) goto bad;
     if (a->mode == ASR_MODE_RNNT) {
         if (pipeline_open_cpu(&a->dec_pipe, err, cap)) goto bad;
         if (validate_decoder(a, err, cap)) goto bad;
@@ -961,8 +880,7 @@ void asr_close(AsrEngine *a) {
         for (int i = 0; i < a->ntok; i++) free(a->tok[i]);
         free(a->tok);
     }
-    for (int k = 0; k < ASR_NFFT; k++) { free(a->ct[k]); free(a->st[k]); }
-    free(a->mel);
+    gigam_mel_free(&a->melbank);
     pipeline_close(&a->joint_pipe);
     pipeline_close(&a->dec_pipe);
     pipeline_close(&a->front_pipe);
@@ -971,7 +889,8 @@ void asr_close(AsrEngine *a) {
 }
 
 int asr_ready(const AsrEngine *a) {
-    if (!a || !a->pipe.exec || !a->mel || !a->tok || a->ntok <= 0) return 0;
+    if (!a || !a->pipe.exec || !a->melbank.matrix || !a->tok || a->ntok <= 0)
+        return 0;
     if (a->mode == ASR_MODE_RNNT &&
         (!a->dec_pipe.exec || !a->joint_pipe.exec)) return 0;
     if (a->streaming && !a->front_pipe.exec) return 0;

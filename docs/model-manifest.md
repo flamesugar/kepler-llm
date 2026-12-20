@@ -12,9 +12,9 @@
 |---|---|
 | каталог `DIR` | `DIR/kepler.json` |
 | файл `model.onnx` | `kepler.json` рядом с файлом |
-| `KEPLER_TTS_MANIFEST`, `KEPLER_ASR_MANIFEST`, `KEPLER_VISION_MANIFEST`, `KEPLER_AUDIO_MANIFEST` | явный путь (приоритет) |
+| `KEPLER_TTS_MANIFEST`, `KEPLER_ASR_MANIFEST`, `KEPLER_VAD_MANIFEST`, `KEPLER_VISION_MANIFEST`, `KEPLER_AUDIO_MANIFEST` | явный путь (приоритет) |
 
-Правила общие для TTS, ASR, vision и audio (`src/model_dir.c`). Пути,
+Правила общие для TTS, ASR, VAD, vision и audio (`src/model_dir.c`). Пути,
 названные в манифесте (`graph`, `vocab`, `mel`, `mmproj`), разрешаются относительно
 каталога модели — даже если сам `graph` лежит в подкаталоге; абсолютные пути
 берутся как есть.
@@ -37,7 +37,10 @@
 
 TTS возвращает найденный каталог, поэтому граф выбирает его манифест
 (`graph` или `model.onnx` → `model_zero.onnx`). ASR сначала смотрит
-`~/.local/share/kepler/asr`, затем исторический кэш Hugging Face. Vision
+`~/.local/share/kepler/asr`, затем исторический кэш Hugging Face. VAD ищет
+`~/.local/share/kepler/vad` по `graph` из манифеста (по умолчанию `vad.onnx`,
+`kind: vad`), затем кэш Hugging Face `istupakov/gigaam-vad-onnx`; явный путь —
+`KEPLER_VAD_ONNX`. Vision
 ищет `~/.local/share/kepler/vision` по `mmproj` из манифеста (по умолчанию
 `mmproj.gguf`) и подставляется в `chat`, если рядом с текстовой моделью (или
 в её непосредственных подкаталогах) нет совместимого `mmproj*.gguf`:
@@ -45,8 +48,9 @@ TTS возвращает найденный каталог, поэтому гр�
 `KEPLER_VISION_MMPROJ` задаёт путь или каталог явно. Audio использует
 `~/.local/share/kepler/audio` (по `mmproj`, по умолчанию `mmproj.gguf`) и
 `KEPLER_AUDIO_MMPROJ`; `rt_feed_audio` подключает его к Gemma 4.
-Явный аргумент, `KEPLER_TTS_ONNX`/`KEPLER_ASR_ONNX`/`KEPLER_VISION_MMPROJ`/
-`KEPLER_AUDIO_MMPROJ` и `KEPLER_*_MANIFEST` всегда имеют приоритет.
+Явный аргумент, `KEPLER_TTS_ONNX`/`KEPLER_ASR_ONNX`/`KEPLER_VAD_ONNX`/
+`KEPLER_VISION_MMPROJ`/`KEPLER_AUDIO_MMPROJ` и `KEPLER_*_MANIFEST` всегда
+имеют приоритет.
 Умолчания всех пайплайнов
 (переменные, имена файлов, исторические каталоги) собраны в одной таблице
 `src/pipelines.c`; неизвестный `kind` — ошибка, а не догадка. Тот же выбор
@@ -69,15 +73,15 @@ TTS возвращает найденный каталог, поэтому гр�
 
 | ключ | пайплайн | смысл | умолчание |
 |---|---|---|---|
-| `kind` | все | `tts`, `asr`, `vision`, `audio` | не проверяется |
-| `family` | все | `vits`, `gigaam`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
-| `graph` | tts, asr | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx` |
+| `kind` | все | `tts`, `asr`, `vad`, `vision`, `audio` | не проверяется |
+| `family` | все | `vits`, `gigaam`, `gigaam-vad`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
+| `graph` | tts, asr, vad | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx`; vad: `vad.onnx` |
 | `mmproj` | vision, audio | файл проектора в каталоге | `mmproj.gguf` |
 | `vocab` | asr | словарь (CTC или RNN-T, индекс → строка) | CTC: кэш HF; RNN-T: `v4_rnnt_e2e_vocab.txt` рядом или в кэше |
 | `mel` | asr | матрица мел-фильтров | встроенная 161×64; иначе файл `~/.local/share/kepler/asr/gigaam_v4_mel.f32` или `KEPLER_ASR_MEL` |
-| `audio_input` | asr | вход мел-признаков | CTC: `features`; RNN-T: `audio_signal` (`[1,64,T]` f32) |
-| `length_input` | asr | вход длин | CTC: `feature_lengths`; RNN-T: `length` (i64) |
-| `logits_output` | asr | выход CTC-логитов | `e2e_log_probs` |
+| `audio_input` | asr, vad | вход мел-признаков | asr CTC: `features`; asr RNN-T: `audio_signal` (`[1,64,T]` f32); vad: `features` |
+| `length_input` | asr, vad | вход длин | asr CTC: `feature_lengths`; asr RNN-T: `length` (i64); vad: `lengths` (i64) |
+| `logits_output` | asr, vad | выход логитов | asr CTC: `e2e_log_probs`; vad: `logits` |
 | `decoder` | asr | RNN-T prediction network (`x`/`h.1`/`c.1` → `dec`/`h`/`c`) | RNN-T: `v4_rnnt_e2e_decoder.int8.onnx` |
 | `joint` | asr | RNN-T joint (`enc`/`dec` → `joint`) | RNN-T: `v4_rnnt_e2e_joint.int8.onnx` |
 | `encoded_output` | asr | выход энкодера RNN-T (`[1,H,T]` f32; запасной ключ — `logits_output`) | `encoded` |
@@ -140,6 +144,17 @@ GigaAM-v4 RNN-T (трансдьюсер: энкодер + decoder + joint; ре�
   "encoded_output": "encoded",
   "lengths_output": "encoded_len",
   "max_tokens_per_step": 10
+}
+```
+
+GigaAM-v4 VAD (окно 10 с, общий 64-mel фронтенд с ASR; `audio_input`/
+`length_input`/`logits_output` можно переопределить):
+
+```json
+{
+  "kind": "vad",
+  "family": "gigaam-vad",
+  "graph": "vad.onnx"
 }
 ```
 

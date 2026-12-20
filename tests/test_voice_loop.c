@@ -106,6 +106,8 @@ int main(void) {
     unsetenv("KEPLER_AUDIO_SRC");
     unsetenv("KEPLER_ASR_CMD");
     unsetenv("KEPLER_ASR_NATIVE");
+    unsetenv("KEPLER_VAD_ONNX");
+    unsetenv("KEPLER_VAD_MANIFEST");
 
     ChatConfig cfg;
     chatc_defaults(&cfg);

@@ -8,6 +8,7 @@
 #include "audio_capture.h"
 #include "asr.h"
 #include "gpu.h"
+#include "vad.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -91,6 +92,55 @@ static char *asr_run(const char *cmd, const char *suffix) {
     if (s != out) memmove(out, s, strlen(s) + 1);
     if (!*out) { free(out); return NULL; }
     return out;
+}
+
+// Native VAD availability. The capture loop still uses the cheap energy VAD
+// to end a turn; when the GigaAM VAD model is installed, its exact segmenter
+// tightens the finished clip before ASR. Without a model the energy-trimmed
+// clip is used unchanged, so `--mic` and hands-free keep working offline.
+static VadEngine *g_vad;
+static int g_vad_tried;
+static char g_vad_err[512];
+
+static VadEngine *native_vad_get(int ru, int log) {
+    const char *off = getenv("KEPLER_VAD");
+    if (off && (!strcmp(off, "0") || !strcmp(off, "off") ||
+                !strcmp(off, "no")))
+        return NULL;
+    if (!g_vad_tried) {
+        g_vad_tried = 1;
+        if (!vad_default_model()) return NULL;
+        g_vad = vad_open(NULL, g_vad_err, sizeof g_vad_err);
+        if (!g_vad && log)
+            chat_log(ru ? "[voice: нативный VAD недоступен: %s]\n"
+                        : "[voice: native VAD unavailable: %s]\n", g_vad_err);
+    }
+    return g_vad;
+}
+
+static void native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
+    if (!clip || clip->n <= 0 || clip->rate != 16000) return;
+    VadEngine *v = native_vad_get(voice_ru(cfg), 1);
+    if (!v) return;
+    VadResult r;
+    char err[512] = {0};
+    if (vad_detect_pcm(v, clip->pcm, clip->n, NULL, &r, err, sizeof err)) {
+        chat_log(voice_ru(cfg) ? "[voice: ошибка нативного VAD: %s]\n"
+                               : "[voice: native VAD error: %s]\n", err);
+        return;
+    }
+    if (r.nspans > 0) {
+        int start = r.spans[0].start;
+        int end = r.spans[r.nspans - 1].end;
+        if (start < 0) start = 0;
+        if (end > clip->n) end = clip->n;
+        if (end > start && (start > 0 || end < clip->n)) {
+            memmove(clip->pcm, clip->pcm + start,
+                    (size_t)(end - start) * sizeof *clip->pcm);
+            clip->n = end - start;
+        }
+    }
+    vad_result_free(&r);
 }
 
 // Native ASR availability and one shared engine for the process. Opening it
@@ -360,6 +410,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                                            stop_poll, ctx);
     if (streaming) voice_stream_stop(&vs);
     audio_capture_close(cap);
+    if (!rc && clip.n > 0) native_vad_trim(&clip, cfg);
     if (rc || clip.n == 0) {
         if (rc && failed) *failed = 1;
         else

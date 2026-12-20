@@ -252,12 +252,12 @@ with `tools/model_info --scan ~/.local/share/kepler`; step-by-step notes are
 in [docs/kepler-cli.md](docs/kepler-cli.md) and
 [docs/model-manifest.md](docs/model-manifest.md).
 Voice packages are installed and verified with `kepler voice`: `status
-[--json]` reports discovered ASR/TTS engines and readiness without loading
+[--json]` reports discovered ASR/TTS/VAD engines and readiness without loading
 them, `list` shows the package catalogue and installed directories, `check
-[asr|tts]` returns exit code 0/1, and `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|
-ru-vits|all [--dry-run] [--force] [--mirror URL]` fetches pinned Hugging
+[asr|tts|vad]` returns exit code 0/1, and `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|
+gigaam-vad|ru-vits|all [--dry-run] [--force] [--mirror URL]` fetches pinned Hugging
 Face revisions (resumable, via `.part` and `rename`, with size checks and
-`kepler.json`) into `~/.local/share/kepler/{asr,tts}/`. The ASR 64-mel
+`kepler.json`) into `~/.local/share/kepler/{asr,tts,vad}/`. The ASR 64-mel
 matrix is embedded in the binary, so Python/numpy and `asr_export.py` are
 not needed for installation; an explicit `KEPLER_ASR_MEL` or
 `gigaam_v4_mel.f32` file still wins. The `gigaam-v4-rnnt` package installs
@@ -271,7 +271,12 @@ pinned by size and SHA-256 (frontend/step/decoder/joint + `pieces.txt`),
 extracts only the pinned regular members with per-member SHA-256 checks into
 the package directory, and writes a manifest with `frontend`/
 `future_context_ms`; `voice status|check --json` expose `streaming`,
-`frontend` and `context_ms`. `tools/asr_native --info` prints the resolved
+`frontend` and `context_ms`. The `gigaam-vad` package
+(`istupakov/gigaam-vad-onnx@17f30d12…`, `vad.onnx` 8 MB, `config.json`,
+`vad.yaml`) provides native GigaAM-v4 VAD on the same 64-mel frontend and
+ONNX executor; `voice check vad` reports readiness and
+`KEPLER_VAD_ONNX`/`KEPLER_VAD_MANIFEST` override the path.
+`tools/asr_native --info` prints the resolved
 mode, helper graph paths and streaming context.
 
 The same file can be fetched with the Hugging Face CLI:
@@ -654,7 +659,9 @@ Voice: `Ctrl+G` in interactive chat is push-to-talk with live transcription
 in the input line (hold while speaking, release to stop); `--mic` and
 `--mic-file FILE.wav` do a one-shot voice turn. For hands-free use
 `--hands-free` or `/hands-free [on|off|wake WORD]`: the chat records until
-silence, answers, waits for speech playback to finish and listens again
+silence (the turn ends on an energy VAD; when the native GigaAM VAD is
+installed it refines the clip boundaries before ASR), answers, waits for
+speech playback to finish and listens again
 (half-duplex: the microphone is closed while the reply is generated and
 spoken). Tool approval in this mode is spoken too: say "yes", "no" or
 "always" instead of pressing a key (an unclear answer counts as no). Say
@@ -834,7 +841,11 @@ same machine).
   (streamed dictation), `--mic`/`--mic-file`, hands-free
   `--hands-free` (`/hands-free`, optional `--wake-word`),
   `/v1/audio/transcriptions` and `input_audio` in `/v1/chat/completions`,
-  `tools/asr_native` (in the source tree).
+  `tools/asr_native` (in the source tree). Native GigaAM-v4 VAD
+  (`src/vad.c`, package `gigaam-vad`, `tools/vad_probe`) shares the 64-mel
+  frontend (`src/gigaam_mel.c`), runs 10 s windows on a 40 ms grid and uses
+  the hysteresis/20 s split/30 ms padding segmenter; on CPU 2.35 s of audio
+  takes ~0.19 s and spans match onnx-asr.
 - Vision: Qwen3.5-VL and (experimentally) Gemma 4 images via a
   separate `mmproj*.gguf` (our own encoders, no llama.cpp; preview).
   `chat --image photo.png --mmproj mmproj.gguf -p "what is this?"` (or

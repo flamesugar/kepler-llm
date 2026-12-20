@@ -140,6 +140,8 @@ int main(void) {
     unsetenv("KEPLER_ASR_VOCAB");
     unsetenv("KEPLER_ASR_MEL");
     unsetenv("KEPLER_ASR_MANIFEST");
+    unsetenv("KEPLER_VAD_ONNX");
+    unsetenv("KEPLER_VAD_MANIFEST");
     unsetenv("KEPLER_VOICE_MIRROR");
 
     // ---- empty HOME: honest not-installed status, check fails, dry-run ----
@@ -148,17 +150,20 @@ int main(void) {
     ok(out && out_rc(out) == 0, "empty: voice status exits 0");
     ok(out && strstr(out_body(out), "\"asr\":{\"ready\":false") &&
        strstr(out_body(out), "\"installed\":false") &&
-       strstr(out_body(out), "\"tts\":{\"ready\":false"),
-       "empty: status --json reports both engines missing");
+       strstr(out_body(out), "\"tts\":{\"ready\":false") &&
+       strstr(out_body(out), "\"vad\":{\"ready\":false"),
+       "empty: status --json reports all engines missing");
     ok(out && strstr(out_body(out), "gigaam-v4-ctc") &&
-       strstr(out_body(out), "ru-vits"),
+       strstr(out_body(out), "ru-vits") &&
+       strstr(out_body(out), "gigaam-vad"),
        "empty: status JSON carries install hints");
     free(out);
 
     out = run("%s voice", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "ASR (native GigaAM CTC): not installed") &&
-       strstr(out_body(out), "TTS (native VITS): not installed"),
+       strstr(out_body(out), "TTS (native VITS): not installed") &&
+       strstr(out_body(out), "VAD (native GigaAM): not installed"),
        "empty: bare voice defaults to human status");
     free(out);
 
@@ -183,6 +188,14 @@ int main(void) {
        "empty: check --json is machine-readable");
     free(out);
 
+    out = run("%s voice check vad", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "vad: not ready") &&
+       !strstr(out_body(out), "asr:") &&
+       !strstr(out_body(out), "tts:"),
+       "empty: check vad targets the VAD engine alone");
+    free(out);
+
     out = run("%s voice check bogus", bin);
     ok(out && out_rc(out) == 1, "empty: unknown check target is rejected");
     free(out);
@@ -191,9 +204,11 @@ int main(void) {
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "gigaam-v4-ctc") &&
        strstr(out_body(out), "gigaam-v4-rnnt-stream") &&
+       strstr(out_body(out), "gigaam-vad") &&
        strstr(out_body(out), "ru-vits") &&
        strstr(out_body(out), "missing") &&
        strstr(out_body(out), "asr: (none)") &&
+       strstr(out_body(out), "vad: (none)") &&
        strstr(out_body(out), "tts: (none)"),
        "empty: list shows packages missing and no installed dirs");
     free(out);
@@ -202,7 +217,8 @@ int main(void) {
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "\"packages\":[") &&
        strstr(out_body(out), "\"installed\":false") &&
-       strstr(out_body(out), "\"installed\":{\"asr\":[]"),
+       strstr(out_body(out), "\"installed\":{\"asr\":[]") &&
+       strstr(out_body(out), "\"vad\":[]"),
        "empty: list --json is valid catalogue shape");
     free(out);
 
@@ -230,6 +246,9 @@ int main(void) {
                              "gigaam-v4-rnnt-stream-int8.tar") &&
        strstr(out_body(out), "frontend.onnx") &&
        strstr(out_body(out), "would extract from archive") &&
+       strstr(out_body(out), "istupakov/gigaam-vad-onnx/resolve/"
+                             "17f30d12288ec3d3ab8daa698b8d79d6b5eabfbb/vad.onnx") &&
+       strstr(out_body(out), "vad.yaml") &&
        strstr(out_body(out), "would write manifest") &&
        !strstr(out_body(out), "would be"),
        "empty: pull --dry-run maps pinned URLs and manifests");
@@ -279,6 +298,15 @@ int main(void) {
                   "\"vocab\":\"words.txt\"}\n");
     snprintf(p, sizeof p, "%s/.local/share/kepler/tts/ru_vits", fix_home);
     mkdir_p(p);
+    snprintf(p, sizeof p, "%s/.local/share/kepler/vad/gigaam-vad", fix_home);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/.local/share/kepler/vad/gigaam-vad/vad.onnx",
+             fix_home);
+    write_file(p, "vad graph");
+    snprintf(p, sizeof p, "%s/.local/share/kepler/vad/gigaam-vad/kepler.json",
+             fix_home);
+    write_file(p, "{\"kind\":\"vad\",\"family\":\"gigaam-vad\","
+                  "\"graph\":\"vad.onnx\"}\n");
     snprintf(p, sizeof p, "%s/.local/share/kepler/tts/ru_vits/model.onnx",
              fix_home);
     write_file(p, "graph");
@@ -296,16 +324,24 @@ int main(void) {
        strstr(out_body(out), "\"mel_builtin\":true") &&
        strstr(out_body(out), "\"tts\":{\"ready\":true") &&
        strstr(out_body(out), "\"rate\":24000") &&
-       strstr(out_body(out), "\"speakers\":3"),
-       "fixture: status finds manifest ASR (builtin mel) and legacy TTS");
+       strstr(out_body(out), "\"speakers\":3") &&
+       strstr(out_body(out), "\"vad\":{\"ready\":true"),
+       "fixture: status finds manifest ASR (builtin mel), legacy TTS and VAD");
     free(out);
 
     out = run("%s voice status", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "mel:    built-in (161x64)") &&
        strstr(out_body(out), "rate:   24000 Hz") &&
-       strstr(out_body(out), "voices: 3 (speaker 0"),
+       strstr(out_body(out), "voices: 3 (speaker 0") &&
+       strstr(out_body(out), "VAD (native GigaAM): ready"),
        "fixture: human status shows builtin mel and parsed voices");
+    free(out);
+
+    out = run("%s voice check vad", bin);
+    ok(out && out_rc(out) == 0 && strstr(out_body(out), "vad: ready") &&
+       !strstr(out_body(out), "asr:") && !strstr(out_body(out), "tts:"),
+       "fixture: check vad passes on the installed manifest");
     free(out);
 
     out = run("%s voice check", bin);
@@ -353,6 +389,19 @@ int main(void) {
     free(out);
     write_file(p, "{\"kind\":\"asr\",\"family\":\"gigaam\",\"graph\":\"model.onnx\","
                   "\"vocab\":\"words.txt\"}\n");
+
+    char vad_missing[PATH_MAX];
+    snprintf(vad_missing, sizeof vad_missing, "%s/vad-missing", fix_home);
+    mkdir_p(vad_missing);
+    snprintf(p, sizeof p, "%s/kepler.json", vad_missing);
+    write_file(p, "{\"kind\":\"vad\",\"family\":\"gigaam-vad\","
+                  "\"graph\":\"vad.onnx\"}\n");
+    out = run("KEPLER_VAD_ONNX=%s %s voice check vad --json", vad_missing, bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "\"vad\":{\"ready\":false") &&
+       strstr(out_body(out), "graph missing"),
+       "fixture: VAD manifest with missing graph reports not ready");
+    free(out);
 
     // A streaming RNN-T manifest names frontend/step/decoder/joint. The
     // stateful package is reported with its frontend, context and streaming flag.
@@ -473,6 +522,11 @@ int main(void) {
     const unsigned long long tts_model_b = 50849741ULL;
     const unsigned long long tts_vocab_b = 507ULL;
     const unsigned long long tts_cfg_b = 1741ULL;
+    const char *vad_repo = "istupakov/gigaam-vad-onnx";
+    const char *vad_rev = "17f30d12288ec3d3ab8daa698b8d79d6b5eabfbb";
+    const unsigned long long vad_model_b = 8052755ULL;
+    const unsigned long long vad_cfg_b = 35ULL;
+    const unsigned long long vad_yaml_b = 585ULL;
     snprintf(p, sizeof p, "%s/%s/resolve/%s", mirror, asr_repo, asr_rev);
     mkdir_p(p);
     snprintf(p, sizeof p, "%s/%s/resolve/%s/v4_ctc.int8.onnx", mirror, asr_repo,
@@ -505,25 +559,41 @@ int main(void) {
              tts_rev);
     ok(make_sparse(p, tts_cfg_b) == 0, "mirror: create sparse tts config");
 
+    snprintf(p, sizeof p, "%s/%s/resolve/%s", mirror, vad_repo, vad_rev);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/vad.onnx", mirror, vad_repo,
+             vad_rev);
+    ok(make_sparse(p, vad_model_b) == 0, "mirror: create sparse vad graph");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/config.json", mirror, vad_repo,
+             vad_rev);
+    ok(make_sparse(p, vad_cfg_b) == 0, "mirror: create sparse vad config");
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/vad.yaml", mirror, vad_repo,
+             vad_rev);
+    ok(make_sparse(p, vad_yaml_b) == 0, "mirror: create sparse vad yaml");
+
     setenv("HOME", pull_home, 1);
     char mirror_url[PATH_MAX + 16];
     snprintf(mirror_url, sizeof mirror_url, "file://%s", mirror);
-    out = run("%s voice pull gigaam-v4-ctc gigaam-v4-rnnt ru-vits --mirror %s",
-              bin, mirror_url);
+    out = run("%s voice pull gigaam-v4-ctc gigaam-v4-rnnt ru-vits gigaam-vad "
+              "--mirror %s", bin, mirror_url);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "gigaam-v4-ctc: ready") &&
        strstr(out_body(out), "gigaam-v4-rnnt: ready") &&
-       strstr(out_body(out), "ru-vits: ready"),
+       strstr(out_body(out), "ru-vits: ready") &&
+       strstr(out_body(out), "gigaam-vad: ready"),
        "pull: packages install and report ready");
     free(out);
 
     char asr_dir[PATH_MAX], rnnt_dir[PATH_MAX], tts_dir[PATH_MAX];
+    char vad_dir[PATH_MAX];
     snprintf(asr_dir, sizeof asr_dir,
              "%s/.local/share/kepler/asr/gigaam-v4-ctc", pull_home);
     snprintf(rnnt_dir, sizeof rnnt_dir,
              "%s/.local/share/kepler/asr/gigaam-v4-rnnt", pull_home);
     snprintf(tts_dir, sizeof tts_dir,
              "%s/.local/share/kepler/tts/ru_vits", pull_home);
+    snprintf(vad_dir, sizeof vad_dir,
+             "%s/.local/share/kepler/vad/gigaam-vad", pull_home);
     snprintf(p, sizeof p, "%s/model.onnx", asr_dir);
     unsigned long long got_asr_model = file_size(p);
     snprintf(p, sizeof p, "%s/v4_ctc_e2e_vocab.txt", asr_dir);
@@ -542,11 +612,18 @@ int main(void) {
     unsigned long long got_tts_vocab = file_size(p);
     snprintf(p, sizeof p, "%s/config.json", tts_dir);
     unsigned long long got_tts_cfg = file_size(p);
+    snprintf(p, sizeof p, "%s/vad.onnx", vad_dir);
+    unsigned long long got_vad_model = file_size(p);
+    snprintf(p, sizeof p, "%s/config.json", vad_dir);
+    unsigned long long got_vad_cfg = file_size(p);
+    snprintf(p, sizeof p, "%s/vad.yaml", vad_dir);
+    unsigned long long got_vad_yaml = file_size(p);
     ok(got_asr_model == asr_model_b && got_asr_vocab == asr_vocab_b &&
        got_rnnt_enc == rnnt_enc_b && got_rnnt_dec == rnnt_dec_b &&
        got_rnnt_joint == rnnt_joint_b && got_rnnt_vocab == rnnt_vocab_b &&
        got_tts_model == tts_model_b && got_tts_vocab == tts_vocab_b &&
-       got_tts_cfg == tts_cfg_b,
+       got_tts_cfg == tts_cfg_b && got_vad_model == vad_model_b &&
+       got_vad_cfg == vad_cfg_b && got_vad_yaml == vad_yaml_b,
        "pull: installed files have the exact expected sizes");
     snprintf(p, sizeof p, "%s/kepler.json", asr_dir);
     char *mf = NULL;
@@ -600,6 +677,23 @@ int main(void) {
        strstr(mf, "\"rate\": 16000"),
        "pull: TTS kepler.json is written with kind and profile");
     free(mf);
+    snprintf(p, sizeof p, "%s/kepler.json", vad_dir);
+    mf = NULL;
+    {
+        FILE *f = fopen(p, "rb");
+        if (f) {
+            char b[1024];
+            size_t n = fread(b, 1, sizeof b - 1, f);
+            b[n] = 0;
+            mf = strdup(b);
+            fclose(f);
+        }
+    }
+    ok(mf && strstr(mf, "\"kind\": \"vad\"") &&
+       strstr(mf, "\"family\": \"gigaam-vad\"") &&
+       strstr(mf, "\"graph\": \"vad.onnx\""),
+       "pull: VAD kepler.json is written with kind, family and graph");
+    free(mf);
     snprintf(p, sizeof p, "%s/kepler.json.part", asr_dir);
     ok(access(p, F_OK) != 0, "pull: no .part files remain");
 
@@ -608,6 +702,10 @@ int main(void) {
        strstr(out_body(out), "asr: ready") &&
        strstr(out_body(out), "tts: ready"),
        "pull: check passes on the pulled install");
+    free(out);
+    out = run("%s voice check vad", bin);
+    ok(out && out_rc(out) == 0 && strstr(out_body(out), "vad: ready"),
+       "pull: check vad passes on the pulled install");
     free(out);
     out = run("%s voice status --json", bin);
     ok(out && out_rc(out) == 0 &&

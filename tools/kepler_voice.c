@@ -13,6 +13,7 @@
 #include "manifest.h"
 #include "model_dir.h"
 #include "tts.h"
+#include "vad.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -113,6 +114,13 @@ static const char k_tts_manifest[] =
     "  \"speaker\": 0\n"
     "}\n";
 
+static const char k_vad_manifest[] =
+    "{\n"
+    "  \"kind\": \"vad\",\n"
+    "  \"family\": \"gigaam-vad\",\n"
+    "  \"graph\": \"vad.onnx\"\n"
+    "}\n";
+
 static const VoicePackage g_packages[] = {
     {
         "gigaam-v4-ctc", "asr", "gigaam-v4-ctc",
@@ -164,6 +172,22 @@ static const VoicePackage g_packages[] = {
         "819f8f3bf414c6316543119b3658c8d30d5eac038205f961d08c19518ade13a5",
     },
     {
+        "gigaam-vad", "vad", "gigaam-vad",
+        "istupakov/gigaam-vad-onnx",
+        "17f30d12288ec3d3ab8daa698b8d79d6b5eabfbb",
+        "GigaAM-v4 VAD, shared 64-mel frontend, 16 kHz",
+        k_vad_manifest, 3,
+        {
+            { "vad.onnx", "vad.onnx", 8052755ULL,
+              "d1f2e2626681d7556b4668ef28e8c5b849c845c0be8e792fdf51d2f78d397e0e" },
+            { "config.json", "config.json", 35ULL,
+              "17f2835760d23bff68edfc014c3053683417f9c98749f8262173a9d019017154" },
+            { "vad.yaml", "vad.yaml", 585ULL,
+              "f153b09d1dda517b5481eec6236489559941a7ca734673d39c57267e2d43131f" },
+        },
+        NULL, 0, NULL,
+    },
+    {
         "ru-vits", "tts", "ru_vits",
         "utrobinmv/tts_ru_free_hf_vits_low_multispeaker",
         "0e9a39581aac24f21487004f7e4f6c4c8c441de2",
@@ -196,6 +220,7 @@ static const VoicePackage *package_find(const char *arg) {
     else if (name_eq(arg, "rnnt")) arg = "gigaam-v4-rnnt";
     else if (name_eq(arg, "rnnt-stream") || name_eq(arg, "stream"))
         arg = "gigaam-v4-rnnt-stream";
+    else if (name_eq(arg, "vad")) arg = "gigaam-vad";
     else if (name_eq(arg, "tts")) arg = "ru-vits";
     for (int i = 0; i < N_PACKAGES; i++)
         if (name_eq(arg, g_packages[i].name) ||
@@ -324,6 +349,15 @@ typedef struct {
     char config[PATH_MAX];
     char problem[512];
 } TtsStatus;
+
+typedef struct {
+    int found;
+    int ready;
+    char model[PATH_MAX];
+    char dir[PATH_MAX];
+    char graph[PATH_MAX];
+    char problem[512];
+} VadStatus;
 
 static void manifest_path_or_empty(const char *model, const char *env_name,
                                    char *out, size_t cap) {
@@ -484,6 +518,43 @@ static void resolve_asr(AsrStatus *s) {
     resolve_asr_at(NULL, s);
 }
 
+static void resolve_vad_at(const char *forced_model, VadStatus *s) {
+    memset(s, 0, sizeof *s);
+    const char *m = forced_model && *forced_model ? forced_model
+                                                  : vad_default_model();
+    if (!m || !*m) {
+        snprintf(s->problem, sizeof s->problem,
+                 "no model (run: kepler voice pull gigaam-vad)");
+        return;
+    }
+    s->found = 1;
+    snprintf(s->model, sizeof s->model, "%s", m);
+    KeplerManifest mf;
+    if (manifest_read_checked(m, "KEPLER_VAD_MANIFEST", &mf,
+                              s->problem, sizeof s->problem))
+        return;
+    const char *mg = manifest_get(&mf, "graph");
+    if (model_is_dir(m)) {
+        snprintf(s->dir, sizeof s->dir, "%s", m);
+        if (mg && *mg)
+            model_side_path(m, mg, s->graph, sizeof s->graph);
+        else
+            model_side_path(m, "vad.onnx", s->graph, sizeof s->graph);
+    } else {
+        snprintf(s->graph, sizeof s->graph, "%s", m);
+    }
+    manifest_free(&mf);
+    if (!have_file(s->graph, NULL)) {
+        snprintf(s->problem, sizeof s->problem, "graph missing: %s", s->graph);
+        return;
+    }
+    s->ready = 1;
+}
+
+static void resolve_vad(VadStatus *s) {
+    resolve_vad_at(NULL, s);
+}
+
 static void resolve_tts(TtsStatus *s) {
     memset(s, 0, sizeof *s);
     s->rate = 16000;
@@ -627,6 +698,20 @@ static void print_tts_human(const TtsStatus *t) {
     else printf("  hint:   KEPLER_TTS_GPU=1/0, speak in kepler chat\n");
 }
 
+static void print_vad_human(const VadStatus *v) {
+    printf("VAD (native GigaAM): %s\n",
+           v->ready ? "ready" : (v->found ? "incomplete" : "not installed"));
+    if (!v->found) {
+        printf("  %s\n", v->problem);
+        printf("  hint:   kepler voice pull gigaam-vad\n");
+        return;
+    }
+    if (v->dir[0]) printf("  dir:    %s/\n", v->dir);
+    print_path_line("graph:", v->graph, 0);
+    if (!v->ready) printf("  problem: %s\n", v->problem);
+    else printf("  hint:   KEPLER_VAD_GPU=1/0, native VAD trims chat --mic\n");
+}
+
 static void print_json_path(FILE *f, const char *key, const char *path) {
     fprintf(f, "\"%s\":", key);
     if (path && path[0]) json_print_str(f, path);
@@ -637,8 +722,10 @@ static int status_cmd(int argc, char **argv, int json) {
     (void)argc; (void)argv;
     AsrStatus a;
     TtsStatus t;
+    VadStatus v;
     resolve_asr(&a);
     resolve_tts(&t);
+    resolve_vad(&v);
     if (json) {
         FILE *f = stdout;
         fputs("{\"asr\":{\"ready\":", f);
@@ -673,6 +760,17 @@ static int status_cmd(int argc, char **argv, int json) {
         fputs(",\"problem\":", f);
         if (a.problem[0]) json_print_str(f, a.problem);
         else fputs("null", f);
+        fputs("},\"vad\":{\"ready\":", f);
+        fprintf(f, "%s", v.ready ? "true" : "false");
+        fputs(",\"installed\":", f);
+        fprintf(f, "%s", v.found ? "true" : "false");
+        fputc(',', f);
+        print_json_path(f, "model", v.model);
+        fputc(',', f);
+        print_json_path(f, "graph", v.graph);
+        fputs(",\"problem\":", f);
+        if (v.problem[0]) json_print_str(f, v.problem);
+        else fputs("null", f);
         fputs("},\"tts\":{\"ready\":", f);
         fprintf(f, "%s", t.ready ? "true" : "false");
         fputs(",\"installed\":", f);
@@ -694,6 +792,7 @@ static int status_cmd(int argc, char **argv, int json) {
     }
     print_asr_human(&a);
     print_tts_human(&t);
+    print_vad_human(&v);
     return 0;
 }
 
@@ -705,26 +804,34 @@ static int status_ready(const AsrStatus *a, const TtsStatus *t,
 }
 
 static int check_cmd(int argc, char **argv, int json) {
-    int want_asr = 1, want_tts = 1;
+    int want_asr = 1, want_tts = 1, want_vad = 0;
     if (argc > 1) {
         if (argc > 2) {
-            fprintf(stderr, "usage: kepler voice check [asr|tts]\n");
+            fprintf(stderr, "usage: kepler voice check [asr|tts|vad]\n");
             return 1;
         }
         if (name_eq(argv[1], "asr")) want_tts = 0;
         else if (name_eq(argv[1], "tts")) want_asr = 0;
-        else if (!name_eq(argv[1], "all")) {
-            fprintf(stderr, "usage: kepler voice check [asr|tts]\n");
+        else if (name_eq(argv[1], "vad")) {
+            want_asr = 0;
+            want_tts = 0;
+            want_vad = 1;
+        } else if (!name_eq(argv[1], "all")) {
+            fprintf(stderr, "usage: kepler voice check [asr|tts|vad]\n");
             return 1;
         }
     }
     AsrStatus a;
     TtsStatus t;
+    VadStatus v;
     resolve_asr(&a);
     resolve_tts(&t);
-    int ok = status_ready(&a, &t, want_asr, want_tts);
+    resolve_vad(&v);
+    int ok = status_ready(&a, &t, want_asr, want_tts) &&
+             (!want_vad || v.ready);
     if (json) {
         FILE *f = stdout;
+        int first = 1;
         fputc('{', f);
         if (want_asr) {
             fputs("\"asr\":{\"ready\":", f);
@@ -736,12 +843,22 @@ static int check_cmd(int argc, char **argv, int json) {
             if (a.problem[0]) json_print_str(f, a.problem);
             else fputs("null", f);
             fputc('}', f);
-            if (want_tts) fputc(',', f);
+            first = 0;
         }
         if (want_tts) {
+            if (!first) fputc(',', f);
             fputs("\"tts\":{\"ready\":", f);
             fprintf(f, "%s,\"problem\":", t.ready ? "true" : "false");
             if (t.problem[0]) json_print_str(f, t.problem);
+            else fputs("null", f);
+            fputc('}', f);
+            first = 0;
+        }
+        if (want_vad) {
+            if (!first) fputc(',', f);
+            fputs("\"vad\":{\"ready\":", f);
+            fprintf(f, "%s,\"problem\":", v.ready ? "true" : "false");
+            if (v.problem[0]) json_print_str(f, v.problem);
             else fputs("null", f);
             fputc('}', f);
         }
@@ -754,6 +871,9 @@ static int check_cmd(int argc, char **argv, int json) {
     if (want_tts)
         printf("tts: %s%s%s\n", t.ready ? "ready" : "not ready",
                t.ready ? "" : " - ", t.ready ? "" : t.problem);
+    if (want_vad)
+        printf("vad: %s%s%s\n", v.ready ? "ready" : "not ready",
+               v.ready ? "" : " - ", v.ready ? "" : v.problem);
     return ok ? 0 : 1;
 }
 
@@ -796,9 +916,10 @@ static int list_subdirs(const char *kind, char out[][256], int max) {
 
 static int list_cmd(int argc, char **argv, int json) {
     (void)argc; (void)argv;
-    char asr_dirs[32][256], tts_dirs[32][256];
+    char asr_dirs[32][256], tts_dirs[32][256], vad_dirs[32][256];
     int nasr = list_subdirs("asr", asr_dirs, 32);
     int ntts = list_subdirs("tts", tts_dirs, 32);
+    int nvad = list_subdirs("vad", vad_dirs, 32);
     if (json) {
         FILE *f = stdout;
         fputs("{\"packages\":[", f);
@@ -824,6 +945,11 @@ static int list_cmd(int argc, char **argv, int json) {
         for (int i = 0; i < nasr; i++) {
             if (i) fputc(',', f);
             json_print_str(f, asr_dirs[i]);
+        }
+        fputs("],\"vad\":[", f);
+        for (int i = 0; i < nvad; i++) {
+            if (i) fputc(',', f);
+            json_print_str(f, vad_dirs[i]);
         }
         fputs("],\"tts\":[", f);
         for (int i = 0; i < ntts; i++) {
@@ -858,6 +984,11 @@ static int list_cmd(int argc, char **argv, int json) {
     printf("  tts:");
     for (int i = 0; i < ntts; i++) printf(" %s", tts_dirs[i]);
     if (!ntts) printf(" (none)");
+    printf("\n");
+    voice_home("vad", base, sizeof base);
+    printf("  vad:");
+    for (int i = 0; i < nvad; i++) printf(" %s", vad_dirs[i]);
+    if (!nvad) printf(" (none)");
     printf("\n");
     return 0;
 }
@@ -1491,10 +1622,14 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
     if (!failed) {
         AsrStatus a;
         TtsStatus t;
+        VadStatus v;
         int ready = 0;
         if (!strcmp(p->kind, "asr")) {
             resolve_asr_at(dir, &a);
             ready = a.ready;
+        } else if (!strcmp(p->kind, "vad")) {
+            resolve_vad_at(dir, &v);
+            ready = v.ready;
         } else {
             resolve_tts(&t);
             ready = t.ready;
@@ -1521,7 +1656,8 @@ static int pull_cmd(int argc, char **argv, int json) {
             printf("usage: kepler voice pull [--dry-run] [--force] "
                    "[--mirror URL] <package|all>...\n"
                    "packages: gigaam-v4-ctc, gigaam-v4-rnnt, "
-                   "gigaam-v4-rnnt-stream (asr), ru-vits (tts), all\n"
+                   "gigaam-v4-rnnt-stream (asr), gigaam-vad (vad), "
+                   "ru-vits (tts), all\n"
                    "mirror defaults to $KEPLER_VOICE_MIRROR or "
                    "https://huggingface.co\n");
             return 0;
@@ -1535,7 +1671,8 @@ static int pull_cmd(int argc, char **argv, int json) {
         if (!p) {
             fprintf(stderr, "kepler voice pull: unknown package '%s' "
                             "(try: gigaam-v4-ctc, gigaam-v4-rnnt, "
-                            "gigaam-v4-rnnt-stream, ru-vits, all)\n",
+                            "gigaam-v4-rnnt-stream, gigaam-vad, ru-vits, "
+                            "all)\n",
                     argv[i]);
             return 1;
         }
@@ -1571,13 +1708,14 @@ static void voice_help(FILE *f) {
     fprintf(f,
 "usage: kepler voice [status|list|check|pull]\n"
 "\n"
-"  status                 discovered ASR/TTS models and readiness (default)\n"
+"  status                 discovered ASR/TTS/VAD models and readiness (default)\n"
 "  list                   installable packages and installed model dirs\n"
-"  check [asr|tts]        verify both engines (or one) are ready\n"
+"  check [asr|tts|vad]    verify ASR and TTS (or one engine) are ready\n"
 "  pull [--dry-run] [--force] [--mirror URL] <pkg|all>...\n"
 "                         fetch pinned packages into ~/.local/share/kepler\n"
 "                         packages: gigaam-v4-ctc, gigaam-v4-rnnt,\n"
-"                                   gigaam-v4-rnnt-stream (asr), ru-vits (tts)\n"
+"                                   gigaam-v4-rnnt-stream (asr), gigaam-vad\n"
+"                                   (vad), ru-vits (tts)\n"
 "\n"
 "Global --json is honoured by status, list and check.\n");
 }

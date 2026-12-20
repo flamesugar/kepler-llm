@@ -29,7 +29,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler list                 # модели в [model].dir
 ./tools/kepler pull qwen3.5-0.8b    # скачать GGUF
 ./tools/kepler pull --list          # встроенный список
-./tools/kepler voice status|list|check|pull   # ASR/TTS пакеты и готовность
+./tools/kepler voice status|list|check|pull   # ASR/TTS/VAD пакеты и готовность
 ./tools/kepler run [model]          # меню/сервер (занятый порт -> следующий)
 ./tools/kepler chat [model]         # интерактивный чат
 ./tools/kepler ps                   # запущенные инстансы и слоты
@@ -72,15 +72,16 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 
 `kepler voice` не загружает модели и работает без GPU/Python: он смотрит те
 же пути, что `chat --mic` и озвучка, проверяет файлы и скачивает готовые
-пакеты в `~/.local/share/kepler/{asr,tts}/`.
+пакеты в `~/.local/share/kepler/{asr,tts,vad}/`.
 
 ```sh
-kepler voice status [--json]       # что найдено и готово ли (ASR и TTS)
+kepler voice status [--json]       # что найдено и готово ли (ASR, TTS, VAD)
 kepler voice list [--json]         # пакеты, размеры/статус и установленные каталоги
-kepler voice check [asr|tts] [--json]  # 0 — готово, 1 — нет (причина в problem)
+kepler voice check [asr|tts|vad] [--json]  # 0 — готово, 1 — нет (причина в problem)
 kepler voice pull gigaam-v4-ctc    # GigaAM-v4 CTC int8 + словарь (ASR, ~250 МБ)
 kepler voice pull gigaam-v4-rnnt   # GigaAM-v4 RNN-T: encoder+decoder+joint (~252 МБ)
 kepler voice pull gigaam-v4-rnnt-stream  # потоковый RNN-T: tar ~251 МБ
+kepler voice pull gigaam-vad       # GigaAM-v4 VAD (~8 МБ)
 kepler voice pull ru-vits          # русский VITS, два голоса (TTS, ~51 МБ)
 kepler voice pull all [--dry-run] [--force] [--mirror URL]
 ```
@@ -103,6 +104,10 @@ SHA-256, распаковывает только ожидаемые обычны
 `.part` и лишь затем переименовывает их; манифест пишет `frontend`,
 `graph: step.onnx`, `decoder`, `joint`, `vocab: pieces.txt`,
 `vocab_format: lines`, `future_context_ms: 640`, `max_tokens_per_step: 3`.
+`gigaam-vad` — `istupakov/gigaam-vad-onnx@17f30d12…`:
+`vad.onnx` (8 052 755 Б, SHA-256 `d1f2e262…397e0e`), `config.json` (35 Б) и
+`vad.yaml` (585 Б); манифест `{"kind":"vad","family":"gigaam-vad",
+"graph":"vad.onnx"}` кладёт каталог в `~/.local/share/kepler/vad/`.
 `ru-vits` — `utrobinmv/tts_ru_free_hf_vits_low_multispeaker` (`0e9a3958…`,
 `model.onnx`, `vocab.json`, `config.json`). `pull` пишет `kepler.json`
 (`kind`, `family`, `graph`, `vocab`, `rate`/`text_profile`, а для RNN-T ещё
@@ -122,14 +127,18 @@ SHA-256, распаковывает только ожидаемые обычны
 `streaming: true`, `frontend` и `context_ms`, а отсутствие любого из
 frontend/decoder/joint — понятная ошибка готовности; `check` не запускает
 инференс.
-`status`/`list` не загружают движки; готовность бэкендов (`KEPLER_ASR_GPU`,
-`KEPLER_TTS_GPU`) смотрите в `kepler debug`/`tools/onnx_probe`. Автопоиск
+VAD (`gigaam-vad`) проверяется отдельно (`vad` в JSON статуса, `check vad`);
+он необязателен для `check` по умолчанию и не загружает граф в
+`status`/`list`. `status`/`list` не загружают движки; готовность бэкендов
+(`KEPLER_ASR_GPU`, `KEPLER_TTS_GPU`, `KEPLER_VAD_GPU`) смотрите в
+`kepler debug`/`tools/onnx_probe`. Автопоиск
 установленного ASR выбирает `gigaam-v4-ctc` раньше `gigaam-v4-rnnt`;
 чтобы использовать RNN-T, передайте каталог явно:
 `KEPLER_ASR_ONNX=~/.local/share/kepler/asr/gigaam-v4-rnnt` или
 `tools/asr_native --model ~/.local/share/kepler/asr/gigaam-v4-rnnt`. Алиасы
 `pull`: `asr` = `gigaam-v4-ctc`, `rnnt` = `gigaam-v4-rnnt`,
-`stream`/`rnnt-stream` = `gigaam-v4-rnnt-stream`, `tts` = `ru-vits`.
+`stream`/`rnnt-stream` = `gigaam-v4-rnnt-stream`, `vad` = `gigaam-vad`,
+`tts` = `ru-vits`.
 
 ## Диагностика: `kepler debug`
 
@@ -1184,6 +1193,11 @@ seed        1234
 ## Голос: ASR, TTS и раскладка
 
 - `--mic` — одна фраза до паузы; `--mic-file FILE.wav` — готовый WAV.
+  Конец фразы определяет дешёвый энергетический VAD в `audio_capture`
+  (`dict_silence`, 20 мс кадры); если установлен нативный GigaAM VAD, он
+  дополнительно уточняет границы готовой записи перед ASR, а без модели
+  остаётся энергетическая обрезка. `KEPLER_VAD=0` отключает нативный VAD
+  явно.
   `--hands-free` (или `/hands-free [on|off|wake WORD]`) — цикл без рук:
   запись до тишины (`dict_silence`), ход, ожидание конца озвучки, снова
   запись. Полудуплекс: во время генерации и речи микрофон закрыт.
@@ -1239,6 +1253,25 @@ seed        1234
   потоковый RNN-T CPU (640 мс контекст, 4 чанка) — ~5.1 с, партиалы
   `""` → `Привет, мир` → `Привет, мир, как дела` → `Привет, мир, как дела?`
   на 0.7/1.3/1.9/2.4 с аудио.
+- Нативный VAD: GigaAM-v4 (`src/vad.c`, `include/vad.h`) на том же
+  ONNX-исполнителе, без onnxruntime/Python. Вход — те же 64-mel признаки
+  20/10 мс и встроенная матрица 161×64 (`src/gigaam_mel.c`,
+  `include/gigaam_mel.h`, общий фронтенд с ASR), окно 10 с (1000 кадров,
+  160 160 сэмплов) со сдвигом 160 000 сэмплов, хвост короче окна
+  дополняется; выход `logits` → сигмоида на сетке 40 мс (640 сэмплов).
+  Сегментатор повторяет `onnx_asr.vad._Segmenter`: порог 0.5, отрицательный
+  порог `max(порог-0.15, 0.01)`, минимум речи 250 мс, тишина 100 мс,
+  пауза-разделитель 98 мс, максимум 20 с с разрезом по лучшей паузе,
+  отступы по 30 мс и обрезка по длине клипа. Граф ищется по
+  `KEPLER_VAD_ONNX`/`KEPLER_VAD_MANIFEST`, в
+  `~/.local/share/kepler/vad/` (`kepler.json`, `graph` по умолчанию
+  `vad.onnx`) или в HF-кэше `istupakov/gigaam-vad-onnx`; ключи манифеста
+  `audio_input`/`length_input`/`logits_output` по умолчанию
+  `features`/`lengths`/`logits`, бэкенд — `KEPLER_VAD_GPU`. Проверка на
+  WAV: `tools/vad_probe [--model DIR|FILE] [--json] [--probs] FILE.wav`
+  (спаны в сэмплах/секундах, вероятности, `--info`). На CPU 2.35-секундная
+  фраза обрабатывается за ~0.19 с, 8.7-секундная — за ~0.72 с; спаны и
+  средние вероятности совпадают с эталоном onnx-asr.
 - Нативный TTS: VITS на том же ONNX-исполнителе. По умолчанию
   мультиспикерный `ru_vits` (`model.onnx`, `vocab.json`, `config.json` в
   `~/.local/share/kepler/tts/ru_vits` или `KEPLER_TTS_ONNX/VOCAB/CONFIG`);

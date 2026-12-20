@@ -241,12 +241,12 @@ embedding текстовой модели и её архитектурой (`qwe
 берётся по `KEPLER_AUDIO_MMPROJ` или из `~/.local/share/kepler/audio` по
 `kepler.json`; WAV обязан быть 16 кГц PCM16 (моно или стерео).
 Голосовые пакеты ставит и проверяет `kepler voice`: `status [--json]`
-показывает найденные ASR/TTS и готовность (без загрузки движков), `list` —
-каталог пакетов и установленные каталоги, `check [asr|tts]` возвращает
-exit code 0/1, а `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|ru-vits|all
+показывает найденные ASR/TTS/VAD и готовность (без загрузки движков),
+`list` — каталог пакетов и установленные каталоги, `check [asr|tts|vad]`
+возвращает exit code 0/1, а `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|gigaam-vad|ru-vits|all
 [--dry-run] [--force] [--mirror URL]` скачивает закреплённые ревизии с
 Hugging Face (резюмируемо, через `.part` и `rename`, с проверкой размера и
-`kepler.json`) в `~/.local/share/kepler/{asr,tts}/`. Для ASR матрица
+`kepler.json`) в `~/.local/share/kepler/{asr,tts,vad}/`. Для ASR матрица
 64-mel встроена в бинарник, поэтому Python/numpy и `asr_export.py` для
 установки не нужны; файл `KEPLER_ASR_MEL`/`gigaam_v4_mel.f32` по-прежнему
 имеет приоритет. Пакет `gigaam-v4-rnnt` ставит encoder как `model.onnx`
@@ -259,7 +259,10 @@ Hugging Face (резюмируемо, через `.part` и `rename`, с про�
 `pieces.txt`), безопасно распаковывает его в каталог пакета с проверкой
 SHA-256 каждого члена и пишет манифест с `frontend`/`future_context_ms`;
 `voice status|check --json` показывают `streaming`, `frontend` и
-`context_ms`.
+`context_ms`. Пакет `gigaam-vad` (`istupakov/gigaam-vad-onnx@17f30d12…`,
+`vad.onnx` 8 МБ, `config.json`, `vad.yaml`) даёт нативный GigaAM-v4 VAD на
+том же 64-mel фронтенде и ONNX-исполнителе; `voice check vad` проверяет
+готовность, `KEPLER_VAD_ONNX`/`KEPLER_VAD_MANIFEST` переопределяют путь.
 Проверить найденные пайплайны: `tools/model_info --scan
 ~/.local/share/kepler`; пошагово — [docs/kepler-cli.md](docs/kepler-cli.md)
 и [docs/model-manifest.md](docs/model-manifest.md).
@@ -658,7 +661,9 @@ llama.cpp: `/model llama://127.0.0.1:8080` (движки на типовых п�
 расшифровкой прямо в строке ввода (удерживайте клавишу, пока говорите,
 отпустите — запись остановится); `--mic` и `--mic-file FILE.wav` дают
 разовый голосовой ввод. Для режима без рук есть `--hands-free` и
-`/hands-free [on|off|wake WORD]`: чат записывает фразу до паузы, отвечает,
+`/hands-free [on|off|wake WORD]`: чат записывает фразу до паузы (конец
+фразы — энергетический VAD; при установленном нативном GigaAM VAD он
+уточняет границы записи перед ASR), отвечает,
 ждёт окончания озвучки и снова слушает (полудуплекс: на время генерации и
 речи микрофон закрыт). Подтверждение инструмента в этом режиме тоже
 голосовое: «да», «нет» или «всегда» вместо нажатия клавиши (непонятный
@@ -849,7 +854,11 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `Ctrl+G` в чате (потоковая диктовка), `--mic` / `--mic-file`,
   режим без рук `--hands-free` (`/hands-free`, слово вызова `--wake-word`),
   `/v1/audio/transcriptions` и `input_audio` в `/v1/chat/completions`,
-  `tools/asr_native` (в дереве исходников).
+  `tools/asr_native` (в дереве исходников). Нативный GigaAM-v4 VAD
+  (`src/vad.c`, пакет `gigaam-vad`, `tools/vad_probe`) использует общий
+  64-mel фронтенд (`src/gigaam_mel.c`), окно 10 с/шаг 40 мс и сегментатор
+  с гистерезисом, разрезом по 20 с и отступами 30 мс; на CPU 2.35 с аудио
+  ~0.19 с, спаны совпадают с onnx-asr.
 - Зрение: Qwen3.5-VL и экспериментально Gemma 4 (изображения) через
   отдельный `mmproj*.gguf` (свои энкодеры, без llama.cpp; preview).
   `chat --image фото.png --mmproj mmproj.gguf -p "что здесь?"` (или

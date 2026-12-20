@@ -213,12 +213,13 @@ ls -lh ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 kepler voice pull all       # GigaAM-v4 CTC (~250 МБ) + русский VITS (~51 МБ)
 kepler voice pull gigaam-v4-rnnt  # опционально: RNN-T encoder+decoder+joint (~252 МБ)
 kepler voice pull gigaam-v4-rnnt-stream  # опционально: потоковый RNN-T (~251 МБ)
-kepler voice status         # что найдено и готово ли (режим ctc/rnnt, streaming)
+kepler voice pull gigaam-vad  # опционально: нативный VAD (~8 МБ)
+kepler voice status         # что найдено и готово ли (режим ctc/rnnt, streaming, vad)
 kepler voice check          # код возврата 0, если ASR и TTS готовы
 ```
 
 `kepler voice list` показывает пакеты и уже установленные каталоги в
-`~/.local/share/kepler/asr` и `tts`. Python, numpy и onnxruntime не нужны:
+`~/.local/share/kepler/asr`, `tts` и `vad`. Python, numpy и onnxruntime не нужны:
 `pull` докачивает файлы после обрыва, проверяет размер (а для потокового
 пакета — SHA-256 архива и каждого распакованного члена) и кладёт рядом
 `kepler.json`; в `kepler chat` голос включается флагами `--mic`,

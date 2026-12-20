@@ -16,6 +16,8 @@ static const KllmPipelineKind kinds[] = {
       "graph", "model.onnx", "model_zero.onnx", tts_preferred },
     { "asr", "asr", "KEPLER_ASR_ONNX", "KEPLER_ASR_MANIFEST", "KEPLER_ASR_GPU",
       "graph", "v4_ctc.int8.onnx", NULL, NULL },
+    { "vad", "vad", "KEPLER_VAD_ONNX", "KEPLER_VAD_MANIFEST", "KEPLER_VAD_GPU",
+      "graph", "vad.onnx", NULL, NULL },
     { "vision", "vision", "KEPLER_VISION_MMPROJ", "KEPLER_VISION_MANIFEST",
       "KEPLER_VISION_GPU", "mmproj", "mmproj.gguf", NULL, NULL },
     { "audio", "audio", "KEPLER_AUDIO_MMPROJ", "KEPLER_AUDIO_MANIFEST",
