@@ -448,8 +448,17 @@ static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
         break;
     }
     case EW_POW:
-        for (size_t i = 0; i < n; i++)
-            o[i] = scalar_left ? powf(s, mat[i]) : powf(mat[i], s);
+        if (!scalar_left && s == 2.0f) {
+            size_t i = 0;
+            for (; i + 4 <= n; i += 4) {
+                __m128 v = _mm_loadu_ps(mat + i);
+                _mm_storeu_ps(o + i, _mm_mul_ps(v, v));
+            }
+            for (; i < n; i++) o[i] = mat[i] * mat[i];
+        } else {
+            for (size_t i = 0; i < n; i++)
+                o[i] = scalar_left ? powf(s, mat[i]) : powf(mat[i], s);
+        }
         break;
     }
 }

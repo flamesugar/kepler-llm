@@ -46,6 +46,43 @@ static void tr_worker(void *arg, int id) {
     }
 }
 
+// 2-D f32 transpose (a leading batch of 1 is flattened away). Generic
+// element-at-a-time transposes stream one column/row stride per write and
+// thrash the cache; 16x16 tiles keep both the read window and the transposed
+// write window contiguous.
+#define TR2_B 16
+typedef struct {
+    const float *a;
+    float *o;
+    int rows, cols;
+    int col_tiles;
+    int nt;
+} Tr2Job;
+
+static void tr2_tile(const Tr2Job *j, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    float tmp[TR2_B * TR2_B];
+    for (int r = 0; r < rb; r++) {
+        const float *src = j->a + (size_t)(i0 + r) * (size_t)j->cols + j0;
+        for (int c = 0; c < cb; c++) tmp[c * TR2_B + r] = src[c];
+    }
+    for (int c = 0; c < cb; c++) {
+        float *dst = j->o + (size_t)(j0 + c) * (size_t)j->rows + i0;
+        const float *tr = tmp + c * TR2_B;
+        for (int r = 0; r < rb; r++) dst[r] = tr[r];
+    }
+}
+
+static void tr2_worker(void *arg, int id) {
+    const Tr2Job *j = arg;
+    for (int jb = id; jb < j->col_tiles; jb += j->nt) {
+        int j0 = jb * TR2_B;
+        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+            tr2_tile(j, i0, j0);
+    }
+}
+
 // ---- shape-only ops -------------------------------------------------------
 
 int ox_exec_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
@@ -128,7 +165,25 @@ int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     ox_strides_of(a->dim, nd, as);
     ox_strides_of(od, nd, os);
     size_t es = ox_dtype_size(a->dtype);
-    if (o->nelem >= 65536 && par_threads() > 1) {
+    int r2 = -1, c2 = -1;
+    if (a->dtype == ONNX_FLOAT) {
+        if (nd == 2 && perm[0] == 1 && perm[1] == 0) {
+            r2 = (int)a->dim[0];
+            c2 = (int)a->dim[1];
+        } else if (nd == 3 && a->dim[0] == 1 &&
+                   perm[0] == 0 && perm[1] == 2 && perm[2] == 1) {
+            r2 = (int)a->dim[1];
+            c2 = (int)a->dim[2];
+        }
+    }
+    if (r2 >= 0 && c2 >= 0) {
+        int nt = (o->nelem >= 65536 && par_threads() > 1) ? par_threads() : 1;
+        Tr2Job j = { .a = (const float *)a->data, .o = (float *)o->data,
+                     .rows = r2, .cols = c2,
+                     .col_tiles = (c2 + TR2_B - 1) / TR2_B,
+                     .nt = nt };
+        par_run(nt, tr2_worker, &j);
+    } else if (o->nelem >= 65536 && par_threads() > 1) {
         TrJob j = { .a = a->data, .o = o->data, .nd = nd, .es = es, .n = o->nelem };
         memcpy(j.od, od, sizeof(int64_t) * (size_t)nd);
         memcpy(j.as, as, sizeof(size_t) * (size_t)nd);
