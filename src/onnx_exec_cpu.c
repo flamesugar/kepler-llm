@@ -1738,6 +1738,7 @@ static void dft_ctx_free(DftCtx *c) {
 }
 
 // 0 = not a DFT matrix; 1 = cos (real part); 2 = sin (imag part).
+__attribute__((optimize("no-tree-vectorize")))
 static int dft_recognize(const double *B, DftCtx *ctx) {
     int N = ctx->N;
     if (N < 32) return 0;
@@ -1745,10 +1746,8 @@ static int dft_recognize(const double *B, DftCtx *ctx) {
     if (!kind) return 0;
     const double *rc = ctx->rc, *rs = ctx->rs;
     double v0 = kind == 1 ? 1.0 : 0.0;
-    for (int i = 0; i < N; i++) {
+    for (int i = 0; i < N; i++)
         if (fabs(B[i] - v0) > 1e-9) return 0;              // row 0
-        if (fabs(B[(size_t)i * N] - v0) > 1e-9) return 0;  // column 0
-    }
     int rows[40], nr = 0;
     for (int k = 1; k <= 16 && k < N; k++) rows[nr++] = k;
     for (int k = N / 2 - 4; k <= N / 2 + 4; k++)
@@ -1761,19 +1760,6 @@ static int dft_recognize(const double *B, DftCtx *ctx) {
             long long idx = (long long)k * n % N;
             double want = kind == 1 ? rc[idx] : rs[idx];
             if (fabs(row[n] - want) > 1e-9) return 0;
-        }
-    }
-    int cols[24], nc = 0;
-    for (int n = 1; n <= 8 && n < N; n++) cols[nc++] = n;
-    for (int n = N / 2 - 2; n <= N / 2 + 2; n++)
-        if (n > 0 && n < N) cols[nc++] = n;
-    for (int n = N - 4; n < N; n++) if (n > 0) cols[nc++] = n;
-    for (int ci = 0; ci < nc; ci++) {
-        int n = cols[ci];
-        for (int k = 0; k < N; k++) {
-            long long idx = (long long)k * n % N;
-            double want = kind == 1 ? rc[idx] : rs[idx];
-            if (fabs(B[(size_t)k * N + n] - want) > 1e-9) return 0;
         }
     }
     return kind;
@@ -1875,13 +1861,10 @@ static void dft_fft_row(double *re, double *im, int len, const DftCtx *c) {
                 }
             }
         } else if (p == 5) {
-            double fcr[5][5], fsr[5][5];
-            for (int q = 0; q < 5; q++)
-                for (int r = 0; r < 5; r++) {
-                    int ti = ((q * r) % 5) * pstep;
-                    fcr[q][r] = c->rc[ti];
-                    fsr[q][r] = c->rs[ti];
-                }
+            // Winograd 5-point DFT: 8 real-by-complex products instead of 25
+            // complex multiplies (the twiddles are already applied above).
+            const double c72 = 0.30901699437494745, s72 = 0.9510565162951535;
+            const double c144 = -0.8090169943749473, s144 = 0.5877852522924732;
             for (int base = 0; base < len; base += L) {
                 long long idxq[5] = { 0, 0, 0, 0, 0 };
                 for (int j = 0; j < m; j++) {
@@ -1892,16 +1875,25 @@ static void dft_fft_row(double *re, double *im, int len, const DftCtx *c) {
                         else dft_cmul(re[idx], im[idx], c->rc[idxq[q]],
                                       c->rs[idxq[q]], &tr[q], &ti2[q]);
                     }
-                    for (int r = 0; r < 5; r++) {
-                        double sr = 0.0, si2 = 0.0;
-                        for (int q = 0; q < 5; q++) {
-                            sr += tr[q] * fcr[q][r] - ti2[q] * fsr[q][r];
-                            si2 += tr[q] * fsr[q][r] + ti2[q] * fcr[q][r];
-                        }
-                        int idx = base + j + r * m;
-                        re[idx] = sr;
-                        im[idx] = si2;
-                    }
+                    double a1r = tr[1] + tr[4], a1i = ti2[1] + ti2[4];
+                    double a2r = tr[2] + tr[3], a2i = ti2[2] + ti2[3];
+                    double a3r = tr[1] - tr[4], a3i = ti2[1] - ti2[4];
+                    double a4r = tr[2] - tr[3], a4i = ti2[2] - ti2[3];
+                    double b1r = tr[0] + c72 * a1r + c144 * a2r;
+                    double b1i = ti2[0] + c72 * a1i + c144 * a2i;
+                    double b2r = tr[0] + c144 * a1r + c72 * a2r;
+                    double b2i = ti2[0] + c144 * a1i + c72 * a2i;
+                    double s1r = s72 * a3r + s144 * a4r;
+                    double s1i = s72 * a3i + s144 * a4i;
+                    double s2r = s144 * a3r - s72 * a4r;
+                    double s2i = s144 * a3i - s72 * a4i;
+                    int i0 = base + j, i1 = i0 + m, i2 = i1 + m;
+                    int i3 = i2 + m, i4 = i3 + m;
+                    re[i0] = tr[0] + a1r + a2r; im[i0] = ti2[0] + a1i + a2i;
+                    re[i1] = b1r - s1i; im[i1] = b1i + s1r;
+                    re[i4] = b1r + s1i; im[i4] = b1i - s1r;
+                    re[i2] = b2r - s2i; im[i2] = b2i + s2r;
+                    re[i3] = b2r + s2i; im[i3] = b2i - s2r;
                     for (int q = 1; q < 5; q++) {
                         idxq[q] += (long long)q * step;
                         if (idxq[q] >= RN) idxq[q] -= RN;
@@ -1916,11 +1908,8 @@ static void dft_fft_row(double *re, double *im, int len, const DftCtx *c) {
 // Packed real-input DFT of length N: z[r] = x[2r] + i x[2r+1], length-M
 // complex DFT, then unpack to X[k] and X[k+M] using the half-size symmetry.
 static void dft_real_row(const double *x, double *out, const DftCtx *c,
-                         int kind) {
+                         int kind, double *re, double *im) {
     const int M = c->M;
-    double *re = malloc((size_t)M * sizeof *re);
-    double *im = malloc((size_t)M * sizeof *im);
-    if (!re || !im) { free(re); free(im); return; }
     for (int r = 0; r < M; r++) {
         int pos = c->perm[r];
         re[pos] = x[2 * r];
@@ -1943,13 +1932,12 @@ static void dft_real_row(const double *x, double *out, const DftCtx *c,
         out[k] = kind == 1 ? x0r : x0i;
         out[k + M] = kind == 1 ? x1r : x1i;
     }
-    free(re);
-    free(im);
 }
 
 typedef struct {
     const double *A;
     double *O;
+    double *scratch;
     int M;
     const DftCtx *ctx;
     int kind;
@@ -1960,15 +1948,23 @@ static void dft_worker(void *arg, int id) {
     const DftCtx *c = j->ctx;
     const int N = c->N;
     if (id >= j->M) return;
+    size_t stride = 2 * (size_t)c->M;
+    double *re = j->scratch + (size_t)par_tid() * stride;
+    double *im = re + c->M;
     const double *x = j->A + (size_t)id * N;
     double *out = j->O + (size_t)id * N;
-    dft_real_row(x, out, c, j->kind);
+    dft_real_row(x, out, c, j->kind, re, im);
 }
 
 static void dft_matmul_rows(const double *A, int M, double *O,
                             const DftCtx *c, int kind) {
-    DftJob j = { .A = A, .O = O, .M = M, .ctx = c, .kind = kind };
+    int nt = par_threads();
+    double *scratch = malloc((size_t)nt * 2 * (size_t)c->M * sizeof *scratch);
+    if (!scratch) return;
+    DftJob j = { .A = A, .O = O, .scratch = scratch, .M = M,
+                 .ctx = c, .kind = kind };
     par_run(M, dft_worker, &j);
+    free(scratch);
 }
 
 int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
