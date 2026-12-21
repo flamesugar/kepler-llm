@@ -2,6 +2,7 @@
 // queries/edits, gather/slice/split/concat, pad/expand/range/clip/mod,
 // constants, scatter/gather-N, cumsum and nonzero. Split from onnx_exec_cpu.c.
 #include "onnx_exec_internal.h"
+#include "cpu_isa.h"
 #include "par.h"
 
 #include <math.h>
@@ -9,6 +10,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TR_HAVE_AVX 1
+#endif
 
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
 static float *fw(OtTensor *t) { return (float *)t->data; }
@@ -127,6 +133,47 @@ typedef struct {
     int nt;
 } Tr2DJob;
 
+#ifdef TR_HAVE_AVX
+// 4x4 double tiles: four 256-bit row loads, two unpack stages and a lane
+// permute transpose the block in registers instead of bouncing through tmp.
+__attribute__((target("avx")))
+static void tr2d_tile_avx(const Tr2DJob *j, int b, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const double *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    double *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    int rfull = rb & ~3, cfull = cb & ~3;
+    for (int r = 0; r < rfull; r += 4) {
+        for (int c = 0; c < cfull; c += 4) {
+            __m256d r0 = _mm256_loadu_pd(ab + (size_t)(i0 + r) * j->cols + j0 + c);
+            __m256d r1 = _mm256_loadu_pd(ab + (size_t)(i0 + r + 1) * j->cols + j0 + c);
+            __m256d r2 = _mm256_loadu_pd(ab + (size_t)(i0 + r + 2) * j->cols + j0 + c);
+            __m256d r3 = _mm256_loadu_pd(ab + (size_t)(i0 + r + 3) * j->cols + j0 + c);
+            __m256d t0 = _mm256_unpacklo_pd(r0, r1);
+            __m256d t1 = _mm256_unpackhi_pd(r0, r1);
+            __m256d t2 = _mm256_unpacklo_pd(r2, r3);
+            __m256d t3 = _mm256_unpackhi_pd(r2, r3);
+            _mm256_storeu_pd(ob + (size_t)(j0 + c) * j->rows + i0 + r,
+                             _mm256_permute2f128_pd(t0, t2, 0x20));
+            _mm256_storeu_pd(ob + (size_t)(j0 + c + 1) * j->rows + i0 + r,
+                             _mm256_permute2f128_pd(t1, t3, 0x20));
+            _mm256_storeu_pd(ob + (size_t)(j0 + c + 2) * j->rows + i0 + r,
+                             _mm256_permute2f128_pd(t0, t2, 0x31));
+            _mm256_storeu_pd(ob + (size_t)(j0 + c + 3) * j->rows + i0 + r,
+                             _mm256_permute2f128_pd(t1, t3, 0x31));
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->cols + j0 + c];
+}
+#endif
+
 static void tr2d_tile(const Tr2DJob *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
@@ -147,6 +194,17 @@ static void tr2d_tile(const Tr2DJob *j, int b, int i0, int j0) {
 static void tr2d_worker(void *arg, int id) {
     const Tr2DJob *j = arg;
     int tasks = j->batches * j->col_tiles;
+#ifdef TR_HAVE_AVX
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        for (int t = id; t < tasks; t += j->nt) {
+            int b = t / j->col_tiles;
+            int j0 = (t % j->col_tiles) * TR2_B;
+            for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+                tr2d_tile_avx(j, b, i0, j0);
+        }
+        return;
+    }
+#endif
     for (int t = id; t < tasks; t += j->nt) {
         int b = t / j->col_tiles;
         int j0 = (t % j->col_tiles) * TR2_B;

@@ -338,6 +338,42 @@ typedef struct {
     size_t n;
 } CastJob;
 
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static void cast_f32_f64_range_avx(const float *a, double *o, size_t lo, size_t hi) {
+    size_t i = lo;
+    for (; i + 8 <= hi; i += 8) {
+        __m256 v = _mm256_loadu_ps(a + i);
+        __m128 lo4 = _mm256_castps256_ps128(v);
+        __m128 hi4 = _mm256_extractf128_ps(v, 1);
+        _mm256_storeu_pd(o + i, _mm256_cvtps_pd(lo4));
+        _mm256_storeu_pd(o + i + 4, _mm256_cvtps_pd(hi4));
+    }
+    for (; i + 4 <= hi; i += 4) {
+        __m128 v = _mm_loadu_ps(a + i);
+        _mm_storeu_pd(o + i, _mm_cvtps_pd(v));
+        _mm_storeu_pd(o + i + 2, _mm_cvtps_pd(_mm_movehl_ps(v, v)));
+    }
+    for (; i < hi; i++) o[i] = (double)a[i];
+}
+
+__attribute__((target("avx")))
+static void cast_f64_f32_range_avx(const double *a, float *o, size_t lo, size_t hi) {
+    size_t i = lo;
+    for (; i + 8 <= hi; i += 8) {
+        __m128 f0 = _mm256_cvtpd_ps(_mm256_loadu_pd(a + i));
+        __m128 f1 = _mm256_cvtpd_ps(_mm256_loadu_pd(a + i + 4));
+        _mm256_storeu_ps(o + i, _mm256_insertf128_ps(_mm256_castps128_ps256(f0), f1, 1));
+    }
+    for (; i + 4 <= hi; i += 4) {
+        __m128 f0 = _mm_cvtpd_ps(_mm_loadu_pd(a + i));
+        __m128 f1 = _mm_cvtpd_ps(_mm_loadu_pd(a + i + 2));
+        _mm_storeu_ps(o + i, _mm_movelh_ps(f0, f1));
+    }
+    for (; i < hi; i++) o[i] = (float)a[i];
+}
+#endif
+
 static void cast_worker(void *arg, int id) {
     const CastJob *j = arg;
     size_t lo, hi, chunk;
@@ -345,6 +381,12 @@ static void cast_worker(void *arg, int id) {
     if (j->from == ONNX_FLOAT && j->to == ONNX_DOUBLE) {
         const float *a = j->a;
         double *o = j->o;
+#ifdef KLLM_HAVE_AVX_KERNELS
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            cast_f32_f64_range_avx(a, o, lo, hi);
+            return;
+        }
+#endif
         size_t i = lo;
 #ifdef EW_SSE2
         for (; i + 4 <= hi; i += 4) {
@@ -359,6 +401,12 @@ static void cast_worker(void *arg, int id) {
     if (j->from == ONNX_DOUBLE && j->to == ONNX_FLOAT) {
         const double *a = j->a;
         float *o = j->o;
+#ifdef KLLM_HAVE_AVX_KERNELS
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            cast_f64_f32_range_avx(a, o, lo, hi);
+            return;
+        }
+#endif
         size_t i = lo;
 #ifdef EW_SSE2
         for (; i + 4 <= hi; i += 4) {
@@ -745,8 +793,106 @@ static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
 // Double-precision elementwise fast paths for the f64 iSTFT tail: the
 // generic fallback walks an odometer with a per-element dtype switch, which
 // dominated these 277x2400 arrays.
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static void ew_f64_full_avx(int kind, const double *a, const double *b,
+                            double *o, size_t n) {
+    size_t i = 0;
+    switch (kind) {
+    case EW_ADD:
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(o + i, _mm256_add_pd(_mm256_loadu_pd(a + i),
+                                                   _mm256_loadu_pd(b + i)));
+        break;
+    case EW_SUB:
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(o + i, _mm256_sub_pd(_mm256_loadu_pd(a + i),
+                                                   _mm256_loadu_pd(b + i)));
+        break;
+    case EW_MUL:
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(o + i, _mm256_mul_pd(_mm256_loadu_pd(a + i),
+                                                   _mm256_loadu_pd(b + i)));
+        break;
+    case EW_DIV:
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(o + i, _mm256_div_pd(_mm256_loadu_pd(a + i),
+                                                   _mm256_loadu_pd(b + i)));
+        break;
+    }
+    for (; i + 2 <= n; i += 2) {
+        __m128d va = _mm_loadu_pd(a + i), vb = _mm_loadu_pd(b + i), vr;
+        switch (kind) {
+        case EW_ADD: vr = _mm_add_pd(va, vb); break;
+        case EW_SUB: vr = _mm_sub_pd(va, vb); break;
+        case EW_MUL: vr = _mm_mul_pd(va, vb); break;
+        case EW_DIV: vr = _mm_div_pd(va, vb); break;
+        default: vr = _mm_setzero_pd(); break;
+        }
+        _mm_storeu_pd(o + i, vr);
+    }
+    for (; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = a[i] + b[i]; break;
+        case EW_SUB: o[i] = a[i] - b[i]; break;
+        case EW_MUL: o[i] = a[i] * b[i]; break;
+        case EW_DIV: o[i] = a[i] / b[i]; break;
+        case EW_POW: o[i] = pow(a[i], b[i]); break;
+        }
+    }
+}
+
+__attribute__((target("avx")))
+static void ew_f64_scalar_avx(int kind, const double *mat, double s,
+                              double *o, size_t n, int scalar_left) {
+    size_t i = 0;
+    __m256d vs = _mm256_set1_pd(s);
+    switch (kind) {
+    case EW_ADD:
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(o + i, _mm256_add_pd(_mm256_loadu_pd(mat + i), vs));
+        break;
+    case EW_SUB:
+        if (!scalar_left)
+            for (; i + 4 <= n; i += 4)
+                _mm256_storeu_pd(o + i, _mm256_sub_pd(_mm256_loadu_pd(mat + i), vs));
+        else
+            for (; i + 4 <= n; i += 4)
+                _mm256_storeu_pd(o + i, _mm256_sub_pd(vs, _mm256_loadu_pd(mat + i)));
+        break;
+    case EW_MUL:
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(o + i, _mm256_mul_pd(_mm256_loadu_pd(mat + i), vs));
+        break;
+    case EW_DIV:
+        if (!scalar_left)
+            for (; i + 4 <= n; i += 4)
+                _mm256_storeu_pd(o + i, _mm256_div_pd(_mm256_loadu_pd(mat + i), vs));
+        else
+            for (; i + 4 <= n; i += 4)
+                _mm256_storeu_pd(o + i, _mm256_div_pd(vs, _mm256_loadu_pd(mat + i)));
+        break;
+    }
+    for (; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = mat[i] + s; break;
+        case EW_SUB: o[i] = scalar_left ? s - mat[i] : mat[i] - s; break;
+        case EW_MUL: o[i] = mat[i] * s; break;
+        case EW_DIV: o[i] = scalar_left ? s / mat[i] : mat[i] / s; break;
+        case EW_POW: o[i] = scalar_left ? pow(s, mat[i]) : pow(mat[i], s); break;
+        }
+    }
+}
+#endif
+
 static void ew_f64_full(int kind, const double *a, const double *b,
                         double *o, size_t n) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        ew_f64_full_avx(kind, a, b, o, n);
+        return;
+    }
+#endif
     size_t i = 0;
 #ifdef EW_SSE2
     switch (kind) {
@@ -781,6 +927,12 @@ static void ew_f64_full(int kind, const double *a, const double *b,
 
 static void ew_f64_scalar(int kind, const double *mat, double s,
                           double *o, size_t n, int scalar_left) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        ew_f64_scalar_avx(kind, mat, s, o, n, scalar_left);
+        return;
+    }
+#endif
     size_t i = 0;
 #ifdef EW_SSE2
     __m128d vs = _mm_set1_pd(s);

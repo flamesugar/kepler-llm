@@ -4,6 +4,18 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — AVX-пути для f64-хвоста iSTFT (Cast/Transpose/элементные)
+
+- `src/onnx_exec_cpu.c`: преобразования `f32↔f64` в `cast_worker` получили
+  AVX-варианты (`_mm256_cvtps_pd`/`_mm256_cvtpd_ps` по 8 элементов), а
+  `ew_f64_full`/`ew_f64_scalar` — 4-ширинные `__m256d` циклы ADD/SUB/MUL/DIV
+  с SSE-хвостом; диспетчеризация через `qf_isa_at_least(QF_ISA_AVX)`.
+- `src/onnx_exec_cpu_shape.c`: f64-транспонирование 2-D теперь использует
+  4×4 AVX-тайлы (`unpacklo/hi_pd` + `permute2f128_pd`) с прежним скалярным
+  fallback для границ и CPU без AVX. Waveform побитово совпадает; синтез
+  фразы 3,46 с ~0,41–0,42 с (RTF ~0,12). Проверки: `make test-fast` 70/70,
+  `test_onnx_exec`, строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — векторная обработка неполной колонковой панели в f32 GEMM
 
 - `src/gemm_f32.c`: если `N` не кратно `NN_FAST_NR=16`, последняя панель
