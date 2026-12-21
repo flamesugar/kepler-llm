@@ -114,9 +114,79 @@ static void tr2_tile(const Tr2Job *j, int b, int i0, int j0) {
 #endif
 }
 
+#ifdef TR_HAVE_AVX
+// 8x8 f32 tiles: eight 256-bit row loads unpack into pairs, shuffle into
+// 4-column groups and a 128-bit lane permute completes the transpose.
+__attribute__((target("avx")))
+static void tr2_tile_avx(const Tr2Job *j, int b, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const float *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    float *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    int rfull = rb & ~7, cfull = cb & ~7;
+    for (int r = 0; r < rfull; r += 8) {
+        for (int c = 0; c < cfull; c += 8) {
+            const float *src = ab + (size_t)(i0 + r) * j->cols + j0 + c;
+            __m256 r0 = _mm256_loadu_ps(src);
+            __m256 r1 = _mm256_loadu_ps(src + j->cols);
+            __m256 r2 = _mm256_loadu_ps(src + 2 * j->cols);
+            __m256 r3 = _mm256_loadu_ps(src + 3 * j->cols);
+            __m256 r4 = _mm256_loadu_ps(src + 4 * j->cols);
+            __m256 r5 = _mm256_loadu_ps(src + 5 * j->cols);
+            __m256 r6 = _mm256_loadu_ps(src + 6 * j->cols);
+            __m256 r7 = _mm256_loadu_ps(src + 7 * j->cols);
+            __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+            __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+            __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+            __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+            __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+            __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+            __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+            __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+            __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+            __m256 s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+            __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+            __m256 s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+            __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+            __m256 s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+            __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+            __m256 s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+            float *dst = ob + (size_t)(j0 + c) * j->rows + i0 + r;
+            _mm256_storeu_ps(dst, _mm256_permute2f128_ps(s0, s4, 0x20));
+            _mm256_storeu_ps(dst + j->rows, _mm256_permute2f128_ps(s1, s5, 0x20));
+            _mm256_storeu_ps(dst + 2 * j->rows, _mm256_permute2f128_ps(s2, s6, 0x20));
+            _mm256_storeu_ps(dst + 3 * j->rows, _mm256_permute2f128_ps(s3, s7, 0x20));
+            _mm256_storeu_ps(dst + 4 * j->rows, _mm256_permute2f128_ps(s0, s4, 0x31));
+            _mm256_storeu_ps(dst + 5 * j->rows, _mm256_permute2f128_ps(s1, s5, 0x31));
+            _mm256_storeu_ps(dst + 6 * j->rows, _mm256_permute2f128_ps(s2, s6, 0x31));
+            _mm256_storeu_ps(dst + 7 * j->rows, _mm256_permute2f128_ps(s3, s7, 0x31));
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->cols + j0 + c];
+}
+#endif
+
 static void tr2_worker(void *arg, int id) {
     const Tr2Job *j = arg;
     int tasks = j->batches * j->col_tiles;
+#ifdef TR_HAVE_AVX
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        for (int t = id; t < tasks; t += j->nt) {
+            int b = t / j->col_tiles;
+            int j0 = (t % j->col_tiles) * TR2_B;
+            for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+                tr2_tile_avx(j, b, i0, j0);
+        }
+        return;
+    }
+#endif
     for (int t = id; t < tasks; t += j->nt) {
         int b = t / j->col_tiles;
         int j0 = (t % j->col_tiles) * TR2_B;

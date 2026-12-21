@@ -4,6 +4,14 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — AVX 8×8 тайлы f32-транспонирования
+
+- `src/onnx_exec_cpu_shape.c`: 2-D f32 transpose в AVX-режиме использует
+  тайлы 8×8 (`unpacklo/hi_ps`, `shuffle_ps`, `permute2f128_ps`), границы
+  дописываются прежним скалярным циклом; CPU без AVX и fallback остаются на
+  SSE 4×4. Waveform побитово совпадает. Проверки: `make test-fast` 70/70,
+  `test_onnx_exec`, строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — AVX-пути для f64-хвоста iSTFT (Cast/Transpose/элементные)
 
 - `src/onnx_exec_cpu.c`: преобразования `f32↔f64` в `cast_worker` получили
