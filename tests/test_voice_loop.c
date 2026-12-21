@@ -76,7 +76,9 @@ int main(void) {
     snprintf(queue, sizeof queue, "%s/queue.txt", dir);
     snprintf(asr, sizeof asr, "%s/asr.sh", dir);
 
-    // 0.25 s silence, 0.5 s 440 Hz tone, 1.0 s silence at 16 kHz mono S16_LE.
+    // 0.25 s silence, 0.5 s 440 Hz tone, then a long tail at 16 kHz mono
+    // S16_LE. The tail must outlast the default 1600 ms silence hang and the
+    // 3000 ms wake-gated hang so the capture ends by silence, not EOF.
     FILE *pf = fopen(pcm, "wb");
     if (!pf) { perror(pcm); return 1; }
     for (int i = 0; i < 4000; i++) { short z = 0; fwrite(&z, 2, 1, pf); }
@@ -84,7 +86,7 @@ int main(void) {
         short v = (short)(8000 * ((i % 36 < 18) ? 1 : -1));   // square tone
         fwrite(&v, 2, 1, pf);
     }
-    for (int i = 0; i < 16000; i++) { short z = 0; fwrite(&z, 2, 1, pf); }
+    for (int i = 0; i < 16000 * 32 / 10; i++) { short z = 0; fwrite(&z, 2, 1, pf); }
     fclose(pf);
 
     char script[PATH_MAX + 80];

@@ -315,28 +315,136 @@ static int record_capture(AudioCapture *cap, int rate, int max_ms,
     if (frame < 1) frame = 1;
     int max_frames = max_ms > 0 ? rate * max_ms / 1000 : rate * 30;
     short *buf = malloc(sizeof(short) * (size_t)max_frames);
-    if (!buf) { set_err("out of memory"); return -1; }
+    short *raw = malloc(sizeof(short) * (size_t)frame);
+    if (!buf || !raw) {
+        free(buf);
+        free(raw);
+        set_err("out of memory");
+        return -1;
+    }
     VadParams v;
     vad_defaults(&v);
     v.hang_ms = hang_ms > 0 ? hang_ms : v.hang_ms;
+    // A quiet close microphone can put real speech barely above the room
+    // floor. Track the floor, but do not require a 3x jump over it: with the
+    // old multiplier a 140 RMS room raised the gate to ~420 and clipped the
+    // first half of a normal phrase. A 250 RMS absolute floor still rejects
+    // steady hiss, a laptop fan and the short 200-350 RMS wake-up pops that
+    // used to start a turn before the user said anything.
+    v.mult = 1.5;
+    v.abs_floor = 250.0;
     int n = 0, speech = 0, silence_ms = 0, spoke_ms = 0;
     const int quiet_start_ms = 250;
     int quiet_ms = 0;
+    // Some HDA/PipeWire inputs wake with a saturated decaying DC thump that
+    // looks like a full-scale speech burst to an energy VAD (and to streaming
+    // ASR). When the first block shows that offset, mute the saturated
+    // transition and high-pass the decay instead of feeding the raw offset.
+    // The filter keeps real speech that overlaps the tail, while a raised VAD
+    // floor until speech confirms prevents the residual ringing from arming.
+    const double default_floor = v.abs_floor;
+    int warm = 0, warm_ms = 0, warm_init = 0, settle_run = 0, sp_run = 0;
+    double hp_b0 = 1, hp_b1 = 0, hp_b2 = 0, hp_a1 = 0, hp_a2 = 0;
+    double hp_x1 = 0, hp_x2 = 0, hp_y1 = 0, hp_y2 = 0;
     while (n < max_frames) {
         if (stop_poll && stop_poll(ctx)) break;
         int want = frame;
         if (n + want > max_frames) want = max_frames - n;
-        int r = audio_capture_read(cap, buf + n, want, 500);
-        if (r < 0) { free(buf); set_err("capture read failed"); return -1; }
+        int r = audio_capture_read(cap, raw, want, 500);
+        if (r < 0) {
+            free(raw);
+            free(buf);
+            set_err("capture read failed");
+            return -1;
+        }
         if (r == 0) continue;
+        short *dst = buf + n;
+        double sum = 0.0, sumsq = 0.0;
+        for (int i = 0; i < r; i++) {
+            sum += raw[i];
+            sumsq += (double)raw[i] * (double)raw[i];
+        }
+        double mean = sum / r;
+        double raw_rms = sqrt(sumsq / r);
+        if (!warm && n < rate / 4 && fabs(mean) > 2000.0 &&
+            fabs(mean) > 0.5 * raw_rms) {
+            warm = 1;
+            warm_ms = 0;
+            warm_init = 0;
+        }
+        int exited = 0;
+        if (warm) {
+            if (!warm_init) {
+                warm_init = 1;
+                double fc = 400.0;
+                if (fc > rate / 4.0) fc = rate / 4.0;
+                double w0 = 2.0 * M_PI * fc / rate;
+                double alpha = sin(w0) / (2.0 * 0.70710678);
+                double cw = cos(w0), a0 = 1.0 + alpha;
+                hp_b0 = ((1.0 + cw) / 2.0) / a0;
+                hp_b1 = -(1.0 + cw) / a0;
+                hp_b2 = ((1.0 + cw) / 2.0) / a0;
+                hp_a1 = (-2.0 * cw) / a0;
+                hp_a2 = (1.0 - alpha) / a0;
+                hp_x1 = hp_x2 = raw[0];
+                hp_y1 = hp_y2 = 0.0;
+            }
+            warm_ms += r * 1000 / rate;
+            for (int i = 0; i < r; i++) {
+                double x = raw[i];
+                double y = hp_b0 * x + hp_b1 * hp_x1 + hp_b2 * hp_x2 -
+                           hp_a1 * hp_y1 - hp_a2 * hp_y2;
+                hp_x2 = hp_x1;
+                hp_x1 = x;
+                hp_y2 = hp_y1;
+                hp_y1 = y;
+                if (warm_ms <= 260) {
+                    dst[i] = 0;
+                } else {
+                    long v = lrint(y);
+                    if (v > 32767) v = 32767;
+                    else if (v < -32768) v = -32768;
+                    dst[i] = (short)v;
+                }
+            }
+            // The DC offset, not the residual high-passed energy, says when
+            // the thump is over. Waiting for a quiet raw block failed when a
+            // phrase started during the decay: the warm gate stayed up and
+            // the whole utterance was ignored.
+            if (fabs(mean) <= 150.0)
+                settle_run++;
+            else
+                settle_run = 0;
+            if (warm_ms > 260 && settle_run >= 5) {
+                warm = 0;
+                exited = 1;
+                // The decay polluted the floor estimate; start it fresh so
+                // the first quiet phrase after warmup is not gated out.
+                v.noise = 40.0;
+            }
+        } else {
+            memcpy(dst, raw, sizeof(short) * (size_t)r);
+        }
+        // Before real speech is confirmed, require a much louder high-passed
+        // burst during warmup so the decaying ringing cannot arm the VAD.
+        // While the raw input still has a large DC offset (the thump is
+        // decaying), demand even more: the collapse of that offset can ring
+        // through the high-pass at several hundred RMS for a few blocks.
+        if ((warm || exited) && !speech)
+            v.abs_floor = fabs(mean) > 300.0 ? 800.0 : 400.0;
+        else
+            v.abs_floor = default_floor;
         double rms = 0.0;
-        int is_speech = vad_block(&v, buf + n, r, &rms);
-        if (on_pcm) on_pcm(pcm_ctx, buf + n, r);
+        int is_speech = vad_block(&v, dst, r, &rms);
+        if (on_pcm) on_pcm(pcm_ctx, dst, r);
         n += r;
         if (!speech) {
-            // Give the floor a short calibration window before arming.
+            // Give the floor a short calibration window before arming, and
+            // require about 200 ms of speech. A lone click or a decaying
+            // startup ring is shorter and decays instead of accumulating.
             quiet_ms += r * 1000 / rate;
-            if (is_speech && quiet_ms > quiet_start_ms) {
+            sp_run = is_speech ? sp_run + 1 : (sp_run > 0 ? sp_run - 1 : 0);
+            if (quiet_ms > quiet_start_ms && sp_run >= 10) {
                 speech = 1;
                 silence_ms = 0;
                 spoke_ms = r * 1000 / rate;
@@ -349,17 +457,19 @@ static int record_capture(AudioCapture *cap, int rate, int max_ms,
             }
         }
         if (probe &&
-            probe(probe_ctx, buf + n - r, r, speech,
+            probe(probe_ctx, dst, r, speech,
                   speech && !hold ? silence_ms : 0))
             break;
     }
+    free(raw);
     int start = 0, end = n;
-    if (audio_vad_bounds(buf, n, rate, v.min_speech_ms, &start, &end)) {
+    if ((!speech && !hold) ||
+        !audio_vad_bounds(buf, n, rate, v.min_speech_ms, &start, &end)) {
+        start = 0; end = 0;
+    } else {
         // Keep a 100 ms tail so the last syllable is not clipped.
         end += rate / 10;
         if (end > n) end = n;
-    } else {
-        start = 0; end = 0;
     }
     int m = end - start;
     if (m > 0) {

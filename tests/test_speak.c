@@ -187,14 +187,31 @@ static void test_hands_free_text(void) {
     s = speech_wake_strip("кеплеровец тут", "кеплер");
     check(!s, "wake: requires a word boundary");
     free(s);
+    // GigaAM sometimes spells the Russian wake word in Latin letters.
+    s = speech_wake_strip("Kepler, открой браузер", "кеплер");
+    check(s && !strcmp(s, "открой браузер"),
+          "wake: Latin ASR output matches a Cyrillic wake word");
+    free(s);
+    s = speech_wake_strip("Кеплер, open browser", "kepler");
+    check(s && !strcmp(s, "open browser"),
+          "wake: Cyrillic output matches a Latin configured wake word");
+    free(s);
+    s = speech_wake_strip("Jarvis, сделай это", "джарвис");
+    check(s && !strcmp(s, "сделай это"),
+          "wake: Latin jarvis matches Cyrillic джарвис");
+    free(s);
 
     // Fast wake match used by the streaming hands-free gate: the word alone
     // counts, and the same folding/boundary rules apply.
     check(speech_wake_match("Кеплер", "кеплер") == 1 &&
           speech_wake_match("«КЕПЛЕР», открой браузер", "Кеплер") == 1 &&
-          speech_wake_match("Кеплер, открой браузер", "кеплер") == 1,
+          speech_wake_match("Кеплер, открой браузер", "кеплер") == 1 &&
+          speech_wake_match("Kepler, открой браузер", "кеплер") == 1 &&
+          speech_wake_match("Кеплер, open browser", "Kepler") == 1 &&
+          speech_wake_match("kepler", "кеплер") == 1,
           "wake match: configured word alone or with a request");
     check(speech_wake_match("кеплеровец тут", "кеплер") == 0 &&
+          speech_wake_match("keplerovets", "кеплер") == 0 &&
           speech_wake_match("Джарвис, привет", "кеплер") == 0 &&
           speech_wake_match("", "кеплер") == 0 &&
           speech_wake_match("   ", "кеплер") == 0 &&

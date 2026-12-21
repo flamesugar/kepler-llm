@@ -33,15 +33,17 @@ size_t speech_stream_cut(const char *buf, size_t len, int finish);
 // Strip a leading wake word from an ASR transcript. `wake` is the configured
 // wake word; an empty string accepts any speech and only strips one of the
 // built-in forms (кеплер/kepler/джарвис/jarvis). Matching is case-insensitive,
-// ignores leading punctuation, and requires a word boundary. Returns a
+// transliterates Latin ASR output to Cyrillic ("Kepler" == "кеплер"), ignores
+// leading punctuation, and requires a word boundary. Returns a
 // malloc'd request, or NULL when the text is empty or consists only of a wake
 // word (or, for a non-empty `wake`, does not start with it).
 char *speech_wake_strip(const char *text, const char *wake);
 
 // True when `text` begins with the configured wake word (same case folding,
-// leading punctuation and word-boundary rules as speech_wake_strip), even if
-// no request follows the word. An empty/NULL `wake` accepts any non-empty
-// speech. Used to gate streaming hands-free partials before the full pass.
+// Latin/Cyrillic transliteration, leading punctuation and word-boundary rules
+// as speech_wake_strip), even if no request follows the word. An empty/NULL
+// `wake` accepts any non-empty speech. Used to gate streaming hands-free
+// partials before the full pass.
 int speech_wake_match(const char *text, const char *wake);
 
 // Classify an already stripped hands-free transcript: 0 = ordinary request,

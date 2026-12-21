@@ -747,9 +747,12 @@ Voice: `Ctrl+G` in interactive chat is push-to-talk with live transcription
 in the input line (hold while speaking, release to stop); `--mic` and
 `--mic-file FILE.wav` do a one-shot voice turn. For hands-free use
 `--hands-free` or `/hands-free [on|off|wake WORD]`: the chat records until
-silence (the energy VAD ends the turn; when the native GigaAM VAD is
-installed it also stops earlier from streaming probabilities and refines the
-clip boundaries before ASR), answers, waits for
+silence (the energy VAD uses an adaptive 1.5×/250 RMS threshold and
+suppresses a startup DC thump; when the native GigaAM VAD is installed it
+also stops earlier from streaming probabilities — 2000 ms window, 400 ms
+endpoint after 900 ms of silence — and refines the clip boundaries before
+ASR; idle hands-free listening no longer prints "listening"/"no speech" on
+every cycle), answers, waits for
 speech playback to finish and listens again
 (half-duplex: the microphone is closed while the reply is generated and
 spoken). Opt-in `--barge-in` (`barge_in on`, `/set barge_in on`) keeps the
@@ -771,11 +774,13 @@ such as «напомни через 5 минут ...» — which update the remi
 speak a confirmation without a model call; requests without a time fall
 through to ordinary chat. A configured `wake_word` (for example
 `--wake-word кеплер`) must start each request, while an empty wake word
-accepts any speech. When a streaming ASR model is available the wake word is
-checked in streaming partials while recording: a turn without it is dropped
-without a full transcription pass, and the final streaming transcript is
-returned directly; without streaming ASR the previous check after the full
-transcription is kept. `Ctrl+T` or `/speak last` speaks the last answer, and
+accepts any speech; Latin and Cyrillic spellings compare equal (`Kepler` =
+`кеплер`, `Jarvis` = `джарвис`). When a streaming ASR model is available
+the wake word is checked in streaming partials while recording: a turn
+without it is dropped without a full transcription pass, and the final
+streaming transcript is returned directly; without streaming ASR the
+previous check after the full transcription is kept. A pause after the bare
+wake word does not end the turn. `Ctrl+T` or `/speak last` speaks the last answer, and
 `--speak-auto` speaks every reply (sentence by sentence as the reply streams,
 so TTS starts before the answer is complete). `--asr-list`
 shows recognisers and `--asr-auto-pull` allows downloading a missing model.
@@ -970,12 +975,15 @@ same machine).
   frontend (`src/gigaam_mel.c`), runs 10 s windows on a 40 ms grid and uses
   the hysteresis/20 s split/30 ms padding segmenter; on CPU 2.35 s of audio
   takes ~0.19 s and spans match onnx-asr. The streaming `VadStream` scores
-  40 ms probabilities over a sliding window from 400 ms and, when a pause
-  tail stays below the negative threshold for 160 ms after speech, stops
-  `--mic`/`--hands-free` capture before the 700 ms `dict_silence` hang: on a
-  2.35 s phrase the endpoint lands at 1.68 s and capture stops at ~1.72 s
-  versus ~2.14 s on the energy fallback; verify with
-  `tools/vad_probe --stream`.
+  probabilities over a sliding 2000 ms window on an 80 ms hop and, after
+  900 ms of energy silence, stops `--mic`/`--hands-free` capture when the
+  400 ms tail stays below the negative threshold after speech (a pause after
+  the bare wake word does not end the turn); this is earlier than the
+  1600 ms `dict_silence` hang, while wake-gated turns fall back at 3000 ms.
+  When capture starts with a large DC offset (an HDA/PipeWire thump),
+  `audio_capture` mutes the first 260 ms, high-passes the input at 400 Hz
+  and raises the gate until speech is confirmed; verify with
+  `tools/vad_probe --stream` and `test_audio`.
 - Vision: Qwen3.5-VL and (experimentally) Gemma 4 images via a
   separate `mmproj*.gguf` (our own encoders, no llama.cpp; preview).
   `chat --image photo.png --mmproj mmproj.gguf -p "what is this?"` (or

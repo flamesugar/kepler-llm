@@ -41,7 +41,7 @@ typedef struct {
     char asr_cmd[1024];   // command receiving the WAV path; empty = kepler-asr
     int  asr_auto_pull;   // download the model on first use instead of asking
     int  dict_hold;       // -1 = auto (on in agent/plan), 0 off, 1 on
-    int  dict_silence;    // ms of silence that ends a dictation turn (0 = 700)
+    int  dict_silence;    // ms of silence that ends a dictation turn (0 = 1600)
     int  hands_free;      // continuous listen -> answer -> speak loop
     char wake_word[64];   // required leading word; empty = any speech
     int  barge_in;        // hands-free: interrupt TTS on wake word while speaking

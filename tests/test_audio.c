@@ -565,6 +565,94 @@ int main(void) {
         rmdir(prd);
     }
 
+    // Startup DC thump: an HDA/PipeWire input can wake with a decaying
+    // full-scale offset. The capture path must not arm the VAD on that thump
+    // and must still keep a real tone that follows the settling window.
+    char wdir[] = "/tmp/test_audio_warm_XXXXXX";
+    char *wd = mkdtemp(wdir);
+    check(wd != NULL, "warmup: fake bin dir");
+    if (wd) {
+        char abin[512], rawpath[512];
+        snprintf(abin, sizeof abin, "%s/arecord", wd);
+        snprintf(rawpath, sizeof rawpath, "%s/input.raw", wd);
+        FILE *af = fopen(abin, "w");
+        if (af) {
+            fputs("#!/bin/sh\n/bin/cat \"$FAKE_RAW\"\n", af);
+            fclose(af);
+            chmod(abin, 0755);
+        }
+        char oldp[4096];
+        snprintf(oldp, sizeof oldp, "%s", getenv("PATH") ? getenv("PATH") : "");
+        setenv("PATH", wd, 1);
+        setenv("FAKE_RAW", rawpath, 1);
+        unsetenv("KEPLER_AUDIO_SRC");
+
+        int tn = rate * 3, settle = rate * 6 / 5;
+        short *tpcm = calloc((size_t)tn, sizeof(short));
+        check(tpcm != NULL, "warmup: transient buffer");
+        if (tpcm) {
+            for (int i = 0; i < settle; i++) {
+                double v = 25000.0 * exp(-(double)i / (rate * 0.23));
+                tpcm[i] = (short)lrint(v);
+            }
+            check(write_raw_pcm(rawpath, tpcm, tn) == 0,
+                  "warmup: transient-only raw written");
+            AudioCapture *wc = audio_capture_open(rate);
+            check(wc != NULL, "warmup: capture opens for transient");
+            if (wc) {
+                AudioClip clip = {0};
+                int rc = audio_record_until_silence(wc, rate, 2600, 700,
+                                                    &clip);
+                check(rc == 0 && clip.n == 0,
+                      "warmup: DC startup thump is not classified as speech");
+                audio_clip_free(&clip);
+                audio_capture_close(wc);
+            }
+
+            // Transient followed by 0.5 s of 440 Hz tone, then silence.
+            int tstart = settle + rate / 5, tlen = rate / 2;
+            int total = tstart + tlen + rate;
+            short *wpcm = calloc((size_t)total, sizeof(short));
+            check(wpcm != NULL, "warmup: speech buffer");
+            if (wpcm) {
+                for (int i = 0; i < settle; i++)
+                    wpcm[i] = (short)lrint(25000.0 *
+                                           exp(-(double)i / (rate * 0.23)));
+                for (int i = 0; i < tlen; i++)
+                    wpcm[tstart + i] = (short)lrint(6000.0 *
+                        sin(2.0 * M_PI * 440.0 * i / rate));
+                check(write_raw_pcm(rawpath, wpcm, total) == 0,
+                      "warmup: transient+tone raw written");
+                wc = audio_capture_open(rate);
+                check(wc != NULL, "warmup: capture opens for tone");
+                if (wc) {
+                    AudioClip clip = {0};
+                    int rc = audio_record_until_silence(wc, rate, 4000, 700,
+                                                        &clip);
+                    int peak = 0;
+                    for (int i = 0; i < clip.n; i++) {
+                        int v = clip.pcm[i] < 0 ? -clip.pcm[i] : clip.pcm[i];
+                        if (v > peak) peak = v;
+                    }
+                    check(rc == 0 && clip.n > rate / 3 &&
+                          clip.n < rate * 8 / 10,
+                          "warmup: speech after the thump is captured");
+                    check(peak > 3000 && peak < 10000,
+                          "warmup: clip keeps the tone and drops the DC thump");
+                    audio_clip_free(&clip);
+                    audio_capture_close(wc);
+                }
+                free(wpcm);
+            }
+            free(tpcm);
+        }
+        setenv("PATH", oldp, 1);
+        unsetenv("FAKE_RAW");
+        unlink(rawpath);
+        unlink(abin);
+        rmdir(wd);
+    }
+
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);
     return fails ? 1 : 0;
 }
