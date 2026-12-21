@@ -242,3 +242,64 @@ int chat_engine_status(int port, char *resp, size_t cap) {
     int code = engine_http(port, "GET", "/api/kepler/status", NULL, 2, resp, cap);
     return code == 200 ? 0 : -1;
 }
+
+int chat_engine_unload(int port, const char *model, char *err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    if (port <= 0) {
+        if (err && errcap) snprintf(err, errcap, "no engine");
+        return -1;
+    }
+    char esc[PATH_MAX * 2] = "";
+    char body[PATH_MAX * 2 + 64];
+    if (model && *model) {
+        json_esc(esc, sizeof esc, model);
+        snprintf(body, sizeof body, "{\"model\":\"%s\"}", esc);
+    } else {
+        snprintf(body, sizeof body, "{}");
+    }
+    char resp[8192];
+    int code = engine_http(port, "POST", "/api/kepler/unload", body, 60,
+                           resp, sizeof resp);
+    if (code == 200) return 0;
+    if (code < 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "engine did not answer on port %d", port);
+        return -1;
+    }
+    char msg[512] = "";
+    json_str(resp, "error", msg, sizeof msg);
+    if (err && errcap)
+        snprintf(err, errcap, "%s", msg[0] ? msg : "failed to unload model");
+    return -1;
+}
+
+int chat_engine_set_default(int port, const char *model, char *name,
+                            size_t name_cap, char *err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    if (name && name_cap) name[0] = 0;
+    if (port <= 0 || !model || !*model) {
+        if (err && errcap) snprintf(err, errcap, "model is required");
+        return -1;
+    }
+    char esc[PATH_MAX * 2];
+    json_esc(esc, sizeof esc, model);
+    char body[PATH_MAX * 2 + 64];
+    snprintf(body, sizeof body, "{\"model\":\"%s\"}", esc);
+    char resp[8192];
+    int code = engine_http(port, "POST", "/api/kepler/default", body, 15,
+                           resp, sizeof resp);
+    if (code == 200) {
+        if (name && name_cap) json_str(resp, "name", name, name_cap);
+        return 0;
+    }
+    if (code < 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "engine did not answer on port %d", port);
+        return -1;
+    }
+    char msg[512] = "";
+    json_str(resp, "error", msg, sizeof msg);
+    if (err && errcap)
+        snprintf(err, errcap, "%s", msg[0] ? msg : "failed to set default model");
+    return -1;
+}

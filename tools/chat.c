@@ -24,6 +24,8 @@
 #include "vision.h"
 #include "vision_find.h"
 #include "audio_capture.h"
+#include "asr.h"
+#include "tts.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -144,6 +146,7 @@ int main(int argc, char **argv) {
     const char *attach_files[32]; int n_attach = 0;   // --file PATH (repeatable)
     const char *asr_pull = NULL, *place_arg = NULL;
     int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0, asr_list = 0;
+    int hands_free_cli = 0;
 
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
@@ -245,7 +248,7 @@ int main(int argc, char **argv) {
                                                                 { attach_files[n_attach++] = v; i++; }
         else if (!strcmp(a, "--mmproj"))                        { mmproj_path = v; i++; }
         else if (!strcmp(a, "--mic"))                           { mic_on = 1; }
-        else if (!strcmp(a, "--hands-free"))                    { c.cfg.hands_free = 1; }
+        else if (!strcmp(a, "--hands-free"))                    { c.cfg.hands_free = 1; hands_free_cli = 1; }
         else if (!strcmp(a, "--barge-in"))                      { c.cfg.barge_in = 1; }
         else if (!strcmp(a, "--wake-word"))                     {
             if (strlen(v) >= sizeof c.cfg.wake_word) {
@@ -293,6 +296,30 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--config") && i + 1 < argc)        { i++; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help"))      { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", a); usage(argv[0]); return 1; }
+    }
+
+    // First run (no chat.conf yet): turn on the voice assistant when the
+    // recogniser and voice are installed, so `kepler chat` is usable with no
+    // flags. A saved config always wins, and non-interactive runs stay quiet.
+    {
+        char cp[1024] = "";
+        int have_cfg = 0;
+        if (chatc_user_path(cp, sizeof cp) == 0 && access(cp, F_OK) == 0)
+            have_cfg = 1;
+        if (!have_cfg && chatc_sys_path(cp, sizeof cp) == 0 && access(cp, F_OK) == 0)
+            have_cfg = 1;
+        if (!have_cfg && !settings_only && !want_json && !want_quiet &&
+            isatty(STDOUT_FILENO)) {
+            if (asr_default_model() && !c.cfg.hands_free) {
+                c.cfg.hands_free = 1;
+                if (!c.cfg.wake_word[0])
+                    snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
+            }
+            if (tts_default_model() && !c.cfg.speak) {
+                c.cfg.speak = 1;
+                c.cfg.speak_auto = 1;
+            }
+        }
     }
 
     // Background session worker: continue the journal's model/context from
@@ -355,6 +382,16 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    // A saved hands_free setting must not break one-shot/piped/--mic runs:
+    // only an interactive TTY enters the voice loop unless --hands-free was
+    // given explicitly, in which case incompatible flags stay an error.
+    if (!hands_free_cli && c.cfg.hands_free) {
+        int can_hf = !prompt && !mic_on && !image_path && !n_attach &&
+                     !repl_forced && !want_json && !want_quiet &&
+                     !settings_only && isatty(STDIN_FILENO) &&
+                     isatty(STDOUT_FILENO);
+        if (!can_hf) c.cfg.hands_free = 0;
+    }
     if (c.cfg.hands_free && (mic_on || prompt || image_path || n_attach > 0)) {
         fprintf(stderr, "chat: --hands-free starts the interactive loop; "
                         "do not combine it with --mic, -p, --image or --file\n");

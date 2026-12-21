@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------- defaults
 
@@ -280,8 +281,11 @@ static void mkdir_parents(const char *path) {
 
 int kc_save(const KeplerConfig *c, const char *path) {
     mkdir_parents(path);
-    FILE *f = fopen(path, "w");
-    if (!f) { perror(path); return -1; }
+    char tmp[640];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) { perror(tmp); return -1; }
+    int bad = 0;
     fprintf(f, "# kepler.conf — inference engine settings\n\n");
     fprintf(f, "[model]\n");
     fprintf(f, "dir = %s\n", c->model_dir);
@@ -309,7 +313,10 @@ int kc_save(const KeplerConfig *c, const char *path) {
     fprintf(f, "\n[server]\n");
     fprintf(f, "host = %s\n", c->host);
     fprintf(f, "port = %d\n", c->port);
-    fclose(f);
+    if (fflush(f) || ferror(f)) bad = 1;
+    if (fclose(f)) bad = 1;
+    if (bad) { unlink(tmp); return -1; }
+    if (rename(tmp, path)) { unlink(tmp); return -1; }
     return 0;
 }
 

@@ -567,6 +567,10 @@ repeating and cron reminders, cancel reminders and queue tasks, run due
 reminders now and clear finished tasks; every POST is protected by a
 per-process CSRF token, the page live-refreshes on state changes via
 `/api/revision`, and month navigation plus live search/filter are built in.
+The "Настройки" (Settings) link opens `/settings`, a browser form to set the
+model/context, the voice assistant (the "Голосовой ассистент" preset enables
+hands-free, the "кеплер" wake word and spoken replies), generation and tools
+once, and to load/unload the resident engine model or change its default.
 
 A persistent local queue lives at `kepler queue
 list|add|show|cancel|clear|run|path`: JSONL store
@@ -777,7 +781,14 @@ or asks for `--mmproj` instead of just saying "no mmproj". `agent` also has
 Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
 layer: `/etc/kepler/chat.conf`). Change and save one value with
 `/set temp 0.6`; open the panel with `/settings`, the `settings` button
-in the bottom bar, or `kepler chat --settings` with no model loaded. On
+in the bottom bar, or `kepler chat --settings` with no model loaded; the
+full browser form with voice and model lives in `kepler planner --serve`
+(link "Настройки"). Configure once — `hands_free on`, `wake_word кеплер`,
+`speak on`/`speak_auto on` in `chat.conf` — then run plain `kepler chat` with
+no flags; these keys never break `-p`, piped input, `--mic`, `--repl` or
+`--json` (the voice loop only engages on an interactive TTY). With no
+`chat.conf` yet and ASR/TTS installed, the first interactive launch enables
+the voice assistant by itself. On
 startup the chat checks GitHub for a newer release; when one is available,
 a clickable `↑ vX.Y.Z` badge appears next to the version. Clicking it or
 running `/update` updates the installed copy (with confirmation),

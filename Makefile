@@ -58,7 +58,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # tools/chat only and stays out of libkepler.
 LINEEDIT_OBJ := src/lineedit.o
 # Local agent tools (filesystem and shell) for tools/chat; also frontend-only.
-AGENT_OBJ := src/agent_tools.o src/agent_interrupt.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o src/agent_browser.o src/agent_docs.o src/agent_pdf.o src/agent_pdf_read.o src/agent_memory.o src/agent_report.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_check.o
+AGENT_OBJ := src/agent_desktop_dir.o src/agent_tools.o src/agent_interrupt.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o src/agent_browser.o src/agent_docs.o src/agent_pdf.o src/agent_pdf_read.o src/agent_memory.o src/agent_report.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_check.o
 # Declarative tool permissions (allow/ask/deny); frontend-only.
 TOOLPOLICY_OBJ := src/tool_policy.o
 # kepler debug paths/config/agents; manager CLI only.
@@ -268,7 +268,7 @@ tools/memory_cli.o: tools/memory_cli.c tools/memory_cli.h src/agent_tools_intern
 tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/planner_serve.o: tools/planner_serve.c tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h
+tools/planner_serve.o: tools/planner_serve.c tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h include/chat_config.h include/config.h include/model_dir.h tools/chat_engine.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 tools/schedule_speak.o: tools/schedule_speak.c tools/schedule_speak.h include/audio_output.h include/gpu.h include/speech_text.h include/tts.h
@@ -277,7 +277,7 @@ tools/schedule_speak.o: tools/schedule_speak.c tools/schedule_speak.h include/au
 tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)

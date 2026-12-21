@@ -111,7 +111,7 @@ static const char *g_mdir;
 
 static int mock_server(int ls) {
     int bad = 0;
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 7; k++) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) { bad = 1; break; }
         struct timeval tv = { 5, 0 };
@@ -151,6 +151,15 @@ static int mock_server(int ls) {
                 bad = 1;
                 reply_http(fd, 400, "{\"error\":\"bad request\"}");
             }
+        } else if (!strcmp(path, "/api/kepler/unload")) {
+            if (strcmp(method, "POST")) bad = 1;
+            reply_http(fd, 200, "{\"status\":\"unloaded\",\"model\":\"a\"}");
+        } else if (!strcmp(path, "/api/kepler/default")) {
+            if (strcmp(method, "POST") ||
+                (!strstr(body, "\"model\":\"a\"") &&
+                 !strstr(body, "a.gguf"))) bad = 1;
+            reply_http(fd, 200,
+                "{\"status\":\"ok\",\"name\":\"a\",\"default\":\"x\"}");
         } else {
             bad = 1;
             reply_http(fd, 404, "{\"error\":\"not found\"}");
@@ -242,6 +251,23 @@ int main(void) {
     sres[0] = 0;
     ok(chat_engine_status(1, sres, sizeof sres) != 0 && !sres[0],
        "status request fails cleanly when the engine is unreachable");
+
+    err[0] = 0;
+    ok(chat_engine_unload(port, NULL, err, sizeof err) == 0 && !err[0],
+       "unload request drops the resident model");
+    err[0] = 0;
+    ok(chat_engine_unload(1, NULL, err, sizeof err) != 0 &&
+       strstr(err, "did not answer"),
+       "unload fails cleanly when the engine is unreachable");
+    err[0] = 0;
+    char dname[128] = "";
+    ok(chat_engine_set_default(port, "a", dname, sizeof dname, err,
+                               sizeof err) == 0 && !strcmp(dname, "a"),
+       "default request changes the engine default and returns its name");
+    err[0] = 0;
+    ok(chat_engine_set_default(port, "", dname, sizeof dname, err,
+                               sizeof err) != 0 && strstr(err, "required"),
+       "default request requires a model name");
 
     setenv("KEPLER_ENGINE_PORT", "1", 1);
     ok(chat_engine_running(md, sizeof md) == 0,

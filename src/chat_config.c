@@ -335,13 +335,17 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "speak %s\n", c->speak ? "on" : "off") < 0;
     bad |= fprintf(f, "speak_auto %s\n", c->speak_auto ? "on" : "off") < 0;
     bad |= fprintf(f, "speak_max %d\n", c->speak_max) < 0;
+    bad |= fprintf(f, "asr_model %s\n",
+                   c->asr_model[0] ? c->asr_model : "gigaam-v4-e2e-ctc") < 0;
+    if (c->asr_cmd[0]) bad |= fprintf(f, "asr_cmd %s\n", c->asr_cmd) < 0;
+    bad |= fprintf(f, "asr_auto_pull %s\n", c->asr_auto_pull ? "on" : "off") < 0;
     bad |= fprintf(f, "place %s\n", c->place[0] ? c->place : "auto") < 0;
     bad |= fprintf(f, "dict_hold %s\n",
                    c->dict_hold < 0 ? "auto" : c->dict_hold ? "on" : "off") < 0;
     bad |= fprintf(f, "dict_silence %d\n", c->dict_silence) < 0;
     bad |= fprintf(f, "hands_free %s\n", c->hands_free ? "on" : "off") < 0;
-    if (c->wake_word[0]) bad |= fprintf(f, "wake_word %s\n", c->wake_word) < 0;
-    if (c->barge_in) bad |= fprintf(f, "barge_in on\n") < 0;
+    bad |= fprintf(f, "wake_word %s\n", c->wake_word[0] ? c->wake_word : "off") < 0;
+    bad |= fprintf(f, "barge_in %s\n", c->barge_in ? "on" : "off") < 0;
     for (int i = 0; i < c->policy.n; i++) {
         const ToolPolicyRule *r = &c->policy.v[i];
         bad |= fprintf(f, "policy %s %s %s\n", r->tool, r->resource,

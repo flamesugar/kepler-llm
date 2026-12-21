@@ -30,4 +30,12 @@ int chat_engine_load(int port, const char *model, int ctx,
 // when the engine answered 200, -1 otherwise.
 int chat_engine_status(int port, char *resp, size_t cap);
 
+// POST /api/kepler/unload: drop the resident model but keep the engine up.
+// `model` may be NULL/empty to unload whatever is loaded.
+int chat_engine_unload(int port, const char *model, char *err, size_t errcap);
+
+// POST /api/kepler/default: change the model an empty request resolves to.
+int chat_engine_set_default(int port, const char *model, char *name,
+                            size_t name_cap, char *err, size_t errcap);
+
 #endif

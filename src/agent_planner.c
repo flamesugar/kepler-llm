@@ -317,7 +317,13 @@ char *agent_planner_render_html_ex(long long now, int year, int month,
 
     PUTS("<header><h1>Планировщик Kepler</h1><div class=\"sub\">");
     ESC(now_s);
-    PUTS(" · локальное время</div></header>\n");
+    PUTS(" · локальное время</div>");
+    if (opts->served)
+        PUTS("<div class=\"sub\"><a href=\"/settings\" style=\"color:#fff;"
+             "border:1px solid rgba(255,255,255,.45);border-radius:9px;"
+             "padding:6px 11px;text-decoration:none;background:rgba(255,255,255,.1)\">"
+             "⚙ Настройки</a></div>");
+    PUTS("</header>\n");
     if (opts->notice && *opts->notice) {
         PUTS("<div class=\"notice");
         if (opts->notice_is_error) PUTS(" error");
