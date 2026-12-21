@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -118,6 +120,54 @@ static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
+// Best-effort sd_notify(3) without linking libsystemd: send one datagram to
+// $NOTIFY_SOCKET (filesystem or "@abstract" path). No socket is a no-op.
+static int sd_notify_send(const char *state) {
+    const char *sock = getenv("NOTIFY_SOCKET");
+    if (!sock || !*sock) return 0;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    size_t len = strlen(sock);
+    socklen_t alen;
+    if (sock[0] == '@') {
+        if (len > sizeof sa.sun_path) { errno = EINVAL; return -1; }
+        sa.sun_path[0] = '\0';
+        memcpy(sa.sun_path + 1, sock + 1, len - 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
+    } else {
+        if (len >= sizeof sa.sun_path) { errno = EINVAL; return -1; }
+        memcpy(sa.sun_path, sock, len + 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    }
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    ssize_t n;
+    do {
+        n = sendto(fd, state, strlen(state), MSG_NOSIGNAL,
+                   (struct sockaddr *)&sa, alen);
+    } while (n < 0 && errno == EINTR);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return n < 0 ? -1 : 0;
+}
+
+// How long a backend `serve` gets to finish its current request/load and free
+// the GPU after SIGTERM. SIGKILL is only a last resort for a wedged process;
+// an idle backend exits well before this. KLLM_ENGINE_STOP_GRACE_SEC overrides
+// it (seconds, clamped to 1..600).
+static int backend_stop_grace_ms(void) {
+    int sec = 30;
+    const char *v = getenv("KLLM_ENGINE_STOP_GRACE_SEC");
+    if (v && *v) {
+        char *end = NULL;
+        long x = strtol(v, &end, 10);
+        if (end != v && x >= 1 && x <= 600) sec = (int)x;
+    }
+    return sec * 1000;
 }
 
 // --------------------------------------------------------------- utilities
@@ -485,15 +535,19 @@ static void backend_stop(void) {
     pid_t pid = g_child;
     pthread_mutex_unlock(&g_state_mtx);
     if (pid > 0) {
+        uint64_t t0 = now_ms();
+        int grace_ms = backend_stop_grace_ms();
         kill(pid, SIGTERM);
         int reaped = 0;
-        for (int i = 0; i < 30; i++) {
+        while (now_ms() - t0 < (uint64_t)grace_ms) {
             int st;
             pid_t r = waitpid(pid, &st, WNOHANG);
             if (r == pid || (r < 0 && errno == ECHILD)) { reaped = 1; break; }
             usleep(100 * 1000);
         }
         if (!reaped) {
+            fprintf(stderr, "engine: backend pid %d did not stop in %d ms; forcing\n",
+                    (int)pid, grace_ms);
             kill(pid, SIGKILL);
             waitpid(pid, NULL, 0);
         }
@@ -1139,6 +1193,8 @@ int main(int argc, char **argv) {
     write_registry();
     fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds\n",
             g_host, g_kc.port, g_kc.model_dir, g_idle);
+    if (sd_notify_send("READY=1") != 0 && getenv("NOTIFY_SOCKET"))
+        fprintf(stderr, "engine: cannot notify systemd: %s\n", strerror(errno));
 
     while (!g_done) {
         struct pollfd pfd = { g_srv, POLLIN, 0 };
@@ -1162,6 +1218,7 @@ int main(int argc, char **argv) {
         pthread_detach(th);
     }
 
+    sd_notify_send("STOPPING=1");
     if (g_reg[0]) unlink(g_reg);
     close(g_srv);
     pthread_mutex_lock(&g_ctl_mtx);

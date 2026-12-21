@@ -5,11 +5,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -60,6 +62,29 @@ static int free_port(void) {
     int port = ntohs(a.sin_port);
     close(s);
     return port;
+}
+
+static int notify_socket(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) { close(fd); return -1; }
+    strcpy(sa.sun_path, path);
+    unlink(path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa)) { close(fd); return -1; }
+    return fd;
+}
+
+static int notify_expect(int fd, const char *want, int timeout_ms) {
+    struct pollfd pfd = { fd, POLLIN, 0 };
+    if (poll(&pfd, 1, timeout_ms) <= 0) return 0;
+    char buf[128];
+    ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return strstr(buf, want) != NULL;
 }
 
 static void put(const char *path, const void *data, size_t n) {
@@ -296,6 +321,52 @@ int main(void) {
     ok(rc == 0 && out && strstr(out, "engine is not running"),
        "unload without an engine is a no-op");
     free(out);
+
+    // `kepler serve start --foreground` is what the systemd unit execs: it
+    // must report READY/STOPPING via NOTIFY_SOCKET and exit cleanly.
+    char npath[700], regp[700];
+    snprintf(npath, sizeof npath, "%s/notify.sock", home);
+    snprintf(regp, sizeof regp, "%s/.local/share/kepler/engine.json", home);
+    int nfd = notify_socket(npath);
+    ok(nfd >= 0, "bind fake systemd NOTIFY_SOCKET");
+    int fport = free_port();
+    ok(fport > 0, "foreground port picked");
+    if (nfd >= 0 && fport > 0) {
+        pid_t fg = fork();
+        if (fg == 0) {
+            setenv("NOTIFY_SOCKET", npath, 1);
+            char ps[16];
+            snprintf(ps, sizeof ps, "%d", fport);
+            execl(bin, bin, "serve", "start", "--foreground", "--port", ps,
+                  (char *)NULL);
+            _exit(127);
+        }
+        ok(fg > 0, "fork a foreground engine");
+        ok(notify_expect(nfd, "READY=1", 5000),
+           "foreground engine reports READY=1 to systemd");
+        hn = http_call(fport, "GET", "/props", NULL, resp, sizeof resp);
+        ok(hn > 0 && strstr(resp, "HTTP/1.1 200") &&
+           strstr(resp, "\"model_alias\""),
+           "foreground engine serves requests");
+        if (fg > 0) {
+            kill(fg, SIGTERM);
+            ok(notify_expect(nfd, "STOPPING=1", 5000),
+               "foreground engine reports STOPPING=1 on SIGTERM");
+            int st = 0;
+            waitpid(fg, &st, 0);
+            ok(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+               "foreground engine exits cleanly on SIGTERM");
+            ok(access(regp, F_OK) != 0,
+               "foreground engine removes engine.json on exit");
+            snprintf(cmd, sizeof cmd, "%s serve status --json", bin);
+            out = run(cmd, &rc);
+            ok(rc == 0 && out && strstr(out, "\"engine\":\"stopped\""),
+               "engine is stopped after the foreground service exits");
+            free(out);
+        }
+        close(nfd);
+        unlink(npath);
+    }
 
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
     if (system(cmd)) { /* best effort */ }

@@ -1,15 +1,19 @@
 [Unit]
-Description=kepler-llm OpenAI/Ollama-compatible server
-After=network.target
+Description=kepler-llm resident engine (kepler serve)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-Type=simple
-# Replace CHANGE_ME.gguf with the GGUF model to serve. If PREFIX was changed
-# during installation, update the serve path below as well.
-# 11434 is Ollama's default; if Ollama is already listening there, switch to
-# 11435 (kepler's default) or stop Ollama first.
-ExecStart=%h/.local/bin/serve -m "%h/models/CHANGE_ME.gguf" --port 11434
-# Optional context size: add --ctx 4096 to ExecStart.
+Type=notify
+# Runs the resident engine through the same CLI/control API: pick the default
+# model with `kepler use <model>`, requests load it on demand, and `--idle`
+# drops it after an idle period while the engine keeps the port. Set
+# `--idle 0` to keep the model loaded, or add an `--ctx N` / `--port N` below.
+# If PREFIX was changed during installation, update the kepler path too.
+ExecStart=%h/.local/bin/kepler serve start --foreground --idle 300
+# Optional: load a model right after the engine is ready (ignore failures so
+# an absent model never stops the engine from serving).
+# ExecStartPost=-%h/.local/bin/kepler serve start Qwen3.5-0.8B-MTP-Q4_K_M
 Restart=on-failure
 RestartSec=5
 

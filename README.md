@@ -813,10 +813,13 @@ Gemma 4 ↔ `gemma4v`): при несовпадении чат подскаже�
 
 Необязательный юнит
 [`contrib/kepler-serve.service`](contrib/kepler-serve.service) запускает
-установленный бинарь `serve` при входе и перезапускает его после сбоя.
-Скопируйте юнит в каталог пользовательских юнитов, замените `CHANGE_ME.gguf`
-на путь к модели и при необходимости поменяйте `--port` (и `--ctx`) в
-`ExecStart`:
+резидентный движок `kepler serve` при входе (`kepler serve start
+--foreground`, `Type=notify`) и перезапускает его после сбоя. Движок сам
+сообщает systemd `READY=1` после открытия порта и `STOPPING=1` при
+остановке. Модель по умолчанию выберите через `kepler use <model>` (или
+раскомментируйте `ExecStartPost` в юните, чтобы загрузить её сразу после
+старта). Скопируйте юнит в каталог пользовательских юнитов и при
+необходимости поменяйте `--port`/`--ctx`/`--idle` в `ExecStart`:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -826,6 +829,16 @@ systemctl --user daemon-reload
 systemctl --user enable --now kepler-serve
 ```
 
+Движок постоянно слушает порт (по умолчанию `11435`, не конфликтует с
+Ollama), модель загружается по запросу и выгружается после `--idle` секунд
+простоя (`0` — держать всегда). Управление — командами `kepler serve
+status`, `kepler serve start <model>`, `kepler unload`, `kepler use <model>`;
+`systemctl --user stop kepler-serve` (или `kepler serve stop`) останавливает
+движок целиком. Статус и логи: `systemctl --user status kepler-serve`,
+`journalctl --user -u kepler-serve -f`. Старый юнит, запускавший
+`serve -m ...` напрямую, замените этим: порт и загрузка модели теперь
+управляются через `kepler serve`.
+
 Чтобы сервис поднимался после перезагрузки, даже когда вы не вошли в систему,
 один раз включите lingering:
 
@@ -833,16 +846,10 @@ systemctl --user enable --now kepler-serve
 loginctl enable-linger "$USER"
 ```
 
-В примере используется `--port 11434`, поэтому API доступен по
-`http://127.0.0.1:11434`. Если на этой машине уже слушает Ollama, выберите
-другой порт (например, `11435` — дефолт kepler) или сначала остановите
-Ollama. Статус и логи:
-`systemctl --user status kepler-serve`,
-`journalctl --user -u kepler-serve -f`.
-
-`serve` по умолчанию слушает `127.0.0.1`. Чтобы открыть его в локальной сети,
-задайте `host = 0.0.0.0` в `kepler.conf` или `--host 0.0.0.0`; делайте это
-только в доверенной сети и ограничивайте порт файрволом.
+`serve` и движок по умолчанию слушают `127.0.0.1`. Чтобы открыть их в
+локальной сети, задайте `host = 0.0.0.0` в `kepler.conf` или
+`--host 0.0.0.0`; делайте это только в доверенной сети и ограничивайте порт
+файрволом.
 
 Для локальных напоминаний есть отдельный юнит
 [`contrib/kepler-daemon.service`](contrib/kepler-daemon.service): он

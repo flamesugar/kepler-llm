@@ -168,12 +168,23 @@ kepler debug paths --json
 Порт по умолчанию — **11435** (11434 обычно занят Ollama).
 
 - `kepler serve start [model]` поднимает резидентный движок; необязательное
-  имя модели сразу загружает её через control API (`--port N`, `--ctx N`,
-  `--idle SEC`, `--foreground/-f`; `--foreground` модель не предзагружает).
+  имя модели сразу загружает её через control API (`--port N`, `--host H`,
+  `--ctx N`, `--idle SEC`, `--foreground/-f`; `--foreground` модель не
+  предзагружает и оставляет процесс в переднем плане для systemd).
   Старый `kepler start [опции]` — алиас. Движок держит порт и грузит модель
   по имени из API-запроса, а если имя не указано — выбранную `kepler use`
   (или `[model].file` из конфига). Резидентна одна модель: новая выгружает
   предыдущую; после `--idle` секунд простоя (300) модель выгружается сама.
+  При SIGTERM движок мягко останавливает дочерний `serve` (даёт ему
+  дописать текущий запрос/загрузку и освободить GPU; по умолчанию до 30 с,
+  `KLLM_ENGINE_STOP_GRACE_SEC`), отправляет systemd `STOPPING=1` и только
+  затем выходит; `READY=1` уходит после открытия порта.
+- Юнит [`contrib/kepler-serve.service`](../contrib/kepler-serve.service)
+  запускает именно `kepler serve start --foreground` с `Type=notify`;
+  модель по умолчанию выбирается `kepler use`, порт/ctx/idle — флагами в
+  `ExecStart` (по умолчанию `--idle 300`), а старый ручной `serve -m ...`
+  больше не нужен. Дополнительно можно указать `ExecStartPost=... kepler
+  serve start <model>`, чтобы прогрузить модель сразу после `READY=1`.
 - `kepler serve status [--json]` печатает pid/порт, состояние
   `idle|loading|ready`, загруженную модель, оставшееся время до `--idle`,
   число активных запросов и модель по умолчанию. `kepler serve stop`

@@ -106,7 +106,7 @@ static void help(FILE *f) {
 "  --settings (edit ~/.config/kepler/chat.conf; no model needed)\n"
 "\n"
 "serve start options:\n"
-"  --port N   --ctx N   --idle SEC   --foreground, -f\n"
+"  --port N   --host H   --ctx N   --idle SEC   --foreground, -f\n"
 "\n"
 "benchmark options:\n"
 "  --ctx N   --gen N   --prompts 128,512,2048,4096\n"

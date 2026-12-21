@@ -805,9 +805,12 @@ See [docs/kepler-cli.md](docs/kepler-cli.md).
 ### systemd user service
 
 The optional [`contrib/kepler-serve.service`](contrib/kepler-serve.service)
-starts the installed `serve` binary at login and restarts it after a failure.
-Copy it into your user units directory, replace `CHANGE_ME.gguf` with the model
-path, and adjust `--port` (and optionally `--ctx`) in `ExecStart` if needed:
+runs the resident engine at login (`kepler serve start --foreground`,
+`Type=notify`) and restarts it after a failure. The engine reports `READY=1`
+to systemd once its port is open and `STOPPING=1` on shutdown. Select the
+default model with `kepler use <model>` (or uncomment `ExecStartPost` in the
+unit to preload it right after startup). Copy it into your user units
+directory and adjust `--port`/`--ctx`/`--idle` in `ExecStart` if needed:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -817,6 +820,17 @@ systemctl --user daemon-reload
 systemctl --user enable --now kepler-serve
 ```
 
+The engine keeps the port open (11435 by default, so it does not clash with
+Ollama), loads a model on demand, and unloads it after `--idle` seconds of
+inactivity (`0` keeps it loaded). Manage it with `kepler serve status`,
+`kepler serve start <model>`, `kepler unload` and `kepler use <model>`;
+`systemctl --user stop kepler-serve` (or `kepler serve stop`) stops the whole
+engine. Check its status and logs with
+`systemctl --user status kepler-serve` and
+`journalctl --user -u kepler-serve -f`. Replace an old unit that started
+`serve -m ...` directly with this one: the port and model loading are now
+owned by `kepler serve`.
+
 To start the service after a reboot even when you are not logged in, enable
 lingering once for your account:
 
@@ -824,16 +838,9 @@ lingering once for your account:
 loginctl enable-linger "$USER"
 ```
 
-With the example `--port 11434`, the API is available at
-`http://127.0.0.1:11434`. If Ollama already listens on 11434, change `--port`
-to something else (for example 11435, the kepler default) or stop Ollama
-first. Check its status and logs with
-`systemctl --user status kepler-serve` and
-`journalctl --user -u kepler-serve -f`.
-
-`serve` binds `127.0.0.1` by default. To expose it on the LAN, set
-`host = 0.0.0.0` in `kepler.conf` or pass `--host 0.0.0.0`; only do that on a
-trusted network and restrict the port with a firewall.
+`serve` and the engine bind `127.0.0.1` by default. To expose them on the LAN,
+set `host = 0.0.0.0` in `kepler.conf` or pass `--host 0.0.0.0`; only do that
+on a trusted network and restrict the port with a firewall.
 
 Local reminders have their own unit,
 [`contrib/kepler-daemon.service`](contrib/kepler-daemon.service): it runs

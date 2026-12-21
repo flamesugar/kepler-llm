@@ -568,9 +568,23 @@
    (tabs.state, очередь/FIFO/escape, park→allow→deny, бар вкладок, lock и
    запуск worker'а с передачей fd) и обновлённый `tests/test_chat_async.c`
    (парковка/откат), строгий `-Werror -fsyntax-only` и `git diff --check`
-   чистые. Остаётся: замена ручного systemd-юнита `kepler-serve.service`
-   управлением через `kepler serve`, пул воркеров для многокарточных машин,
-   отдельный голосовой демон/ассистент и TUI.
+   чистые. Шестой срез (systemd-юнит через `kepler serve` и безопасная
+   остановка бэкенда) готов: `contrib/kepler-serve.service` запускает
+   `kepler serve start --foreground` с `Type=notify` вместо ручного
+   `serve -m ...`; движок сообщает systemd `READY=1` после открытия порта
+   и `STOPPING=1` при остановке, модель по умолчанию задаётся `kepler use`
+   (опционально `ExecStartPost` с `kepler serve start <model>`), а
+   порт/ctx/idle/хост — флагами `serve start` (добавлен `--host`). При
+   SIGTERM движок мягко останавливает дочерний `serve` с запасом 30 с
+   (`KLLM_ENGINE_STOP_GRACE_SEC`, 1..600) и только потом шлёт `SIGKILL`,
+   чтобы бэкенд успел дописать запрос/загрузку и освободить GPU; CLI
+   (`serve stop`, `stop`, аварийная уборка после движка) ждёт так же мягко.
+   `tests/test_engine_cli.c` проверяет `serve start --foreground`:
+   `READY=1`/`STOPPING=1` через фальшивый `NOTIFY_SOCKET`, ответ `/props`,
+   чистый выход 0 и удаление `engine.json`; `make test-fast` 69/69, строгий
+   `-Werror -fsyntax-only` и `git diff --check` чистые. Остаётся: пул
+   воркеров для многокарточных машин, отдельный голосовой демон/ассистент
+   и TUI.
 
 Ближайшие практические срезы в этом направлении: развитие встроенной
 памяти (гибридный поиск, автоизвлечение фактов), планировщик/триггеры с

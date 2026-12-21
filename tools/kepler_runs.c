@@ -621,10 +621,35 @@ int kepler_cmd_serve(KeplerConfig *c, int argc, char **argv) {
     return 1;
 }
 
+// How long a serve/engine process gets to finish its request (or model load)
+// and release the GPU after SIGTERM. Only a wedged process is force-killed;
+// the same env override as the engine keeps shutdown predictable.
+static int stop_grace_ms(void) {
+    int sec = 30;
+    const char *v = getenv("KLLM_ENGINE_STOP_GRACE_SEC");
+    if (v && *v) {
+        char *end = NULL;
+        long x = strtol(v, &end, 10);
+        if (end != v && x >= 1 && x <= 600) sec = (int)x;
+    }
+    return sec * 1000;
+}
+
+static int wait_exit_ms(pid_t pid, int ms) {
+    for (int i = 0; i < ms / 100 && alive(pid); i++) usleep(100 * 1000);
+    return !alive(pid);
+}
+
 static void kill_engine_child(const char *path, const Run *r, void *ctx) {
     (void)ctx;
     if (strcmp(r->owner, "engine")) return;
-    if (alive(r->pid)) kill(r->pid, SIGKILL);
+    if (alive(r->pid)) {
+        kill(r->pid, SIGTERM);
+        if (!wait_exit_ms(r->pid, stop_grace_ms())) {
+            fprintf(stderr, "kepler: backend pid %d did not stop; forcing\n", r->pid);
+            kill(r->pid, SIGKILL);
+        }
+    }
     unlink(path);
 }
 
@@ -632,8 +657,11 @@ static int engine_stop_wait(int quiet) {
     Run r;
     if (!engine_running(&r)) { if (!quiet) puts("engine is not running"); return 0; }
     kill(r.pid, SIGTERM);
-    for (int i = 0; i < 80 && alive(r.pid); i++) usleep(100 * 1000);
-    if (alive(r.pid)) kill(r.pid, SIGKILL);
+    // The engine itself waits up to the backend grace period before exiting.
+    if (!wait_exit_ms(r.pid, stop_grace_ms() + 5000)) {
+        fprintf(stderr, "kepler: engine pid %d did not stop; forcing\n", r.pid);
+        kill(r.pid, SIGKILL);
+    }
     char p[600];
     engine_path(p, sizeof p);
     unlink(p);
@@ -650,8 +678,10 @@ static void stop_one(const char *name) {
     if (run_load(path, &r)) { fprintf(stderr, "kepler: no instance '%s'\n", name); return; }
     if (alive(r.pid)) {
         kill(r.pid, SIGTERM);
-        for (int i = 0; i < 30 && alive(r.pid); i++) usleep(100 * 1000);
-        if (alive(r.pid)) kill(r.pid, SIGKILL);
+        if (!wait_exit_ms(r.pid, stop_grace_ms())) {
+            fprintf(stderr, "kepler: %s pid %d did not stop; forcing\n", r.name, r.pid);
+            kill(r.pid, SIGKILL);
+        }
         printf("stopped %s (pid %d)\n", r.name, r.pid);
     } else {
         printf("%s was not running\n", r.name);
@@ -687,9 +717,10 @@ static void tail_log(const char *path) {
 
 int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
     int fg = 0, idle = 300, port = c->port, ctx = c->ctx;
-    const char *model_arg = NULL;
+    const char *model_arg = NULL, *host = NULL;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) idle = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--foreground") || !strcmp(argv[i], "-f")) fg = 1;
@@ -728,7 +759,14 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
         char log[700];
         snprintf(log, sizeof log, "%s/engine.log", g_dir);
 
-        char *args[] = { binpath, "--port", port_s, "--ctx", ctx_s, "--idle", idle_s, NULL };
+        char *args[12];
+        int na = 0;
+        args[na++] = binpath;
+        args[na++] = "--port"; args[na++] = port_s;
+        args[na++] = "--ctx"; args[na++] = ctx_s;
+        args[na++] = "--idle"; args[na++] = idle_s;
+        if (host) { args[na++] = "--host"; args[na++] = (char *)host; }
+        args[na] = NULL;
         if (fg) {
             execv(binpath, args);
             perror(binpath);
