@@ -1733,8 +1733,17 @@ typedef struct {
     double *rc, *rs;
 } DftCtx;
 
+// Twiddle tables, permutation and factorization depend only on N, so keep the
+// last one per thread. The two iSTFT MatMuls (and repeated TTS calls) then
+// skip rebuilding 2*N trig calls and the bit-reversal permutation.
+typedef struct {
+    int N;
+    int *perm;
+    double *rc, *rs;
+} DftTables;
+static _Thread_local DftTables dft_tables;
+
 static void dft_ctx_free(DftCtx *c) {
-    free(c->perm); free(c->rc); free(c->rs);
     c->perm = NULL; c->rc = c->rs = NULL;
 }
 
@@ -1757,10 +1766,12 @@ static int dft_recognize(const double *B, DftCtx *ctx) {
     for (int ri = 0; ri < nr; ri++) {
         int k = rows[ri];
         const double *row = B + (size_t)k * N;
+        int idx = 0;
         for (int n = 0; n < N; n++) {
-            long long idx = (long long)k * n % N;
             double want = kind == 1 ? rc[idx] : rs[idx];
             if (fabs(row[n] - want) > 1e-9) return 0;
+            idx += k;
+            if (idx >= N) idx -= N;
         }
     }
     return kind;
@@ -1783,26 +1794,41 @@ static int dft_ctx_init(DftCtx *ctx, const double *B, int N) {
     ctx->N = N;
     ctx->M = M;
     ctx->nf = nf;
-    ctx->perm = malloc((size_t)M * sizeof *ctx->perm);
-    ctx->rc = malloc((size_t)N * sizeof *ctx->rc);
-    ctx->rs = malloc((size_t)N * sizeof *ctx->rs);
-    if (!ctx->perm || !ctx->rc || !ctx->rs) { dft_ctx_free(ctx); return 0; }
-    const double two_pi = 6.283185307179586476925286766559;
-    for (int t = 0; t < N; t++) {
-        double a = two_pi * (double)t / (double)N;
-        ctx->rc[t] = cos(a);
-        ctx->rs[t] = sin(a);
-    }
-    for (int n = 0; n < M; n++) {
-        int pos = 0, r = n, cur = M;
-        for (int i = 0; i < nf; i++) {
-            int d = r % ctx->rad[i];
-            r /= ctx->rad[i];
-            cur /= ctx->rad[i];
-            pos += d * cur;
+    if (dft_tables.N != N) {
+        int *perm = malloc((size_t)M * sizeof *perm);
+        double *rc = malloc((size_t)N * sizeof *rc);
+        double *rs = malloc((size_t)N * sizeof *rs);
+        if (!perm || !rc || !rs) {
+            free(perm); free(rc); free(rs);
+            return 0;
         }
-        ctx->perm[n] = pos;
+        const double two_pi = 6.283185307179586476925286766559;
+        for (int t = 0; t < N; t++) {
+            double a = two_pi * (double)t / (double)N;
+            rc[t] = cos(a);
+            rs[t] = sin(a);
+        }
+        for (int n = 0; n < M; n++) {
+            int pos = 0, r = n, cur = M;
+            for (int i = 0; i < nf; i++) {
+                int d = r % ctx->rad[i];
+                r /= ctx->rad[i];
+                cur /= ctx->rad[i];
+                pos += d * cur;
+            }
+            perm[n] = pos;
+        }
+        free(dft_tables.perm);
+        free(dft_tables.rc);
+        free(dft_tables.rs);
+        dft_tables.N = N;
+        dft_tables.perm = perm;
+        dft_tables.rc = rc;
+        dft_tables.rs = rs;
     }
+    ctx->perm = dft_tables.perm;
+    ctx->rc = dft_tables.rc;
+    ctx->rs = dft_tables.rs;
     int kind = dft_recognize(B, ctx);
     if (!kind) { dft_ctx_free(ctx); return 0; }
     return kind;
