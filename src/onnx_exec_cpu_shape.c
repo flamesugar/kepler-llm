@@ -59,12 +59,43 @@ typedef struct {
     int nt;
 } Tr2Job;
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 static void tr2_tile(const Tr2Job *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
-    float tmp[TR2_B * TR2_B];
     const float *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
     float *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+#if defined(__SSE2__) || defined(_M_X64)
+    // 4x4 register transpose for the interior; the remaining border rows and
+    // columns of the tile are scalar. Cuts the scalar load/store pairs and
+    // temp stride-writes of the old element-at-a-time tile.
+    int rfull = rb & ~3, cfull = cb & ~3;
+    for (int r = 0; r < rfull; r += 4) {
+        for (int c = 0; c < cfull; c += 4) {
+            __m128 r0 = _mm_loadu_ps(ab + (size_t)(i0 + r) * j->cols + j0 + c);
+            __m128 r1 = _mm_loadu_ps(ab + (size_t)(i0 + r + 1) * j->cols + j0 + c);
+            __m128 r2 = _mm_loadu_ps(ab + (size_t)(i0 + r + 2) * j->cols + j0 + c);
+            __m128 r3 = _mm_loadu_ps(ab + (size_t)(i0 + r + 3) * j->cols + j0 + c);
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            _mm_storeu_ps(ob + (size_t)(j0 + c) * j->rows + i0 + r, r0);
+            _mm_storeu_ps(ob + (size_t)(j0 + c + 1) * j->rows + i0 + r, r1);
+            _mm_storeu_ps(ob + (size_t)(j0 + c + 2) * j->rows + i0 + r, r2);
+            _mm_storeu_ps(ob + (size_t)(j0 + c + 3) * j->rows + i0 + r, r3);
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->cols + j0 + c];
+#else
+    float tmp[TR2_B * TR2_B];
     for (int r = 0; r < rb; r++) {
         const float *src = ab + (size_t)(i0 + r) * (size_t)j->cols + j0;
         for (int c = 0; c < cb; c++) tmp[c * TR2_B + r] = src[c];
@@ -74,6 +105,7 @@ static void tr2_tile(const Tr2Job *j, int b, int i0, int j0) {
         const float *tr = tmp + c * TR2_B;
         for (int r = 0; r < rb; r++) dst[r] = tr[r];
     }
+#endif
 }
 
 static void tr2_worker(void *arg, int id) {
@@ -182,7 +214,7 @@ int ox_exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     }
     OtTensor *o = ox_ot_alias_view(a->dtype, (int)s->nelem, d, a);
     if (!o) {
-        o = ox_ot_new(a->dtype, (int)s->nelem, d);
+        o = ox_ot_new_raw(a->dtype, (int)s->nelem, d);
         if (!o) return ox_fail(err, cap, "out of memory");
         memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
     }
@@ -329,7 +361,7 @@ int ox_exec_flatten(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t od[2] = { d0, d1 };
     OtTensor *o = ox_ot_alias_view(a->dtype, 2, od, a);
     if (!o) {
-        o = ox_ot_new(a->dtype, 2, od);
+        o = ox_ot_new_raw(a->dtype, 2, od);
         if (!o) return ox_fail(err, cap, "out of memory");
         memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
     }
@@ -341,7 +373,7 @@ int ox_exec_identity(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     OtTensor *o = ox_ot_alias_view(a->dtype, a->ndim, a->dim, a);
     if (!o) {
-        o = ox_ot_new(a->dtype, a->ndim, a->dim);
+        o = ox_ot_new_raw(a->dtype, a->ndim, a->dim);
         if (!o) return ox_fail(err, cap, "out of memory");
         memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
     }
@@ -370,7 +402,7 @@ int ox_exec_squeeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     for (int i = 0; i < a->ndim; i++) if (keep[i]) od[nd++] = a->dim[i];
     OtTensor *o = ox_ot_alias_view(a->dtype, nd, od, a);
     if (!o) {
-        o = ox_ot_new(a->dtype, nd, od);
+        o = ox_ot_new_raw(a->dtype, nd, od);
         if (!o) return ox_fail(err, cap, "out of memory");
         memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
     }
@@ -396,7 +428,7 @@ int ox_exec_unsqueeze(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         od[i] = insert[i] ? 1 : a->dim[j++];
     OtTensor *o = ox_ot_alias_view(a->dtype, nd, od, a);
     if (!o) {
-        o = ox_ot_new(a->dtype, nd, od);
+        o = ox_ot_new_raw(a->dtype, nd, od);
         if (!o) return ox_fail(err, cap, "out of memory");
         memcpy(o->data, a->data, a->nelem * ox_dtype_size(a->dtype));
     }
@@ -418,7 +450,7 @@ int ox_exec_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     for (int i = 0; i < idx->ndim; i++) od[nd++] = idx->dim[i];
     for (int i = (int)axis + 1; i < a->ndim; i++) od[nd++] = a->dim[i];
     if (nd > OX_MAX_DIM) return ox_fail(err, cap, "rank too large");
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t outer = 1, inner = 1;
     for (int i = 0; i < axis; i++) outer *= (size_t)a->dim[i];
@@ -477,7 +509,7 @@ int ox_exec_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     }
     int64_t od[OX_MAX_DIM] = {0};
     for (int i = 0; i < nd; i++) od[i] = count[i];
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t as[OX_MAX_DIM], os[OX_MAX_DIM];
     ox_strides_of(a->dim, nd, as);
@@ -560,7 +592,7 @@ int ox_exec_split(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         int64_t od[OX_MAX_DIM];
         for (int i = 0; i < a->ndim; i++) od[i] = base[i];
         od[axis] = part;
-        OtTensor *o = ox_ot_new(a->dtype, a->ndim, od);
+        OtTensor *o = ox_ot_new_raw(a->dtype, a->ndim, od);
         if (!o) return ox_fail(err, cap, "out of memory");
         for (size_t r = 0; r < outer; r++)
             memcpy((char *)o->data + r * (size_t)part * inner * es,
@@ -587,7 +619,7 @@ int ox_exec_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t od[OX_MAX_DIM];
     for (int i = 0; i < nd; i++)
         od[i] = a->dim[i] + ox_i64_at(pads, i) + ox_i64_at(pads, nd + i);
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t es = ox_dtype_size(a->dtype);
     double fill = 0;
@@ -695,7 +727,7 @@ int ox_exec_tile(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             return ox_fail(err, cap, "tile output size overflow");
         od[i] = a->dim[i] * r;
     }
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t es = ox_dtype_size(a->dtype);
     size_t os[OX_MAX_DIM], as[OX_MAX_DIM];
@@ -765,7 +797,7 @@ int ox_exec_clip(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *lo = n->n_inputs > 1 && n->inputs[1][0] ? ox_map_find(x, n->inputs[1])->t : NULL;
     const OtTensor *hi = n->n_inputs > 2 && n->inputs[2][0] ? ox_map_find(x, n->inputs[2])->t : NULL;
-    OtTensor *o = ox_ot_new(a->dtype, a->ndim, a->dim);
+    OtTensor *o = ox_ot_new_raw(a->dtype, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "out of memory");
     if (a->dtype == ONNX_INT64) {
         const int64_t *x = a->data;
@@ -804,7 +836,7 @@ int ox_exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     ox_bcast_strides(b, od, nd, sb);
     size_t n_out = 1;
     for (int i = 0; i < nd; i++) n_out *= (size_t)od[i];
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t ia = 0, ib = 0;
     int is_int = a->dtype != ONNX_FLOAT && a->dtype != ONNX_DOUBLE;
@@ -1206,7 +1238,7 @@ int ox_exec_gather_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     for (int i = k; i < data->ndim; i++) od[nd++] = data->dim[i];
     size_t tail = 1;
     for (int i = k; i < data->ndim; i++) tail *= (size_t)data->dim[i];
-    OtTensor *o = ox_ot_new(data->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(data->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t es = ox_dtype_size(data->dtype);
     size_t strides[OX_MAX_DIM];
@@ -1236,7 +1268,7 @@ int ox_exec_gather_elements(OnnxExec *x, const OnnxNode *n,
     ox_attr_i(n, "axis", &axis);
     if (axis < 0) axis += data->ndim;
     if (axis < 0 || axis >= data->ndim) return ox_fail(err, cap, "GatherElements: bad axis");
-    OtTensor *o = ox_ot_new(data->dtype, idx->ndim, idx->dim);
+    OtTensor *o = ox_ot_new_raw(data->dtype, idx->ndim, idx->dim);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t es = ox_dtype_size(data->dtype);
     size_t ds[OX_MAX_DIM];
@@ -1270,7 +1302,7 @@ int ox_exec_cumsum(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t ex = 0, rev = 0;
     ox_attr_i(n, "exclusive", &ex);
     ox_attr_i(n, "reverse", &rev);
-    OtTensor *o = ox_ot_new(a->dtype, a->ndim, a->dim);
+    OtTensor *o = ox_ot_new_raw(a->dtype, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t outer = 1, D = (size_t)a->dim[axis], inner = 1;
     for (int i = 0; i < (int)axis; i++) outer *= (size_t)a->dim[i];
