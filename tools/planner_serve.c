@@ -731,6 +731,8 @@ static int ps_read_request(int fd, const volatile sig_atomic_t *stop,
 // controlled from the same page without exposing arbitrary commands.
 
 static const char *const PS_ASR_MODELS[] = {
+    "gigaam-v4-rnnt-stream",
+    "gigaam-v4-rnnt",
     "gigaam-v4-e2e-ctc",
     "gigaam-v4-e2e-rnnt",
     "gigaam-v4-ctc",
