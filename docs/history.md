@@ -4,6 +4,15 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — SIMD Softmax в acoustic attention
+
+- `src/backend_ops.c`: для `softmax_f64` с непрерывными строками (`inner=1`,
+  `dim>=32`, не log) — SSE2 max/exp (быстрый exp ~1e-7) и нормировка;
+  малые размеры и log-вариант идут старым точным путём. Два узла Softmax в
+  acoustic attention 10,3 → ~2 мс; acoustic ~166 мс.
+- Проверка: `test_backend_ops`, `test_onnx_exec`, `make test-fast` 70/70;
+  waveform ±19/32768; синтез ~1,03 с (RTF ~0,30).
+
 ## 2026-12-22 — Col2Im-плитки и точное обнуление пула буферов
 
 - `src/onnx_exec_cpu_shape.c`: быстрый путь `Col2Im` для iSTFT-вокодера

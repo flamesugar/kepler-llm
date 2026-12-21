@@ -15,6 +15,30 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define BO_SSE2 1
+static inline __m128 bo_exp_ps(__m128 x) {
+    x = _mm_max_ps(x, _mm_set1_ps(-87.0f));
+    const __m128 magic = _mm_set1_ps(12582912.0f);
+    __m128 y = _mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(1.44269504088896341f)),
+                          magic);
+    __m128 nf = _mm_sub_ps(y, magic);
+    __m128 r = _mm_sub_ps(x, _mm_mul_ps(nf, _mm_set1_ps(0.693145751953125f)));
+    r = _mm_sub_ps(r, _mm_mul_ps(nf, _mm_set1_ps(1.428606765330187e-6f)));
+    __m128 poly = _mm_set1_ps(1.3888889e-3f);
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(8.3333338e-3f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(4.1666668e-2f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(1.6666667e-1f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(0.5f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(1.0f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(1.0f));
+    __m128i ni = _mm_cvttps_epi32(nf);
+    __m128i bits = _mm_slli_epi32(_mm_add_epi32(ni, _mm_set1_epi32(127)), 23);
+    return _mm_mul_ps(poly, _mm_castsi128_ps(bits));
+}
+#endif
+
 // ---- CPU reference implementations ----------------------------------------
 
 // LayerNormalization as the ONNX CPU executor computes it: double moments,
@@ -90,6 +114,49 @@ static int cpu_softmax_f64(float *y, const float *x,
                            size_t outer, size_t dim, size_t inner, int islog) {
     if (!y || !x) return -1;
     if (outer == 0 || dim == 0 || inner == 0) return 0;
+#ifdef BO_SSE2
+    // Fast contiguous-row softmax: the acoustic attention maps are
+    // [2*L, L] rows, where scalar libm exp was ~10 ms per graph.
+    if (!islog && inner == 1 && dim >= 32) {
+        const size_t rows = outer;
+        for (size_t r = 0; r < rows; r++) {
+            const float *xr = x + r * dim;
+            float *yr = y + r * dim;
+            float mx = xr[0];
+            size_t i = 0;
+            __m128 vmx = _mm_set1_ps(-INFINITY);
+            for (; i + 4 <= dim; i += 4)
+                vmx = _mm_max_ps(vmx, _mm_loadu_ps(xr + i));
+            float lanes[4];
+            _mm_storeu_ps(lanes, vmx);
+            for (int k = 0; k < 4; k++) if (lanes[k] > mx) mx = lanes[k];
+            for (; i < dim; i++) if (xr[i] > mx) mx = xr[i];
+            __m128 vmxb = _mm_set1_ps(mx);
+            __m128 vsum = _mm_setzero_ps();
+            i = 0;
+            for (; i + 4 <= dim; i += 4) {
+                __m128 e = bo_exp_ps(_mm_sub_ps(_mm_loadu_ps(xr + i), vmxb));
+                _mm_storeu_ps(yr + i, e);
+                vsum = _mm_add_ps(vsum, e);
+            }
+            _mm_storeu_ps(lanes, vsum);
+            double sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+            for (; i < dim; i++) {
+                float e = expf(xr[i] - mx);
+                yr[i] = e;
+                sum += e;
+            }
+            float inv = sum > 0.0 ? (float)(1.0 / sum) : 0.0f;
+            __m128 vinv = _mm_set1_ps(inv);
+            i = 0;
+            for (; i + 4 <= dim; i += 4)
+                _mm_storeu_ps(yr + i,
+                              _mm_mul_ps(_mm_loadu_ps(yr + i), vinv));
+            for (; i < dim; i++) yr[i] *= inv;
+        }
+        return 0;
+    }
+#endif
     float *buf = malloc(dim * sizeof *buf);
     if (!buf) return -1;
     for (size_t r = 0; r < outer; r++) {
