@@ -264,8 +264,9 @@ engine control API (`/api/kepler/status`, `/api/kepler/load`,
 paths, the effective config and the chat modes — handy for bug reports.
 
 Voice and vision are configured separately: TTS looks in
-`~/.local/share/kepler/tts/ru_vits` by default (fallback `mms_rus`), ASR uses
-GigaAM-v4 from the Hugging Face cache or `~/.local/share/kepler/asr`, and
+`~/.local/share/kepler/tts/silero_v5_6_ru` by default (fallbacks `ru_vits`
+and `mms_rus`), ASR uses GigaAM-v4 from the Hugging Face cache or
+`~/.local/share/kepler/asr`, and
 vision uses `mmproj*.gguf` next to the model (or in its immediate
 subdirectories) or an installed model under `~/.local/share/kepler/vision`
 via `kepler.json`; the projector must match the text model embedding width
@@ -282,9 +283,10 @@ Voice packages are installed and verified with `kepler voice`: `status
 [--json]` reports discovered ASR/TTS/VAD engines and readiness without loading
 them, `list` shows the package catalogue and installed directories, `check
 [asr|tts|vad]` returns exit code 0/1, and `pull gigaam-v4-ctc|gigaam-v4-rnnt|gigaam-v4-rnnt-stream|
-gigaam-vad|ru-vits|all [--dry-run] [--force] [--mirror URL]` fetches pinned Hugging
-Face revisions (resumable, via `.part` and `rename`, with size checks and
-`kepler.json`) into `~/.local/share/kepler/{asr,tts,vad}/`. The ASR 64-mel
+gigaam-vad|silero-v5-6-ru|ru-vits|all [--dry-run] [--force] [--mirror URL]`
+fetches pinned Hugging Face revisions (resumable, via `.part` and `rename`,
+with size checks, SHA-256 for Silero/the local dictionary/archives and `kepler.json`) into
+`~/.local/share/kepler/{asr,tts,vad}/`. The ASR 64-mel
 matrix is embedded in the binary, so Python/numpy and `asr_export.py` are
 not needed for installation; an explicit `KEPLER_ASR_MEL` or
 `gigaam_v4_mel.f32` file still wins. The `gigaam-v4-rnnt` package installs
@@ -305,6 +307,14 @@ ONNX executor; `voice check vad` reports readiness and
 `KEPLER_VAD_ONNX`/`KEPLER_VAD_MANIFEST` override the path.
 The streaming `VadStream` (sliding window, contiguous probabilities, early
 endpoint) is checked with `tools/vad_probe --stream`.
+The `silero-v5-6-ru` package (`aiparkmsg/silero-tts-v5_6_ru@e292af96…`, CC
+BY-NC-SA 4.0) is the primary TTS: four CPU graphs (acoustic/duration/pitch/
+vocoder), `ngram_core.onnx` and `silero_ru.json` pinned by size and SHA-256,
+plus the local `data/silero_ngrams.tsv` dictionary shipped with the install;
+`pull silero-v5-6-ru` (alias `tts`) installs 48 kHz speech with 5 voices
+(`aidar`, `baya`, `kseniya`, `eugene`, `xenia`), selected by name or id via
+`KEPLER_TTS_SPEAKER`, with stress, ё and homograph handling. VITS (`ru-vits`,
+`mms_rus`) remains the fallback.
 `tools/asr_native --info` prints the resolved
 mode, helper graph paths and streaming context.
 
@@ -548,7 +558,7 @@ state change fires the reminder and re-arms it with the new signature, while
 an unavailable source neither fires nor changes the signature; history
 events carry `; event SPEC`. `kepler schedule run --speak` or `kepler daemon
 --speak` (or `KEPLER_SCHEDULE_SPEAK=1`) also speaks fired reminders through
-the native VITS voice; missing or failing TTS/audio backends are non-fatal
+the native TTS voice (Silero/VITS); missing or failing TTS/audio backends are non-fatal
 (notification and history are always delivered), and the daemon announces on
 a bounded background queue so reminder ticks and watchdog heartbeats keep
 flowing; the `run` JSON summary gains `spoken`/`speak_failed`. `schedule_add`
@@ -933,8 +943,10 @@ same machine).
 - Native ONNX executor for TTS/ASR/vision on CPU and GPU (no onnxruntime, no
   Python): `kepler.json` manifests, model discovery, `tools/onnx_probe`,
   `tools/onnx_run`, and `make conform` against ONNX Runtime.
-- Speech: native TTS (VITS, `ru_vits`/MMS-TTS-RUS) on the same ONNX executor,
-  no onnxruntime and no Python; RTF ~1.0 on a GT 740M. Spoken chat replies,
+- Speech: native TTS on the same ONNX executor, no onnxruntime and no
+  Python: Silero v5.6 (four CPU graphs, 48 kHz, 5 voices, stress/ё/homographs,
+  RTF ~2.5 on CPU) and fallback VITS (`ru_vits`/MMS-TTS-RUS, RTF ~1.0 on a
+  GT 740M). Spoken chat replies,
   `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (in the source
   tree). A new voice is added with a `kepler.json` manifest —
   [docs/model-manifest.md](docs/model-manifest.md).
@@ -1041,7 +1053,7 @@ Where it is still rough:
 - one GPU family (Kepler, sm_30) and a narrow model set are tested in depth;
   other cards and drivers may surprise you;
 - the API, `chat.conf` format and flags may still change;
-- voice and vision are previews: verified on `ru_vits`/MMS, GigaAM-v4,
+- voice and vision are previews: verified on Silero v5.6, `ru_vits`/MMS, GigaAM-v4,
   Qwen3.5-VL and Gemma 4, but there is no image or music generation yet, and
   vision has seen less testing than text; Gemma 4 text and audio are
   CPU-only for now (audio is library-only), although its vision tower

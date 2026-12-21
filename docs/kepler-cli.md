@@ -92,7 +92,8 @@ kepler voice pull gigaam-v4-ctc    # GigaAM-v4 CTC int8 + словарь (ASR, ~
 kepler voice pull gigaam-v4-rnnt   # GigaAM-v4 RNN-T: encoder+decoder+joint (~252 МБ)
 kepler voice pull gigaam-v4-rnnt-stream  # потоковый RNN-T: tar ~251 МБ
 kepler voice pull gigaam-vad       # GigaAM-v4 VAD (~8 МБ)
-kepler voice pull ru-vits          # русский VITS, два голоса (TTS, ~51 МБ)
+kepler voice pull silero-v5-6-ru   # Silero v5.6, 5 голосов, 48 кГц (~195 МБ)
+kepler voice pull ru-vits          # русский VITS, два голоса, 16 кГц (~51 МБ)
 kepler voice pull all [--dry-run] [--force] [--mirror URL]
 ```
 
@@ -118,24 +119,41 @@ SHA-256, распаковывает только ожидаемые обычны
 `vad.onnx` (8 052 755 Б, SHA-256 `d1f2e262…397e0e`), `config.json` (35 Б) и
 `vad.yaml` (585 Б); манифест `{"kind":"vad","family":"gigaam-vad",
 "graph":"vad.onnx"}` кладёт каталог в `~/.local/share/kepler/vad/`.
+`silero-v5-6-ru` — `aiparkmsg/silero-tts-v5_6_ru@e292af96…` (CC BY-NC-SA 4.0):
+четыре ONNX-графа для CPU-исполнителя (`acoustic_v5_6_ru.onnx` 26,4 МБ,
+`dur_predictor_v5_6_ru.onnx` 2,5 МБ, `pitch_predictor_v5_6_ru.onnx` 2,5 МБ,
+`vocoder_v5_6_ru.onnx` 150,8 МБ), `ngram_core.onnx` (8,2 МБ),
+`silero_ru.json` (2,7 МБ) и словарь ударений `silero_ngrams.tsv` (1,9 МБ).
+Словарь лежит в репозитории/установке как `data/silero_ngrams.tsv` и
+копируется из неё (без скачивания) с проверкой размера и SHA-256; остальные
+семь файлов качаются с закреплёнными размером и SHA-256. `pull` пишет
+`kepler.json` с `family: "silero"`, `graph`, `dur_graph`, `pitch_graph`,
+`vocoder_graph`, `text_config`, `ngram_graph`, `ngrams`, `rate: 48000` и
+`speaker: "xenia"`. Пакет даёт 48 кГц, 5 голосов (`aidar`, `baya`, `kseniya`,
+`eugene`, `xenia`; имена и номера 0…4), ударения/ё, обработку омографов и
+выделение фраз; синтез идёт на CPU.
 `ru-vits` — `utrobinmv/tts_ru_free_hf_vits_low_multispeaker` (`0e9a3958…`,
 `model.onnx`, `vocab.json`, `config.json`). `pull` пишет `kepler.json`
 (`kind`, `family`, `graph`, `vocab`, `rate`/`text_profile`, а для RNN-T ещё
 `decoder`, `joint`, `audio_input`, `length_input`, `encoded_output`,
 `lengths_output`, `max_tokens_per_step`) и качает каждый файл в `<name>.part`
-с докачкой (`curl -C -` / `wget -c`), проверяет точный размер и атомарно
-переименовывает; при ошибке `.part` удаляется, а годный файл остаётся.
-`--dry-run` печатает URL и ничего не создаёт, `--force` перекачивает и
-перезаписывает; уже установленные файлы (в том числе после
-`pull gigaam-v4-ctc`) повторно не скачиваются. Зеркало — `--mirror URL` или
-`KEPLER_VOICE_MIRROR` (по умолчанию `https://huggingface.co`); в тестах
-поддерживается `file:///каталог`. Для ASR `mel` не нужен: встроенная
-матрица 64-mel (161×64) компилируется в бинарник, а `KEPLER_ASR_MEL` или
-`~/.local/share/kepler/asr/gigaam_v4_mel.f32` перекрывают её, если заданы.
-`kepler voice status`/`check` показывают режим (`mode`: `ctc` или `rnnt`) и
-для RNN-T проверяют ещё decoder и joint; у потокового пакета также
-`streaming: true`, `frontend` и `context_ms`, а отсутствие любого из
-frontend/decoder/joint — понятная ошибка готовности; `check` не запускает
+с докачкой (`curl -C -` / `wget -c`), проверяет точный размер (и SHA-256 для
+файлов `silero-v5-6-ru`, локального словаря и tar-членов/архива) и атомарно
+переименовывает; при ошибке
+`.part` удаляется, а годный файл остаётся. `--dry-run` печатает URL или
+локальный путь и ничего не создаёт, `--force` перекачивает и перезаписывает;
+уже установленные файлы (в том числе после `pull gigaam-v4-ctc`) повторно не
+скачиваются. Зеркало — `--mirror URL` или `KEPLER_VOICE_MIRROR` (по
+умолчанию `https://huggingface.co`); в тестах поддерживается `file:///каталог`.
+Для ASR `mel` не нужен: встроенная матрица 64-mel (161×64) компилируется в
+бинарник, а `KEPLER_ASR_MEL` или `~/.local/share/kepler/asr/gigaam_v4_mel.f32`
+перекрывают её, если заданы. `kepler voice status`/`check` показывают
+`family` TTS (`silero`/`vits`), частоту, число голосов и имя выбранного
+голоса Silero, а для Silero также проверяют наличие всех четырёх графов,
+`silero_ru.json`, `ngram_core.onnx` и `silero_ngrams.tsv`; для ASR — режим
+(`mode`: `ctc` или `rnnt`) и для RNN-T ещё decoder и joint; у потокового
+пакета также `streaming: true`, `frontend` и `context_ms`. Отсутствие любого
+обязательного файла — понятная ошибка готовности; `check` не запускает
 инференс.
 VAD (`gigaam-vad`) проверяется отдельно (`vad` в JSON статуса, `check vad`);
 он необязателен для `check` по умолчанию и не загружает граф в
@@ -148,7 +166,8 @@ VAD (`gigaam-vad`) проверяется отдельно (`vad` в JSON ста
 `tools/asr_native --model ~/.local/share/kepler/asr/gigaam-v4-rnnt`. Алиасы
 `pull`: `asr` = `gigaam-v4-ctc`, `rnnt` = `gigaam-v4-rnnt`,
 `stream`/`rnnt-stream` = `gigaam-v4-rnnt-stream`, `vad` = `gigaam-vad`,
-`tts` = `ru-vits`.
+`tts` = `silero-v5-6-ru` (также `silero`, `silero-v5`, `silero-v5-6`,
+`silero-tts`, `v5-6`, `v5-6-ru`); `ru-vits` (или `ru_vits`) ставится явно.
 
 ## Диагностика: `kepler debug`
 
@@ -969,7 +988,7 @@ sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (п
 `contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
 
 `--speak` (или `KEPLER_SCHEDULE_SPEAK=1`) дополнительно озвучивает каждое
-сработавшее напоминание нативным VITS-голосом через `audio_output`:
+сработавшее напоминание нативным TTS-голосом (Silero/VITS) через `audio_output`:
 заголовок и сообщение очищаются от markdown и делятся на предложения, как
 в голосе чата. Отсутствие или ошибка TTS-модели либо аудио-бэкенда не
 фатальны — напоминание всё равно уходит через `notify-send` и пишется в
@@ -1300,7 +1319,7 @@ update_check on
 lang        en          # en | ru
 speak       off         # Ctrl+T / /speak last
 speak_auto  off
-speak_model             # каталог TTS; пусто = KEPLER_TTS_ONNX или ru_vits
+speak_model             # каталог TTS; пусто = KEPLER_TTS_ONNX, silero_v5_6_ru, ru_vits
 speak_max   0
 asr_model   gigaam-v4-e2e-ctc
 asr_auto_pull off       # скачать ASR при первом запуске
@@ -1475,22 +1494,30 @@ seed        1234
   вероятности совпадают с эталоном onnx-asr, а `vad_probe --stream` находит
   endpoint на 1.68 с (речь до ~1.51 с) за ~0.82 с при окне 400 мс
   (1.2 с при 640 мс, 1.7 с при 1000 мс).
-- Нативный TTS: VITS на том же ONNX-исполнителе. По умолчанию
-  мультиспикерный `ru_vits` (`model.onnx`, `vocab.json`, `config.json` в
-  `~/.local/share/kepler/tts/ru_vits` или `KEPLER_TTS_ONNX/VOCAB/CONFIG`);
-  fallback — `mms_rus` (114 МБ, один голос). Каталог может иметь
-  `kepler.json` (`kind: tts`, `family`, `graph`, `text_input`,
-  `mask_input`, `sid_input`, `audio_output`, `rate`, `text_profile`,
-  `speaker`, `KEPLER_TTS_MANIFEST`). `tools/tts_native [--play]
-  [--out FILE] "текст"`, `KEPLER_TTS_GPU=1`, `KEPLER_TTS_SPEAKER=0|1`,
-  `TTS_TIMING=1`. `tools/model_info DIR [--list|--scan DIR]` проверяет
-  манифесты и файлы.
+- Нативный TTS: Silero v5.6 (по умолчанию) и VITS на том же ONNX-исполнителе.
+  `silero_v5_6_ru` (`~/.local/share/kepler/tts/silero_v5_6_ru`, семь файлов из
+  `kepler voice pull silero-v5-6-ru`) запускает четыре CPU-графа
+  (duration, pitch, acoustic, vocoder) с нативным русским фронтендом
+  ударений/ё/омографов и отдаёт 48 кГц; `KEPLER_TTS_SPEAKER` принимает имя
+  или номер голоса 0…4 (по умолчанию `xenia` = 4). Манифест Silero:
+  `kind: tts`, `family: silero`, `graph`, `dur_graph`, `pitch_graph`,
+  `vocoder_graph`, `text_config`, `ngram_graph`, `ngrams`, `rate`, `speaker`.
+  Fallback — мультиспикерный `ru_vits` (`model.onnx`, `vocab.json`,
+  `config.json` в `~/.local/share/kepler/tts/ru_vits` или
+  `KEPLER_TTS_ONNX/VOCAB/CONFIG`), затем `mms_rus` (114 МБ, один голос);
+  их манифест может задавать `graph`, `text_input`, `mask_input`,
+  `sid_input`, `audio_output`, `rate`, `text_profile`, `speaker`;
+  `KEPLER_TTS_MANIFEST` перекрывает путь. `tools/tts_native [--play]
+  [--out FILE] "текст"`, `KEPLER_TTS_GPU=1` (VITS; Silero всегда CPU),
+  `KEPLER_TTS_SPEAKER=...`, `TTS_TIMING=1`. `tools/model_info DIR
+  [--list|--scan DIR]` проверяет манифесты и файлы.
 - Синтез: markdown/ссылки/код/таблицы озвучиваются словами, предложения
   синтезируются по очереди с паузой 125 мс, декодер режет длинный текст
   чанками по 128 кадров с перекрытием 16 (пик VRAM зависит от чанка, не от
   длины: 10.4 с — 478 МиБ; на CPU — 273 МБ). Короткие фразы склеиваются
   (`chat_speak_merge_short`), числа раскладываются в слова, «+» перед
-  ударной гласной понимается моделью. Плеер — `pw-play`/`pacat`/`aplay`
+  ударной гласной понимается VITS-моделью; Silero сам расставляет ударения,
+  ё и интонацию по словарю и ngram-графу. Плеер — `pw-play`/`pacat`/`aplay`
   (`AUDIO_OUT_CMD` для тестов), `pw-play` получает `--raw`.
 - Озвучка в чате: `speak on`, `Ctrl+T` (работает и при `speak off`),
   `/speak [on|off|auto|stop]`, `speak_auto on`, `speak_max N`,

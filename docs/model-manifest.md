@@ -26,8 +26,8 @@
 `~/.local/share/kepler/<kind>/`:
 
 - сначала исторические имена в фиксированном порядке: для TTS это
-  `ru_vits`, затем `mms_rus`; старые каталоги без `kepler.json` принимаются,
-  если в них есть `model.onnx`;
+  `silero_v5_6_ru`, затем `ru_vits`, затем `mms_rus`; старые каталоги без
+  `kepler.json` принимаются, если в них есть `model.onnx`;
 - затем сам каталог `<kind>`, если в нём лежит подходящий `kepler.json`;
 - затем остальные подкаталоги в лексикографическом порядке, но только с
   `kepler.json`, где `kind` совпадает, `family` известна сборке (если
@@ -35,8 +35,10 @@
   манифест, чужой `kind`, неизвестное семейство и каталог без графа
   пропускаются — автопоиск не прячет ошибку в случайный соседний каталог.
 
-TTS возвращает найденный каталог, поэтому граф выбирает его манифест
-(`graph` или `model.onnx` → `model_zero.onnx`). ASR сначала смотрит
+TTS возвращает найденный каталог, поэтому граф и вспомогательные файлы
+выбирает его манифест (`graph` или `model.onnx` → `model_zero.onnx`; для
+`family: silero` ещё `dur_graph`, `pitch_graph`, `vocoder_graph`,
+`text_config`, `ngram_graph`, `ngrams`). ASR сначала смотрит
 `~/.local/share/kepler/asr`, затем исторический кэш Hugging Face. VAD ищет
 `~/.local/share/kepler/vad` по `graph` из манифеста (по умолчанию `vad.onnx`,
 `kind: vad`), затем кэш Hugging Face `istupakov/gigaam-vad-onnx`; явный путь —
@@ -74,8 +76,8 @@ TTS возвращает найденный каталог, поэтому гр�
 | ключ | пайплайн | смысл | умолчание |
 |---|---|---|---|
 | `kind` | все | `tts`, `asr`, `vad`, `vision`, `audio` | не проверяется |
-| `family` | все | `vits`, `gigaam`, `gigaam-vad`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
-| `graph` | tts, asr, vad | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx`; asr: `v4_ctc.int8.onnx`; vad: `vad.onnx` |
+| `family` | все | `vits`, `silero`, `gigaam`, `gigaam-vad`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
+| `graph` | tts, asr, vad | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx` (Silero: `acoustic_v5_6_ru.onnx`); asr: `v4_ctc.int8.onnx`; vad: `vad.onnx` |
 | `mmproj` | vision, audio | файл проектора в каталоге | `mmproj.gguf` |
 | `vocab` | asr | словарь (CTC или RNN-T, индекс → строка) | CTC: кэш HF; RNN-T: `v4_rnnt_e2e_vocab.txt` рядом или в кэше |
 | `mel` | asr | матрица мел-фильтров | встроенная 161×64; иначе файл `~/.local/share/kepler/asr/gigaam_v4_mel.f32` или `KEPLER_ASR_MEL` |
@@ -94,13 +96,21 @@ TTS возвращает найденный каталог, поэтому гр�
 | `mask_input` | tts | вход маски | `attention_mask` |
 | `sid_input` | tts | вход идентификатора голоса | `sid` |
 | `audio_output` | tts | выход волны | `waveform` или `output` (авто) |
-| `rate` | tts | частота дискретизации | из `config.json`, иначе 16000 |
+| `dur_graph` | tts (silero) | предиктор длительностей | `dur_predictor_v5_6_ru.onnx` |
+| `pitch_graph` | tts (silero) | предиктор высоты тона | `pitch_predictor_v5_6_ru.onnx` |
+| `vocoder_graph` | tts (silero) | вокодер mel → 48 кГц волна | `vocoder_v5_6_ru.onnx` |
+| `text_config` | tts (silero) | JSON фронтенда: символы, ударения, исключения | `silero_ru.json` |
+| `ngram_graph` | tts (silero) | ONNX-граф ngram-классификаторов | `ngram_core.onnx` |
+| `ngrams` | tts (silero) | словарь ngram/ударений (TSV) | `silero_ngrams.tsv` |
+| `rate` | tts | частота дискретизации | Silero: 48000; VITS: из `config.json`, иначе 16000 |
 | `text_profile` | tts | `mms` или `grapheme` | авто по модели |
-| `speaker` | tts | номер голоса | 0 |
+| `speaker` | tts | номер или имя голоса | Silero: `xenia` (4); VITS: 0 |
 
-`vocab.json` и `config.json` для TTS задаются переменными
+`vocab.json` и `config.json` для VITS задаются переменными
 `KEPLER_TTS_VOCAB`/`KEPLER_TTS_CONFIG` или лежат рядом с графом; это не ключи
-манифеста.
+манифеста. Вспомогательные файлы Silero (`dur_graph` и остальные) — обычные
+ключи манифеста и разрешаются от каталога модели; `silero_ngrams.tsv`
+поставляется в `data/` и копируется при `kepler voice pull`.
 
 ## Примеры
 
@@ -112,6 +122,25 @@ TTS возвращает найденный каталог, поэтому гр�
   "family": "vits",
   "text_profile": "grapheme",
   "rate": 16000
+}
+```
+
+Голос Silero v5.6 (четыре графа, нативный фронтенд, 48 кГц; ставится
+`kepler voice pull silero-v5-6-ru`):
+
+```json
+{
+  "kind": "tts",
+  "family": "silero",
+  "graph": "acoustic_v5_6_ru.onnx",
+  "dur_graph": "dur_predictor_v5_6_ru.onnx",
+  "pitch_graph": "pitch_predictor_v5_6_ru.onnx",
+  "vocoder_graph": "vocoder_v5_6_ru.onnx",
+  "text_config": "silero_ru.json",
+  "ngram_graph": "ngram_core.onnx",
+  "ngrams": "silero_ngrams.tsv",
+  "rate": 48000,
+  "speaker": "xenia"
 }
 ```
 
