@@ -62,6 +62,14 @@ int main(void) {
     cui_set_update(u, NULL);
     check(1, "cui_set_update works without a terminal");
 
+    // The async worker drives these from another thread; they must also be
+    // safe without a terminal (render is a no-op when !on).
+    cui_set_busy_text(u, "loading model…");
+    cui_set_busy_text(u, NULL);
+    cui_suspend(u, 1);
+    cui_suspend(u, 0);
+    check(1, "busy text and suspend setters are safe headless");
+
     // Sidebar/panel setters and the command-card/panel APIs are safe without
     // a terminal; the panel state machine still tracks open/tabs/selection.
     CuiMcp srv[2] = { { "loople-docs", 1 }, { "postgres", 0 } };

@@ -111,7 +111,7 @@ static const char *g_mdir;
 
 static int mock_server(int ls) {
     int bad = 0;
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 5; k++) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) { bad = 1; break; }
         struct timeval tv = { 5, 0 };
@@ -234,6 +234,14 @@ int main(void) {
     ok(chat_engine_load(1, f1, 0, res, sizeof res, err, sizeof err) != 0 &&
        strstr(err, "did not answer"),
        "unreachable engine reports a transport error");
+
+    char sres[1024] = "";
+    ok(chat_engine_status(port, sres, sizeof sres) == 0 &&
+       strstr(sres, "\"state\":\"idle\"") && strstr(sres, mdir),
+       "status request returns the engine's JSON document");
+    sres[0] = 0;
+    ok(chat_engine_status(1, sres, sizeof sres) != 0 && !sres[0],
+       "status request fails cleanly when the engine is unreachable");
 
     setenv("KEPLER_ENGINE_PORT", "1", 1);
     ok(chat_engine_running(md, sizeof md) == 0,

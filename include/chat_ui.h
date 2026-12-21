@@ -82,6 +82,12 @@ void cui_set_mode(ChatUI *u, const char *mode);
 void cui_set_input(ChatUI *u, const char *buf, size_t len, size_t pos);
 void cui_set_hint(ChatUI *u, const char *hint);      // NULL restores the default
 void cui_set_busy(ChatUI *u, int busy);
+// Short label shown next to the spinner while busy and no tokens yet
+// (e.g. "loading model…"); NULL restores the default "thinking…".
+void cui_set_busy_text(ChatUI *u, const char *text);
+// Stop/resume painting without losing state: the settings panel draws with
+// plain stdout while the background worker keeps appending to the store.
+void cui_suspend(ChatUI *u, int on);
 void cui_set_progress(ChatUI *u, long gen, double tps);
 void cui_set_ask(ChatUI *u, const char *question);   // NULL clears it
 // Newer release shown as a clickable badge next to the version; NULL clears it.

@@ -272,6 +272,24 @@ void cui_set_busy(ChatUI *u, int busy) {
     if (join) { pthread_join(u->thr, NULL); u->thr_on = 0; }
 }
 
+void cui_set_busy_text(ChatUI *u, const char *text) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    snprintf(u->busy_text, sizeof u->busy_text, "%s", text ? text : "");
+    if (!spinner_draws(u)) cui_render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_suspend(ChatUI *u, int on) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    if (u->suspended != on) {
+        u->suspended = on;
+        if (!on) cui_render_locked(u);
+    }
+    pthread_mutex_unlock(&u->mtx);
+}
+
 void cui_set_progress(ChatUI *u, long gen, double tps) {
     if (!u) return;
     pthread_mutex_lock(&u->mtx);

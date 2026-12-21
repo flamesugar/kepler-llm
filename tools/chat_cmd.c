@@ -178,6 +178,7 @@ void warn_budget(Chat *c) {
 // Mirror the live session into the settings struct, so the panel shows what
 // the session actually uses (including command-line overrides).
 void cfg_from_chat(Chat *c) {
+    chat_lock();
     ChatConfig *g = &c->cfg;
     snprintf(g->mode, sizeof g->mode, "%s", mode_name(c->mode));
     if (c->model && *c->model) snprintf(g->model, sizeof g->model, "%s", c->model);
@@ -194,6 +195,7 @@ void cfg_from_chat(Chat *c) {
     g->greedy = c->greedy;
     g->allow_tools = c->allow_tools;
     g->max_steps = c->max_steps;
+    chat_unlock();
 }
 
 
@@ -231,6 +233,8 @@ void help(void) {
         chat_log(
           "команды (с префиксом /):\n"
           "  /help            эта справка\n"
+          "  /status          статус сессии, фоновой загрузки и движка\n"
+          "  /stop            прервать текущую генерацию\n"
           "  /exit /quit      выйти\n"
           "  /n <int>         макс. новых токенов (по умолчанию 1024; 0 = до eos/ctx)\n"
           "  /temp <f>        температура (0 = жадная выборка)\n"
@@ -276,6 +280,8 @@ void help(void) {
     chat_log(
       "commands (prefix with /):\n"
       "  /help            this help\n"
+      "  /status          session, background load and engine status\n"
+      "  /stop            interrupt the current generation\n"
       "  /exit /quit      leave\n"
       "  /n <int>         max new tokens (default 1024; 0 = until eos/ctx)\n"
       "  /temp <f>        temperature (0 = greedy)\n"
@@ -330,8 +336,34 @@ int handle_cmd(Chat *c, char *line) {
     char *cmd = line + 1;
     char *arg = strchr(cmd, ' ');
     if (arg) { *arg++ = 0; while (*arg == ' ') arg++; } else arg = "";
+    int busy = chat_async_busy(c);
+    if (busy) {
+        // While the worker loads or generates only commands that cannot
+        // mutate the running turn are allowed; the rest wait for /stop.
+        int safe = !strcmp(cmd, "stop") || !strcmp(cmd, "status") ||
+                   !strcmp(cmd, "settings") || !strcmp(cmd, "lang") ||
+                   !strcmp(cmd, "speak") || !strcmp(cmd, "help") ||
+                   !strcmp(cmd, "exit") || !strcmp(cmd, "quit");
+        if (!safe) {
+            chat_log("[%s]\n", trc("busy: only /stop, /status, /settings, /lang and /speak are available",
+                                     "идёт генерация: доступны /stop, /status, /settings, /lang и /speak"));
+            return 0;
+        }
+    }
     if (!strcmp(cmd, "exit") || !strcmp(cmd, "quit")) return 1;
-    else if (!strcmp(cmd, "help")) help();
+    else if (!strcmp(cmd, "stop")) {
+        if (busy && chat_async_turn_busy(c)) {
+            chat_async_cancel(c);
+            chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
+        } else if (busy) {
+            chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
+                                     "загрузку модели нельзя отменить; /status — подробнее"));
+        } else {
+            chat_log("[%s]\n", trc("nothing is running", "сейчас ничего не выполняется"));
+        }
+    } else if (!strcmp(cmd, "status")) {
+        chat_status_command(c);
+    } else if (!strcmp(cmd, "help")) help();
     else if (!strcmp(cmd, "reset") || !strcmp(cmd, "clear")) {
         // The KV no longer follows the journal, so a saved snapshot would
         // never match a later /resume of this file.
@@ -387,7 +419,26 @@ int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "models")) {
         models_command(c);
     } else if (!strcmp(cmd, "model")) {
-        if (!*arg) {
+        if (c->async) {
+            // The TUI worker owns model loading; the main thread only asks
+            // for the switch and keeps accepting input.
+            char want[1024] = "";
+            if (!*arg) {
+                char chosen[1024];
+                if (model_picker(c, chosen, sizeof chosen))
+                    snprintf(want, sizeof want, "%s", chosen);
+            } else snprintf(want, sizeof want, "%s", arg);
+            if (want[0]) {
+                if (same_model(want, c->model)) {
+                    chat_log("[%s %s]\n", trc("already using", "уже используется"), c->model);
+                } else {
+                    snprintf(c->cfg.model, sizeof c->cfg.model, "%s", want);
+                    chatc_save(&c->cfg);
+                    chat_log("[%s %s ...]\n", trc("loading", "загрузка"), want);
+                    chat_async_request_model(c, want, c->ctx > 0 ? c->ctx : c->cfg.ctx);
+                }
+            }
+        } else if (!*arg) {
             char chosen[1024];
             if (model_picker(c, chosen, sizeof chosen)) {
                 if (same_model(chosen, c->model)) {
@@ -419,6 +470,18 @@ int handle_cmd(Chat *c, char *line) {
         int v = atoi(arg);
         if (v > 1 && v == c->ctx) {
             chat_log("[ctx %s %d]\n", trc("already", "уже"), c->ctx);
+        } else if (v > 1 && c->async) {
+            const char *m = c->model && *c->model ? c->model :
+                            (c->cfg.model[0] ? c->cfg.model : NULL);
+            if (!m) {
+                chat_log("[%s]\n", trc("no model yet: /model first",
+                                         "модель не выбрана: сначала /model"));
+            } else {
+                c->cfg.ctx = v;
+                chatc_save(&c->cfg);
+                chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), v);
+                chat_async_request_model(c, m, v);
+            }
         } else if (v > 1) {
             chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), v);
             int r = chat_engine_reload(c, c->model, v);
@@ -441,7 +504,13 @@ int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "sessions")) {
         sessions_command(c, arg);
     } else if (!strcmp(cmd, "resume")) {
-        resume_session(c, arg);
+        if (resume_session(c, arg) && c->async) {
+            // Queued messages live beside the journal: resuming that session
+            // picks up anything left there and the worker runs it next.
+            int n = chat_async_queue_reload(c);
+            if (n > 0)
+                chat_log("[%s: %d]\n", trc("queued", "в очереди"), n);
+        }
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
     } else if (!strcmp(cmd, "settings")) {
@@ -575,14 +644,14 @@ int handle_cmd(Chat *c, char *line) {
         } else if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
             c->cfg.speak = !strcmp(arg, "on");
             if (!c->cfg.speak) c->cfg.speak_auto = 0;
-            cfg_from_chat(c);
+            if (!busy) cfg_from_chat(c);
             chatc_save(&c->cfg);
             chat_log("[speak=%s%s]\n", c->cfg.speak ? "on" : "off",
                      c->cfg.speak && !c->cfg.speak_auto ? " (Ctrl+T / /speak last)" : "");
         } else if (!strcmp(arg, "auto")) {
             c->cfg.speak_auto = !c->cfg.speak_auto;
             if (c->cfg.speak_auto) c->cfg.speak = 1;
-            cfg_from_chat(c);
+            if (!busy) cfg_from_chat(c);
             chatc_save(&c->cfg);
             chat_log("[speak_auto=%s]\n", c->cfg.speak_auto ? "on" : "off");
         } else if (!strcmp(arg, "stop")) {

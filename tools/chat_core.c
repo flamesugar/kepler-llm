@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // chat_core.c — shared globals and small helpers for the chat frontend.
 //
 // Frontend-private: shared declarations live in chat_internal.h.
@@ -16,10 +17,17 @@
 #include <unistd.h>
 #include <signal.h>
 #include <time.h>
+#include <pthread.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.3.0"
 #endif
+
+// Recursive: hist_push() locks, then calls hist_add(); ctx_clear() locks and
+// calls hist_clear(). Only the TUI worker and the command thread take it.
+static pthread_mutex_t g_chat_mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+void chat_lock(void) { pthread_mutex_lock(&g_chat_mtx); }
+void chat_unlock(void) { pthread_mutex_unlock(&g_chat_mtx); }
 
 double now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -100,14 +108,25 @@ int gen_esc_poll(Chat *c);
 // Model identity and context size come from either the local runtime or the
 // remote engine. Keeping the two behind helpers avoids a second code path for
 // every status line and limit check.
+// The worker swaps c->rt/c->rem while the main thread may /status or open
+// /settings, so every reader takes the same lock as chat_open_model().
 int chat_ctx(const Chat *c) {
-    return c->rem ? remote_ctx(c->rem) : (c->rt ? rt_n_ctx(c->rt) : 0);
+    chat_lock();
+    int v = c->rem ? remote_ctx(c->rem) : (c->rt ? rt_n_ctx(c->rt) : 0);
+    chat_unlock();
+    return v;
 }
 int chat_pos(const Chat *c) {
-    return c->rem ? remote_pos(c->rem) : (c->rt ? rt_pos(c->rt) : 0);
+    chat_lock();
+    int v = c->rem ? remote_pos(c->rem) : (c->rt ? rt_pos(c->rt) : 0);
+    chat_unlock();
+    return v;
 }
 const char *chat_backend(const Chat *c) {
-    return c->rem ? "remote" : (c->rt && rt_gpu_active(c->rt) ? "gpu" : "cpu");
+    chat_lock();
+    const char *b = c->rem ? "remote" : (c->rt && rt_gpu_active(c->rt) ? "gpu" : "cpu");
+    chat_unlock();
+    return b;
 }
 
 const char *mode_name(int m) {

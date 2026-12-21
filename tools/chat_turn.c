@@ -18,6 +18,9 @@
 #endif
 
 int gen_esc_poll(Chat *c) {
+    // With a background worker the main thread owns the keyboard; the worker
+    // only observes the interrupt flag set by Esc, Ctrl-C or /stop.
+    if (chat_async_in_worker()) return g_intr ? 1 : 0;
     if (!g_raw_on) return 0;
     for (;;) {
         unsigned char ch = 0;
@@ -552,7 +555,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     // the whole tail. Failure is not fatal: prefill remains the fallback.
     if (!headless) snapshot_maybe_save(c);
     free(pre);
-    if (!headless) mouse_set(c->cfg.mouse);
+    if (!headless && !chat_async_in_worker()) mouse_set(c->cfg.mouse);
     if (headless) {
         if (!out->failed && !out->answer) headless_fail(out, "agent turn produced no answer");
         g_headless = old_headless;
@@ -605,8 +608,9 @@ void repl(Chat *c) {
     if (tty) {
         g_cui = cui_new();
         char mname[128];
-        model_short_name(c->model, mname, sizeof mname);
-        const char *backend = chat_backend(c);
+        if (c->model && *c->model) model_short_name(c->model, mname, sizeof mname);
+        else snprintf(mname, sizeof mname, "%s", trc("no model", "нет модели"));
+        const char *backend = chat_model_ready(c) ? chat_backend(c) : "\xe2\x80\x94";
         if (!g_cui || !cui_start(g_cui, KEPLER_VERSION, mname, backend,
                                  mode_name(c->mode), chat_ctx(c))) {
             g_ui_failed = 1;
@@ -623,6 +627,30 @@ void repl(Chat *c) {
         }
     }
     if (tty) mouse_set(c->cfg.mouse);
+    if (c->async_tui) {
+        chat_async_start(c);
+        if (c->model && *c->model) {
+            chat_async_request_model(c, c->model,
+                                     c->ctx > 0 ? c->ctx : c->cfg.ctx);
+        } else {
+            // First launch without a model: offer the picker, but closing it
+            // keeps the TUI open with a hint instead of exiting.
+            char chosen[1024] = "";
+            if (ui_on() && model_picker(c, chosen, sizeof chosen) && chosen[0]) {
+                snprintf(c->cfg.model, sizeof c->cfg.model, "%s", chosen);
+                chatc_save(&c->cfg);
+                chat_log("[%s %s ...]\n", trc("loading", "загрузка"), chosen);
+                chat_async_request_model(c, chosen,
+                                         c->ctx > 0 ? c->ctx : c->cfg.ctx);
+            } else {
+                if (ui_on())
+                    cui_set_hint(g_cui, trc("no model yet: /model or /settings",
+                                            "модель не выбрана: /model или /settings"));
+                chat_log("[%s]\n", trc("no model loaded yet; choose one with /model or /settings",
+                                        "модель ещё не загружена; выберите через /model или /settings"));
+            }
+        }
+    }
 
     if (!tty) {
         chat_log("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
@@ -644,11 +672,29 @@ void repl(Chat *c) {
         if (!line[0]) { free(line); continue; }
         if (line[0] == '/') { int ex = handle_cmd(c, line); free(line); if (ex) break; continue; }
 
+        if (c->async) {
+            if (!chat_model_ready(c) && !chat_async_loading(c)) {
+                chat_log("[%s]\n", trc("no model loaded yet: /model or /settings",
+                                         "модель ещё не загружена: /model или /settings"));
+                free(line);
+                continue;
+            }
+            // The main thread never generates: the worker runs one turn at a
+            // time and drains queued messages. Typing stays live meanwhile.
+            int was = chat_async_busy(c);
+            chat_async_submit(c, line);
+            if (was)
+                chat_log("[%s: %d]\n", trc("queued", "в очереди"),
+                         chat_async_queue_len(c));
+            free(line);
+            continue;
+        }
         g_intr = 0;
         run_turn(c, line);
         g_intr = 0;
         free(line);
     }
+    if (c->async) chat_async_stop(c);
     // Throttled saves leave the newest turns unsnapshotted; a clean exit is
     // the best moment to write the final state. A no-op when nothing changed.
     if (c->log && !c->snap_off && c->turn_no != c->snap_turn) snapshot_save(c);
@@ -838,7 +884,7 @@ int generate(Chat *c, const char *pre, int close_msg, int stream,
 
 static int remote_sink(void *ud, const char *piece, size_t n) {
     Out *o = ud;
-    if (gen_esc_poll(o->c)) return 1;      // stop the stream on double Esc
+    if (g_intr || gen_esc_poll(o->c)) return 1; // Esc//stop sets g_intr
     out_piece(ud, piece, (int)n);
     return 0;
 }

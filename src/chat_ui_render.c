@@ -699,7 +699,7 @@ static void draw_sidebar(Out *o, const ChatUI *u, int full_w, int main_w,
 }
 
 void cui_render_locked(ChatUI *u) {
-    if (!u->on || u->quiet) return;
+    if (!u->on || u->quiet || u->suspended) return;
     get_size(u);
 
     int full_w = u->w, h = u->h;
@@ -1162,7 +1162,8 @@ void cui_render_locked(ChatUI *u) {
                          u->gen, u->tps);
             else
                 snprintf(right, sizeof right, "%s %s %.1fs", sp,
-                         L(u, "thinking…", "думаю…"), el);
+                         u->busy_text[0] ? u->busy_text
+                                         : L(u, "thinking…", "думаю…"), el);
         }
         int rx = 0;
         if (right[0]) {

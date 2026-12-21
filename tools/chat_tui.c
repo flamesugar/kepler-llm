@@ -295,6 +295,16 @@ int mouse_drag_event(void) {
     return 0;
 }
 
+// True when the ESC just read is a bare keypress: no bytes are buffered after
+// it and no follow-up arrives within ms. CSI/Alt keys must stay together for
+// LineEdit's own sequence handling.
+static int esc_is_lone(int ms) {
+    if (g_in_i < g_in_n) return 0;
+    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+    int pr = poll(&p, 1, ms);
+    return pr == 0;
+}
+
 // Short follow-up read for escape sequences; a lone Esc must not block.
 int key_timeout(unsigned char *c, int ms) {
     if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
@@ -434,6 +444,8 @@ static void line_set(LineEdit *e, const char *s) {
 static const CuiCmd g_cmds[] = {
     { "/help",     "show every command", NULL, "все команды" },
     { "/settings", "open the settings panel", NULL, "панель настроек" },
+    { "/status",   "session, worker and engine status", NULL, "статус сессии, воркера и движка" },
+    { "/stop",     "interrupt the current generation", NULL, "прервать генерацию" },
     { "/mode",     "switch chat / agent / plan", NULL, "режим chat / agent / plan" },
     { "/session",  "session totals", NULL, "итоги сессии" },
     { "/clear",    "drop the conversation", NULL, "очистить диалог" },
@@ -733,6 +745,17 @@ char *read_message_tty(Chat *c, const char *prompt) {
             continue;
         }
         if (r == -2) {                       // Ctrl-C while editing: drop line
+            if (chat_async_busy(c)) {
+                if (chat_async_turn_busy(c)) {
+                    chat_async_cancel(c);
+                    chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
+                } else {
+                    g_intr = 0;
+                    chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
+                                             "загрузку модели нельзя отменить; /status — подробнее"));
+                }
+                continue;
+            }
             g_intr = 0;
             input_drop_line(&e, &pal, &dict_parts);
             continue;
@@ -825,9 +848,11 @@ char *read_message_tty(Chat *c, const char *prompt) {
                     cui_clear_palette(g_cui);
                     cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
                 }
-                continue;
+                // a == 2 completed a command that needs an argument; a == 0
+                // is an unlisted command and Enter should submit it as typed.
+                if (a == 2) continue;
             }
-            if (ch == '\t') {
+            else if (ch == '\t') {
                 if (psel >= 0 && psel < g_pal_n) line_set(&e, g_pal[psel].name);
                 pal = 0;
                 if (ui_on()) {
@@ -838,6 +863,19 @@ char *read_message_tty(Chat *c, const char *prompt) {
             }
         }
 
+        if (r == 1 && ch == 0x1b && chat_async_busy(c) && esc_is_lone(35)) {
+            // A lone Esc interrupts a background turn. CSI/Alt sequences are
+            // left untouched for the line editor below. Loading is not
+            // cancellable.
+            if (chat_async_turn_busy(c)) {
+                chat_async_cancel(c);
+                chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
+            } else {
+                chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
+                                         "загрузку модели нельзя отменить; /status — подробнее"));
+            }
+            continue;
+        }
         if (le_feed(&e, ch)) {
             if (e.submit) {
                 char *line = le_take_line(&e);

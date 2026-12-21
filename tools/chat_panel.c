@@ -631,6 +631,38 @@ void open_settings(Chat *c) {
         chat_log("[config: %s]\n", path);
         return;
     }
+    if (c->async) {
+        // The background worker keeps the model/turn state. Suspend its
+        // paints while the plain-stdout panel owns the screen, apply only
+        // the safe visual fields now, and let the worker apply the rest
+        // (including a model or ctx switch) as soon as it is free.
+        int was_loading = chat_async_loading(c);
+        char keep_model[sizeof c->cfg.model];
+        int keep_ctx = c->cfg.ctx;
+        snprintf(keep_model, sizeof keep_model, "%s", c->cfg.model);
+        cfg_from_chat(c);
+        if (was_loading) {
+            // The panel should show the model being loaded, not the old one
+            // still attached to c->model until the worker finishes.
+            snprintf(c->cfg.model, sizeof c->cfg.model, "%s", keep_model);
+            c->cfg.ctx = keep_ctx;
+        }
+        if (ui_on()) cui_suspend(g_cui, 1);
+        int saved = 0;
+        int changed = settings_panel(&c->cfg, c, &saved);
+        if (ui_on()) cui_suspend(g_cui, 0);
+        mouse_set(c->cfg.mouse);
+        if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
+        g_lang_ru = !strcmp(c->cfg.lang, "ru");
+        if (ui_on()) cui_set_lang(g_cui, c->cfg.lang);
+        chat_async_request_apply(c);
+        if (changed)
+            chat_log("[%s...]\n", trc("applying settings", "применяю настройки"));
+        chat_log("[%s %s%s; %s]\n", trc("settings", "настройки"),
+               changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
+               saved ? trc(", saved", ", сохранены") : "", path);
+        return;
+    }
     cfg_from_chat(c);
     int old_ctx = c->ctx;
     char old_model[sizeof c->cfg.model];

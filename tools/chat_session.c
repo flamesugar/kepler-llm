@@ -74,6 +74,7 @@ static void history_note(const char *role, const char *text) {
 // the UI idle: keys are only read between turns.
 void history_render(Chat *c) {
     if (!ui_on() || !c->log) return;
+    chat_lock();
     int n = slog_count(c->log);
     int end = c->view_end > n ? n : c->view_end;
     int start = end - history_page_records(c);
@@ -88,12 +89,14 @@ void history_render(Chat *c) {
         free(text);
     }
     cui_batch_end(g_cui);        // renders with scroll at 0: the seam is visible
+    chat_unlock();
 }
 
 void history_open(Chat *c) {
     if (!c->repl || c->log || !c->cfg.log) return;
+    chat_lock();
     c->log = slog_open(NULL);
-    if (!c->log) return;
+    if (!c->log) { chat_unlock(); return; }
     const char *v = getenv("KLLM_CHAT_PAGE");
     int page = v && *v ? atoi(v) : 0;
     if (page >= 2 && page <= 5000) c->page = page;
@@ -101,31 +104,36 @@ void history_open(Chat *c) {
     c->view_end = slog_count(c->log);
     journal_meta_write(c);
     if (c->cfg.keep_auto) sessions_auto_prune(c);
+    chat_unlock();
 }
 
 void history_close(Chat *c) {
+    chat_lock();
     if (c->log) slog_close(c->log);
     c->log = NULL;
     c->paged = 0;
+    chat_unlock();
 }
 
 // Load one page older (-1) or newer (+1). Returns 1 when the transcript was
 // rebuilt, 0 when there is nothing in that direction.
 static int history_page(Chat *c, int dir) {
     if (!c->log || !ui_on()) return 0;
+    chat_lock();
     int n = slog_count(c->log), page = history_page_records(c);
     int end = c->view_end > n ? n : c->view_end;
     if (dir < 0) {
-        if (end <= page) return 0;        // [0, end) is already all there is
+        if (end <= page) { chat_unlock(); return 0; } // [0, end) is already all there is
         end -= page;
     } else {
-        if (end >= n) return 0;
+        if (end >= n) { chat_unlock(); return 0; }
         end += page;
         if (end > n) end = n;
     }
     c->view_end = end;
     c->paged = end < n;
     history_render(c);
+    chat_unlock();
     return 1;
 }
 
@@ -133,9 +141,11 @@ static int history_page(Chat *c, int dir) {
 // on screen never swallows the new prompt.
 void history_live(Chat *c) {
     if (!c->log || !c->paged) return;
+    chat_lock();
     c->paged = 0;
     c->view_end = slog_count(c->log);
     history_render(c);
+    chat_unlock();
 }
 
 // A scroll reached an edge. Page only in the direction the user asked for:
@@ -143,11 +153,13 @@ void history_live(Chat *c) {
 // make PgUp/PgDn fight each other.
 void history_after_scroll(Chat *c, int dir) {
     if (!ui_on() || !c->log) return;
+    chat_lock();
     if (dir < 0) {
         if (cui_at_top(g_cui)) history_page(c, -1);
     } else if (c->paged && cui_at_bottom(g_cui)) {
         history_page(c, +1);
     }
+    chat_unlock();
 }
 
 // ---- journal metadata ------------------------------------------------------
@@ -157,22 +169,27 @@ void history_after_scroll(Chat *c, int dir) {
 
 void journal_meta_write(Chat *c) {
     if (!c->log) return;
+    chat_lock();
     slog_meta_write(slog_path(c->log), c->model, chat_ctx(c), KEPLER_VERSION);
+    chat_unlock();
 }
 
 void hist_clear(Chat *c) {
+    chat_lock();
     for (int i = 0; i < c->n_hist; i++) { free(c->h_role[i]); free(c->h_text[i]); }
     c->n_hist = 0;
+    chat_unlock();
 }
 
 // Add one message to the in-RAM window without touching the journal. /resume
 // uses this to rebuild the live history from a file it is already reading.
 void hist_add(Chat *c, const char *role, const char *text) {
+    chat_lock();
     if (c->n_hist == c->cap_hist) {
         int cap = c->cap_hist ? c->cap_hist * 2 : 16;
         char **r = realloc(c->h_role, sizeof(char *) * (size_t)cap);
         char **t = realloc(c->h_text, sizeof(char *) * (size_t)cap);
-        if (!r || !t) return;
+        if (!r || !t) { chat_unlock(); return; }
         c->h_role = r;
         c->h_text = t;
         c->cap_hist = cap;
@@ -180,9 +197,11 @@ void hist_add(Chat *c, const char *role, const char *text) {
     c->h_role[c->n_hist] = strdup(role ? role : "");
     c->h_text[c->n_hist] = strdup(text ? text : "");
     if (c->h_role[c->n_hist] && c->h_text[c->n_hist]) c->n_hist++;
+    chat_unlock();
 }
 
 void hist_push(Chat *c, const char *role, const char *text) {
+    chat_lock();
     hist_add(c, role, text);
     // The live window follows new messages; a page somebody scrolled back to
     // stays where it is until the next turn calls history_live().
@@ -195,17 +214,21 @@ void hist_push(Chat *c, const char *role, const char *text) {
             c->paged = 0;
         }
     }
+    chat_unlock();
 }
 
 // Newest real answer: the last assistant turn that is not a tool call. Tool
 // markup is invisible on screen, so speaking it would say "<function=...>".
 const char *last_answer(const Chat *c) {
+    chat_lock();
     for (int i = c->n_hist - 1; i >= 0; i--) {
         const char *role = c->h_role[i], *text = c->h_text[i];
         if (!role || !text || strcmp(role, "assistant") || !*text) continue;
         if (strstr(text, "<tool_call>") || strstr(text, "<function=")) continue;
+        chat_unlock();
         return text;
     }
+    chat_unlock();
     return NULL;
 }
 
@@ -235,6 +258,7 @@ void hist_drop_prefix(Chat *c, int n) {
 // Drop the live context and everything derived from it. Settings and the
 // loaded model stay. Used by /reset, /sys and the end of the session.
 void ctx_clear(Chat *c) {
+    chat_lock();
     if (c->rem) remote_reset(c->rem);
     else rt_reset(c->rt);
     c->started = 0;
@@ -247,6 +271,7 @@ void ctx_clear(Chat *c) {
     c->force_compact = 0;
     if (c->gen_flags && c->gen_cap > 0) memset(c->gen_flags, 0, (size_t)c->gen_cap);
     if (ui_on()) cui_set_context_used(g_cui, chat_pos(c));
+    chat_unlock();
 }
 
 void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb) {

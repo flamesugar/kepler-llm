@@ -236,3 +236,9 @@ int chat_engine_load(int port, const char *model, int ctx,
         snprintf(err, errcap, "%s", msg[0] ? msg : "failed to load model");
     return -1;
 }
+
+int chat_engine_status(int port, char *resp, size_t cap) {
+    if (port <= 0 || !resp || cap == 0) return -1;
+    int code = engine_http(port, "GET", "/api/kepler/status", NULL, 2, resp, cap);
+    return code == 200 ? 0 : -1;
+}

@@ -867,7 +867,7 @@ static int engine_path_remote(const char *m) {
 // their per-patch mrope positions on both CPU and GPU paths, so no pin is
 // needed; a Gemma 4 projector still needs the CPU text path for embeddings
 // and only chat's own pin is undone when switching models.
-static void model_vision_env(Chat *c, const char *model) {
+void model_vision_env(Chat *c, const char *model) {
     if (c->cpu_auto_vision) {
         unsetenv("KLLM_CPU");
         c->cpu_auto_vision = 0;

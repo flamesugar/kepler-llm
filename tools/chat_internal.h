@@ -7,6 +7,7 @@
 #define KEPLER_CHAT_INTERNAL_H
 
 #include "chat_config.h"
+#include "config.h"
 #include "lineedit.h"
 #include "chat_ui.h"
 #include "kepler.h"
@@ -90,6 +91,16 @@ typedef struct {
     char last_err[512];      // actual reason when the last generate failed
 
     UpdateCheck upd;             // background GitHub release check
+
+    // Deferred interactive startup and the background TUI worker
+    // (tools/chat_load.c, tools/chat_async.c). `async` is NULL in the
+    // synchronous one-shot and non-TTY paths.
+    KeplerConfig kc;             // kepler.conf snapshot for ctx auto-selection
+    int auto_engine;             // may hand a local GGUF to a running engine
+    int cfg_pending;             // settings saved while busy: apply when free
+    char active_place[16];       // last place profile applied in this process
+    struct ChatAsync *async;
+    int async_tui;               // interactive full-screen UI with worker thread
 } Chat;
 
 
@@ -195,6 +206,36 @@ char *make_turn_prompt(Chat *c, const char *user, int first);
 char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n);
 void  hist_add(Chat *c, const char *role, const char *text);
 void  ctx_clear(Chat *c);
+
+// Cross-thread guards for the conversation/journal state. Recursive so a
+// locked public entry point can call another; no-ops cost a lock only while
+// the TUI worker exists.
+void chat_lock(void);
+void chat_unlock(void);
+
+// Model/engine opening shared by the synchronous startup and the background
+// TUI loader (tools/chat_load.c). `err` receives one line without "chat: ".
+int  chat_open_model(Chat *c, const char *model, int ctx,
+                     char *err, size_t errcap);
+int  chat_model_ready(const Chat *c);
+void model_vision_env(Chat *c, const char *model);
+
+// Responsive TUI worker (tools/chat_async.c): background model load, one
+// generated turn at a time, queued user messages persisted beside the journal.
+void chat_async_start(Chat *c);
+void chat_async_stop(Chat *c);
+void chat_async_request_model(Chat *c, const char *model, int ctx);
+int  chat_async_queue_reload(Chat *c); // /resume switched the journal
+void chat_async_submit(Chat *c, const char *line);
+void chat_async_cancel(Chat *c);
+void chat_async_request_apply(Chat *c);
+int  chat_async_busy(const Chat *c);
+int  chat_async_loading(const Chat *c);
+int  chat_async_turn_busy(const Chat *c);
+int  chat_async_in_worker(void);
+int  chat_async_queue_len(const Chat *c);
+void chat_async_status(Chat *c);
+void chat_status_command(Chat *c);
 
 // Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
 void history_open(Chat *c);

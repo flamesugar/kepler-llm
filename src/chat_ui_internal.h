@@ -58,6 +58,8 @@ struct ChatUI {
     pthread_t thr;
     int thr_on;
     volatile int busy;
+    int suspended;           // settings panel owns the screen
+    char busy_text[64];
     double busy_t0;
     long gen;
     double tps;

@@ -337,16 +337,40 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int interactive = c.cfg.hands_free ? 1
+                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin)))));
+    // The full-screen interactive chat always opens first and lets a worker
+    // thread open the model; non-TTY, one-shot, voice and hands-free paths
+    // keep the synchronous startup below.
+    int async_tui = interactive && !mic_on && !c.cfg.hands_free &&
+                    !image_path && !want_json && !want_quiet &&
+                    isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    c.kc = kc;
+    c.ctx = ctx;
+    c.async_tui = async_tui;
+    snprintf(c.active_place, sizeof c.active_place, "%s", c.cfg.place);
+    c.auto_engine = 0;
+    if (!mmproj_path && !c.raw && !image_path) {
+        const char *ee = getenv("KLLM_CHAT_ENGINE");
+        int off = ee && (*ee == '0' || *ee == 'n' || *ee == 'N' ||
+                         !strcmp(ee, "off") || !strcmp(ee, "local"));
+        if (!off) c.auto_engine = 1;
+    }
+
     char picked[1024] = "";
     if (!model) {
-        if (!model_picker_startup(kc.model_dir, NULL, picked, sizeof picked)) {
+        if (async_tui) {
+            // The TUI opens without a model; its picker can be closed and
+            // reopened with /model instead of exiting the process.
+        } else if (!model_picker_startup(kc.model_dir, NULL, picked, sizeof picked)) {
             fprintf(stderr, "chat: no model selected\n"
                             "      use -m PATH, set KLLM_MODEL, or run `kepler chat <model>`\n");
             return 1;
+        } else {
+            model = picked;
+            snprintf(c.cfg.model, sizeof c.cfg.model, "%s", picked);
+            chatc_save(&c.cfg);            // remember the choice for the next start
         }
-        model = picked;
-        snprintf(c.cfg.model, sizeof c.cfg.model, "%s", picked);
-        chatc_save(&c.cfg);            // remember the choice for the next start
     }
     // Only a model picker and the settings panel can run before this point;
     // from here on --format json must catch every error (model load, mmproj,
@@ -367,85 +391,30 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    int is_engine = !strncmp(model, "llama://", 8) ||
-                    !strncmp(model, "cloud://", 8) ||
-                    !strncmp(model, "http://", 7) ||
-                    !strncmp(model, "https://", 8);
-    // A running `kepler serve` owns the model and VRAM. For a plain GGUF path
-    // inside its model directory, ask it to load the model and talk to it over
-    // the llama.cpp-compatible API; KLLM_CHAT_ENGINE=0 keeps the in-process
-    // runtime (also used for image/raw runs that need the local model).
-    char engine_url[64] = "", engine_model[PATH_MAX] = "";
-    if (!is_engine && !image_path && !mmproj_path && !c.raw) {
-        const char *ee = getenv("KLLM_CHAT_ENGINE");
-        int off = ee && (*ee == '0' || *ee == 'n' || *ee == 'N' ||
-                         !strcmp(ee, "off") || !strcmp(ee, "local"));
-        if (!off) {
-            char mdir[1024];
-            int eport = chat_engine_running(mdir, sizeof mdir);
-            if (eport > 0 && chat_engine_model_ok(model, mdir)) {
-                char eerr[512] = "", eres[PATH_MAX] = "";
-                if (chat_engine_load(eport, model, ctx, eres, sizeof eres,
-                                     eerr, sizeof eerr) == 0) {
-                    snprintf(engine_model, sizeof engine_model, "%s",
-                             eres[0] ? eres : model);
-                    snprintf(engine_url, sizeof engine_url, "llama://127.0.0.1:%d", eport);
-                    c.engine_port = eport;
-                    model = engine_url;
-                    is_engine = 1;
-                } else {
-                    char emsg[600];
-                    snprintf(emsg, sizeof emsg, "engine load failed: %s", eerr);
-                    if (oneshot_json_on()) { oneshot_error_set(emsg); return oneshot_emit(1); }
-                    fprintf(stderr, "chat: %s\n", emsg);
-                    return 1;
-                }
-            }
-        }
-    }
-    if (!is_engine && ctx <= 0) {
-        const char *gl = getenv("KLLM_GPU_LAYERS");
-        if (gl && *gl) kc.n_gpu_layers = atoi(gl);
-        kc.ctx = 0;
-        kc_ctx_auto(model, &kc);
-        ctx = kc.ctx;
-    }
 
     c.guard = tool_guard_new();
-    char vision_why[512] = "";
-    if (!is_engine) {
-        // Resolve a compatible vision projector once: explicit --mmproj or
-        // KEPLER_VISION_MMPROJ, else search the model directory, its
-        // subdirectories and the installed vision pipeline. Image pads feed
-        // per-patch mrope positions straight into the selected backend.
-        // KLLM_VISION=0 opts out.
-        const char *menv = getenv("KEPLER_VISION_MMPROJ");
-        const char *menv2 = mmproj_path ? mmproj_path : (menv && *menv ? menv : NULL);
-        int mdim = vision_peek_model_dim(model);
-        if (vision_find_for_model(model, mdim, menv2,
-                                  c.mmproj, sizeof c.mmproj,
-                                  vision_why, sizeof vision_why) != 0)
-            c.mmproj[0] = 0;
-        const char *vo = getenv("KLLM_VISION");
-        int vision_on = !(vo && (*vo == '0' || *vo == 'n' || *vo == 'N'));
-        // Gemma 4 image embeddings are still fed by the CPU text path, so
-        // only a Gemma 4 projector pins the session to the CPU backend.
-        // Qwen3.5-VL runs its mrope image pads on the selected backend.
-        if (c.mmproj[0] && vision_on) {
-            int va = -1;
-            if (vision_peek_arch(c.mmproj, &va, NULL, 0) == 0 &&
-                va == VISION_ARCH_GEMMA4V) {
-                if (!getenv("KLLM_CPU")) c.cpu_auto_vision = 1;
-                setenv("KLLM_CPU", "1", 1);
+    install_sigint();          // after driver init, which may reset handlers
+    agent_tools_set_interrupt(&g_intr);
+    c.sys = sys ? strdup(sys) : NULL;
+
+    int is_engine = 0;
+    if (async_tui) {
+        // `c.model` holds the requested model until the worker resolves it;
+        // empty means no model selected yet (the TUI stays usable).
+        c.model = strdup(model ? model : "");
+    } else {
+        char mtmp[PATH_MAX], lerr[600] = "";
+        snprintf(mtmp, sizeof mtmp, "%s", model ? model : "");
+        if (chat_open_model(&c, mtmp, ctx, lerr, sizeof lerr) != 0) {
+            if (oneshot_json_on()) {
+                oneshot_error_set(lerr[0] ? lerr : "failed to load model");
+                return oneshot_emit(1);
             }
-            // Qwen3.5-VL encodes on the card when VRAM allows; keep enough
-            // for the ~40 MB tower buffers instead of filling every MB with
-            // LLM layers.
-            if (!getenv("KLLM_GPU_RESERVE_MB")) {
-                setenv("KLLM_GPU_RESERVE_MB", "96", 1);
-                c.gpu_reserve_auto = 1;
-            }
+            fprintf(stderr, "chat: %s\n", lerr[0] ? lerr : "failed to load model");
+            return 1;
         }
+        ctx = c.ctx;
+        is_engine = c.rem != NULL;
     }
     if (image_path) {
         if (is_engine) {
@@ -453,72 +422,15 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!c.mmproj[0]) {
-            const char *why = vision_why[0] ? vision_why : "no compatible mmproj found";
-            fprintf(stderr, "chat: --image: %s\n", why);
+            fprintf(stderr, "chat: --image: no compatible mmproj found\n");
             if (oneshot_json_on()) {
-                char buf[600];
-                snprintf(buf, sizeof buf, "--image: %s", why);
-                oneshot_error_set(buf);
+                oneshot_error_set("--image: no compatible mmproj found");
                 return oneshot_emit(1);
             }
             return 1;
         }
     }
-    if (is_engine) {
-        char rerr[256] = "";
-        c.rem = remote_open(model, rerr, sizeof rerr);
-        if (!c.rem) {
-            fprintf(stderr, "chat: cannot use engine %s: %s\n", model,
-                    rerr[0] ? rerr : "unreachable");
-            return 1;
-        }
-        remote_set_interrupt(&g_intr);
-        c.ctx = remote_ctx(c.rem);       // the server owns the real window
-        c.cmode = CHAT_MODE_QWEN;        // remote prompts are ChatML
-    } else {
-        c.rt = rt_new(model, ctx);
-        if (!c.rt) {
-            if (oneshot_json_on()) {
-                const char *le = rt_last_error();
-                oneshot_error_set(le && *le ? le : "failed to load model");
-                return oneshot_emit(1);
-            }
-            fprintf(stderr, "failed to load model\n");
-            return 1;
-        }
-        c.ctx = ctx;
-        // Detect the model's own dialect once, exactly like serve does.
-        c.cmode = CHAT_MODE_GENERIC;
-        ChatMsg probe[1] = { { "user", "hi" } };
-        char pb[4096];
-        if (rt_chat_prompt(c.rt, probe, 1, pb, sizeof pb, 0) > 0)
-            c.cmode = chat_detect_mode(pb);
-    }
-    install_sigint();          // after driver init, which may reset handlers
-    agent_tools_set_interrupt(&g_intr);
-    // Keep the GGUF path as the session identity: journals, .meta and
-    // model/ctx reloads work the same as with a local model, while requests
-    // still go to the engine through c.rem.
-    c.model = strdup(engine_model[0] ? engine_model : model);
-    c.sys = sys ? strdup(sys) : NULL;
-    if (c.rt) rt_seed(c.rt, c.sp.seed);
 
-    if (is_engine && c.raw) {
-        fprintf(stderr, "chat: --raw is not available with a remote engine; using ChatML\n");
-        c.raw = 0;
-    }
-
-    if (c.raw && c.think) {
-        fprintf(stderr, "chat: --think is ignored with --raw (no template to open it)\n");
-        c.think = 0;
-    }
-    if (c.raw && c.mode != MODE_CHAT) {
-        fprintf(stderr, "chat: --raw ignores the chat template; tools are unavailable in this turn\n");
-        c.mode = MODE_CHAT;
-    }
-
-    int interactive = c.cfg.hands_free ? 1
-                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin)))));
     int exit_code = 0;
     if (interactive && (want_json || want_quiet)) {
         fprintf(stderr, "chat: --format/--quiet work only with a one-shot prompt (-p or piped stdin)\n");
@@ -559,14 +471,6 @@ int main(int argc, char **argv) {
         char layout[128];
         kc_place_layout(resolved_place, layout, sizeof layout);
         chat_log("[place: %s (%s)]\n", resolved_place, layout);
-    }
-    if (interactive && (c.cfg.speak || c.cfg.speak_auto) && c.rt &&
-        rt_gpu_active(c.rt)) {
-        const char *tg = getenv("KEPLER_TTS_GPU");
-        int tts_gpu = tg && *tg && *tg != '0';
-        if (tts_gpu)
-            chat_log("[speak: LLM and TTS share the card; if synthesis runs out "
-                     "of VRAM, use --place voice_cpu or a remote/CPU model]\n");
     }
 
     if (!interactive) {

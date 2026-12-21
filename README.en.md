@@ -665,6 +665,24 @@ engine's `model_dir` is rejected and the previous one stays. The
 interface language is `/lang en|ru`; the `/settings` panel also has `ctx`
 and `language` rows.
 
+On an interactive TTY (without `--mic`/`--hands-free`/`--image`/`--format
+json`/`--quiet`) the full-screen chat opens immediately instead of waiting
+for the model: loading and turns run on a background worker thread, so input,
+`/status`, `/settings` and `/lang` stay responsive while a model loads or
+a reply streams. Messages typed during a turn wait in a queue (`[queued: N]`)
+and run one at a time in input order; the queue lives beside the journal
+(`<journal>.queue`), survives an abnormal exit and is picked up when the same
+session is reopened with `/resume`, while an empty queue file is removed.
+A lone Esc (not arrows or other escape sequences) or `Ctrl+C` interrupts
+the current turn (`/stop` does the same); a model load is not cancellable.
+`/status` reports `idle`/`loading`/`generating`, model, backend, ctx, queue
+length and, in engine mode, the engine state. While the worker is busy only
+`/stop`, `/status`, `/settings`, `/lang`, `/speak`, `/help` and exit are
+accepted; `/settings` opens the panel, applies safe interface fields at
+once and hands model/ctx changes to the worker when it is free. `/model`
+and `/ctx` in the TUI also schedule a background load/reload without
+blocking the screen; on failure the model, ctx and `chat.conf` roll back.
+
 Conversations are journaled on disk: `/sessions` lists saved sessions and
 `/resume` continues one (the KV snapshot next to the journal avoids
 re-prefill; `KLLM_CHAT_SNAP=0` disables snapshots, `/sessions clean` removes

@@ -26,4 +26,8 @@ int chat_engine_load(int port, const char *model, int ctx,
                      char *resolved, size_t resolved_cap,
                      char *err, size_t errcap);
 
+// GET /api/kepler/status; copies the JSON document into `resp`. Returns 0
+// when the engine answered 200, -1 otherwise.
+int chat_engine_status(int port, char *resp, size_t cap);
+
 #endif
