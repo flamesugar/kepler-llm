@@ -921,6 +921,8 @@ static const OxKindOp cpu_un_ops[] = {
     { "Tanh", UN_TANH }, { "Exp", UN_EXP }, { "Neg", UN_NEG },
     { "Ceil", UN_CEIL }, { "Floor", UN_FLOOR }, { "Erf", UN_ERF }, { "Relu", UN_RELU },
     { "LeakyRelu", UN_LEAKY }, { "Softplus", UN_SOFTPLUS },
+    { "Abs", UN_ABS }, { "Sin", UN_SIN }, { "Cos", UN_COS },
+    { "Round", UN_ROUND },
 };
 static const OxKindOp cpu_reduce_ops[] = {
     { "ReduceMean", RD_MEAN }, { "ReduceSum", RD_SUM },
@@ -932,7 +934,17 @@ static const OxKindOp cpu_softmax_ops[] = {
 static const OxKindOp cpu_logical_ops[] = {
     { "And", 1 }, { "Or", 0 },
 };
+static int ox_min_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    return ox_exec_minmax(x, n, 0, err, cap);
+}
+static int ox_max_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    return ox_exec_minmax(x, n, 1, err, cap);
+}
 static const OxSimpleOp cpu_simple_ops[] = {
+    { "Min", ox_min_node }, { "Max", ox_max_node },
+    { "Gemm", ox_exec_gemm }, { "AveragePool", ox_exec_avgpool },
+    { "ScatterElements", ox_exec_scatter_elements },
+    { "Col2Im", ox_exec_col2im },
     { "Cast", ox_exec_cast }, { "Shape", ox_exec_shape },
     { "Reshape", ox_exec_reshape }, { "Flatten", ox_exec_flatten },
     { "Identity", ox_exec_identity },

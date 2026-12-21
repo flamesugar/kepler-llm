@@ -847,6 +847,156 @@ int ox_exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+int ox_exec_scatter_elements(OnnxExec *x, const OnnxNode *n,
+                                char *err, size_t cap) {
+    const OtTensor *data = ox_map_find(x, n->inputs[0])->t;
+    const OtTensor *idx = ox_map_find(x, n->inputs[1])->t;
+    const OtTensor *upd = ox_map_find(x, n->inputs[2])->t;
+    if (!data || !idx || !upd)
+        return ox_fail(err, cap, "ScatterElements: missing input");
+    if (data->ndim != idx->ndim || idx->ndim != upd->ndim)
+        return ox_fail(err, cap, "ScatterElements: rank mismatch");
+    if (idx->nelem != upd->nelem)
+        return ox_fail(err, cap, "ScatterElements: indices/updates size mismatch");
+    int64_t axis = 0;
+    ox_attr_i(n, "axis", &axis);
+    if (axis < 0) axis += data->ndim;
+    if (axis < 0 || axis >= data->ndim)
+        return ox_fail(err, cap, "ScatterElements: bad axis");
+    int rkind = 0;
+    const OnnxAttr *ra = onnx_attr(n, "reduction");
+    if (ra && ra->s && ra->s[0]) {
+        if (!strcmp(ra->s, "none")) rkind = 0;
+        else if (!strcmp(ra->s, "add")) rkind = 1;
+        else if (!strcmp(ra->s, "mul")) rkind = 2;
+        else if (!strcmp(ra->s, "min")) rkind = 3;
+        else if (!strcmp(ra->s, "max")) rkind = 4;
+        else return ox_fail(err, cap, "ScatterElements: unsupported reduction '%s'", ra->s);
+    }
+    OtTensor *o = ox_ot_new(data->dtype, data->ndim, data->dim);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    size_t es = ox_dtype_size(data->dtype);
+    memcpy(o->data, data->data, data->nelem * es);
+    size_t ds[OX_MAX_DIM], is[OX_MAX_DIM];
+    ox_strides_of(data->dim, data->ndim, ds);
+    ox_strides_of(idx->dim, idx->ndim, is);
+    int coord[OX_MAX_DIM] = {0};
+    for (size_t e = 0; e < idx->nelem; e++) {
+        size_t doff = 0, ioff = 0;
+        for (int d = 0; d < data->ndim; d++) {
+            ioff += (size_t)coord[d] * is[d];
+            if (d == (int)axis) continue;
+            if (coord[d] >= data->dim[d]) {
+                ox_ot_release(o);
+                return ox_fail(err, cap, "ScatterElements: shape mismatch on axis %d", d);
+            }
+            doff += (size_t)coord[d] * ds[d];
+        }
+        int64_t v = ox_i64_at(idx, ioff);
+        if (v < 0) v += data->dim[axis];
+        if (v < 0 || v >= data->dim[axis]) {
+            ox_ot_release(o);
+            return ox_fail(err, cap, "ScatterElements: index out of range");
+        }
+        doff += (size_t)v * ds[axis];
+        if (rkind == 0)
+            memcpy((char *)o->data + doff * es,
+                   (const char *)upd->data + e * es, es);
+        else if (scatter_apply((char *)o->data + doff * es,
+                               (const char *)upd->data + e * es,
+                               data->dtype, rkind, 1)) {
+            ox_ot_release(o);
+            return ox_fail(err, cap, "ScatterElements: reduction unsupported for this dtype");
+        }
+        for (int d = data->ndim - 1; d >= 0; d--) {
+            coord[d]++;
+            if (coord[d] < (int)idx->dim[d]) break;
+            coord[d] = 0;
+        }
+    }
+    if (ox_map_put(x, n->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
+int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *in = ox_map_find(x, n->inputs[0])->t;
+    const OtTensor *img = ox_map_find(x, n->inputs[1])->t;
+    const OtTensor *blk = ox_map_find(x, n->inputs[2])->t;
+    if (!in || !img || !blk)
+        return ox_fail(err, cap, "Col2Im: missing input");
+    if (in->ndim != 3 || in->dtype != ONNX_FLOAT)
+        return ox_fail(err, cap, "Col2Im: only 2-D f32 input (rank 3) is implemented");
+    if (img->nelem < 2 || blk->nelem < 2)
+        return ox_fail(err, cap, "Col2Im: bad shape tensors");
+    int64_t H = ox_i64_at(img, 0), W = ox_i64_at(img, 1);
+    int64_t BH = ox_i64_at(blk, 0), BW = ox_i64_at(blk, 1);
+    if (H <= 0 || W <= 0 || BH <= 0 || BW <= 0)
+        return ox_fail(err, cap, "Col2Im: non-positive shape");
+    int64_t strides[2] = { 1, 1 }, pads[4] = { 0, 0, 0, 0 };
+    int64_t dils[2] = { 1, 1 };
+    const OnnxAttr *at = onnx_attr(n, "strides");
+    if (at && at->n_ints >= 2) {
+        strides[0] = at->ints[0]; strides[1] = at->ints[1];
+    }
+    at = onnx_attr(n, "dilations");
+    if (at && at->n_ints >= 2) {
+        dils[0] = at->ints[0]; dils[1] = at->ints[1];
+    }
+    at = onnx_attr(n, "pads");
+    if (at && at->n_ints >= 4) {
+        pads[0] = at->ints[0]; pads[1] = at->ints[1];
+        pads[2] = at->ints[2]; pads[3] = at->ints[3];
+    } else if (at && at->n_ints >= 2) {
+        pads[0] = pads[1] = at->ints[0];
+        pads[2] = pads[3] = at->ints[1];
+    }
+    int64_t N = in->dim[0], CH = in->dim[1], L = in->dim[2];
+    int64_t per = BH * BW;
+    if (per <= 0 || CH % per)
+        return ox_fail(err, cap, "Col2Im: channel count not divisible by block");
+    int64_t C = CH / per;
+    int64_t Lh = (H + pads[0] + pads[2] - dils[0] * (BH - 1) - 1) / strides[0] + 1;
+    int64_t Lw = (W + pads[1] + pads[3] - dils[1] * (BW - 1) - 1) / strides[1] + 1;
+    if (Lh <= 0 || Lw <= 0) return ox_fail(err, cap, "Col2Im: empty patch grid");
+    if (L != Lh * Lw)
+        return ox_fail(err, cap, "Col2Im: input length %lld != %lld*%lld",
+                       (long long)L, (long long)Lh, (long long)Lw);
+    int64_t od[4] = { N, C, H, W };
+    OtTensor *o = ox_ot_new(ONNX_FLOAT, 4, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    memset(o->data, 0, o->nelem * sizeof(float));
+    const float *A = (const float *)in->data;
+    float *O = (float *)o->data;
+    for (int64_t nn = 0; nn < N; nn++) {
+        for (int64_t l = 0; l < L; l++) {
+            int64_t lh = l / Lw, lw = l % Lw;
+            for (int64_t kh = 0; kh < BH; kh++) {
+                int64_t oh = lh * strides[0] + kh * dils[0] - pads[0];
+                if (oh < 0 || oh >= H) continue;
+                for (int64_t kw = 0; kw < BW; kw++) {
+                    int64_t ow = lw * strides[1] + kw * dils[1] - pads[1];
+                    if (ow < 0 || ow >= W) continue;
+                    for (int64_t c = 0; c < C; c++) {
+                        int64_t ch = c * per + kh * BW + kw;
+                        float v = A[((size_t)nn * (size_t)CH + (size_t)ch) *
+                                    (size_t)L + (size_t)l];
+                        O[(((size_t)nn * (size_t)C + (size_t)c) * (size_t)H +
+                           (size_t)oh) * (size_t)W + (size_t)ow] += v;
+                    }
+                }
+            }
+        }
+    }
+    if (ox_map_put(x, n->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 int ox_exec_gather_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *data = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *idx = ox_map_find(x, n->inputs[1])->t;

@@ -101,7 +101,7 @@ enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS,
        EW_GE, EW_LE, EW_GT, EW_POW };
 enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32,
        UN_TANH, UN_EXP, UN_NEG, UN_CEIL, UN_ERF, UN_RELU, UN_LEAKY,
-       UN_SOFTPLUS, UN_FLOOR };
+       UN_SOFTPLUS, UN_FLOOR, UN_ABS, UN_SIN, UN_COS, UN_ROUND };
 enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
 enum { SM_SOFTMAX, SM_LOGSOFTMAX };
 
@@ -109,6 +109,9 @@ void ox_mi_cache_free(OnnxExec *x);
 
 // ---- CPU operator implementations (defined in onnx_exec_cpu.c) -------------
 int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
+int ox_exec_minmax(OnnxExec *x, const OnnxNode *n, int is_max, char *err, size_t cap);
+int ox_exec_gemm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_avgpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param, char *err, size_t cap);
 int ox_exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
@@ -140,6 +143,8 @@ int ox_exec_constant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_constant_of_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_layer_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_scatter_elements(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_gather_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_gather_elements(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_cumsum(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);

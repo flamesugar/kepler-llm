@@ -1105,6 +1105,358 @@ static void check_extra_ops(void) {
 }
 
 
+// ---- Silero v5.6 ops: Gemm, Col2Im, AveragePool, ScatterElements, f64 ----
+
+static Buf attr_int(const char *name, int64_t v) {
+    Buf a = {0};
+    fld_str(&a, 1, name);
+    fld_varint(&a, 3, (uint64_t)v);
+    fld_varint(&a, 20, 2);                 // AttributeType.INT
+    return a;
+}
+static Buf attr_ints(const char *name, const int64_t *v, int n) {
+    Buf a = {0};
+    fld_str(&a, 1, name);
+    for (int i = 0; i < n; i++) fld_varint(&a, 8, (uint64_t)v[i]);
+    fld_varint(&a, 20, 7);                 // AttributeType.INTS
+    return a;
+}
+static Buf attr_str(const char *name, const char *s) {
+    Buf a = {0};
+    fld_str(&a, 1, name);
+    fld_bytes(&a, 4, s, strlen(s));
+    fld_varint(&a, 20, 3);                 // AttributeType.STRING
+    return a;
+}
+static Buf node_with_attrs(const char *op, const char *const *in, int nin,
+                           const char *out, Buf *attrs, int na) {
+    Buf n = {0};
+    for (int i = 0; i < nin; i++) fld_str(&n, 1, in[i]);
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, op);
+    for (int i = 0; i < na; i++) fld_msg(&n, 5, &attrs[i]);
+    return n;
+}
+static Buf model_from(const Buf *nodes, int nn, Buf *inits, int ni,
+                      Buf *gins, int ngi, Buf *gouts, int ngo) {
+    Buf graph = {0}, model = {0}, opset = {0};
+    for (int i = 0; i < nn; i++) fld_msg(&graph, 1, &nodes[i]);
+    for (int i = 0; i < ni; i++) fld_msg(&graph, 5, &inits[i]);
+    for (int i = 0; i < ngi; i++) fld_msg(&graph, 11, &gins[i]);
+    for (int i = 0; i < ngo; i++) fld_msg(&graph, 12, &gouts[i]);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 18);
+    fld_msg(&model, 8, &opset);
+    free(graph.p); free(opset.p);
+    return model;
+}
+
+static void check_silero_ops(void) {
+    // One float graph covering every new operator with hand-computed output.
+    static const float xd[6] = { -1.5f, 2.5f, -0.5f, 4.2f, -3.7f, 0.5f };
+    static const float md[3] = { 0.0f, 3.0f, -1.0f };
+    static const float apd[5] = { 1, 2, 3, 4, 5 };
+    static const float sdd[6] = { 1, 2, 3, 4, 5, 6 };
+    static const int64_t sid[3] = { 1, 0, 2 };
+    static const float sud[3] = { 10, 20, 30 };
+    static const float gad[6] = { 1, 2, 3, 4, 5, 6 };
+    static const float gbd[6] = { 1, 0, 1, 0, 1, 1 };
+    static const float gcd[2] = { 0.5f, -0.5f };
+    static const float cid[18] = { 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                                   10, 11, 12, 13, 14, 15, 16, 17, 18 };
+    static const int64_t imgd[2] = { 4, 3 }, blkd[2] = { 2, 1 };
+    Shape sx = {{2, 3}, 2}, sm = {{3}, 1}, sap = {{1, 1, 5}, 3};
+    Shape ssi = {{1, 3}, 2}, sg = {{2, 3}, 2}, sgc = {{2}, 1};
+    Shape sci = {{1, 2, 9}, 3}, s2 = {{2}, 1}, so23 = {{2, 3}, 2};
+    Shape sapo = {{1, 1, 2}, 3}, sgemm = {{2, 2}, 2};
+    Shape sc2i = {{1, 1, 4, 3}, 4};
+
+    Buf timg = tensor_proto("img", ONNX_INT64, &s2, imgd, sizeof imgd);
+    Buf tblk = tensor_proto("blk", ONNX_INT64, &s2, blkd, sizeof blkd);
+
+    Buf in_x = value_info("x", ONNX_FLOAT, &sx);
+    Buf in_m = value_info("m", ONNX_FLOAT, &sm);
+    Buf in_ap = value_info("ap", ONNX_FLOAT, &sap);
+    Buf in_sd = value_info("sd", ONNX_FLOAT, &so23);
+    Buf in_si = value_info("si", ONNX_INT64, &ssi);
+    Buf in_su = value_info("su", ONNX_FLOAT, &ssi);
+    Buf in_ga = value_info("ga", ONNX_FLOAT, &sg);
+    Buf in_gb = value_info("gb", ONNX_FLOAT, &sg);
+    Buf in_gc = value_info("gc", ONNX_FLOAT, &sgc);
+    Buf in_ci = value_info("ci", ONNX_FLOAT, &sci);
+    Buf o_abs = value_info("abs", ONNX_FLOAT, &so23);
+    Buf o_rnd = value_info("rnd", ONNX_FLOAT, &so23);
+    Buf o_sn = value_info("sn", ONNX_FLOAT, &so23);
+    Buf o_cs = value_info("cs", ONNX_FLOAT, &so23);
+    Buf o_mn = value_info("mn", ONNX_FLOAT, &so23);
+    Buf o_mx = value_info("mx", ONNX_FLOAT, &so23);
+    Buf o_ap = value_info("apool", ONNX_FLOAT, &sapo);
+    Buf o_sc = value_info("scat", ONNX_FLOAT, &so23);
+    Buf o_gm = value_info("gemm", ONNX_FLOAT, &sgemm);
+    Buf o_c2 = value_info("c2i", ONNX_FLOAT, &sc2i);
+
+    Buf n_abs = node_ins("Abs", (const char *[]){ "x" }, 1, "abs");
+    Buf n_rnd = node_ins("Round", (const char *[]){ "x" }, 1, "rnd");
+    Buf n_sin = node_ins("Sin", (const char *[]){ "x" }, 1, "sn");
+    Buf n_cos = node_ins("Cos", (const char *[]){ "x" }, 1, "cs");
+    Buf n_min = node_ins("Min", (const char *[]){ "x", "m" }, 2, "mn");
+    Buf n_max = node_ins("Max", (const char *[]){ "x", "m" }, 2, "mx");
+    Buf a_k = attr_ints("kernel_shape", (const int64_t[]){ 3 }, 1);
+    Buf a_s = attr_ints("strides", (const int64_t[]){ 2 }, 1);
+    Buf a_c = attr_int("count_include_pad", 1);
+    Buf ap_attrs[3] = { a_k, a_s, a_c };
+    Buf n_ap = node_with_attrs("AveragePool", (const char *[]){ "ap" }, 1,
+                               "apool", ap_attrs, 3);
+    Buf a_ax = attr_int("axis", 1);
+    Buf a_rd = attr_str("reduction", "none");
+    Buf sc_attrs[2] = { a_ax, a_rd };
+    Buf n_sc = node_with_attrs("ScatterElements",
+                               (const char *[]){ "sd", "si", "su" }, 3,
+                               "scat", sc_attrs, 2);
+    Buf a_tb = attr_int("transB", 1);
+    Buf n_gm = node_with_attrs("Gemm",
+                               (const char *[]){ "ga", "gb", "gc" }, 3,
+                               "gemm", &a_tb, 1);
+    Buf a_st = attr_ints("strides", (const int64_t[]){ 1, 1 }, 2);
+    Buf a_pd = attr_ints("pads", (const int64_t[]){ 0, 0, 0, 0 }, 4);
+    Buf a_dl = attr_ints("dilations", (const int64_t[]){ 1, 1 }, 2);
+    Buf c2_attrs[3] = { a_st, a_pd, a_dl };
+    Buf n_c2 = node_with_attrs("Col2Im",
+                               (const char *[]){ "ci", "img", "blk" }, 3,
+                               "c2i", c2_attrs, 3);
+
+    Buf nodes[10] = { n_abs, n_rnd, n_sin, n_cos, n_min, n_max,
+                      n_ap, n_sc, n_gm, n_c2 };
+    Buf inits[2] = { timg, tblk };
+    Buf gins[10] = { in_x, in_m, in_ap, in_sd, in_si, in_su,
+                     in_ga, in_gb, in_gc, in_ci };
+    Buf gouts[10] = { o_abs, o_rnd, o_sn, o_cs, o_mn, o_mx,
+                      o_ap, o_sc, o_gm, o_c2 };
+    Buf model = model_from(nodes, 10, inits, 2, gins, 10, gouts, 10);
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "silero ops: temp file");
+    if (!path) return;
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+    check(ex != NULL, "silero ops: model loads");
+    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    ox_set_keep_all(ex, 1);
+    int64_t dx[2] = { 2, 3 }, dm[1] = { 3 }, dap[3] = { 1, 1, 5 };
+    int64_t dsi[2] = { 1, 3 }, dgc[1] = { 2 }, dci[3] = { 1, 2, 9 };
+    ox_set_input(ex, "x", ONNX_FLOAT, dx, 2, xd);
+    ox_set_input(ex, "m", ONNX_FLOAT, dm, 1, md);
+    ox_set_input(ex, "ap", ONNX_FLOAT, dap, 3, apd);
+    ox_set_input(ex, "sd", ONNX_FLOAT, dx, 2, sdd);
+    ox_set_input(ex, "si", ONNX_INT64, dsi, 2, sid);
+    ox_set_input(ex, "su", ONNX_FLOAT, dsi, 2, sud);
+    ox_set_input(ex, "ga", ONNX_FLOAT, dx, 2, gad);
+    ox_set_input(ex, "gb", ONNX_FLOAT, dx, 2, gbd);
+    ox_set_input(ex, "gc", ONNX_FLOAT, dgc, 1, gcd);
+    ox_set_input(ex, "ci", ONNX_FLOAT, dci, 3, cid);
+    check(ox_run(ex, err, sizeof err) == 0, "silero ops: run");
+    float want_sn[6], want_cs[6];
+    for (int i = 0; i < 6; i++) { want_sn[i] = sinf(xd[i]); want_cs[i] = cosf(xd[i]); }
+    static const float want_abs[6] = { 1.5f, 2.5f, 0.5f, 4.2f, 3.7f, 0.5f };
+    static const float want_rnd[6] = { -2, 2, 0, 4, -4, 0 };
+    static const float want_mn[6] = { -1.5f, 2.5f, -1.0f, 0.0f, -3.7f, -1.0f };
+    static const float want_mx[6] = { 0.0f, 3.0f, -0.5f, 4.2f, 3.0f, 0.5f };
+    static const float want_ap[2] = { 2.0f, 4.0f };
+    static const float want_sc[6] = { 20, 10, 30, 4, 5, 6 };
+    static const float want_gm[4] = { 4.5f, 4.5f, 10.5f, 10.5f };
+    static const float want_c2[12] = { 1, 2, 3, 14, 16, 18,
+                                       20, 22, 24, 16, 17, 18 };
+    const OtTensor *t;
+    t = ox_get(ex, "abs");
+    check(t && close_enough(t->data, want_abs, 6), "silero ops: Abs");
+    t = ox_get(ex, "rnd");
+    check(t && close_enough(t->data, want_rnd, 6),
+          "silero ops: Round (ties to even)");
+    t = ox_get(ex, "sn");
+    check(t && close_enough(t->data, want_sn, 6), "silero ops: Sin");
+    t = ox_get(ex, "cs");
+    check(t && close_enough(t->data, want_cs, 6), "silero ops: Cos");
+    t = ox_get(ex, "mn");
+    check(t && close_enough(t->data, want_mn, 6),
+          "silero ops: Min broadcast");
+    t = ox_get(ex, "mx");
+    check(t && close_enough(t->data, want_mx, 6),
+          "silero ops: Max broadcast");
+    t = ox_get(ex, "apool");
+    check(t && t->ndim == 3 && t->dim[2] == 2 &&
+          close_enough(t->data, want_ap, 2), "silero ops: AveragePool");
+    t = ox_get(ex, "scat");
+    check(t && close_enough(t->data, want_sc, 6),
+          "silero ops: ScatterElements");
+    t = ox_get(ex, "gemm");
+    check(t && t->ndim == 2 && t->dim[0] == 2 && t->dim[1] == 2 &&
+          close_enough(t->data, want_gm, 4), "silero ops: Gemm transB+bias");
+    t = ox_get(ex, "c2i");
+    check(t && t->ndim == 4 && t->dim[2] == 4 && t->dim[3] == 3 &&
+          close_enough(t->data, want_c2, 12), "silero ops: Col2Im");
+    ox_free(ex);
+    onnx_free(g);
+    unlink(path);
+    free(path);
+
+    // Double precision: Cast f32<->f64, Sub, Div and MatMul (the vocoder's
+    // iSTFT runs its DFT in f64).
+    {
+        static const float ffd[4] = { 1.5f, -2.25f, 0.5f, 4.0f };
+        static const double d1d[4] = { 2, 4, 1, 8 };
+        static const double c1d[4] = { 0.5, -0.25, 0.5, 1.0 };
+        static const double c2d[4] = { 2, 4, 0.5, 2.0 };
+        static const double dwd[4] = { 1, 2, 3, 4 };
+        Shape s22 = {{2, 2}, 2};
+        Buf tc1 = tensor_proto("c1", ONNX_DOUBLE, &s22, c1d, sizeof c1d);
+        Buf tc2 = tensor_proto("c2", ONNX_DOUBLE, &s22, c2d, sizeof c2d);
+        Buf tdw = tensor_proto("dw", ONNX_DOUBLE, &s22, dwd, sizeof dwd);
+        Buf in_ff = value_info("ff", ONNX_FLOAT, &s22);
+        Buf in_d1 = value_info("d1", ONNX_DOUBLE, &s22);
+        Buf o_fd = value_info("fd", ONNX_DOUBLE, &s22);
+        Buf o_sd = value_info("subd", ONNX_DOUBLE, &s22);
+        Buf o_dv = value_info("divd", ONNX_DOUBLE, &s22);
+        Buf o_bf = value_info("backf", ONNX_FLOAT, &s22);
+        Buf o_mm = value_info("mmd", ONNX_DOUBLE, &s22);
+        Buf o_d1f = value_info("d1f", ONNX_FLOAT, &s22);
+        Buf a_to_d = attr_int("to", ONNX_DOUBLE);
+        Buf a_to_f = attr_int("to", ONNX_FLOAT);
+        Buf n_fd = node_with_attrs("Cast", (const char *[]){ "ff" }, 1,
+                                   "fd", &a_to_d, 1);
+        Buf n_sub = node_ins("Sub", (const char *[]){ "fd", "c1" }, 2, "subd");
+        Buf n_div = node_ins("Div", (const char *[]){ "subd", "c2" }, 2, "divd");
+        Buf n_bf = node_with_attrs("Cast", (const char *[]){ "divd" }, 1,
+                                   "backf", &a_to_f, 1);
+        Buf n_mm = node_ins("MatMul", (const char *[]){ "d1", "dw" }, 2, "mmd");
+        Buf n_d1f = node_with_attrs("Cast", (const char *[]){ "d1" }, 1,
+                                    "d1f", &a_to_f, 1);
+        Buf nodes[6] = { n_fd, n_sub, n_div, n_bf, n_mm, n_d1f };
+        Buf inits[3] = { tc1, tc2, tdw };
+        Buf gins[2] = { in_ff, in_d1 };
+        Buf gouts[6] = { o_fd, o_sd, o_dv, o_bf, o_mm, o_d1f };
+        Buf model = model_from(nodes, 6, inits, 3, gins, 2, gouts, 6);
+        char *path = write_tmp(model.p, model.n);
+        check(path != NULL, "silero f64: temp file");
+        if (!path) { free(model.p); return; }
+        char err[256];
+        OnnxModel *g = onnx_load(path, err, sizeof err);
+        OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+        check(ex != NULL, "silero f64: model loads");
+        if (ex) {
+            ox_set_keep_all(ex, 1);
+            int64_t d22[2] = { 2, 2 };
+            ox_set_input(ex, "ff", ONNX_FLOAT, d22, 2, ffd);
+            ox_set_input(ex, "d1", ONNX_DOUBLE, d22, 2, d1d);
+            check(ox_run(ex, err, sizeof err) == 0, "silero f64: run");
+            const OtTensor *t;
+            t = ox_get(ex, "subd");
+            check(t && t->dtype == ONNX_DOUBLE && t->nelem == 4 &&
+                  ((const double *)t->data)[0] == 1.0 &&
+                  ((const double *)t->data)[1] == -2.0 &&
+                  ((const double *)t->data)[2] == 0.0 &&
+                  ((const double *)t->data)[3] == 3.0,
+                  "silero f64: Cast+Sub");
+            t = ox_get(ex, "divd");
+            check(t && t->dtype == ONNX_DOUBLE &&
+                  ((const double *)t->data)[0] == 0.5 &&
+                  ((const double *)t->data)[1] == -0.5 &&
+                  ((const double *)t->data)[3] == 1.5,
+                  "silero f64: Div");
+            t = ox_get(ex, "backf");
+            check(t && t->dtype == ONNX_FLOAT &&
+                  close_enough(t->data, (const float[]){ 0.5f, -0.5f, 0, 1.5f }, 4),
+                  "silero f64: Cast back to f32");
+            t = ox_get(ex, "mmd");
+            check(t && t->dtype == ONNX_DOUBLE &&
+                  ((const double *)t->data)[0] == 14 &&
+                  ((const double *)t->data)[1] == 20 &&
+                  ((const double *)t->data)[2] == 25 &&
+                  ((const double *)t->data)[3] == 34,
+                  "silero f64: MatMul");
+            t = ox_get(ex, "d1f");
+            check(t && close_enough(t->data, (const float[]){ 2, 4, 1, 8 }, 4),
+                  "silero f64: Cast f64 to f32");
+            ox_free(ex);
+        }
+        if (g) onnx_free(g);
+        unlink(path);
+        free(path);
+        free(model.p);
+    }
+
+    // Large f64 elementwise arrays cross the parallel threshold (>=65536):
+    // the f32 SIMD/worker path must never be used for doubles.
+    {
+        enum { LN = 256 * 256 };
+        double *da = malloc(LN * sizeof *da);
+        double *db = malloc(LN * sizeof *db);
+        double *want_sub = malloc(LN * sizeof *want_sub);
+        double *want_div = malloc(LN * sizeof *want_div);
+        if (!da || !db || !want_sub || !want_div) {
+            check(0, "silero f64 large: alloc");
+        } else {
+            for (int i = 0; i < LN; i++) {
+                da[i] = (double)(i % 97) * 0.125 - 3.0;
+                db[i] = (double)(i % 41) * 0.25 + 1.0;
+                want_sub[i] = da[i] - db[i];
+                want_div[i] = want_sub[i] / db[i];
+            }
+            Shape sbig = {{256, 256}, 2};
+            Buf ta = tensor_proto("a", ONNX_DOUBLE, &sbig, da, LN * sizeof *da);
+            Buf tb = tensor_proto("b", ONNX_DOUBLE, &sbig, db, LN * sizeof *db);
+            Buf in_a = value_info("a", ONNX_DOUBLE, &sbig);
+            Buf in_b = value_info("b", ONNX_DOUBLE, &sbig);
+            Buf o_s = value_info("sub", ONNX_DOUBLE, &sbig);
+            Buf o_d = value_info("div", ONNX_DOUBLE, &sbig);
+            Buf n_sub = node_ins("Sub", (const char *[]){ "a", "b" }, 2, "sub");
+            Buf n_div = node_ins("Div", (const char *[]){ "sub", "b" }, 2, "div");
+            Buf nodes[2] = { n_sub, n_div };
+            Buf inits[2] = { ta, tb };
+            Buf gins[2] = { in_a, in_b };
+            Buf gouts[2] = { o_s, o_d };
+            Buf model = model_from(nodes, 2, inits, 2, gins, 2, gouts, 2);
+            char *path = write_tmp(model.p, model.n);
+            check(path != NULL, "silero f64 large: temp file");
+            if (path) {
+                char err[256];
+                OnnxModel *g = onnx_load(path, err, sizeof err);
+                OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
+                check(ex != NULL, "silero f64 large: model loads");
+                if (ex) {
+                    check(ox_run(ex, err, sizeof err) == 0,
+                          "silero f64 large: run");
+                    const OtTensor *ts = ox_get(ex, "sub");
+                    const OtTensor *td = ox_get(ex, "div");
+                    int ok_s = ts && ts->dtype == ONNX_DOUBLE &&
+                               ts->nelem == LN, ok_d = td && td->dtype == ONNX_DOUBLE &&
+                               td->nelem == LN;
+                    if (ok_s) {
+                        const double *p = ts->data;
+                        for (int i = 0; i < LN; i++)
+                            if (fabs(p[i] - want_sub[i]) > 1e-12) { ok_s = 0; break; }
+                    }
+                    if (ok_d) {
+                        const double *p = td->data;
+                        for (int i = 0; i < LN; i++)
+                            if (fabs(p[i] - want_div[i]) > 1e-12) { ok_d = 0; break; }
+                    }
+                    check(ok_s, "silero f64 large: Sub values");
+                    check(ok_d, "silero f64 large: Div values");
+                    ox_free(ex);
+                }
+                if (g) onnx_free(g);
+                unlink(path);
+                free(path);
+                free(model.p);
+            }
+        }
+        free(da); free(db); free(want_sub); free(want_div);
+    }
+}
+
+
 // ---- CPU fast paths: SIMD elementwise, MI packing, alias views ------------
 
 #define MIF_M 5
@@ -1863,6 +2215,7 @@ int main(void) {
     check_dqlstm();
     check_lstm();
     check_extra_ops();
+    check_silero_ops();
     check_mi_fast();
     check_ew_fast();
     check_shape_fast();

@@ -25,6 +25,7 @@ static void check(int ok, const char *what) {
 
 static int dtype_code(const char *s) {
     if (!strcmp(s, "float32")) return ONNX_FLOAT;
+    if (!strcmp(s, "float64")) return ONNX_DOUBLE;
     if (!strcmp(s, "int64")) return ONNX_INT64;
     if (!strcmp(s, "int32")) return ONNX_INT32;
     if (!strcmp(s, "int8")) return ONNX_INT8;
@@ -174,6 +175,17 @@ static double diff_tensor(const OtTensor *t, const Rec *r, const void *ref) {
         for (size_t i = 0; i < t->nelem; i++) {
             double d = fabs((double)a[i] - (double)b[i]);
             double scale = fabs((double)b[i]);
+            if (scale > 1) d /= scale;
+            if (d > worst) worst = d;
+        }
+        return worst;
+    }
+    if (dt == ONNX_DOUBLE) {
+        const double *a = t->data, *b = ref;
+        double worst = 0;
+        for (size_t i = 0; i < t->nelem; i++) {
+            double d = fabs(a[i] - b[i]);
+            double scale = fabs(b[i]);
             if (scale > 1) d /= scale;
             if (d > worst) worst = d;
         }
