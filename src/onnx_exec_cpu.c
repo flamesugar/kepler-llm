@@ -3493,42 +3493,47 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         // copies of each input channel, so building them is memset+memcpy and
         // the packed GEMM runs close to AVX peak.
         double work = (double)N * (double)M * (double)Cg * (double)K * (double)Lout;
-        if (group == 1 && work >= 200000.0 && Lout >= 128) {
+        if (group == 1 && work >= 200000.0) {
+            // Pad the output columns to the GEMM's 16-column panel so the
+            // remainder never falls back to the scalar tail kernel.
+            int64_t Lpad = (Lout + 15) & ~(int64_t)15;
             size_t CK = (size_t)C * (size_t)K;
-            float *Bmat = malloc(CK * (size_t)Lout * sizeof *Bmat);
-            if (Bmat) {
+            float *Bmat = calloc(CK * (size_t)Lpad, sizeof *Bmat);
+            float *Tout = Lpad != Lout ? malloc((size_t)M * (size_t)Lpad * sizeof *Tout) : NULL;
+            if (Bmat && (Lpad == Lout || Tout)) {
                 for (int64_t nn = 0; nn < N; nn++) {
                     for (int64_t c = 0; c < C; c++) {
                         const float *src = A + ((size_t)nn * (size_t)C +
                                                (size_t)c) * (size_t)L;
                         for (int64_t k = 0; k < K; k++) {
                             float *row = Bmat + ((size_t)c * (size_t)K +
-                                                (size_t)k) * (size_t)Lout;
+                                                (size_t)k) * (size_t)Lpad;
                             int64_t s = p0 - k;
                             int64_t l0 = s > 0 ? s : 0;
                             int64_t l1 = s + L < Lout ? s + L : Lout;
-                            if (l0 > 0) memset(row, 0, (size_t)l0 * sizeof *row);
                             if (l1 > l0)
                                 memcpy(row + l0, src + (l0 - s),
                                        (size_t)(l1 - l0) * sizeof *row);
-                            if (l1 < Lout)
-                                memset(row + l1, 0, (size_t)(Lout - l1) * sizeof *row);
                         }
                     }
                     float *On = O + (size_t)nn * (size_t)M * (size_t)Lout;
-                    gemm_f32_nn_fast(W, (int)M, (int)CK, Bmat, (int)Lout, On);
-                    if (bias) {
-                        const float *bv = fp(bias);
-                        for (int64_t m = 0; m < M; m++) {
-                            float *orow = On + (size_t)m * (size_t)Lout;
+                    float *Dst = Lpad != Lout ? Tout : On;
+                    gemm_f32_nn_fast(W, (int)M, (int)CK, Bmat, (int)Lpad, Dst);
+                    const float *bv = bias ? fp(bias) : NULL;
+                    for (int64_t m = 0; m < M; m++) {
+                        float *orow = On + (size_t)m * (size_t)Lout;
+                        const float *drow = Dst + (size_t)m * (size_t)Lpad;
+                        if (Lpad != Lout) memcpy(orow, drow, (size_t)Lout * sizeof *orow);
+                        if (bv) {
                             float b = bv[m];
                             for (int64_t l = 0; l < Lout; l++) orow[l] += b;
                         }
                     }
                 }
-                free(Bmat);
                 used_fast = 1;
             }
+            free(Bmat);
+            free(Tout);
         }
         if (!used_fast) {
             int64_t Lp = L + p0 + p1;
