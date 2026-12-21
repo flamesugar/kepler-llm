@@ -1086,6 +1086,41 @@ int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     memset(o->data, 0, o->nelem * sizeof(float));
     const float *A = (const float *)in->data;
     float *O = (float *)o->data;
+    // Fast path for the vocoder iSTFT overlap-add: image [N,1,1,W],
+    // blocks [1,BW], one input column per patch position. Tile 32x32 so
+    // reads of A are contiguous row chunks and writes of O are contiguous
+    // kw chunks instead of striding through L for every element.
+    if (BH == 1 && C == 1 && H == 1 && Lh == 1 && pads[0] == 0 &&
+        pads[1] == 0 && dils[0] == 1 && dils[1] == 1 && strides[0] == 1 &&
+        strides[1] > 0 && L == Lw &&
+        (Lw - 1) * strides[1] + BW - 1 < W) {
+        enum { CB = 32 };
+        int64_t sw = strides[1];
+        float tmp[CB][CB];
+        for (int64_t nn = 0; nn < N; nn++) {
+            const float *An = A + (size_t)nn * (size_t)CH * (size_t)L;
+            float *On = O + (size_t)nn * (size_t)W;
+            for (int64_t kw0 = 0; kw0 < BW; kw0 += CB) {
+                int64_t kb = BW - kw0 < CB ? BW - kw0 : CB;
+                for (int64_t l0 = 0; l0 < L; l0 += CB) {
+                    int64_t lb = L - l0 < CB ? L - l0 : CB;
+                    for (int64_t k = 0; k < kb; k++) {
+                        const float *src = An + (size_t)(kw0 + k) * (size_t)L + l0;
+                        for (int64_t t = 0; t < lb; t++) tmp[k][t] = src[t];
+                    }
+                    for (int64_t t = 0; t < lb; t++) {
+                        float *dst = On + (size_t)(l0 + t) * (size_t)sw + kw0;
+                        for (int64_t k = 0; k < kb; k++) dst[k] += tmp[k][t];
+                    }
+                }
+            }
+        }
+        if (ox_map_put(x, n->outputs[0], o)) {
+            ox_ot_release(o);
+            return ox_fail(err, cap, "out of memory");
+        }
+        return 0;
+    }
     for (int64_t nn = 0; nn < N; nn++) {
         for (int64_t l = 0; l < L; l++) {
             int64_t lh = l / Lw, lw = l % Lw;

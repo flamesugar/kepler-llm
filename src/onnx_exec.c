@@ -58,12 +58,13 @@ static size_t ota_class(size_t bytes) {
 }
 
 static void *ota_alloc(size_t bytes) {
-    size_t cls = ota_class(bytes ? bytes : 1);
+    size_t need = bytes ? bytes : 1;
+    size_t cls = ota_class(need);
     for (int i = 0; i < ota_pool_n; i++) {
         if (ota_pool[i].cls != cls) continue;
         void *p = ota_pool[i].p;
         ota_pool[i] = ota_pool[--ota_pool_n];
-        memset(p, 0, cls);
+        memset(p, 0, need);
         return p;
     }
     return calloc(1, cls);

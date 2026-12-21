@@ -1523,7 +1523,7 @@ seed        1234
   `KEPLER_TTS_MANIFEST` перекрывает путь. `tools/tts_native [--play]
   [--out FILE] "текст"`, `KEPLER_TTS_GPU=1` (VITS; Silero всегда CPU),
   `KEPLER_TTS_SPEAKER=...`, `TTS_TIMING=1`. На CPU i3-3217U (2 ядра, AVX)
-  фраза 3,46 с синтезируется за ~1,1 с (RTF ~0,31–0,33); `TTS_TIMING=1` печатает
+  фраза 3,46 с синтезируется за ~1,0–1,1 с (RTF ~0,30–0,32); `TTS_TIMING=1` печатает
   время duration/pitch/acoustic/vocoder. `tools/model_info DIR
   [--list|--scan DIR]` проверяет манифесты и файлы.
 - Синтез: markdown/ссылки/код/таблицы озвучиваются словами, предложения
