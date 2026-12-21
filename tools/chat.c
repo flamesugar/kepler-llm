@@ -387,7 +387,7 @@ int main(int argc, char **argv) {
     // given explicitly, in which case incompatible flags stay an error.
     if (!hands_free_cli && c.cfg.hands_free) {
         int can_hf = !prompt && !mic_on && !image_path && !n_attach &&
-                     !repl_forced && !want_json && !want_quiet &&
+                     !want_json && !want_quiet &&
                      !settings_only && isatty(STDIN_FILENO) &&
                      isatty(STDOUT_FILENO);
         if (!can_hf) c.cfg.hands_free = 0;
