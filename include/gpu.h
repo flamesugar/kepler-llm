@@ -8,6 +8,7 @@ typedef struct {
     int M, K;      // M == padded rows used by the kernel
     int Mlog;      // logical rows (<= M); what the caller's y actually holds
     qfmt_t fmt;
+    int soa;       // 0 = row-major, 8 = Q4_0 SoA-8 row-interleaved v4.u32 layout
     int ready;
 } GpuTensor;
 

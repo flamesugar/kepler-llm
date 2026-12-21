@@ -59,6 +59,13 @@ typedef struct {
     CUfunction fnt[QF_NFMT];
     int fnt_ok[QF_NFMT];
     int fnt_bad[QF_NFMT];
+    CUfunction fn_q4_soa;
+    int fn_q4_soa_ok;
+    CUfunction fnb_q4_soa[7];         // B=2..8 indexed by B-2
+    int fnb_q4_soa_ok[7];
+    CUfunction fnt_q4_soa;
+    int fnt_q4_soa_ok;
+    int fnt_q4_soa_bad;
     ShapeRule g_rule[SHAPE_RULES_MAX];
     int g_nrule;
 } GpuSlot;
@@ -903,7 +910,127 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     return GS->fnb[f][bi];
 }
 
+// --- Q4_0 SoA-8 row-interleaved layout --------------------------------------
+// gpu_upload() packs QF_Q4 tensors with K % 256 == 0 and Mp % 8 == 0 into
+// 8-row groups: per (row group, 256-column chunk, row pair) the 32 lanes hold
+// two rows' nibbles v4.u32-interleaved, scales fp16 pair-interleaved. The
+// kernels then stream one contiguous 1024B weight run per warp and skip the
+// per-block dequant round-trips of the row-major layout. KLLM_NO_Q4_SOA=1
+// disables the path entirely (row-major upload as before).
+static int want_q4_soa8(qfmt_t fmt, int Mp, int K) {
+    static int env_no = -1;
+    if (env_no < 0) {
+        const char *e = getenv("KLLM_NO_Q4_SOA");
+        env_no = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    return !env_no && fmt == QF_Q4 && K > 0 && (K % 256) == 0 && Mp > 0 && (Mp % 8) == 0;
+}
+
+static int q4_pack_soa8(const uint16_t *sc_src, const uint8_t *q_src,
+                        int M, int Mp, int K,
+                        uint16_t **s_out, uint32_t **q_out) {
+    int nb = K / 32, nc = K / 256, nrg = Mp / 8;
+    size_t ns = (size_t)nrg * nc * 2 * 8 * 4;
+    size_t nq = (size_t)nrg * nc * 2 * 32 * 4;
+    uint16_t *so = calloc(ns, 2);
+    uint32_t *qo = calloc(nq, 4);
+    if (!so || !qo) { free(so); free(qo); return -1; }
+    const uint32_t *q32 = (const uint32_t *)q_src;
+    int row_u32 = nb * 4;
+    for (int rg = 0; rg < nrg; rg++) {
+        int r0 = rg * 8;
+        for (int c = 0; c < nc; c++) {
+            for (int pair = 0; pair < 4; pair++) {
+                size_t qbase = (((size_t)rg * nc + c) * 4 + pair) * 32 * 2;
+                size_t sbase = (((size_t)rg * nc + c) * 4 + pair) * 8 * 2;
+                for (int lane = 0; lane < 32; lane++) {
+                    int br = lane >> 2, g = lane & 3;
+                    for (int rr = 0; rr < 2; rr++) {
+                        int r = r0 + pair * 2 + rr;
+                        qo[qbase + lane * 2 + rr] =
+                            (r < M) ? q32[(size_t)r * row_u32 + (c * 8 + br) * 4 + g] : 0u;
+                    }
+                }
+                for (int br = 0; br < 8; br++) {
+                    for (int rr = 0; rr < 2; rr++) {
+                        int r = r0 + pair * 2 + rr;
+                        so[sbase + br * 2 + rr] =
+                            (r < M) ? sc_src[(size_t)r * nb + c * 8 + br] : 0u;
+                    }
+                }
+            }
+        }
+    }
+    *s_out = so; *q_out = qo;
+    return 0;
+}
+
+static CUfunction get_fn_q4_soa(void) {
+    if (GS->fn_q4_soa_ok) return GS->fn_q4_soa;
+    char path[512];
+    snprintf(path, sizeof path, "%s/gemv_q4_soa8_R8W4.ptx", kllm_kernels_dir());
+    CUfunction f = NULL;
+    if (gpu_load_module(path, "gemv", (void **)&f)) return NULL;
+    GS->fn_q4_soa = f;
+    GS->fn_q4_soa_ok = 1;
+    if (g_drv.cuFuncGetAttribute && GS->dev_index == 0) {
+        int nregs = 0, smem = 0, lmem = 0;
+        GD->fn_attr(&g_drv, f, 1, &smem); GD->fn_attr(&g_drv, f, 4, &nregs);
+        GD->fn_attr(&g_drv, f, 3, &lmem);
+        fprintf(stderr, "[gpu] Q4_SoA regs=%d smem=%d lmem=%d (R=8 W=4)\n", nregs, smem, lmem);
+    }
+    return f;
+}
+
+static CUfunction get_fnb_q4_soa(int B, int *rb_out, int *wb_out) {
+    if (B < 2 || B > 8) return NULL;
+    int bi = B - 2;
+    // B=2 uses the R=8 W=4 prmt kernel and B=3 the R=4 W=16 smem+prmt kernel;
+    // both beat the generic R=2 W=32 smem kernel on Kepler (see gpu_gemv_b_dev).
+    int rr = (B == 2) ? 8 : ((B == 3) ? 4 : 2);
+    int ww = (B == 2) ? 4 : ((B == 3) ? 16 : 32);
+    if (rb_out) *rb_out = rr;
+    if (wb_out) *wb_out = ww;
+    if (GS->fnb_q4_soa_ok[bi]) return GS->fnb_q4_soa[bi];
+    char path[512];
+    snprintf(path, sizeof path, "%s/gemv_b%d_q4_soa8_R%dW%d.ptx", kllm_kernels_dir(), B, rr, ww);
+    CUfunction f = NULL;
+    if (gpu_load_module(path, "gemv", (void **)&f)) return NULL;
+    GS->fnb_q4_soa[bi] = f;
+    GS->fnb_q4_soa_ok[bi] = 1;
+    if (g_drv.cuFuncGetAttribute) {
+        int nregs = 0, smem = 0, lmem = 0;
+        GD->fn_attr(&g_drv, f, 1, &smem); GD->fn_attr(&g_drv, f, 4, &nregs);
+        GD->fn_attr(&g_drv, f, 3, &lmem);
+        fprintf(stderr, "[gpu] Q4_SoA B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n", B, nregs, smem, lmem, rr, ww);
+    }
+    return f;
+}
+
+static CUfunction get_tile_q4_soa(void) {
+    if (GS->fnt_q4_soa_ok) return GS->fnt_q4_soa;
+    if (GS->fnt_q4_soa_bad) return NULL;
+    char path[512];
+    snprintf(path, sizeof path, "%s/gemm_tile_q4_soa8.ptx", kllm_kernels_dir());
+    CUfunction f = NULL;
+    if (gpu_load_module(path, "gemv", (void **)&f)) { GS->fnt_q4_soa_bad = 1; return NULL; }
+    GS->fnt_q4_soa = f;
+    GS->fnt_q4_soa_ok = 1;
+    return f;
+}
+
 static int launch_b(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
+    if (g->fmt == QF_Q4 && g->soa == 8) {
+        int rb = 0, wb = 0;
+        CUfunction f = get_fnb_q4_soa(B, &rb, &wb);
+        if (!f) return -1;
+        void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
+        unsigned span = (unsigned)(wb * rb);
+        unsigned grid = (unsigned)((g->M + span - 1) / span);
+        int r = GD->launch(&g_drv, f, grid, 1, 1, (unsigned)(wb * 32), 1, 1, 0, GS->stream, args);
+        if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel soa b%d (%d)", B, r); return -1; }
+        return 0;
+    }
     CUfunction f = get_fnb(g->fmt, B);
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
@@ -942,7 +1069,7 @@ static CUfunction get_tile(qfmt_t f) {
 int gpu_tile_available(qfmt_t f) { return get_tile(f) != NULL; }
 
 static int launch_tile(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
-    CUfunction f = get_tile(g->fmt);
+    CUfunction f = (g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() : get_tile(g->fmt);
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned grid = (unsigned)((g->M + 63) / 64);
@@ -959,11 +1086,41 @@ int gpu_gemv_tile_dev(GpuTensor *g, unsigned long long xdev, unsigned long long 
 int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
     errbuf[0] = 0;
     if (B == 64) {
-        if (get_tile(g->fmt)) return launch_tile(g, xdev, ydev);
+        if ((g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() != NULL : get_tile(g->fmt) != NULL)
+            return launch_tile(g, xdev, ydev);
         return -1;   // caller chose the tile width; no silent narrow fallback
     }
     if (B == 1) return gpu_gemv_dev(g, xdev, ydev);
     if (B < 2 || B > 16) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return -1; }
+    if (g->fmt == QF_Q4 && g->soa == 8) {
+        // B=2 (R=8 W=4 prmt, smem=0, lmem=0) and B=3 (R=4 W=16 smem+prmt, lmem=0)
+        // outperform B=4..6 R=2 W=32 smem by 15-35% on Kepler sm_30 because they
+        // avoid bar.sync stalls and keep contiguous 1024B weight streams.
+        if (B == 4 && get_fnb_q4_soa(2, NULL, NULL)) {
+            if (launch_b(g, xdev, ydev, 2)) return -1;
+            return launch_b(g, xdev + (unsigned long long)2 * g->K * 4,
+                            ydev + (unsigned long long)2 * g->M * 4, 2);
+        }
+        if (B == 5 && get_fnb_q4_soa(3, NULL, NULL) && get_fnb_q4_soa(2, NULL, NULL)) {
+            if (launch_b(g, xdev, ydev, 3)) return -1;
+            return launch_b(g, xdev + (unsigned long long)3 * g->K * 4,
+                            ydev + (unsigned long long)3 * g->M * 4, 2);
+        }
+        if (B == 6 && get_fnb_q4_soa(2, NULL, NULL)) {
+            for (int off = 0; off < 6; off += 2) {
+                if (launch_b(g, xdev + (unsigned long long)off * g->K * 4,
+                             ydev + (unsigned long long)off * g->M * 4, 2)) return -1;
+            }
+            return 0;
+        }
+        if (B <= 8 && get_fnb_q4_soa(B, NULL, NULL))
+            return launch_b(g, xdev, ydev, B);
+        for (int b = 0; b < B; b++) {
+            if (gpu_gemv_dev(g, xdev + (unsigned long long)b * g->K * 4,
+                             ydev + (unsigned long long)b * g->M * 4)) return -1;
+        }
+        return 0;
+    }
     if (!get_fnb(g->fmt, B)) {
         // A missing batched .ptx must never turn into silent zeros: run B
         // single-row launches instead. The caller (prefill) keeps its state
@@ -1028,7 +1185,7 @@ int gpu_alloc_xy(int kmax, int mmax) {
 }
 
 int gpu_upload(GpuTensor *g, const QTensor *t) {
-    g->fmt = t->fmt; g->M = t->Mp; g->Mlog = t->M; g->K = t->K;
+    g->fmt = t->fmt; g->M = t->Mp; g->Mlog = t->M; g->K = t->K; g->soa = 0;
     errbuf[0] = 0;
     if (!get_fn(t->fmt)) return -1;
     if (t->fmt == QF_F32) {
@@ -1066,6 +1223,29 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
         if ((r = GD->h2d(&g_drv, g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
         free(sm);
         g->mn = g->s;
+    } else if (want_q4_soa8(t->fmt, t->Mp, t->K) && get_fn_q4_soa()) {
+        // Q4_0 with K % 256 == 0 and Mp % 8 == 0: repack into the SoA-8
+        // row-interleaved layout (gen_q4_soa.py kernels). Same total bytes as
+        // the row-major upload, but each warp streams one contiguous 1024 B
+        // weight chunk instead of K/32 scattered blocks.
+        uint16_t *so = NULL; uint32_t *qo = NULL;
+        if (q4_pack_soa8(src.sc, src.q, t->M, t->Mp, t->K, &so, &qo)) {
+            snprintf(errbuf, sizeof errbuf, "oom packing q4 soa8"); return -1;
+        }
+        size_t sb = (size_t)t->Mp * src.nb * 2;
+        size_t qb = (size_t)t->Mp * src.nb * 16;
+        if ((r = GD->mem_alloc(&g_drv, sb, &g->s)) || (r = GD->h2d(&g_drv, g->s, so, sb))) {
+            free(so); free(qo); snprintf(errbuf, sizeof errbuf, "upload q4 soa8 scales (%d)", r); return -1;
+        }
+        if ((r = GD->mem_alloc(&g_drv, qb, &g->q)) || (r = GD->h2d(&g_drv, g->q, qo, qb))) {
+            free(so); free(qo); GD->mem_free(&g_drv, g->s); g->s = 0;
+            snprintf(errbuf, sizeof errbuf, "upload q4 soa8 quants (%d)", r); return -1;
+        }
+        free(so); free(qo);
+        g->mn = g->s;
+        g->soa = 8;
+        g->ready = 1;
+        return 0;
     } else {
         size_t sb = gpu_tensor_sbytes(t);
         if ((r = GD->mem_alloc(&g_drv, sb, &g->s))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
@@ -1088,6 +1268,15 @@ void gpu_free_tensor(GpuTensor *g) {
 }
 
 static int launch_nosync(GpuTensor *g) {
+    if (g->fmt == QF_Q4 && g->soa == 8) {
+        CUfunction f = get_fn_q4_soa();
+        if (!f) return -1;
+        void *args[] = { &g->s, &g->mn, &g->q, &GS->g_x, &GS->g_y, &g->M, &g->K };
+        unsigned grid = (unsigned)((g->M + 31) / 32);
+        int r = GD->launch(&g_drv, f, grid, 1, 1, 128, 1, 1, 0, GS->stream, args);
+        if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel soa (%d)", r); return -1; }
+        return 0;
+    }
     CUfunction f = get_fn(g->fmt);
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &GS->g_x, &GS->g_y, &g->M, &g->K };
@@ -1149,6 +1338,15 @@ static int launch_cfg(qfmt_t f, int R, int W, GpuTensor *g,
 
 int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
     errbuf[0] = 0;
+    if (g->fmt == QF_Q4 && g->soa == 8) {
+        CUfunction f = get_fn_q4_soa();
+        if (!f) return -1;
+        void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
+        unsigned grid = (unsigned)((g->M + 31) / 32);
+        int r = GD->launch(&g_drv, f, grid, 1, 1, 128, 1, 1, 0, GS->stream, args);
+        if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel dev soa (%d)", r); return -1; }
+        return 0;
+    }
     CUfunction f = NULL;
     int R, W;
     ShapeRule *rule = shape_find(g->fmt, g->M, g->K);

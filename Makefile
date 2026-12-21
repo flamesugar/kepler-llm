@@ -167,6 +167,13 @@ _kernels:
 	@for f in $(TILEFMTS); do \
 	    $(PY) $(GENTILE) $$f $(KDIR)/gemm_tile_$$f.ptx $(SM) >/dev/null; \
 	done
+	@$(PY) kernels/gen_q4_soa.py b1 $(KDIR)/gemv_q4_soa8_R8W4.ptx $(SM) >/dev/null
+	@$(PY) kernels/gen_q4_soa.py b2 $(KDIR)/gemv_b2_q4_soa8_R8W4.ptx $(SM) 2 >/dev/null
+	@$(PY) kernels/gen_q4_soa.py b3 $(KDIR)/gemv_b3_q4_soa8_R4W16.ptx $(SM) 3 >/dev/null
+	@for b in 4 5 6 7 8; do \
+	    $(PY) kernels/gen_q4_soa.py smem $(KDIR)/gemv_b$${b}_q4_soa8_R2W32.ptx $(SM) $$b >/dev/null; \
+	done
+	@$(PY) kernels/gen_q4_soa.py tile $(KDIR)/gemm_tile_q4_soa8.ptx $(SM) >/dev/null
 	@$(PY) kernels/gen_ops.py $(KDIR)/ops.ptx $(SM) >/dev/null
 	@$(PY) $(GENONNX) $(KDIR)/onnx.ptx $(SM) >/dev/null
 	@echo "kernels[$(SM)] -> $(KDIR): $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops + onnx"
