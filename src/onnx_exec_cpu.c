@@ -823,6 +823,91 @@ static void ew_f64_scalar(int kind, const double *mat, double s,
     }
 }
 
+// Parallel wrappers for the dense SSE2 elementwise paths: the f64 iSTFT
+// tail and the large f32 GELU/projection ops are several MB each, and a
+// single thread leaves one of the two cores idle.
+typedef struct {
+    int kind, left;            // left: -1 full, 0 scalar right, 1 scalar left
+    const void *a, *b;
+    void *o;
+    size_t n, chunk;
+    int is64;
+} ParEwJob;
+
+static void par_ew_worker(void *arg, int id) {
+    const ParEwJob *j = arg;
+    size_t lo = (size_t)id * j->chunk;
+    size_t hi = lo + j->chunk;
+    if (hi > j->n) hi = j->n;
+    if (lo >= hi) return;
+    size_t n = hi - lo;
+    if (j->is64) {
+        const double *a = (const double *)j->a + lo;
+        double *o = (double *)j->o + lo;
+        if (j->left < 0) {
+            ew_f64_full(j->kind, a, (const double *)j->b + lo, o, n);
+        } else {
+            double s = j->left ? ((const double *)j->a)[0]
+                               : ((const double *)j->b)[0];
+            const double *mat = j->left ? (const double *)j->b + lo : a;
+            ew_f64_scalar(j->kind, mat, s, o, n, j->left);
+        }
+    } else {
+        const float *a = (const float *)j->a + lo;
+        float *o = (float *)j->o + lo;
+        if (j->left < 0) {
+            ew_f32_full(j->kind, a, (const float *)j->b + lo, o, n);
+        } else {
+            float s = j->left ? ((const float *)j->a)[0]
+                              : ((const float *)j->b)[0];
+            const float *mat = j->left ? (const float *)j->b + lo : a;
+            ew_f32_scalar(j->kind, mat, s, o, n, j->left);
+        }
+    }
+}
+
+typedef struct {
+    int kind, vec_left;
+    const float *mat, *vec;
+    float *o;
+    size_t rows, cols, row_chunk;
+} ParEwRowJob;
+
+static void par_ew_row_worker(void *arg, int id) {
+    const ParEwRowJob *j = arg;
+    size_t lo = (size_t)id * j->row_chunk;
+    size_t hi = lo + j->row_chunk;
+    if (hi > j->rows) hi = j->rows;
+    if (lo >= hi) return;
+    ew_f32_rowvec(j->kind, j->mat + lo * j->cols, j->vec,
+                  j->o + lo * j->cols, hi - lo, j->cols, j->vec_left);
+}
+
+static void run_par_ew(int kind, int left, const void *a, const void *b,
+                       void *o, size_t n, int is64) {
+    int nt = par_threads();
+    if (nt > 1 && n >= 65536) {
+        size_t chunk = (n + (size_t)nt - 1) / (size_t)nt;
+        ParEwJob j = { .kind = kind, .left = left, .a = a, .b = b, .o = o,
+                       .n = n, .chunk = chunk, .is64 = is64 };
+        par_run(nt, par_ew_worker, &j);
+        return;
+    }
+    if (is64) {
+        const double *da = a, *db = b;
+        double *dout = o;
+        if (left < 0) ew_f64_full(kind, da, db, dout, n);
+        else if (left) ew_f64_scalar(kind, db, da[0], dout, n, 1);
+        else ew_f64_scalar(kind, da, db[0], dout, n, 0);
+    } else {
+        const float *fa = a, *fb = b;
+        float *fout = o;
+        if (left < 0) ew_f32_full(kind, fa, fb, fout, n);
+        else if (left) ew_f32_scalar(kind, fb, fa[0], fout, n, 1);
+        else ew_f32_scalar(kind, fa, fb[0], fout, n, 0);
+    }
+}
+
 int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                             char *err, size_t cap) {
     const OtTensor *a, *b, *c = NULL;
@@ -926,19 +1011,37 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
             size_t a_blk = a_full ? 0 : ew_periodic_len(a, od, nd, sa, outn);
             size_t b_blk = b_full ? 0 : ew_periodic_len(b, od, nd, sb, outn);
             if (a_full && b_full) {
-                ew_f32_full(kind, va, vb, vo, outn);
+                run_par_ew(kind, -1, va, vb, vo, outn, 0);
                 fast_done = 1;
             } else if (a_full && b->nelem == 1) {
-                ew_f32_scalar(kind, va, vb[0], vo, outn, 0);
+                run_par_ew(kind, 0, va, vb, vo, outn, 0);
                 fast_done = 1;
             } else if (b_full && a->nelem == 1) {
-                ew_f32_scalar(kind, vb, va[0], vo, outn, 1);
+                run_par_ew(kind, 1, va, vb, vo, outn, 0);
                 fast_done = 1;
             } else if (a_full && b_blk) {
-                ew_f32_rowvec(kind, va, vb, vo, outn / b_blk, b_blk, 0);
+                size_t r = outn / b_blk;
+                if (r >= 2 && outn >= 65536 && par_threads() > 1) {
+                    int nt = par_threads();
+                    ParEwRowJob rj = { .kind = kind, .vec_left = 0,
+                        .mat = va, .vec = vb, .o = vo, .rows = r, .cols = b_blk,
+                        .row_chunk = (r + (size_t)nt - 1) / (size_t)nt };
+                    par_run(nt, par_ew_row_worker, &rj);
+                } else {
+                    ew_f32_rowvec(kind, va, vb, vo, r, b_blk, 0);
+                }
                 fast_done = 1;
             } else if (b_full && a_blk) {
-                ew_f32_rowvec(kind, vb, va, vo, outn / a_blk, a_blk, 1);
+                size_t r = outn / a_blk;
+                if (r >= 2 && outn >= 65536 && par_threads() > 1) {
+                    int nt = par_threads();
+                    ParEwRowJob rj = { .kind = kind, .vec_left = 1,
+                        .mat = vb, .vec = va, .o = vo, .rows = r, .cols = a_blk,
+                        .row_chunk = (r + (size_t)nt - 1) / (size_t)nt };
+                    par_run(nt, par_ew_row_worker, &rj);
+                } else {
+                    ew_f32_rowvec(kind, vb, va, vo, r, a_blk, 1);
+                }
                 fast_done = 1;
             } else if (a_full && ew_is_colvec(b, od, nd, sb, cols)) {
                 ew_f32_colvec(kind, va, vb, vo, rows, cols, 0);
@@ -956,13 +1059,13 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
             int a_full = ew_is_full(a, od, nd, sa, outn);
             int b_full = ew_is_full(b, od, nd, sb, outn);
             if (a_full && b_full) {
-                ew_f64_full(kind, va, vb, vo, outn);
+                run_par_ew(kind, -1, va, vb, vo, outn, 1);
                 fast_done = 1;
             } else if (a_full && b->nelem == 1) {
-                ew_f64_scalar(kind, va, vb[0], vo, outn, 0);
+                run_par_ew(kind, 0, va, vb, vo, outn, 1);
                 fast_done = 1;
             } else if (b_full && a->nelem == 1) {
-                ew_f64_scalar(kind, vb, va[0], vo, outn, 1);
+                run_par_ew(kind, 1, va, vb, vo, outn, 1);
                 fast_done = 1;
             }
         }

@@ -4,6 +4,14 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — параллельные плотные elementwise-пути
+
+- `src/onnx_exec_cpu.c`: быстрые f32/f64 `Add/Sub/Mul/Div` (full, scalar,
+  row-vector) для больших тензоров делятся на `par_threads()`; f64-хвост
+  iSTFT и f32 GELU/проекции используют оба ядра. Вокодер в трейсе
+  ~870 → ~839 мс (Sub 7,4 → 4,0, Div 16,8 → 13,3, Add 22,2 → 19,1 мс),
+  waveform и кадры те же; `make test-fast` 70/70.
+
 ## 2026-12-22 — SIMD Softmax в acoustic attention
 
 - `src/backend_ops.c`: для `softmax_f64` с непрерывными строками (`inner=1`,
