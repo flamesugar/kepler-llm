@@ -37,6 +37,50 @@ size_t ox_dtype_size(int dtype) { return onnx_dtype_size(dtype); }
 // Refcounted device allocation. Several tensors may alias one buffer through
 // view ops (Reshape/Unsqueeze/Squeeze), which avoids a pointless round trip.
 
+// Small per-thread cache of host activation buffers. Graphs allocate and free
+// a multi-megabyte output per node; going through calloc/free each time means
+// mmap/munmap plus a page fault on every first write. Reusing an already
+// resident block removes that overhead. Fresh blocks are zeroed as before;
+// operators are expected to fill their whole output.
+#define OTA_POOL_SLOTS 16
+#define OTA_POOL_MAX_BYTES ((size_t)16 * 1024 * 1024)
+typedef struct {
+    void *p;
+    size_t cls;
+} OtaSlot;
+static _Thread_local OtaSlot ota_pool[OTA_POOL_SLOTS];
+static _Thread_local int ota_pool_n;
+
+static size_t ota_class(size_t bytes) {
+    size_t c = 4096;
+    while (c < bytes && c < SIZE_MAX / 2) c <<= 1;
+    return c;
+}
+
+static void *ota_alloc(size_t bytes) {
+    size_t cls = ota_class(bytes ? bytes : 1);
+    for (int i = 0; i < ota_pool_n; i++) {
+        if (ota_pool[i].cls != cls) continue;
+        void *p = ota_pool[i].p;
+        ota_pool[i] = ota_pool[--ota_pool_n];
+        memset(p, 0, cls);
+        return p;
+    }
+    return calloc(1, cls);
+}
+
+static void ota_free(void *p, size_t bytes) {
+    if (!p) return;
+    size_t cls = ota_class(bytes ? bytes : 1);
+    if (cls <= OTA_POOL_MAX_BYTES && ota_pool_n < OTA_POOL_SLOTS) {
+        ota_pool[ota_pool_n].p = p;
+        ota_pool[ota_pool_n].cls = cls;
+        ota_pool_n++;
+        return;
+    }
+    free(p);
+}
+
 OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
     if (ndim < 0 || ndim > OX_MAX_DIM) return NULL;
     size_t n = 1;
@@ -56,10 +100,11 @@ OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
     t->ndim = ndim;
     t->nelem = n;
     for (int i = 0; i < ndim; i++) t->dim[i] = dims[i];
-    t->data = calloc(n ? n : 1, es);
+    size_t alloc = (n ? n : 1) * es;
+    t->data = ota_alloc(alloc);
     if (!t->data) { free(t); return NULL; }
     t->href = malloc(sizeof *t->href);
-    if (!t->href) { free(t->data); free(t); return NULL; }
+    if (!t->href) { ota_free(t->data, alloc); free(t); return NULL; }
     *t->href = 1;
     t->own = 1;
     t->host_ok = 1;
@@ -80,13 +125,14 @@ static void ot_drop_dev(OtTensor *t) {
 
 void ox_ot_release(OtTensor *t) {
     if (!t) return;
+    size_t bytes = (t->nelem ? t->nelem : 1) * ox_dtype_size(t->dtype);
     if (t->href) {
         if (--*t->href == 0) {
-            free(t->data);
+            ota_free(t->data, bytes);
             free(t->href);
         }
     } else if (t->own) {
-        free(t->data);
+        ota_free(t->data, bytes);
     }
     if (t->dv && --t->dv->refs == 0) {
         og_dev_free(t->dv->ptr, t->dv->bytes);
@@ -198,7 +244,7 @@ OtTensor *ox_ot_new_dev(int dtype, int ndim, const int64_t *dims) {
     // about to be overwritten on the device was the largest CPU cost left.
     OtTensor *o = ox_ot_new(dtype, ndim, dims);
     if (!o) return NULL;
-    free(o->data);
+    ota_free(o->data, (o->nelem ? o->nelem : 1) * ox_dtype_size(o->dtype));
     o->data = NULL;
     o->own = 0;
     o->dv = calloc(1, sizeof *o->dv);

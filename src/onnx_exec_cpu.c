@@ -156,6 +156,34 @@ static void cast_worker(void *arg, int id) {
     const CastJob *j = arg;
     size_t lo, hi, chunk;
     ox_par_span(j->n, par_threads(), id, &lo, &hi, &chunk);
+    if (j->from == ONNX_FLOAT && j->to == ONNX_DOUBLE) {
+        const float *a = j->a;
+        double *o = j->o;
+        size_t i = lo;
+#ifdef EW_SSE2
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(a + i);
+            _mm_storeu_pd(o + i, _mm_cvtps_pd(v));
+            _mm_storeu_pd(o + i + 2, _mm_cvtps_pd(_mm_movehl_ps(v, v)));
+        }
+#endif
+        for (; i < hi; i++) o[i] = (double)a[i];
+        return;
+    }
+    if (j->from == ONNX_DOUBLE && j->to == ONNX_FLOAT) {
+        const double *a = j->a;
+        float *o = j->o;
+        size_t i = lo;
+#ifdef EW_SSE2
+        for (; i + 4 <= hi; i += 4) {
+            __m128 f0 = _mm_cvtpd_ps(_mm_loadu_pd(a + i));
+            __m128 f1 = _mm_cvtpd_ps(_mm_loadu_pd(a + i + 2));
+            _mm_storeu_ps(o + i, _mm_movelh_ps(f0, f1));
+        }
+#endif
+        for (; i < hi; i++) o[i] = (float)a[i];
+        return;
+    }
     for (size_t i = lo; i < hi; i++) {
         double v;
         switch (j->from) {
@@ -528,6 +556,88 @@ static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
 }
 #endif
 
+// Double-precision elementwise fast paths for the f64 iSTFT tail: the
+// generic fallback walks an odometer with a per-element dtype switch, which
+// dominated these 277x2400 arrays.
+static void ew_f64_full(int kind, const double *a, const double *b,
+                        double *o, size_t n) {
+    size_t i = 0;
+#ifdef EW_SSE2
+    switch (kind) {
+    case EW_ADD:
+        for (; i + 2 <= n; i += 2)
+            _mm_storeu_pd(o + i, _mm_add_pd(_mm_loadu_pd(a + i), _mm_loadu_pd(b + i)));
+        break;
+    case EW_SUB:
+        for (; i + 2 <= n; i += 2)
+            _mm_storeu_pd(o + i, _mm_sub_pd(_mm_loadu_pd(a + i), _mm_loadu_pd(b + i)));
+        break;
+    case EW_MUL:
+        for (; i + 2 <= n; i += 2)
+            _mm_storeu_pd(o + i, _mm_mul_pd(_mm_loadu_pd(a + i), _mm_loadu_pd(b + i)));
+        break;
+    case EW_DIV:
+        for (; i + 2 <= n; i += 2)
+            _mm_storeu_pd(o + i, _mm_div_pd(_mm_loadu_pd(a + i), _mm_loadu_pd(b + i)));
+        break;
+    }
+#endif
+    for (; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = a[i] + b[i]; break;
+        case EW_SUB: o[i] = a[i] - b[i]; break;
+        case EW_MUL: o[i] = a[i] * b[i]; break;
+        case EW_DIV: o[i] = a[i] / b[i]; break;
+        case EW_POW: o[i] = pow(a[i], b[i]); break;
+        }
+    }
+}
+
+static void ew_f64_scalar(int kind, const double *mat, double s,
+                          double *o, size_t n, int scalar_left) {
+    size_t i = 0;
+#ifdef EW_SSE2
+    __m128d vs = _mm_set1_pd(s);
+    switch (kind) {
+    case EW_ADD:
+        for (; i + 2 <= n; i += 2)
+            _mm_storeu_pd(o + i, _mm_add_pd(_mm_loadu_pd(mat + i), vs));
+        break;
+    case EW_SUB:
+        if (!scalar_left) {
+            for (; i + 2 <= n; i += 2)
+                _mm_storeu_pd(o + i, _mm_sub_pd(_mm_loadu_pd(mat + i), vs));
+        } else {
+            for (; i + 2 <= n; i += 2)
+                _mm_storeu_pd(o + i, _mm_sub_pd(vs, _mm_loadu_pd(mat + i)));
+        }
+        break;
+    case EW_MUL:
+        for (; i + 2 <= n; i += 2)
+            _mm_storeu_pd(o + i, _mm_mul_pd(_mm_loadu_pd(mat + i), vs));
+        break;
+    case EW_DIV:
+        if (!scalar_left) {
+            for (; i + 2 <= n; i += 2)
+                _mm_storeu_pd(o + i, _mm_div_pd(_mm_loadu_pd(mat + i), vs));
+        } else {
+            for (; i + 2 <= n; i += 2)
+                _mm_storeu_pd(o + i, _mm_div_pd(vs, _mm_loadu_pd(mat + i)));
+        }
+        break;
+    }
+#endif
+    for (; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = mat[i] + s; break;
+        case EW_SUB: o[i] = scalar_left ? s - mat[i] : mat[i] - s; break;
+        case EW_MUL: o[i] = mat[i] * s; break;
+        case EW_DIV: o[i] = scalar_left ? s / mat[i] : mat[i] / s; break;
+        case EW_POW: o[i] = scalar_left ? pow(s, mat[i]) : pow(mat[i], s); break;
+        }
+    }
+}
+
 int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                             char *err, size_t cap) {
     const OtTensor *a, *b, *c = NULL;
@@ -650,6 +760,24 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
                 fast_done = 1;
             } else if (b_full && ew_is_colvec(a, od, nd, sa, cols)) {
                 ew_f32_colvec(kind, vb, va, vo, rows, cols, 1);
+                fast_done = 1;
+            }
+        } else if (isdbl && outn > 0 &&
+                   (kind == EW_ADD || kind == EW_SUB ||
+                    kind == EW_MUL || kind == EW_DIV)) {
+            const double *va = (const double *)a->data;
+            const double *vb = (const double *)b->data;
+            double *vo = (double *)o->data;
+            int a_full = ew_is_full(a, od, nd, sa, outn);
+            int b_full = ew_is_full(b, od, nd, sb, outn);
+            if (a_full && b_full) {
+                ew_f64_full(kind, va, vb, vo, outn);
+                fast_done = 1;
+            } else if (a_full && b->nelem == 1) {
+                ew_f64_scalar(kind, va, vb[0], vo, outn, 0);
+                fast_done = 1;
+            } else if (b_full && a->nelem == 1) {
+                ew_f64_scalar(kind, vb, va[0], vo, outn, 1);
                 fast_done = 1;
             }
         }
@@ -1076,7 +1204,39 @@ int ox_exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
     for (int i = 0; i < a->ndim; i++) outn *= (size_t)full[i];
 
     int idx[OX_MAX_DIM] = {0};
-    for (size_t k = 0; k < outn; k++) {
+    int only_last = a->ndim >= 1 && red[a->ndim - 1];
+    for (int i = 0; only_last && i + 1 < a->ndim; i++)
+        if (red[i]) only_last = 0;
+    if (only_last && a->dtype == ONNX_FLOAT &&
+        (kind == RD_MEAN || kind == RD_SUM)) {
+        size_t cnt = (size_t)a->dim[a->ndim - 1];
+        size_t outer = cnt ? a->nelem / cnt : 0;
+        const float *src = fp(a);
+        float *dst = fw(tmp);
+        for (size_t r = 0; r < outer; r++) {
+            const float *row = src + r * cnt;
+            size_t i = 0;
+            double sum;
+#ifdef EW_SSE2
+            __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+            for (; i + 4 <= cnt; i += 4) {
+                __m128 v = _mm_loadu_ps(row + i);
+                s0 = _mm_add_pd(s0, _mm_cvtps_pd(v));
+                s1 = _mm_add_pd(s1, _mm_cvtps_pd(_mm_movehl_ps(v, v)));
+            }
+            s0 = _mm_add_pd(s0, s1);
+            double lane[2];
+            _mm_storeu_pd(lane, s0);
+            sum = lane[0] + lane[1];
+#else
+            sum = 0.0;
+#endif
+            for (; i < cnt; i++) sum += row[i];
+            dst[r] = kind == RD_MEAN
+                     ? (float)(sum / (double)(cnt ? cnt : 1))
+                     : (float)sum;
+        }
+    } else for (size_t k = 0; k < outn; k++) {
         size_t base = 0;
         size_t cnt = 1;
         for (int i = 0; i < a->ndim; i++) {
@@ -1151,6 +1311,7 @@ int ox_exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
             idx[i] = 0;
         }
     }
+    (void)idx;
 
     OtTensor *o = tmp;
     if (!keepdims) {

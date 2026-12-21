@@ -83,6 +83,38 @@ static void tr2_worker(void *arg, int id) {
     }
 }
 
+typedef struct {
+    const double *a;
+    double *o;
+    int rows, cols;
+    int col_tiles;
+    int nt;
+} Tr2DJob;
+
+static void tr2d_tile(const Tr2DJob *j, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    double tmp[TR2_B * TR2_B];
+    for (int r = 0; r < rb; r++) {
+        const double *src = j->a + (size_t)(i0 + r) * (size_t)j->cols + j0;
+        for (int c = 0; c < cb; c++) tmp[c * TR2_B + r] = src[c];
+    }
+    for (int c = 0; c < cb; c++) {
+        double *dst = j->o + (size_t)(j0 + c) * (size_t)j->rows + i0;
+        const double *tr = tmp + c * TR2_B;
+        for (int r = 0; r < rb; r++) dst[r] = tr[r];
+    }
+}
+
+static void tr2d_worker(void *arg, int id) {
+    const Tr2DJob *j = arg;
+    for (int jb = id; jb < j->col_tiles; jb += j->nt) {
+        int j0 = jb * TR2_B;
+        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+            tr2d_tile(j, i0, j0);
+    }
+}
+
 // ---- shape-only ops -------------------------------------------------------
 
 int ox_exec_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
@@ -165,8 +197,8 @@ int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     ox_strides_of(a->dim, nd, as);
     ox_strides_of(od, nd, os);
     size_t es = ox_dtype_size(a->dtype);
-    int r2 = -1, c2 = -1;
-    if (a->dtype == ONNX_FLOAT) {
+    int r2 = -1, c2 = -1, isf64 = 0;
+    if (a->dtype == ONNX_FLOAT || a->dtype == ONNX_DOUBLE) {
         if (nd == 2 && perm[0] == 1 && perm[1] == 0) {
             r2 = (int)a->dim[0];
             c2 = (int)a->dim[1];
@@ -175,14 +207,23 @@ int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             r2 = (int)a->dim[1];
             c2 = (int)a->dim[2];
         }
+        isf64 = a->dtype == ONNX_DOUBLE;
     }
     if (r2 >= 0 && c2 >= 0) {
         int nt = (o->nelem >= 65536 && par_threads() > 1) ? par_threads() : 1;
-        Tr2Job j = { .a = (const float *)a->data, .o = (float *)o->data,
-                     .rows = r2, .cols = c2,
-                     .col_tiles = (c2 + TR2_B - 1) / TR2_B,
-                     .nt = nt };
-        par_run(nt, tr2_worker, &j);
+        int ctiles = (c2 + TR2_B - 1) / TR2_B;
+        if (isf64) {
+            Tr2DJob j = { .a = (const double *)a->data,
+                          .o = (double *)o->data,
+                          .rows = r2, .cols = c2,
+                          .col_tiles = ctiles, .nt = nt };
+            par_run(nt, tr2d_worker, &j);
+        } else {
+            Tr2Job j = { .a = (const float *)a->data, .o = (float *)o->data,
+                         .rows = r2, .cols = c2,
+                         .col_tiles = ctiles, .nt = nt };
+            par_run(nt, tr2_worker, &j);
+        }
     } else if (o->nelem >= 65536 && par_threads() > 1) {
         TrJob j = { .a = a->data, .o = o->data, .nd = nd, .es = es, .n = o->nelem };
         memcpy(j.od, od, sizeof(int64_t) * (size_t)nd);
