@@ -132,9 +132,10 @@ static inline __m128 un_erf_ps(__m128 x) {
     __m128 sign = _mm_and_ps(x, signmask);
     __m128 ax = _mm_andnot_ps(signmask, x);
     // Abramowitz & Stegun 7.1.26, max absolute error ~1.5e-7.
-    __m128 t = _mm_div_ps(_mm_set1_ps(1.0f),
-                          _mm_add_ps(_mm_set1_ps(1.0f),
-                                     _mm_mul_ps(ax, _mm_set1_ps(0.3275911f))));
+    __m128 den = _mm_add_ps(_mm_set1_ps(1.0f),
+                            _mm_mul_ps(ax, _mm_set1_ps(0.3275911f)));
+    __m128 t = _mm_rcp_ps(den);
+    t = _mm_mul_ps(t, _mm_sub_ps(_mm_set1_ps(2.0f), _mm_mul_ps(den, t)));
     __m128 poly = _mm_set1_ps(1.061405429f);
     poly = _mm_add_ps(_mm_mul_ps(poly, t), _mm_set1_ps(-1.453152027f));
     poly = _mm_add_ps(_mm_mul_ps(poly, t), _mm_set1_ps(1.421413741f));
