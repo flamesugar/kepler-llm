@@ -235,7 +235,10 @@ kepler pull --list            # встроенный список
 резидентный движок (модель можно предзагрузить), `kepler serve status`
 показывает состояние, `kepler unload [model]` / `kepler serve stop <model>`
 выгружают только модель (движок продолжает работать), `kepler serve stop`
-останавливает движок целиком. Старый `kepler start` — алиас
+останавливает движок целиком. На многокарточной машине `kepler serve start
+--workers N --devices 0,1` держит N HTTP-реплик `serve` одной модели (каждая
+пиннится к своей карте через `KLLM_DEVICE`), а запросы идут на наименее
+занятую реплику. Старый `kepler start` — алиас
 `kepler serve start`; контрольный API движка (`/api/kepler/status`,
 `/api/kepler/load`, `/api/kepler/unload`, `/api/kepler/default`,
 `/api/kepler/snapshot/save|load`) описан в `docs/kepler-cli.md`. `kepler debug paths|config|agents` печатает пути,
@@ -1058,9 +1061,12 @@ TTS/ASR, preview-зрение, полноэкранный чат, MCP-серве
 
 На машине с несколькими GPU `kepler doctor` перечисляет все CUDA-устройства
 и отмечает выбранное через `KLLM_DEVICE`. Один процесс по умолчанию ведёт
-одну карту (`--device N` или `KLLM_DEVICE=N`); чтобы занять несколько
-независимыми репликами, запустите по серверу на карту, каждому свой порт и
-модель. Для одной модели на нескольких картах есть **layer split / pipeline**:
+одну карту (`--device N` или `KLLM_DEVICE=N`). Чтобы занять несколько карт
+репликами одной модели, `kepler serve start --workers N --devices 0,1` сам
+поднимает N бэкендов `serve` (round-robin пин по `KLLM_DEVICE`) и маршрутизирует
+каждый запрос на наименее занятый воркер; `kepler serve status` показывает
+`workers`/`worker_pids`/`worker_ports`, а `serve stop` мягко гасит все реплики.
+Для одной модели на нескольких картах есть **layer split / pipeline**:
 `KLLM_DEVICES=0,1` делит слои между перечисленными устройствами (по одному
 CUDA-контексту на слот), `KLLM_SPLIT=8,16` задаёт границы слоёв явно, а без
 `KLLM_SPLIT` план раскладывается пропорционально свободной VRAM карт
@@ -1118,6 +1124,7 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_CONFIG=FILE` | альтернативный путь к `kepler.conf` |
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | раскладка LLM/ASR/TTS |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | бюджеты пула резидентов `serve` |
+| `KEPLER_ENGINE_WORKERS=N`, `KEPLER_ENGINE_DEVICES=0,1` | число реплик-воркеров движка (1..8) и список карт для round-robin пина (по умолчанию один воркер без пина; `--devices` без `--workers` задаёт число воркеров по числу карт) |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | путь `chat.conf` и каталог журналов сессий |
 | `KEPLER_TABS_DIR=DIR` | где лежит `tabs.state` (по умолчанию рядом с журналами сессий) |
 | `KEPLER_CHAT_BIN=PATH` | исполняемый файл `chat` для фоновых задач очереди и session worker (по умолчанию соседний `chat`) |

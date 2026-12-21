@@ -107,6 +107,8 @@ static void help(FILE *f) {
 "\n"
 "serve start options:\n"
 "  --port N   --host H   --ctx N   --idle SEC   --foreground, -f\n"
+"  --workers N   replica backends loaded in parallel (default 1, max 8)\n"
+"  --devices L   pin replicas round-robin to CUDA devices, e.g. 0,1,2,3\n"
 "\n"
 "benchmark options:\n"
 "  --ctx N   --gen N   --prompts 128,512,2048,4096\n"

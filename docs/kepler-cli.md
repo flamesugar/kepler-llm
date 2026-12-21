@@ -169,8 +169,15 @@ kepler debug paths --json
 
 - `kepler serve start [model]` поднимает резидентный движок; необязательное
   имя модели сразу загружает её через control API (`--port N`, `--host H`,
-  `--ctx N`, `--idle SEC`, `--foreground/-f`; `--foreground` модель не
-  предзагружает и оставляет процесс в переднем плане для systemd).
+  `--ctx N`, `--idle SEC`, `--workers N`, `--devices 0,1`, `--foreground/-f`;
+  `--foreground` модель не предзагружает и оставляет процесс в переднем плане
+  для systemd). `--workers N` (1..8, env `KEPLER_ENGINE_WORKERS`) поднимает
+  N HTTP-реплик `serve`, загружая модель во все параллельно; `--devices LIST`
+  (env `KEPLER_ENGINE_DEVICES`, например `0,1`) пиннит воркеры round-robin
+  через `KLLM_DEVICE` (и убирает `KLLM_DEVICES` у потомка); при `--devices`
+  без `--workers` число воркеров равно числу устройств. Без `--devices`
+  пиннинга нет. Каждый запрос получает наименее занятую реплику
+  (`worker_active`), idle-таймер общий; `serve stop` мягко гасит все реплики.
   Старый `kepler start [опции]` — алиас. Движок держит порт и грузит модель
   по имени из API-запроса, а если имя не указано — выбранную `kepler use`
   (или `[model].file` из конфига). Резидентна одна модель: новая выгружает
@@ -187,7 +194,10 @@ kepler debug paths --json
   serve start <model>`, чтобы прогрузить модель сразу после `READY=1`.
 - `kepler serve status [--json]` печатает pid/порт, состояние
   `idle|loading|ready`, загруженную модель, оставшееся время до `--idle`,
-  число активных запросов и модель по умолчанию. `kepler serve stop`
+  число активных запросов и модель по умолчанию; в `--json` для пула есть
+  `workers`, `pool_workers`, `worker_pids`, `worker_ports`, `worker_active`
+  (в человекочитаемом виде при `workers > 1` — строка
+  `workers: N live / M configured`). `kepler serve stop`
   останавливает движок целиком (модель выгружается, процесс завершается),
   `kepler serve stop <model>` / `kepler unload [model]` — только модель,
   движок продолжает слушать порт. `kepler unload` без имени выгружает

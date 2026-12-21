@@ -582,9 +582,24 @@
    `tests/test_engine_cli.c` проверяет `serve start --foreground`:
    `READY=1`/`STOPPING=1` через фальшивый `NOTIFY_SOCKET`, ответ `/props`,
    чистый выход 0 и удаление `engine.json`; `make test-fast` 69/69, строгий
-   `-Werror -fsyntax-only` и `git diff --check` чистые. Остаётся: пул
-   воркеров для многокарточных машин, отдельный голосовой демон/ассистент
-   и TUI.
+   `-Werror -fsyntax-only` и `git diff --check` чистые.
+   Седьмой срез (пул HTTP-реплик для многокарточных машин) готов:
+   `kepler serve start --workers N --devices 0,1` (env
+   `KEPLER_ENGINE_WORKERS`/`KEPLER_ENGINE_DEVICES`; `--devices` без
+   `--workers` задаёт число воркеров по числу карт) поднимает N бэкендов
+   `serve` с разными портами, пиннит их round-robin через `KLLM_DEVICE`
+   (сбрасывая `KLLM_DEVICES`), ждёт готовности всех и проксирует каждый
+   запрос на наименее занятую реплику; при остановке все воркеры получают
+   SIGTERM одновременно с общим grace, SIGKILL — только для упорных.
+   `/api/kepler/status` и `serve status` отдают `workers`/`worker_pids`/
+   `worker_ports`/`worker_active` и `pool_workers`. Тест
+   `tests/test_engine_cli.c` копирует бинарники во временный каталог,
+   подкладывает рядом fake `serve` (`tests/fake_serve.c`) и проверяет
+   валидацию флагов, запуск двух реплик на разных портах с пинами `0`/`1`,
+   параллельную маршрутизацию на разные воркеры (один запрос с задержкой),
+   возврат счётчиков в ноль и остановку обоих процессов; `make test-fast`
+   69/69, строгий `-Werror -fsyntax-only` и `git diff --check` чистые.
+   Остаётся: отдельный голосовой демон/ассистент и TUI.
 
 Ближайшие практические срезы в этом направлении: развитие встроенной
 памяти (гибридный поиск, автоизвлечение фактов), планировщик/триггеры с

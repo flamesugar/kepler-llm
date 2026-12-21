@@ -572,6 +572,7 @@ static int kepler_cmd_status(void) {
     json_get_str(resp, "default_name", defname, sizeof defname);
     long long pid = er.pid, port = er.port, ctx = 0, active = 0;
     long long exp = 0, loaded = 0, elapsed = 0, last_ms = 0;
+    long long workers = 0, pool_workers = 0;
     json_get_ll(resp, "pid", &pid);
     json_get_ll(resp, "port", &port);
     json_get_ll(resp, "ctx", &ctx);
@@ -580,7 +581,11 @@ static int kepler_cmd_status(void) {
     json_get_ll(resp, "loaded_at", &loaded);
     json_get_ll(resp, "load_elapsed_ms", &elapsed);
     json_get_ll(resp, "last_load_ms", &last_ms);
+    json_get_ll(resp, "workers", &workers);
+    json_get_ll(resp, "pool_workers", &pool_workers);
     printf("engine:  running  pid=%lld  http://127.0.0.1:%lld\n", pid, port);
+    if (workers > 1 || pool_workers > 1)
+        printf("workers: %lld live / %lld configured\n", workers, pool_workers);
     printf("state:   %s\n", state[0] ? state : "unknown");
     if (!strcmp(state, "loading")) {
         printf("model:   %s  loading %.1fs\n", model[0] ? model : "?", (double)elapsed / 1000.0);
@@ -715,14 +720,49 @@ static void tail_log(const char *path) {
     for (int j = 0; j < 3; j++) if (last[j][0]) fputs(last[j], stderr);
 }
 
+static int valid_device_list(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = s;
+    for (;;) {
+        if (*p < '0' || *p > '9') return 0;
+        const char *d = p;
+        while (*p >= '0' && *p <= '9') p++;
+        if (p - d > 4) return 0;
+        long v = strtol(d, NULL, 10);
+        if (v < 0 || v > 1023) return 0;
+        if (*p == ',') {
+            p++;
+            if (!*p) return 0;
+            continue;
+        }
+        return *p == 0;
+    }
+}
+
 int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
-    int fg = 0, idle = 300, port = c->port, ctx = c->ctx;
-    const char *model_arg = NULL, *host = NULL;
+    int fg = 0, idle = 300, port = c->port, ctx = c->ctx, workers = 0;
+    const char *model_arg = NULL, *host = NULL, *devices = NULL;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) idle = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
+            char *e = NULL;
+            long v = strtol(argv[++i], &e, 10);
+            if (e == argv[i] || *e || v < 1 || v > 8) {
+                fprintf(stderr, "kepler: --workers must be 1..8\n");
+                return 1;
+            }
+            workers = (int)v;
+        }
+        else if (!strcmp(argv[i], "--devices") && i + 1 < argc) {
+            devices = argv[++i];
+            if (!valid_device_list(devices)) {
+                fprintf(stderr, "kepler: --devices must be a comma-separated CUDA device list\n");
+                return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--foreground") || !strcmp(argv[i], "-f")) fg = 1;
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) i++;
         else if (argv[i][0] != '-') {
@@ -748,24 +788,27 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
             return 1;
         }
 
-        char binpath[4200], port_s[16], ctx_s[16], idle_s[16];
+        char binpath[4200], port_s[16], ctx_s[16], idle_s[16], workers_s[16];
         kepler_sibling_bin("engine", binpath, sizeof binpath);
         snprintf(port_s, sizeof port_s, "%d", port);
         snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
         snprintf(idle_s, sizeof idle_s, "%d", idle);
+        snprintf(workers_s, sizeof workers_s, "%d", workers);
 
         runs_dir(g_dir, sizeof g_dir);
         kl_mkdir_p(g_dir);
         char log[700];
         snprintf(log, sizeof log, "%s/engine.log", g_dir);
 
-        char *args[12];
+        char *args[20];
         int na = 0;
         args[na++] = binpath;
         args[na++] = "--port"; args[na++] = port_s;
         args[na++] = "--ctx"; args[na++] = ctx_s;
         args[na++] = "--idle"; args[na++] = idle_s;
         if (host) { args[na++] = "--host"; args[na++] = (char *)host; }
+        if (workers > 0) { args[na++] = "--workers"; args[na++] = workers_s; }
+        if (devices) { args[na++] = "--devices"; args[na++] = (char *)devices; }
         args[na] = NULL;
         if (fg) {
             execv(binpath, args);

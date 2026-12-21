@@ -240,7 +240,10 @@ the loaded model), `kepler serve start [model]` starts the resident engine
 (optionally preloading a model), `kepler serve status` shows its state,
 `kepler unload [model]` / `kepler serve stop <model>` unload only the model
 while the engine keeps running, and `kepler serve stop` stops the engine
-itself. The old `kepler start` is an alias for `kepler serve start`; the
+itself. On a multi-GPU host `kepler serve start --workers N --devices 0,1`
+keeps N HTTP `serve` replicas of the model (each pinned to its card via
+`KLLM_DEVICE`) and routes every request to the least busy one. The old
+`kepler start` is an alias for `kepler serve start`; the
 engine control API (`/api/kepler/status`, `/api/kepler/load`,
 `/api/kepler/unload`, `/api/kepler/default`,
 `/api/kepler/snapshot/save|load`) is documented in `docs/kepler-cli.md`. `kepler debug paths|config|agents` prints the resolved
@@ -1043,9 +1046,12 @@ hardware here; reports from other cards are very welcome.
 
 On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
 `KLLM_DEVICE` selects. By default one process drives one card (`--device N` or
-`KLLM_DEVICE=N`); run one server per card to use several as independent
-replicas, each with its own port and model. For one model across several cards
-there is **layer split / pipeline**: `KLLM_DEVICES=0,1` partitions layers over
+`KLLM_DEVICE=N`). To use several cards as replicas of one model,
+`kepler serve start --workers N --devices 0,1` spawns N `serve` backends
+(round-robin pin via `KLLM_DEVICE`) and routes each request to the least busy
+worker; `kepler serve status` reports `workers`/`worker_pids`/`worker_ports`
+and `serve stop` gracefully stops all replicas. For one model across several
+cards there is **layer split / pipeline**: `KLLM_DEVICES=0,1` partitions layers over
 the listed devices (one CUDA context per slot), `KLLM_SPLIT=8,16` sets layer
 boundaries explicitly, and without `KLLM_SPLIT` the plan is sized in
 proportion to each card's free VRAM (works for mixed card sets). There is no
@@ -1102,6 +1108,7 @@ the split path.
 | `KEPLER_CONFIG=FILE` | alternate `kepler.conf` path |
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | LLM/ASR/TTS device placement |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | `serve` resident-pool budgets |
+| `KEPLER_ENGINE_WORKERS=N`, `KEPLER_ENGINE_DEVICES=0,1` | engine replica count (1..8) and CUDA device list for round-robin pinning (default one unpinned worker; `--devices` without `--workers` sets workers to the number of entries) |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | chat config path and session journal directory |
 | `KEPLER_TABS_DIR=DIR` | where `tabs.state` lives (default: beside the session journals) |
 | `KEPLER_CHAT_BIN=PATH` | `chat` executable for background queue tasks and the session worker (default: sibling `chat`) |

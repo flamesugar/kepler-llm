@@ -157,8 +157,10 @@ size_t need = m.state_bytes();       // оценка памяти под сес�
 `include/mcp.h` / `src/mcp.c` (stdio и Streamable HTTP), также только для
 фронтенда. Транспорт «супервизор ↔ воркер» и пул моделей —
 `include/engine_rpc.h`, `engine_client.h`, `engine_worker.h`,
-`gpu_pool.h`; они используются `kepler start`/`serve` и не входят в
-публичный `kepler.h`.
+`gpu_pool.h`; они остаются внутренним слоем (публичный `kepler.h` их не
+включает). Пул HTTP-реплик движка (`kepler serve start --workers/--devices`)
+устроен проще: супервизор сам запускает несколько `serve` и балансирует
+запросы по HTTP.
 
 ## Ограничения
 
