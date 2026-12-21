@@ -3494,7 +3494,7 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             // remainder never falls back to the scalar tail kernel.
             int64_t Lpad = (Lout + 15) & ~(int64_t)15;
             size_t CK = (size_t)C * (size_t)K;
-            float *Bmat = calloc(CK * (size_t)Lpad, sizeof *Bmat);
+            float *Bmat = malloc(CK * (size_t)Lpad * sizeof *Bmat);
             float *Tout = Lpad != Lout ? malloc((size_t)M * (size_t)Lpad * sizeof *Tout) : NULL;
             if (Bmat && (Lpad == Lout || Tout)) {
                 for (int64_t nn = 0; nn < N; nn++) {
@@ -3507,9 +3507,17 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                             int64_t s = p0 - k;
                             int64_t l0 = s > 0 ? s : 0;
                             int64_t l1 = s + L < Lout ? s + L : Lout;
-                            if (l1 > l0)
+                            if (l1 <= l0) {
+                                memset(row, 0, (size_t)Lpad * sizeof *row);
+                            } else {
+                                if (l0 > 0)
+                                    memset(row, 0, (size_t)l0 * sizeof *row);
                                 memcpy(row + l0, src + (l0 - s),
                                        (size_t)(l1 - l0) * sizeof *row);
+                                if (l1 < Lpad)
+                                    memset(row + l1, 0,
+                                           (size_t)(Lpad - l1) * sizeof *row);
+                            }
                         }
                     }
                     float *On = O + (size_t)nn * (size_t)M * (size_t)Lout;

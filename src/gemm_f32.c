@@ -204,7 +204,7 @@ typedef struct {
     const float *A, *B;
     float *C;
     int M, K, N;
-    int coltiles;
+    int coltiles, g;
 } NnFastJob;
 
 #define NN_FAST_MR 4
@@ -228,10 +228,10 @@ static void nn_fast_tile_scalar(const NnFastJob *j, int r0, int mr,
 
 static void nn_fast_worker_scalar(void *arg, int task) {
     const NnFastJob *j = arg;
-    int p0 = task * NN_FAST_G;
+    int p0 = task * j->g;
     int c0 = p0 * NN_FAST_NR;
     int panels = j->coltiles - p0;
-    if (panels > NN_FAST_G) panels = NN_FAST_G;
+    if (panels > j->g) panels = j->g;
     int nc = panels * NN_FAST_NR;
     if (c0 + nc > j->N) nc = j->N - c0;
     nn_fast_tile_scalar(j, 0, j->M, c0, nc);
@@ -397,10 +397,10 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
 
 static void nn_fast_worker_avx(void *arg, int task) {
     const NnFastJob *j = arg;
-    int p0 = task * NN_FAST_G;
+    int p0 = task * j->g;
     int c0 = p0 * NN_FAST_NR;
     int panels = j->coltiles - p0;
-    if (panels > NN_FAST_G) panels = NN_FAST_G;
+    if (panels > j->g) panels = j->g;
     int full = panels;
     if (c0 + full * NN_FAST_NR > j->N) full--;
     if (full > 0) nn_fast_accum_avx(j, c0, full);
@@ -412,10 +412,10 @@ static void nn_fast_worker_avx(void *arg, int task) {
 
 static void nn_fast_worker_avx2(void *arg, int task) {
     const NnFastJob *j = arg;
-    int p0 = task * NN_FAST_G;
+    int p0 = task * j->g;
     int c0 = p0 * NN_FAST_NR;
     int panels = j->coltiles - p0;
-    if (panels > NN_FAST_G) panels = NN_FAST_G;
+    if (panels > j->g) panels = j->g;
     int full = panels;
     if (c0 + full * NN_FAST_NR > j->N) full--;
     if (full > 0) nn_fast_accum_avx2(j, c0, full);
@@ -436,7 +436,15 @@ void gemm_f32_nn_fast(const float *A, int M, int K,
     NnFastJob j;
     j.A = A; j.B = B; j.C = C; j.M = M; j.K = K; j.N = N;
     j.coltiles = (N + NN_FAST_NR - 1) / NN_FAST_NR;
-    int groups = (j.coltiles + NN_FAST_G - 1) / NN_FAST_G;
+    // Two panels per task reuse each A tile better, but on small N the
+    // coarser tasks leave workers idle. Pick G=2 only when it does not
+    // increase the worst per-worker panel count (g * ceil(groups / nt)).
+    int nt = par_threads();
+    int g2 = (j.coltiles + 1) / 2;
+    int g2_cost = 2 * ((g2 + nt - 1) / nt);
+    int g1_cost = (j.coltiles + nt - 1) / nt;
+    j.g = (j.coltiles > 1 && g2_cost <= g1_cost) ? 2 : 1;
+    int groups = (j.coltiles + j.g - 1) / j.g;
 #ifdef NT_HAVE_AVX2
     if (qf_isa_at_least(QF_ISA_AVX2)) {
         par_run(groups, nn_fast_worker_avx2, &j);
