@@ -1751,6 +1751,35 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     size_t batches = 1;
     for (int i = 0; i < bd; i++) batches *= (size_t)od[i];
 
+    // [B..., M, K] * [K, N] with a scalar/broadcast B and a non-broadcast A
+    // is one flat [B*M, K] * [K, N] product. The acoustic duration predictor
+    // runs this as hundreds of [1,128] * [128,384] batches; flattening lets
+    // the tiled GEMM handle it in one call and use both cores.
+    if (!isdbl && batches > 1) {
+        int aflat = abd == bd, bsame = 1;
+        for (int i = 0; i < bd && aflat; i++)
+            if (A->dim[i] != od[i]) aflat = 0;
+        for (int i = 0; i < bbd; i++)
+            if (B->dim[i] != 1) bsame = 0;
+        if (aflat && bsame) {
+            int64_t Mf = (int64_t)batches * M;
+            if (Mf <= INT32_MAX) {
+                const float *Ap = fp(A);
+                const float *Bp = fp(B);
+                float *Op = fw(o);
+                if ((double)Mf * K * N >= 100000.0)
+                    gemm_f32_nn_fast(Ap, (int)Mf, (int)K, Bp, (int)N, Op);
+                else
+                    gemm_f32_nn(Ap, (int)Mf, (int)K, Bp, (int)N, Op, NULL);
+                if (ox_map_put(x, n->outputs[0], o)) {
+                    ox_ot_release(o);
+                    return ox_fail(err, cap, "out of memory");
+                }
+                return 0;
+            }
+        }
+    }
+
     for (size_t bt = 0; bt < batches; bt++) {
         size_t ai, bi;
         bcast_batch_offsets(bt, bd, od, A, abd, B, bbd, &ai, &bi);

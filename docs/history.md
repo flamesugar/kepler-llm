@@ -4,6 +4,15 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — batched MatMul [B,1,K]×[K,N] одним плоским GEMM
+
+- `src/onnx_exec_cpu.c`: если у `MatMul` батчевый `A` без broadcast и `B`
+  без батча, все батчи `[B...,M,K]×[K,N]` сворачиваются в один
+  `[B*M,K]×[K,N]` и уходят в tiled `gemm_f32_nn_fast`. Acoustic duration
+  predictor делал сотни `[1,128]×[128,384]` отдельными вызовами мелкого
+  `gemm_f32_nn` (35+ мс); acoustic ~160 → ~107 мс, синтез ~0,93–0,98 с
+  (RTF ~0,27–0,28); waveform ±19/32768; `make test-fast` 70/70.
+
 ## 2026-12-22 — выделение пула без обнуления для пишущих операторов
 
 - `src/onnx_exec.c`/`src/onnx_exec_internal.h`: `ox_ot_new_raw` — буфер из
