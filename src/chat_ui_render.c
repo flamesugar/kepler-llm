@@ -784,6 +784,14 @@ void cui_render_locked(ChatUI *u) {
         o_printf(&o, "\x1b[1;1H");
         o_puts(&o, "  " C_BOLD C_ACCENT "\xe2\x97\x86 kepler" C_RESET C_BG1
                     C_DIM " chat" C_RESET C_BG1);
+        if (u->tabs[0]) {
+            int tc = w - 30;
+            if (tc > 0) {
+                o_puts(&o, C_BG1 C_ACCENT "  [");
+                o_text(&o, u->tabs, strlen(u->tabs), tc);
+                o_puts(&o, "]" C_RESET C_BG1);
+            }
+        }
         if (u->cwd[0]) {
             int rc = text_cols(u->cwd, strlen(u->cwd));
             int maxc = w - 24;

@@ -35,6 +35,8 @@ typedef struct ChatAsync {
     int req_ctx;
     char **q;
     int qn, qcap;
+    int lock_fd;                // <journal>.run.lock held while the worker owns the tab
+    int lock_ok;
     double load_t0, turn_t0;
 } ChatAsync;
 
@@ -48,8 +50,45 @@ int chat_async_in_worker(void) { return t_in_worker; }
 
 static void queue_path(Chat *c, char *out, size_t cap) {
     out[0] = 0;
-    const char *p = c->log ? slog_path(c->log) : NULL;
+    const char *p = NULL;
+    chat_lock();
+    if (c->log) p = slog_path(c->log);
     if (p && *p) snprintf(out, cap, "%s.queue", p);
+    chat_unlock();
+}
+
+// Path of the journal this TUI worker is attached to (empty when none).
+static int current_journal(Chat *c, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    const char *p = NULL;
+    chat_lock();
+    if (c->log) p = slog_path(c->log);
+    if (p && *p && out && cap) snprintf(out, cap, "%s", p);
+    chat_unlock();
+    return p && *p ? 0 : -1;
+}
+
+// A parked turn waits for the user to approve or deny it; the worker never
+// blocks on stdin from its background thread.
+static int park_waiting(Chat *c) {
+    char jp[PATH_MAX];
+    if (current_journal(c, jp, sizeof jp) != 0) return 0;
+    return session_park_pending(jp) && !session_allow_pending(jp);
+}
+
+// Caller holds a->mtx.
+static void q_push_front_locked(ChatAsync *a, char *line) {
+    if (!a || !line) return;
+    if (a->qn == a->qcap) {
+        int nc = a->qcap ? a->qcap * 2 : 8;
+        char **v = realloc(a->q, sizeof *v * (size_t)nc);
+        if (!v) { free(line); return; }
+        a->q = v;
+        a->qcap = nc;
+    }
+    memmove(a->q + 1, a->q, sizeof *a->q * (size_t)a->qn);
+    a->q[0] = line;
+    a->qn++;
 }
 
 static void q_escape(FILE *f, const char *s) {
@@ -220,10 +259,34 @@ static void *worker_fn(void *arg) {
     ChatAsync *a = c->async;
     t_in_worker = 1;
     pthread_mutex_lock(&a->mtx);
+    // Own the journal before touching its queue: another attached TUI or a
+    // background session worker may still be finishing a turn for this tab.
+    while (!a->exit && !a->lock_ok) {
+        char jp[PATH_MAX];
+        if (current_journal(c, jp, sizeof jp) != 0) {
+            // No journal (persistence disabled): nothing to serialize on.
+            a->lock_fd = -1;
+            a->lock_ok = 1;
+            break;
+        }
+        int fd = session_lock_try(jp);
+        if (fd >= 0) { a->lock_fd = fd; a->lock_ok = 1; break; }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100 * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&a->cv, &a->mtx, &ts);
+    }
+    if (!a->lock_ok) {
+        pthread_mutex_unlock(&a->mtx);
+        t_in_worker = 0;
+        return NULL;
+    }
     for (;;) {
-        while (!a->exit && !a->have_req && a->qn == 0 && !a->apply)
+        while (!a->exit && !a->have_req && !a->apply &&
+               (a->qn == 0 || park_waiting(c) || !chat_model_ready(c)))
             pthread_cond_wait(&a->cv, &a->mtx);
-        if (a->exit && !a->have_req && a->qn == 0) {
+        if (a->exit) {
             if (a->apply) { a->apply = 0; a->busy = 0; }
             break;
         }
@@ -233,7 +296,8 @@ static void *worker_fn(void *arg) {
             pthread_mutex_unlock(&a->mtx);
             apply_pending(c);
             pthread_mutex_lock(&a->mtx);
-            a->busy = a->qn > 0 || a->have_req;
+            a->busy = a->have_req || a->apply ||
+                      (a->qn > 0 && !park_waiting(c) && chat_model_ready(c));
             continue;
         }
         if (a->have_req) {
@@ -255,6 +319,9 @@ static void *worker_fn(void *arg) {
 
             loading_ui(c, NULL);
             if (ok == 0) {
+                // A tab restored from tabs.state showed its journal read-only
+                // so far; once the model is up, rebuild its history and KV.
+                if (c->initial_journal[0]) resume_initial_session(c);
                 if (c->log) { chat_lock(); journal_meta_write(c); chat_unlock(); }
                 char mn[128];
                 model_short_name(c->model, mn, sizeof mn);
@@ -279,10 +346,11 @@ static void *worker_fn(void *arg) {
             }
             pthread_mutex_lock(&a->mtx);
             a->loading = 0;
-            a->busy = a->qn > 0 || a->have_req;
+            a->busy = a->have_req || a->apply ||
+                      (a->qn > 0 && !park_waiting(c) && chat_model_ready(c));
             continue;
         }
-        if (a->qn > 0) {
+        if (a->qn > 0 && !park_waiting(c) && chat_model_ready(c)) {
             char *line = a->q[0];
             memmove(a->q, a->q + 1, sizeof *a->q * (size_t)(a->qn - 1));
             a->qn--;
@@ -292,6 +360,11 @@ static void *worker_fn(void *arg) {
             a->turn_t0 = now_ms();
             pthread_mutex_unlock(&a->mtx);
 
+            char jp[PATH_MAX];
+            current_journal(c, jp, sizeof jp);
+            long long jsz = session_journal_size(c);
+            snprintf(c->park_message, sizeof c->park_message, "%s", line);
+            c->parked = 0;
             g_intr = 0;
             g_esc_armed_ms = 0;
             if (chat_model_ready(c))
@@ -299,20 +372,40 @@ static void *worker_fn(void *arg) {
             else
                 chat_log("[%s]\n", trc("no model loaded yet: /model or /settings",
                                          "модель ещё не загружена: /model или /settings"));
-            free(line);
+            int parked = c->parked;
+            pthread_mutex_lock(&a->mtx);
+            if (parked) {
+                // Discard the partial turn so it restarts cleanly after the
+                // approval, and put its message back at the queue head.
+                if (jsz >= 0 && jp[0]) session_rollback(c, jp, jsz);
+                q_push_front_locked(a, line);
+                queue_save(c);
+            } else {
+                // A stopped turn is dropped; messages queued behind it stay
+                // persisted beside the journal for the next start.
+                free(line);
+            }
+            c->parked = 0;
             g_intr = 0;
             g_esc_armed_ms = 0;
-
-            pthread_mutex_lock(&a->mtx);
             a->turn = 0;
-            a->busy = a->qn > 0 || a->have_req || a->apply;
+            a->busy = a->have_req || a->apply ||
+                      (a->qn > 0 && !park_waiting(c) && chat_model_ready(c));
             continue;
         }
         a->busy = 0;
+        // A parked turn or missing model leaves nothing to do until the user
+        // acts; wait for a cond signal rather than spinning on the file.
+        if (!a->exit && a->qn > 0)
+            pthread_cond_wait(&a->cv, &a->mtx);
     }
     a->busy = 0;
     a->started = 0;
+    int lfd = a->lock_fd;
+    a->lock_fd = -1;
+    a->lock_ok = 0;
     pthread_mutex_unlock(&a->mtx);
+    session_lock_release(lfd);
     t_in_worker = 0;
     return NULL;
 }
@@ -350,16 +443,16 @@ void chat_async_stop(Chat *c) {
     if (!a) return;
     pthread_mutex_lock(&a->mtx);
     a->exit = 1;
-    for (int i = 0; i < a->qn; i++) free(a->q[i]);
-    a->qn = 0;
     a->have_req = 0;
     a->apply = 0;
     pthread_cond_broadcast(&a->cv);
     pthread_mutex_unlock(&a->mtx);
     g_intr = 1;                 // interrupt a running generation
     pthread_join(a->thr, NULL);
-    // Queued messages are persisted beside the journal; they survive a
-    // clean exit or crash and resume on the next start of the same session.
+    // Queued messages stay in a->q until the worker exits; an interrupted
+    // turn puts its own message back at the front, and the whole queue is
+    // already persisted beside the journal for the next start.
+    for (int i = 0; i < a->qn; i++) free(a->q[i]);
     free(a->q);
     pthread_mutex_destroy(&a->mtx);
     pthread_cond_destroy(&a->cv);
@@ -376,10 +469,9 @@ int chat_async_queue_reload(Chat *c) {
     a->qn = 0;
     queue_load(c);
     int n = a->qn;
-    if (n > 0) {
-        a->busy = 1;
-        pthread_cond_signal(&a->cv);
-    }
+    a->busy = a->have_req || a->apply ||
+              (n > 0 && !park_waiting(c) && chat_model_ready(c));
+    pthread_cond_broadcast(&a->cv);
     pthread_mutex_unlock(&a->mtx);
     return n;
 }
@@ -435,12 +527,30 @@ void chat_async_request_apply(Chat *c) {
 }
 
 int chat_async_busy(const Chat *c) {
-    ChatAsync *a = c ? c->async : NULL;
+    ChatAsync *a = c ? (ChatAsync *)c->async : NULL;
     if (!a) return 0;
     pthread_mutex_lock(&a->mtx);
-    int b = a->busy || a->loading || a->turn || a->have_req || a->qn > 0 || a->apply;
+    int b = a->loading || a->turn || a->have_req || a->apply ||
+            (a->qn > 0 && !park_waiting((Chat *)c) && chat_model_ready((Chat *)c));
     pthread_mutex_unlock(&a->mtx);
     return b;
+}
+
+int chat_async_parked(const Chat *c) {
+    ChatAsync *a = c ? (ChatAsync *)c->async : NULL;
+    if (!a) return park_waiting((Chat *)c);
+    pthread_mutex_lock(&a->mtx);
+    int p = park_waiting((Chat *)c);
+    pthread_mutex_unlock(&a->mtx);
+    return p;
+}
+
+void chat_async_resume(Chat *c) {
+    ChatAsync *a = c ? c->async : NULL;
+    if (!a) return;
+    pthread_mutex_lock(&a->mtx);
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mtx);
 }
 
 int chat_async_loading(const Chat *c) {
@@ -489,6 +599,8 @@ void chat_async_status(Chat *c) {
         pthread_mutex_unlock(&a->mtx);
         state = loading ? "loading" : turn ? "generating" : (qn > 0 ? "queued" : "idle");
     }
+    int parked = chat_async_parked(c);
+    if (parked && !loading && !turn) state = "waiting";
     char cmodel[PATH_MAX] = "";
     int ready, pos, cctx, mode, eport;
     const char *backend;
@@ -509,6 +621,16 @@ void chat_async_status(Chat *c) {
              eport > 0 ? " · engine" : "");
     if (eport > 0) chat_log(" port %d", eport);
     chat_log("\n");
+    if (parked) {
+        char jp[PATH_MAX];
+        SessionPark pk;
+        if (current_journal(c, jp, sizeof jp) == 0 &&
+            session_park_load(jp, &pk) == 1)
+            chat_log("[status] waiting for approval: %s (/approve or /deny)\n",
+                     pk.tool);
+        else
+            chat_log("[status] waiting for approval (/approve or /deny)\n");
+    }
     if (loading) {
         char rmn[128];
         model_short_name(qmodel[0] ? qmodel : cmodel, rmn, sizeof rmn);

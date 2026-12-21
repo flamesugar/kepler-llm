@@ -39,6 +39,7 @@ struct ChatUI {
     int ctx;
     int ctx_used;
     char title[160];
+    char tabs[512];
     CuiMcp mcp[CUI_MAX_MCP];
     int nmcp;
     char cwd[160];

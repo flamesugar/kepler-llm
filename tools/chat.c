@@ -232,6 +232,14 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
+        else if (!strcmp(a, "--session-worker")) {
+            if (!v[0] || strlen(v) >= sizeof c.session_worker) {
+                fprintf(stderr, "chat: --session-worker needs a journal path\n");
+                return 1;
+            }
+            snprintf(c.session_worker, sizeof c.session_worker, "%s", v);
+            i++;
+        }
         else if (!strcmp(a, "--image"))                         { image_path = v; i++; }
         else if (!strcmp(a, "--file") && n_attach < (int)(sizeof attach_files / sizeof attach_files[0]))
                                                                 { attach_files[n_attach++] = v; i++; }
@@ -287,6 +295,22 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown argument: %s\n", a); usage(argv[0]); return 1; }
     }
 
+    // Background session worker: continue the journal's model/context from
+    // its metadata when present, so a restored tab runs with the settings
+    // the conversation was saved with.
+    int session_worker = c.session_worker[0] != 0;
+    char wmodel[PATH_MAX] = "";
+    if (session_worker) {
+        SlogMeta wm;
+        if (slog_meta_read(c.session_worker, &wm) == 0) {
+            if (wm.model[0] && strlen(wm.model) < sizeof wmodel) {
+                snprintf(wmodel, sizeof wmodel, "%s", wm.model);
+                model = wmodel;
+            }
+            if (wm.ctx > 1) ctx = wm.ctx;
+        }
+    }
+
     // Reflect command-line overrides in the settings struct, so the panel
     // shows what this session actually uses.
     g_lang_ru = !strcmp(c.cfg.lang, "ru");
@@ -337,12 +361,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int interactive = c.cfg.hands_free ? 1
-                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin)))));
+    int interactive = session_worker ? 0
+                    : (c.cfg.hands_free ? 1
+                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))))));
     // The full-screen interactive chat always opens first and lets a worker
     // thread open the model; non-TTY, one-shot, voice and hands-free paths
     // keep the synchronous startup below.
-    int async_tui = interactive && !mic_on && !c.cfg.hands_free &&
+    int async_tui = interactive && !session_worker && !mic_on && !c.cfg.hands_free &&
                     !image_path && !want_json && !want_quiet &&
                     isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     c.kc = kc;
@@ -362,6 +387,9 @@ int main(int argc, char **argv) {
         if (async_tui) {
             // The TUI opens without a model; its picker can be closed and
             // reopened with /model instead of exiting the process.
+        } else if (session_worker) {
+            fprintf(stderr, "chat: --session-worker: no model for this session\n");
+            return 1;
         } else if (!model_picker_startup(kc.model_dir, NULL, picked, sizeof picked)) {
             fprintf(stderr, "chat: no model selected\n"
                             "      use -m PATH, set KLLM_MODEL, or run `kepler chat <model>`\n");
@@ -471,6 +499,21 @@ int main(int argc, char **argv) {
         char layout[128];
         kc_place_layout(resolved_place, layout, sizeof layout);
         chat_log("[place: %s (%s)]\n", resolved_place, layout);
+    }
+
+    if (session_worker) {
+        // Continue the tab's journal: open it, rebuild the live history/KV,
+        // then drain the per-session queue until empty, parked or stopped.
+        c.repl = 1;
+        c.park_on = 1;
+        snprintf(c.initial_journal, sizeof c.initial_journal, "%s",
+                 c.session_worker);
+        history_open(&c);
+        if (chat_model_ready(&c)) resume_initial_session(&c);
+        session_worker_run(&c);
+        history_close(&c);
+        exit_code = 0;
+        goto done;
     }
 
     if (!interactive) {
@@ -594,6 +637,7 @@ int main(int argc, char **argv) {
 done:
     chat_speak_shutdown();
     ngram_report(&c);
+    chat_tabs_free(&c);
     history_close(&c);
     hist_clear(&c);
     free(c.h_role); free(c.h_text);

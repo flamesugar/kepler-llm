@@ -64,6 +64,7 @@
     {"bin": "tests/test_snapshot_api"},
     {"bin": "tests/test_chat_engine"},
     {"bin": "tests/test_chat_async"},
+    {"bin": "tests/test_session_tabs"},
     {"bin": "tests/test_voice_cli"},
     {"bin": "tests/test_kepler_cpp"},
     {"bin": "tests/test_gemm_f32", "name": "test_gemm_f32 (sse41)", "env": {"KLLM_CPU_ISA": "sse41"}},

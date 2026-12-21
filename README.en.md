@@ -683,6 +683,20 @@ once and hands model/ctx changes to the worker when it is free. `/model`
 and `/ctx` in the TUI also schedule a background load/reload without
 blocking the screen; on failure the model, ctx and `chat.conf` roll back.
 
+Session tabs survive closing the TUI: the set of open tabs and the active
+one live in `tabs.state` beside the journals and are restored on the next
+start (the active tab is shown immediately and its history is rebuilt once
+the model loads). `/tab new`, `/tab N`, `/tab close [N]` and `/tabs` manage
+tabs; the title bar marks the active tab with `*`, a parked approval with
+`!` and a queued message with `+`. Background `chat --session-worker
+<journal>` processes keep draining each journal's queue
+(`<journal>.queue`): they start when the TUI exits or a tab is switched,
+hold `<journal>.run.lock` (one worker per journal) and do not start for a
+parked tab. When a tool needs approval the turn parks in `<journal>.park`,
+the message goes back to the head of the queue and the tab is marked `!`;
+`/approve` writes a one-shot `<journal>.allow` and wakes the worker, `/deny`
+drops the park, the approval and the queued message.
+
 Conversations are journaled on disk: `/sessions` lists saved sessions and
 `/resume` continues one (the KV snapshot next to the journal avoids
 re-prefill; `KLLM_CHAT_SNAP=0` disables snapshots, `/sessions clean` removes
@@ -1082,6 +1096,8 @@ the split path.
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | LLM/ASR/TTS device placement |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | `serve` resident-pool budgets |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | chat config path and session journal directory |
+| `KEPLER_TABS_DIR=DIR` | where `tabs.state` lives (default: beside the session journals) |
+| `KEPLER_CHAT_BIN=PATH` | `chat` executable for background queue tasks and the session worker (default: sibling `chat`) |
 | `KLLM_UPDATE_CHECK=0` | do not check GitHub for new releases on chat start |
 | `KEPLER_UPDATE_URL=URL` | alternate release feed URL for the update check |
 | `KLLM_MCP_CONFIG=FILE` | `mcp.conf` path |

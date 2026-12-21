@@ -18,6 +18,8 @@
 #include "remote.h"
 #include "mcp.h"
 #include "tool_guard.h"
+#include "session_tabs.h"
+#include <limits.h>
 #include <signal.h>
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
@@ -101,6 +103,16 @@ typedef struct {
     char active_place[16];       // last place profile applied in this process
     struct ChatAsync *async;
     int async_tui;               // interactive full-screen UI with worker thread
+
+    // Session tabs, parked tool approvals and the background session worker
+    // (tools/chat_tabs.c, src/session_tabs.c).
+    SessionTabSet *tabs;         // open tabs restored from tabs.state
+    char initial_journal[PATH_MAX]; // journal to open on start (restored tab)
+    int park_on;                 // park ask-level calls instead of prompting
+    int parked;                  // current turn stopped for tool approval
+    char park_tool[SESSION_PARK_TOOL]; // one-shot tool approved by /approve
+    char park_message[SESSION_PARK_MSG]; // user message of the parked turn
+    char session_worker[PATH_MAX]; // --session-worker JOURNAL: drain queue
 } Chat;
 
 
@@ -234,8 +246,24 @@ int  chat_async_loading(const Chat *c);
 int  chat_async_turn_busy(const Chat *c);
 int  chat_async_in_worker(void);
 int  chat_async_queue_len(const Chat *c);
+int  chat_async_parked(const Chat *c);
 void chat_async_status(Chat *c);
 void chat_status_command(Chat *c);
+void chat_async_resume(Chat *c);   // approval/deny: wake a parked worker
+
+// Session tabs, /approve, /deny and the background session worker
+// (tools/chat_tabs.c).
+void chat_tabs_prestart(Chat *c);  // load tabs; restore active journal path
+void chat_tabs_sync(Chat *c);      // current journal becomes active tab
+void chat_tabs_update(Chat *c);    // refresh the TUI tab bar
+void chat_tabs_command(Chat *c, const char *arg);
+int  chat_tabs_resume(Chat *c, const char *arg);
+int  resume_find_path(const char *arg, char *out, size_t cap);
+void chat_approve_command(Chat *c);
+void chat_deny_command(Chat *c);
+void chat_tabs_on_exit(Chat *c);   // hand queued tabs to the runtime
+void chat_tabs_free(Chat *c);
+int  session_worker_run(Chat *c);
 
 // Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
 void history_open(Chat *c);
@@ -252,6 +280,10 @@ void journal_meta_write(Chat *c);
 void sessions_command(Chat *c, const char *arg);
 void sessions_auto_prune(Chat *c);
 int  resume_session(Chat *c, char *arg);
+int  resume_session_ex(Chat *c, char *arg, int quiet);
+int  resume_initial_session(Chat *c);
+int  session_rollback(Chat *c, const char *path, long long size);
+long long session_journal_size(Chat *c);
 void snapshot_save(Chat *c);
 void snapshot_maybe_save(Chat *c);
 void snapshot_forget(Chat *c);
@@ -263,6 +295,7 @@ extern int g_raw_on;
 extern unsigned char g_in[4096];
 extern size_t g_in_n, g_in_i;
 extern int g_mouse_b, g_mouse_x, g_mouse_y, g_mouse_release;
+extern void (*g_tui_idle)(void);   // periodic hook while waiting for keys
 extern int g_mouse_drag, g_mouse_drag_x, g_mouse_drag_y;
 extern CuiHit g_mouse_drag_hit;
 extern int g_mouse_drag_item;

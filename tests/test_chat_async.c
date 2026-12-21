@@ -51,6 +51,9 @@
 #define run_turn              test_async_run_turn
 #define chat_open_model       test_async_open_model_fn
 #define chat_engine_reload    test_async_engine_reload
+#define session_journal_size  test_async_journal_size
+#define session_rollback      test_async_rollback
+#define resume_initial_session test_async_resume_initial
 
 static double now_ms(void) {
     struct timespec ts;
@@ -160,6 +163,12 @@ int chat_open_model(Chat *c, const char *model, int ctx, char *err, size_t errca
     c->model = strdup(model ? model : "");
     return 0;
 }
+
+long long session_journal_size(Chat *c) { (void)c; return -1; }
+int session_rollback(Chat *c, const char *path, long long size) {
+    (void)c; (void)path; (void)size; return 0;
+}
+int resume_initial_session(Chat *c) { (void)c; return 0; }
 
 int chat_engine_reload(Chat *c, const char *model, int ctx) {
     snprintf(g_reload_model, sizeof g_reload_model, "%s", model ? model : "");

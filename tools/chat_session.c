@@ -95,14 +95,21 @@ void history_render(Chat *c) {
 void history_open(Chat *c) {
     if (!c->repl || c->log || !c->cfg.log) return;
     chat_lock();
-    c->log = slog_open(NULL);
+    // A restored tab or the background session worker opens the journal it
+    // was given instead of creating a fresh one.
+    int is_new = 1;
+    if (c->initial_journal[0]) {
+        is_new = access(c->initial_journal, F_OK) != 0;
+        c->log = slog_open_path(c->initial_journal);
+    }
+    if (!c->log) { c->log = slog_open(NULL); is_new = 1; }
     if (!c->log) { chat_unlock(); return; }
     const char *v = getenv("KLLM_CHAT_PAGE");
     int page = v && *v ? atoi(v) : 0;
     if (page >= 2 && page <= 5000) c->page = page;
     c->paged = 0;
     c->view_end = slog_count(c->log);
-    journal_meta_write(c);
+    if (is_new) journal_meta_write(c);
     if (c->cfg.keep_auto) sessions_auto_prune(c);
     chat_unlock();
 }

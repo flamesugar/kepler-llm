@@ -326,6 +326,17 @@ void cui_set_title(ChatUI *u, const char *title) {
     pthread_mutex_unlock(&u->mtx);
 }
 
+void cui_set_tabs(ChatUI *u, const char *tabs) {
+    if (!u) return;
+    const char *t = tabs ? tabs : "";
+    pthread_mutex_lock(&u->mtx);
+    if (strcmp(u->tabs, t) != 0) {
+        snprintf(u->tabs, sizeof u->tabs, "%s", t);
+        cui_render_locked(u);
+    }
+    pthread_mutex_unlock(&u->mtx);
+}
+
 void cui_set_context_used(ChatUI *u, int used) {
     if (!u) return;
     if (used < 0) used = 0;

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.3.0"
@@ -606,9 +607,36 @@ static int snap_error_stale(const char *err) {
     return err && (strstr(err, "HTTP 404") || strstr(err, "HTTP 409"));
 }
 
-int resume_session(Chat *c, char *arg) {
+// Resolve a /resume argument (1-based index from /sessions or a journal
+// path/name) to a journal path. Returns 1 when a path was produced.
+int resume_find_path(const char *arg, char *out, size_t cap) {
+    if (!arg || !*arg || !out || cap == 0) return 0;
+    out[0] = 0;
+    SessionEntry *v = NULL;
+    int nv = session_list(&v);
+    char *end = NULL;
+    long idx = strtol(arg, &end, 10);
+    if (end && *end == 0 && idx >= 1) {
+        int ok = idx <= nv;
+        if (ok) snprintf(out, cap, "%s", v[idx - 1].path);
+        free(v);
+        return ok;
+    }
+    free(v);
+    struct stat st;
+    if (stat(arg, &st) == 0) {
+        snprintf(out, cap, "%s", arg);
+        return 1;
+    }
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) != 0) return 0;
+    if (snprintf(out, cap, "%s/%s", dir, arg) >= (int)cap) return 0;
+    return 1;
+}
+
+int resume_session_ex(Chat *c, char *arg, int quiet) {
     if (!*arg) {
-        chat_log("[usage: /resume N|PATH   (see /sessions)]\n");
+        if (!quiet) chat_log("[usage: /resume N|PATH   (see /sessions)]\n");
         return 0;
     }
     char path[PATH_MAX] = "";
@@ -618,7 +646,7 @@ int resume_session(Chat *c, char *arg) {
     long idx = strtol(arg, &end, 10);
     if (end && *end == 0 && idx >= 1) {
         if (idx > nv) {
-            chat_log("[resume: %s %ld; /sessions %s %d]\n",
+            if (!quiet) chat_log("[resume: %s %ld; /sessions %s %d]\n",
                      trc("no session", "нет сессии"), idx,
                      trc("lists", "показывает"), nv);
             free(v);
@@ -633,7 +661,7 @@ int resume_session(Chat *c, char *arg) {
             char dir[PATH_MAX];
             if (slog_default_dir(dir, sizeof dir) != 0 ||
                 snprintf(path, sizeof path, "%s/%s", dir, arg) >= (int)sizeof path) {
-                chat_log("[resume: %s]\n", trc("bad path", "неверный путь"));
+                if (!quiet) chat_log("[resume: %s]\n", trc("bad path", "неверный путь"));
                 free(v);
                 return 0;
             }
@@ -641,14 +669,14 @@ int resume_session(Chat *c, char *arg) {
     }
     free(v);
     if (c->log && !strcmp(slog_path(c->log), path)) {
-        chat_log("[resume: %s]\n", trc("this session is already open",
+        if (!quiet) chat_log("[resume: %s]\n", trc("this session is already open",
                                        "эта сессия уже открыта"));
         return 0;
     }
 
     SessionLog *l = slog_open_path(path);
     if (!l) {
-        chat_log("[resume: %s %s]\n", trc("cannot open", "не удалось открыть"), path);
+        if (!quiet) chat_log("[resume: %s %s]\n", trc("cannot open", "не удалось открыть"), path);
         return 0;
     }
     int n = slog_count(l);
@@ -657,7 +685,7 @@ int resume_session(Chat *c, char *arg) {
     int have_meta = slog_meta_read(path, &jm) == 0;
     if (have_meta) {
         if (jm.ctx > 0 && jm.ctx != ctx)
-            chat_log("[resume: %s %d, %s %d]\n",
+            if (!quiet) chat_log("[resume: %s %d, %s %d]\n",
                      trc("saved with ctx", "сохранена с ctx"), jm.ctx,
                      trc("now", "сейчас"), ctx);
         if (jm.model[0] && c->model && strcmp(jm.model, c->model)) {
@@ -665,7 +693,7 @@ int resume_session(Chat *c, char *arg) {
             model_short_name(jm.model, a, sizeof a);
             model_short_name(c->model, b, sizeof b);
             if (strcmp(a, b))
-                chat_log("[resume: %s %s, %s %s]\n",
+                if (!quiet) chat_log("[resume: %s %s, %s %s]\n",
                          trc("saved with", "сохранена с"), a,
                          trc("now", "сейчас"), b);
         }
@@ -678,7 +706,7 @@ int resume_session(Chat *c, char *arg) {
         c->view_end = 0;
         c->paged = 0;
         history_render(c);
-        chat_log("[resumed %s (0 msgs)]\n", path);
+        if (!quiet) chat_log("[resumed %s (0 msgs)]\n", path);
         return 1;
     }
 
@@ -691,7 +719,7 @@ int resume_session(Chat *c, char *arg) {
     if (got <= 0) {
         free(m);
         slog_close(l);
-        chat_log("[resume: %s]\n", trc("cannot read the journal", "не читается журнал"));
+        if (!quiet) chat_log("[resume: %s]\n", trc("cannot read the journal", "не читается журнал"));
         return 0;
     }
 
@@ -760,7 +788,7 @@ int resume_session(Chat *c, char *arg) {
         free(ids);
         free(rtext);
         slog_close(l);
-        chat_log("[resume: %s]\n", trc("the saved tail does not fit this context; "
+        if (!quiet) chat_log("[resume: %s]\n", trc("the saved tail does not fit this context; "
                                       "use /ctx with a larger window",
                                       "хвост сессии не влезает в контекст; "
                                       "увеличьте /ctx"));
@@ -843,17 +871,65 @@ int resume_session(Chat *c, char *arg) {
     free(ids);
     free(rtext);
     if (rc != 0)
-        chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
+        if (!quiet) chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
                                        "журнал загружен, но контекст не собран"));
     if (from_snap > 0 && from_snap < k)
-        chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot %d + %d]\n",
+        if (!quiet) chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot %d + %d]\n",
                  path, n, keep, k, from_snap, k - from_snap);
     else if (from_snap > 0)
-        chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot]\n",
+        if (!quiet) chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot]\n",
                  path, n, keep, k);
     else
-        chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
+        if (!quiet) chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
     return 1;
+}
+
+int resume_session(Chat *c, char *arg) { return resume_session_ex(c, arg, 0); }
+
+long long session_journal_size(Chat *c) {
+    const char *p = c && c->log ? slog_path(c->log) : NULL;
+    struct stat st;
+    if (!p || !*p || stat(p, &st) != 0) return -1;
+    return (long long)st.st_size;
+}
+
+// Undo a parked turn: truncate the journal back to `size` and rebuild the
+// live history/KV from the clean journal (silently, as a /resume).
+int session_rollback(Chat *c, const char *path, long long size) {
+    if (!c || !path || !*path || size < 0) return -1;
+    chat_lock();
+    if (c->log) { slog_close(c->log); c->log = NULL; }
+    chat_unlock();
+    if (truncate(path, (off_t)size) != 0) return -1;
+    ctx_clear(c);
+    char arg[PATH_MAX];
+    if (snprintf(arg, sizeof arg, "%s", path) >= (int)sizeof arg) return -1;
+    return resume_session_ex(c, arg, 1) ? 0 : -1;
+}
+
+// After the worker loads the model for a restored tab, rebuild the journal
+// history and KV prefix that were displayed read-only at startup.
+int resume_initial_session(Chat *c) {
+    if (!c || !c->initial_journal[0]) return 0;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s", c->initial_journal);
+    c->initial_journal[0] = 0;
+    chat_lock();
+    if (c->log) { slog_close(c->log); c->log = NULL; }
+    chat_unlock();
+    char arg[PATH_MAX];
+    snprintf(arg, sizeof arg, "%s", path);
+    int rc = resume_session_ex(c, arg, 1);
+    if (rc) {
+        if (ui_on()) history_render(c);
+        return 0;
+    }
+    // Keep a writable journal even when the restore failed, so the queued
+    // turn still has somewhere to append its messages.
+    chat_lock();
+    if (!c->log) c->log = slog_open_path(path);
+    chat_unlock();
+    return -1;
 }
 
 // ---- engine reload over a live session ------------------------------------

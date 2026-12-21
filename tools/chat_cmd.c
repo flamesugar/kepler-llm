@@ -255,7 +255,10 @@ void help(void) {
           "  /save [path]     сохранить диалог в JSON\n"
           "  /sessions        список сохранённых сессий\n"
           "  /sessions clean [days]  старые сессии; с yes — удалить\n"
-          "  /resume N|PATH   продолжить сессию из журнала\n"
+          "  /resume N|PATH   продолжить сессию из журнала (открывает вкладку)\n"
+          "  /tabs            список вкладок сессий (* активная, ! ждёт, + очередь)\n"
+          "  /tab N | new | close [N]  переключить, открыть или закрыть вкладку\n"
+          "  /approve /deny   подтвердить или отклонить припаркованный инструмент\n"
           "  /compact         сжать контекст перед следующим сообщением\n"
           "  /mcp [status|tools|reload|on|off|add engram]  MCP-серверы\n"
           "  /session         суммарная статистика сессии\n"
@@ -302,7 +305,10 @@ void help(void) {
       "  /save [path]     write the conversation as JSON\n"
       "  /sessions        list saved sessions\n"
       "  /sessions clean [days]  list old sessions; add yes to delete\n"
-      "  /resume N|PATH   continue a session from its journal\n"
+      "  /resume N|PATH   continue a session from its journal (opens a tab)\n"
+      "  /tabs            session tabs (* active, ! waits, + queued)\n"
+      "  /tab N | new | close [N]  switch, open or close a tab\n"
+      "  /approve /deny   approve or deny the parked tool call\n"
       "  /compact         compress the context on the next message\n"
       "  /mcp [status|tools|reload|on|off|add engram]  MCP servers\n"
       "  /session         show cumulative session stats\n"
@@ -504,13 +510,23 @@ int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "sessions")) {
         sessions_command(c, arg);
     } else if (!strcmp(cmd, "resume")) {
-        if (resume_session(c, arg) && c->async) {
+        if (c->tabs) {
+            chat_tabs_resume(c, arg);
+        } else if (resume_session(c, arg) && c->async) {
             // Queued messages live beside the journal: resuming that session
             // picks up anything left there and the worker runs it next.
             int n = chat_async_queue_reload(c);
             if (n > 0)
                 chat_log("[%s: %d]\n", trc("queued", "в очереди"), n);
         }
+    } else if (!strcmp(cmd, "tabs")) {
+        chat_tabs_command(c, "");
+    } else if (!strcmp(cmd, "tab")) {
+        chat_tabs_command(c, arg);
+    } else if (!strcmp(cmd, "approve")) {
+        chat_approve_command(c);
+    } else if (!strcmp(cmd, "deny")) {
+        chat_deny_command(c);
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
     } else if (!strcmp(cmd, "settings")) {

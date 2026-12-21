@@ -97,6 +97,8 @@ void cui_set_update(ChatUI *u, const char *version);
 void cui_set_title(ChatUI *u, const char *title);
 void cui_set_context_used(ChatUI *u, int used);
 void cui_set_mcp(ChatUI *u, const CuiMcp *servers, int n);
+// Session tabs shown in the title row, e.g. "1:abc* 2:def!".
+void cui_set_tabs(ChatUI *u, const char *tabs);
 
 // Command palette / picker, shown above the input box. Rows are deliberately
 // short; `detail` is rendered under the list for the selected item.

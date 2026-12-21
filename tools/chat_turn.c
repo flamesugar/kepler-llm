@@ -112,7 +112,36 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
     }
     if (eff == TP_ALLOW) return 1;
     if (c->allow_tools || c->auto_approve) return 1;
+    if (c->park_tool[0] && !strcmp(c->park_tool, name)) {
+        c->park_tool[0] = 0;      // one-shot approval from /approve
+        chat_log("[%s %s]\n", trc("approved once:", "разрешено один раз:"), name);
+        return 1;
+    }
+    const char *jp = c->log ? slog_path(c->log) : NULL;
+    if (jp && *jp && session_allow_check(jp, name)) {
+        chat_log("[%s %s]\n", trc("approved:", "разрешено:"), name);
+        return 1;
+    }
     if (idx >= 0 && idx < 32 && (c->approved & (1u << idx))) return 1;
+    if (c->park_on) {
+        // The background worker never blocks on a keypress: persist the
+        // approval request beside the journal, stop the turn and let the
+        // user answer with /approve or /deny on attach.
+        SessionPark pk;
+        memset(&pk, 0, sizeof pk);
+        snprintf(pk.tool, sizeof pk.tool, "%s", name ? name : "");
+        snprintf(pk.args, sizeof pk.args, "%s", args ? args : "");
+        snprintf(pk.message, sizeof pk.message, "%s", c->park_message);
+        pk.since = (long long)time(NULL);
+        const char *jpg = c->log ? slog_path(c->log) : NULL;
+        if (jpg && *jpg && session_park_save(jpg, &pk) != 0)
+            chat_log("[park: cannot write the approval request]\n");
+        c->parked = 1;
+        chat_log("[%s %s — /approve %s /deny]\n",
+                 trc("waiting for approval:", "ждёт подтверждения:"), name,
+                 trc("or", "или"));
+        return -1;
+    }
     if (!g_raw_on) {
         chat_log("  denied: %s needs approval and there is no TTY (use --allow-tools)\n", name);
         return 0;
@@ -234,6 +263,7 @@ static void headless_fail(HeadlessTurn *out, const char *msg) {
 
 static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     int headless = out != NULL;
+    c->parked = 0;
     if (out) { out->answer = NULL; out->error = NULL; out->failed = 0; }
     int old_headless = g_headless;
     if (headless) g_headless = 1;
@@ -407,7 +437,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             headless_fail(out, "out of memory");
             break;
         }
-        int loop_stop = 0;
+        int loop_stop = 0, parked_abort = 0;
         for (int i = 0; i < tc.n; i++) {
             const char *name = tc.v[i].name ? tc.v[i].name : "";
             const char *args = tc.v[i].args ? tc.v[i].args : "";
@@ -450,21 +480,31 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                              name, mode_name(c->mode));
                 tool_guard_block(c->guard, name, args, res);
                 ui_tool_line("\xe2\x9c\x97 %s (unavailable)", sum ? sum : name);
-            } else if (!approve_tool(c, ti, name, args)) {
-                res = strdup("ERROR: the user denied this tool call.");
-                tool_guard_block(c->guard, name, args, res);
-                ui_tool_line("\xe2\x9c\x97 %s (denied)", sum ? sum : name);
             } else {
-                if (!want_card) ui_tool_line("%s", sum ? sum : name);
-                int shell_id = 0;
-                if (is_cmd && !trivial && ui_on())
-                    shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
-                if (local_tool(name))
-                    ok = agent_tool_run(name, args, &res) == 0;
-                else
-                    ok = mcp_call(c->mcp, name, args, &res) == 0;
-                if (shell_id) cui_shell_end(g_cui, shell_id);
-                ran = 1;
+                int ap = approve_tool(c, ti, name, args);
+                if (ap < 0) {
+                    free(cmdarg);
+                    free(sum);
+                    free(gnote);
+                    parked_abort = 1;
+                    break;
+                }
+                if (!ap) {
+                    res = strdup("ERROR: the user denied this tool call.");
+                    tool_guard_block(c->guard, name, args, res);
+                    ui_tool_line("\xe2\x9c\x97 %s (denied)", sum ? sum : name);
+                } else {
+                    if (!want_card) ui_tool_line("%s", sum ? sum : name);
+                    int shell_id = 0;
+                    if (is_cmd && !trivial && ui_on())
+                        shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
+                    if (local_tool(name))
+                        ok = agent_tool_run(name, args, &res) == 0;
+                    else
+                        ok = mcp_call(c->mcp, name, args, &res) == 0;
+                    if (shell_id) cui_shell_end(g_cui, shell_id);
+                    ran = 1;
+                }
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
             if (ga == TOOL_GUARD_RUN && ran) {
@@ -493,6 +533,12 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             results[nres++] = res;
         }
         chat_tool_calls_free(&tc);
+
+        if (parked_abort) {
+            for (int k = 0; k < nres; k++) free(results[k]);
+            free(results); free(tmsgs);
+            break;
+        }
 
         if (loop_stop) {
             for (int i = 0; i < nres; i++) free(results[i]);
@@ -543,21 +589,24 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     }
 
     if (ui_on()) cui_break(g_cui);
-    if (!headless || (out && !out->failed)) {
+    if (!c->parked && (!headless || (out && !out->failed))) {
         print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
     }
-    if (!headless && c->cfg.speak && c->cfg.speak_auto && !g_intr && !c->raw &&
-        (!voice_on || !last_voice_round)) {
+    if (!c->parked && !headless && c->cfg.speak && c->cfg.speak_auto &&
+        !g_intr && !c->raw && (!voice_on || !last_voice_round)) {
         const char *answer = last_answer(c);
         if (answer) chat_speak_play(&c->cfg, answer);
     }
     // Let a later /resume restore this exact prefix instead of re-prefilling
     // the whole tail. Failure is not fatal: prefill remains the fallback.
-    if (!headless) snapshot_maybe_save(c);
+    if (!headless && !c->parked) snapshot_maybe_save(c);
     free(pre);
-    if (!headless && !chat_async_in_worker()) mouse_set(c->cfg.mouse);
+    if (!headless && !chat_async_in_worker() && !c->parked)
+        mouse_set(c->cfg.mouse);
     if (headless) {
-        if (!out->failed && !out->answer) headless_fail(out, "agent turn produced no answer");
+        if (c->parked) headless_fail(out, "waiting for approval");
+        else if (!out->failed && !out->answer)
+            headless_fail(out, "agent turn produced no answer");
         g_headless = old_headless;
         return out->failed;
     }
@@ -602,7 +651,9 @@ void model_short_name(const char *path, char *out, size_t cap) {
 
 void repl(Chat *c) {
     c->repl = 1;
+    if (c->async_tui) chat_tabs_prestart(c);
     history_open(c);
+    if (c->async_tui) chat_tabs_sync(c);
     int tty = term_raw();
     atexit(term_restore);
     if (tty) {
@@ -628,6 +679,9 @@ void repl(Chat *c) {
     }
     if (tty) mouse_set(c->cfg.mouse);
     if (c->async_tui) {
+        // A restored tab shows its journal while the model opens; the
+        // worker rebuilds the live history/KV once the load succeeds.
+        if (c->initial_journal[0] && ui_on()) history_render(c);
         chat_async_start(c);
         if (c->model && *c->model) {
             chat_async_request_model(c, c->model,
@@ -698,6 +752,7 @@ void repl(Chat *c) {
     // Throttled saves leave the newest turns unsnapshotted; a clean exit is
     // the best moment to write the final state. A no-op when nothing changed.
     if (c->log && !c->snap_off && c->turn_no != c->snap_turn) snapshot_save(c);
+    if (c->async_tui) chat_tabs_on_exit(c);
     update_check_stop(&c->upd);
     term_restore();
     if (g_cui) { cui_free(g_cui); g_cui = NULL; }

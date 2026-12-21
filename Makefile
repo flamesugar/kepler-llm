@@ -223,7 +223,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c tools/chat_engine.c tools/chat_core.c tools/chat_session.c tools/chat_resume.c tools/chat_tui.c tools/chat_panel.c tools/chat_load.c tools/chat_async.c tools/chat_turn.c tools/chat_prompt.c tools/chat_cmd.c tools/chat_update.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_voice_loop.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/audio_capture.o src/audio_output.o
+tools/chat: tools/chat.c tools/chat_engine.c tools/chat_core.c tools/chat_session.c tools/chat_resume.c tools/chat_tui.c tools/chat_panel.c tools/chat_load.c tools/chat_async.c tools/chat_tabs.c tools/chat_turn.c tools/chat_prompt.c tools/chat_cmd.c tools/chat_update.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_voice_loop.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/session_tabs.o src/audio_capture.o src/audio_output.o
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -532,7 +532,7 @@ TEST_LIB    := build/libkepler-tests.a
 TEST_LIB_OBJ := $(OBJ_MODEL) $(OBJ_CORE) src/kepler.o \
                 $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) \
                 $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) \
-                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) tools/schedule_speak.o tools/chat_engine.o \
+                $(VISIONFIND_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/session_tabs.o tools/schedule_speak.o tools/chat_engine.o \
                 src/audio_capture.o src/audio_output.o src/audio_front.o \
                 src/engine_worker.o tools/serve_http.o tools/chat_speak.o \
                 tools/chat_voice.o

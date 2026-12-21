@@ -28,6 +28,7 @@
 
 static struct termios g_saved_tio;
 int g_raw_on;
+void (*g_tui_idle)(void);
 
 void term_restore(void) {
     if (g_cui && cui_on(g_cui)) cui_stop(g_cui);
@@ -318,6 +319,14 @@ int key_timeout(unsigned char *c, int ms) {
 static int refill_keys(void) {
     for (;;) {
         if (g_in_i < g_in_n) return 1;
+        // Wait with a timeout so background tabs keep running and their
+        // markers stay fresh while the prompt is idle.
+        if (g_tui_idle) {
+            struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+            int pr = poll(&p, 1, 200);
+            if (pr == 0) { g_tui_idle(); continue; }
+            if (pr < 0 && errno != EINTR) return -1;
+        }
         ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
         if (n > 0) { g_in_i = 0; g_in_n = (size_t)n; return 1; }
         if (n == 0) return 0;
