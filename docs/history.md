@@ -4,6 +4,14 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Transpose: alias для size-1 перестановок, батчевые 3-D плитки
+
+- `src/onnx_exec_cpu_shape.c`: `Transpose`, переставляющий только оси
+  размера 1, возвращает alias без копии; 2-D плитка обобщена на батч
+  `[B,R,C]→[B,C,R]`; для `[R,C,K]→[C,R,K]` копируются целые строки `K`
+  (attention-транспонирования acoustic). Acoustic ~166 → ~160 мс, синтез
+  ~1,00–1,02 с (RTF ~0,29–0,30), waveform ±19/32768; `make test-fast` 70/70.
+
 ## 2026-12-22 — параллельные плотные elementwise-пути
 
 - `src/onnx_exec_cpu.c`: быстрые f32/f64 `Add/Sub/Mul/Div` (full, scalar,

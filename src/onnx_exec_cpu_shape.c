@@ -54,21 +54,23 @@ static void tr_worker(void *arg, int id) {
 typedef struct {
     const float *a;
     float *o;
-    int rows, cols;
+    int rows, cols, batches;
     int col_tiles;
     int nt;
 } Tr2Job;
 
-static void tr2_tile(const Tr2Job *j, int i0, int j0) {
+static void tr2_tile(const Tr2Job *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
     float tmp[TR2_B * TR2_B];
+    const float *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    float *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
     for (int r = 0; r < rb; r++) {
-        const float *src = j->a + (size_t)(i0 + r) * (size_t)j->cols + j0;
+        const float *src = ab + (size_t)(i0 + r) * (size_t)j->cols + j0;
         for (int c = 0; c < cb; c++) tmp[c * TR2_B + r] = src[c];
     }
     for (int c = 0; c < cb; c++) {
-        float *dst = j->o + (size_t)(j0 + c) * (size_t)j->rows + i0;
+        float *dst = ob + (size_t)(j0 + c) * (size_t)j->rows + i0;
         const float *tr = tmp + c * TR2_B;
         for (int r = 0; r < rb; r++) dst[r] = tr[r];
     }
@@ -76,31 +78,35 @@ static void tr2_tile(const Tr2Job *j, int i0, int j0) {
 
 static void tr2_worker(void *arg, int id) {
     const Tr2Job *j = arg;
-    for (int jb = id; jb < j->col_tiles; jb += j->nt) {
-        int j0 = jb * TR2_B;
+    int tasks = j->batches * j->col_tiles;
+    for (int t = id; t < tasks; t += j->nt) {
+        int b = t / j->col_tiles;
+        int j0 = (t % j->col_tiles) * TR2_B;
         for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
-            tr2_tile(j, i0, j0);
+            tr2_tile(j, b, i0, j0);
     }
 }
 
 typedef struct {
     const double *a;
     double *o;
-    int rows, cols;
+    int rows, cols, batches;
     int col_tiles;
     int nt;
 } Tr2DJob;
 
-static void tr2d_tile(const Tr2DJob *j, int i0, int j0) {
+static void tr2d_tile(const Tr2DJob *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
     double tmp[TR2_B * TR2_B];
+    const double *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    double *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
     for (int r = 0; r < rb; r++) {
-        const double *src = j->a + (size_t)(i0 + r) * (size_t)j->cols + j0;
+        const double *src = ab + (size_t)(i0 + r) * (size_t)j->cols + j0;
         for (int c = 0; c < cb; c++) tmp[c * TR2_B + r] = src[c];
     }
     for (int c = 0; c < cb; c++) {
-        double *dst = j->o + (size_t)(j0 + c) * (size_t)j->rows + i0;
+        double *dst = ob + (size_t)(j0 + c) * (size_t)j->rows + i0;
         const double *tr = tmp + c * TR2_B;
         for (int r = 0; r < rb; r++) dst[r] = tr[r];
     }
@@ -108,10 +114,12 @@ static void tr2d_tile(const Tr2DJob *j, int i0, int j0) {
 
 static void tr2d_worker(void *arg, int id) {
     const Tr2DJob *j = arg;
-    for (int jb = id; jb < j->col_tiles; jb += j->nt) {
-        int j0 = jb * TR2_B;
+    int tasks = j->batches * j->col_tiles;
+    for (int t = id; t < tasks; t += j->nt) {
+        int b = t / j->col_tiles;
+        int j0 = (t % j->col_tiles) * TR2_B;
         for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
-            tr2d_tile(j, i0, j0);
+            tr2d_tile(j, b, i0, j0);
     }
 }
 
@@ -191,19 +199,39 @@ int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         perm[i] = pa && i < (int)pa->n_ints ? (int)pa->ints[i] : nd - 1 - i;
     int64_t od[OX_MAX_DIM] = {0};
     for (int i = 0; i < nd; i++) od[i] = a->dim[perm[i]];
+    // A transpose that only moves size-1 axes has the identical memory
+    // layout: share the buffer instead of copying (common in attention).
+    int identity = 1, last_src = -1;
+    for (int i = 0; i < nd; i++) {
+        int s = perm[i];
+        if (a->dim[s] == 1) continue;
+        if (s < last_src) { identity = 0; break; }
+        last_src = s;
+    }
+    if (identity) {
+        OtTensor *alias = ox_ot_alias_view(a->dtype, nd, od, a);
+        if (alias) {
+            if (ox_map_put(x, n->outputs[0], alias)) {
+                ox_ot_release(alias);
+                return ox_fail(err, cap, "out of memory");
+            }
+            return 0;
+        }
+    }
     OtTensor *o = ox_ot_new(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t as[OX_MAX_DIM], os[OX_MAX_DIM];
     ox_strides_of(a->dim, nd, as);
     ox_strides_of(od, nd, os);
     size_t es = ox_dtype_size(a->dtype);
-    int r2 = -1, c2 = -1, isf64 = 0;
+    int r2 = -1, c2 = -1, batches = 1, isf64 = 0;
     if (a->dtype == ONNX_FLOAT || a->dtype == ONNX_DOUBLE) {
         if (nd == 2 && perm[0] == 1 && perm[1] == 0) {
             r2 = (int)a->dim[0];
             c2 = (int)a->dim[1];
-        } else if (nd == 3 && a->dim[0] == 1 &&
-                   perm[0] == 0 && perm[1] == 2 && perm[2] == 1) {
+        } else if (nd == 3 && perm[0] == 0 && perm[1] == 2 &&
+                   perm[2] == 1) {
+            batches = (int)a->dim[0];
             r2 = (int)a->dim[1];
             c2 = (int)a->dim[2];
         }
@@ -215,15 +243,26 @@ int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         if (isf64) {
             Tr2DJob j = { .a = (const double *)a->data,
                           .o = (double *)o->data,
-                          .rows = r2, .cols = c2,
+                          .rows = r2, .cols = c2, .batches = batches,
                           .col_tiles = ctiles, .nt = nt };
             par_run(nt, tr2d_worker, &j);
         } else {
             Tr2Job j = { .a = (const float *)a->data, .o = (float *)o->data,
-                         .rows = r2, .cols = c2,
+                         .rows = r2, .cols = c2, .batches = batches,
                          .col_tiles = ctiles, .nt = nt };
             par_run(nt, tr2_worker, &j);
         }
+    } else if (nd == 3 && perm[0] == 1 && perm[1] == 0 && perm[2] == 2 &&
+               (int64_t)o->nelem <= INT32_MAX) {
+        // [R,C,K] -> [C,R,K]: the innermost K elements stay contiguous, so
+        // move whole rows instead of walking an odometer per element.
+        int R = (int)a->dim[0], C = (int)a->dim[1], K = (int)a->dim[2];
+        size_t rowb = (size_t)K * es;
+        for (int r = 0; r < R; r++)
+            for (int c = 0; c < C; c++)
+                memcpy((char *)o->data + ((size_t)c * (size_t)R + r) * rowb,
+                       (const char *)a->data + ((size_t)r * (size_t)C + c) * rowb,
+                       rowb);
     } else if (o->nelem >= 65536 && par_threads() > 1) {
         TrJob j = { .a = a->data, .o = o->data, .nd = nd, .es = es, .n = o->nelem };
         memcpy(j.od, od, sizeof(int64_t) * (size_t)nd);
