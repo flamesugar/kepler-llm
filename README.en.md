@@ -950,7 +950,7 @@ same machine).
   `tools/onnx_run`, and `make conform` against ONNX Runtime.
 - Speech: native TTS on the same ONNX executor, no onnxruntime and no
   Python: Silero v5.6 (four CPU graphs, 48 kHz, 5 voices, stress/ё/homographs,
-  RTF ~0.13 on an AVX CPU) and fallback VITS (`ru_vits`/MMS-TTS-RUS, RTF ~1.0 on a
+  RTF ~0.12 on an AVX CPU) and fallback VITS (`ru_vits`/MMS-TTS-RUS, RTF ~1.0 on a
   GT 740M). Spoken chat replies,
   `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (in the source
   tree). A new voice is added with a `kepler.json` manifest —

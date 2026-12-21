@@ -299,18 +299,30 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
                     }
                 }
             } else {
+                // Vectorise the remaining rows instead of falling back to
+                // scalar even when M is not a multiple of NN_FAST_MR.
                 for (int r = 0; r < mr; r++) {
                     const float *a = j->A + (size_t)(r0 + r) * j->K;
                     for (int p = 0; p < panels; p++) {
                         int cc = c0 + p * NN_FAST_NR;
                         float *c = j->C + (size_t)(r0 + r) * j->N + cc;
-                        const float *bp0 = bp + (size_t)p * NN_FAST_KB * NN_FAST_NR;
-                        for (int n = 0; n < NN_FAST_NR; n++) {
-                            float s = kb ? c[n] : 0.0f;
-                            for (int k = kb; k < kend; k++)
-                                s += a[k] * bp0[(size_t)(k - kb) * NN_FAST_NR + n];
-                            c[n] = s;
+                        __m256 acc0, acc1;
+                        if (kb) {
+                            acc0 = _mm256_loadu_ps(c);
+                            acc1 = _mm256_loadu_ps(c + 8);
+                        } else {
+                            acc0 = _mm256_setzero_ps();
+                            acc1 = _mm256_setzero_ps();
                         }
+                        const float *bp0 = bp + (size_t)p * NN_FAST_KB * NN_FAST_NR;
+                        for (int k = kb; k < kend; k++) {
+                            const float *b = bp0 + (size_t)(k - kb) * NN_FAST_NR;
+                            __m256 x = _mm256_set1_ps(a[k]);
+                            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(x, _mm256_load_ps(b)));
+                            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(x, _mm256_load_ps(b + 8)));
+                        }
+                        _mm256_storeu_ps(c, acc0);
+                        _mm256_storeu_ps(c + 8, acc1);
                     }
                 }
             }
@@ -381,13 +393,23 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
                     for (int p = 0; p < panels; p++) {
                         int cc = c0 + p * NN_FAST_NR;
                         float *c = j->C + (size_t)(r0 + r) * j->N + cc;
-                        const float *bp0 = bp + (size_t)p * NN_FAST_KB * NN_FAST_NR;
-                        for (int n = 0; n < NN_FAST_NR; n++) {
-                            float s = kb ? c[n] : 0.0f;
-                            for (int k = kb; k < kend; k++)
-                                s += a[k] * bp0[(size_t)(k - kb) * NN_FAST_NR + n];
-                            c[n] = s;
+                        __m256 acc0, acc1;
+                        if (kb) {
+                            acc0 = _mm256_loadu_ps(c);
+                            acc1 = _mm256_loadu_ps(c + 8);
+                        } else {
+                            acc0 = _mm256_setzero_ps();
+                            acc1 = _mm256_setzero_ps();
                         }
+                        const float *bp0 = bp + (size_t)p * NN_FAST_KB * NN_FAST_NR;
+                        for (int k = kb; k < kend; k++) {
+                            const float *b = bp0 + (size_t)(k - kb) * NN_FAST_NR;
+                            __m256 x = _mm256_set1_ps(a[k]);
+                            acc0 = _mm256_fmadd_ps(x, _mm256_load_ps(b), acc0);
+                            acc1 = _mm256_fmadd_ps(x, _mm256_load_ps(b + 8), acc1);
+                        }
+                        _mm256_storeu_ps(c, acc0);
+                        _mm256_storeu_ps(c + 8, acc1);
                     }
                 }
             }
