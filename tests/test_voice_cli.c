@@ -154,7 +154,7 @@ int main(void) {
        strstr(out_body(out), "\"vad\":{\"ready\":false"),
        "empty: status --json reports all engines missing");
     ok(out && strstr(out_body(out), "gigaam-v4-ctc") &&
-       strstr(out_body(out), "ru-vits") &&
+       strstr(out_body(out), "silero-v5-6-ru") &&
        strstr(out_body(out), "gigaam-vad"),
        "empty: status JSON carries install hints");
     free(out);
@@ -162,7 +162,7 @@ int main(void) {
     out = run("%s voice", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "ASR (native GigaAM CTC): not installed") &&
-       strstr(out_body(out), "TTS (native VITS): not installed") &&
+       strstr(out_body(out), "TTS (native Silero v5.6): not installed") &&
        strstr(out_body(out), "VAD (native GigaAM): not installed"),
        "empty: bare voice defaults to human status");
     free(out);
@@ -205,6 +205,7 @@ int main(void) {
        strstr(out_body(out), "gigaam-v4-ctc") &&
        strstr(out_body(out), "gigaam-v4-rnnt-stream") &&
        strstr(out_body(out), "gigaam-vad") &&
+       strstr(out_body(out), "silero-v5-6-ru") &&
        strstr(out_body(out), "ru-vits") &&
        strstr(out_body(out), "missing") &&
        strstr(out_body(out), "asr: (none)") &&
@@ -249,6 +250,12 @@ int main(void) {
        strstr(out_body(out), "istupakov/gigaam-vad-onnx/resolve/"
                              "17f30d12288ec3d3ab8daa698b8d79d6b5eabfbb/vad.onnx") &&
        strstr(out_body(out), "vad.yaml") &&
+       strstr(out_body(out), "https://huggingface.co/"
+                             "aiparkmsg/silero-tts-v5_6_ru/resolve/"
+                             "e292af96a257b3015689647dd31f1b80c092c62f/"
+                             "onnx/acoustic_v5_6_ru.onnx") &&
+       strstr(out_body(out), "silero_ngrams.tsv") &&
+       strstr(out_body(out), "would copy") &&
        strstr(out_body(out), "would write manifest") &&
        !strstr(out_body(out), "would be"),
        "empty: pull --dry-run maps pinned URLs and manifests");
@@ -259,6 +266,14 @@ int main(void) {
        strstr(out_body(out), "gigaam-v4-ctc") &&
        !strstr(out_body(out), "ru-vits"),
        "empty: pull dry-run accepts one package");
+    free(out);
+    out = run("%s voice pull tts --dry-run", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "silero-v5-6-ru") &&
+       strstr(out_body(out), "acoustic_v5_6_ru.onnx") &&
+       strstr(out_body(out), "silero_ngrams.tsv") &&
+       !strstr(out_body(out), "ru-vits"),
+       "empty: tts alias selects the Silero package");
     free(out);
     char probe[PATH_MAX];
     snprintf(probe, sizeof probe, "%s/.local/share/kepler/asr", empty_home);
@@ -357,6 +372,86 @@ int main(void) {
        !strstr(out_body(out), "\"asr\""),
        "fixture: check tts --json reports only tts");
     free(out);
+
+    // Silero v5.6 fixture: preferred over ru_vits, 7 files, named speaker.
+    char silero_dir[PATH_MAX];
+    snprintf(silero_dir, sizeof silero_dir,
+             "%s/.local/share/kepler/tts/silero_v5_6_ru", fix_home);
+    mkdir_p(silero_dir);
+    const char *silero_files[] = {
+        "acoustic_v5_6_ru.onnx", "dur_predictor_v5_6_ru.onnx",
+        "pitch_predictor_v5_6_ru.onnx", "vocoder_v5_6_ru.onnx",
+        "ngram_core.onnx",
+    };
+    for (size_t i = 0; i < sizeof silero_files / sizeof silero_files[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s", silero_dir, silero_files[i]);
+        write_file(p, "graph");
+    }
+    snprintf(p, sizeof p, "%s/silero_ru.json", silero_dir);
+    write_file(p, "{\"speakers\":{\"aidar\":0,\"xenia\":4}}\n");
+    snprintf(p, sizeof p, "%s/silero_ngrams.tsv", silero_dir);
+    write_file(p, "\xd0\xb0\xd0\xb0\t1\n");
+    snprintf(p, sizeof p, "%s/kepler.json", silero_dir);
+    write_file(p, "{\"kind\":\"tts\",\"family\":\"silero\","
+                  "\"graph\":\"acoustic_v5_6_ru.onnx\","
+                  "\"dur_graph\":\"dur_predictor_v5_6_ru.onnx\","
+                  "\"pitch_graph\":\"pitch_predictor_v5_6_ru.onnx\","
+                  "\"vocoder_graph\":\"vocoder_v5_6_ru.onnx\","
+                  "\"text_config\":\"silero_ru.json\","
+                  "\"ngram_graph\":\"ngram_core.onnx\","
+                  "\"ngrams\":\"silero_ngrams.tsv\","
+                  "\"rate\":48000,\"speaker\":\"xenia\"}\n");
+    out = run("%s voice status --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"tts\":{\"ready\":true") &&
+       strstr(out_body(out), "\"family\":\"silero\"") &&
+       strstr(out_body(out), "\"rate\":48000") &&
+       strstr(out_body(out), "\"speakers\":2") &&
+       strstr(out_body(out), "\"speaker\":4") &&
+       strstr(out_body(out), "\"speaker_name\":\"xenia\"") &&
+       strstr(out_body(out), "\"dur_graph\":") &&
+       strstr(out_body(out), "pitch_predictor_v5_6_ru.onnx") &&
+       strstr(out_body(out), "\"vocoder_graph\":") &&
+       strstr(out_body(out), "\"text_config\":") &&
+       strstr(out_body(out), "\"ngram_graph\":") &&
+       strstr(out_body(out), "\"ngrams\":") &&
+       strstr(out_body(out), "silero_v5_6_ru"),
+       "fixture: Silero package is preferred and fully reported in JSON");
+    free(out);
+    out = run("%s voice status", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "TTS (native Silero v5.6): ready") &&
+       strstr(out_body(out), "dur:") &&
+       strstr(out_body(out), "pitch:") &&
+       strstr(out_body(out), "vocoder:") &&
+       strstr(out_body(out), "text:") &&
+       strstr(out_body(out), "ngram:") &&
+       strstr(out_body(out), "dict:") &&
+       strstr(out_body(out), "rate:   48000 Hz") &&
+       strstr(out_body(out), "voices: 2 (speaker 4 = xenia") &&
+       !strstr(out_body(out), "config:"),
+       "fixture: Silero human status lists the graph chain and speaker");
+    free(out);
+    out = run("KEPLER_TTS_SPEAKER=0 %s voice status --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"speaker\":0") &&
+       strstr(out_body(out), "\"speaker_name\":\"aidar\""),
+       "fixture: numeric Silero speaker resolves to a name");
+    free(out);
+    out = run("KEPLER_TTS_SPEAKER=nosuch %s voice check tts", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "unknown silero speaker 'nosuch'"),
+       "fixture: unknown Silero speaker is reported by check");
+    free(out);
+    snprintf(p, sizeof p, "%s/pitch_predictor_v5_6_ru.onnx", silero_dir);
+    unlink(p);
+    out = run("%s voice status --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"tts\":{\"ready\":false") &&
+       strstr(out_body(out), "pitch graph missing"),
+       "fixture: missing Silero auxiliary graph fails readiness");
+    free(out);
+    write_file(p, "graph");
 
     // A named manifest mel that is missing is an explicit error, not builtin.
     snprintf(p, sizeof p, "%s/.local/share/kepler/asr/gigaam-v4-ctc/kepler.json",
@@ -841,13 +936,42 @@ int main(void) {
     ok(access(p, F_OK) != 0,
        "pull: rejected streaming archive installs no members");
 
+    // Silero remote files are pinned by SHA-256: a same-size mirror file with
+    // the wrong content is rejected and leaves no installed graph or .part.
+    char silero_bad_home[PATH_MAX], silero_bad_dir[PATH_MAX];
+    snprintf(silero_bad_home, sizeof silero_bad_home, "%s/silerobad", root);
+    mkdir_p(silero_bad_home);
+    snprintf(silero_bad_dir, sizeof silero_bad_dir,
+             "%s/.local/share/kepler/tts/silero_v5_6_ru", silero_bad_home);
+    const char *silero_repo = "aiparkmsg/silero-tts-v5_6_ru";
+    const char *silero_rev = "e292af96a257b3015689647dd31f1b80c092c62f";
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/onnx", badmirror, silero_repo,
+             silero_rev);
+    mkdir_p(p);
+    snprintf(p, sizeof p, "%s/%s/resolve/%s/onnx/acoustic_v5_6_ru.onnx",
+             badmirror, silero_repo, silero_rev);
+    ok(make_sparse(p, 26440521ULL) == 0,
+       "mirror: create sparse silero acoustic graph");
+    out = run("HOME=%s %s voice pull silero-v5-6-ru --mirror file://%s",
+              silero_bad_home, bin, badmirror);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "sha256 mismatch"),
+       "pull: wrong-SHA Silero graph is rejected");
+    free(out);
+    snprintf(p, sizeof p, "%s/acoustic_v5_6_ru.onnx.part", silero_bad_dir);
+    ok(access(p, F_OK) != 0,
+       "pull: rejected Silero graph removes its .part file");
+    snprintf(p, sizeof p, "%s/acoustic_v5_6_ru.onnx", silero_bad_dir);
+    ok(access(p, F_OK) != 0,
+       "pull: rejected Silero graph is not installed");
+
     // KEPLER_VOICE_MIRROR works when --mirror is omitted.
     char fresh_home[PATH_MAX];
     snprintf(fresh_home, sizeof fresh_home, "%s/envmirror", root);
     mkdir_p(fresh_home);
     setenv("HOME", fresh_home, 1);
     setenv("KEPLER_VOICE_MIRROR", mirror_url, 1);
-    out = run("%s voice pull tts", bin);
+    out = run("%s voice pull ru-vits", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "ru-vits: ready"),
        "pull: KEPLER_VOICE_MIRROR is used when --mirror is absent");

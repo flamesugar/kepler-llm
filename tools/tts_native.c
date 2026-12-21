@@ -1,6 +1,7 @@
-// tts_native — native VITS text-to-speech without onnxruntime or Python.
-// Reads a model directory (model.onnx + vocab.json + config.json), writes a
-// 16-bit WAV; --play sends the same PCM to the audio_output backend.
+// tts_native — native VITS/Silero text-to-speech without onnxruntime or Python.
+// Reads a model directory described by kepler.json (or legacy VITS
+// model.onnx + vocab.json + config.json), writes a 16-bit WAV; --play sends
+// the same PCM to the audio_output backend.
 #include "audio_capture.h"
 #include "audio_output.h"
 #include "tts.h"
@@ -14,7 +15,10 @@
 static void usage(void) {
     printf("usage: tts_native [--model DIR|FILE] [--vocab FILE] [--config FILE]\n"
            "                  [--out FILE.wav] [--play] [--info] TEXT...\n"
-           "  default model: %s\n", tts_default_model() ? tts_default_model() : "(unset)");
+           "  default model: %s\n"
+           "  VITS and Silero v5.6 directories are detected by kepler.json;\n"
+           "  --vocab/--config are only used by legacy VITS installs.\n",
+           tts_default_model() ? tts_default_model() : "(unset)");
 }
 
 int main(int argc, char **argv) {

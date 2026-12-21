@@ -1,7 +1,7 @@
 // schedule_speak.h — spoken reminder delivery for `kepler schedule run` and
 // `kepler daemon --speak`.
 //
-// Uses the native VITS engine and audio_output (no external TTS or shell).
+// Uses the native TTS engine and audio_output (no external TTS or shell).
 // One-shot runs call schedule_speak_announce() directly; the daemon pushes
 // fired reminders onto a bounded background queue so slow CPU synthesis and
 // playback never block reminder ticks or systemd watchdog heartbeats.

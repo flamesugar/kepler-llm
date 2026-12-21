@@ -376,7 +376,7 @@ int handle_speech(int fd, const char *body, size_t blen) {
         free(fmt);
         free(text);
         return reply_error(fd, 400, "Bad Request",
-                           "speed is not supported by the native VITS model");
+                           "speed is not supported by the native TTS model");
     }
     free(fmt);
 

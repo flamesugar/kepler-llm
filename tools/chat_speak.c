@@ -1,7 +1,7 @@
 // chat_speak.c — spoken replies for the chat frontend.
 //
 // One background thread turns the sentences prepared by speech_text.c into
-// speech on the native VITS engine and writes PCM into the audio_output
+// speech on the native TTS engine and writes PCM into the audio_output
 // child. Synthesis and playback overlap sentence by sentence, and the reply
 // path never waits for the voice.
 #include "chat_internal.h"

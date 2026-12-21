@@ -747,7 +747,7 @@ static void usage(FILE *f) {
         "`run` and `daemon` deliver due reminders with notify-send and log\n"
         "them to history; missed repeats collapse into one firing.\n"
         "--speak (or KEPLER_SCHEDULE_SPEAK=1) also announces fired reminders\n"
-        "through the native VITS voice and audio backend; in daemon mode\n"
+        "through the native TTS voice and audio backend; in daemon mode\n"
         "speech runs on a background queue so reminders and watchdog\n"
         "heartbeats keep flowing.\n",
         f);

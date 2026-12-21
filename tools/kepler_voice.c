@@ -34,13 +34,16 @@
 #define PATH_MAX 4096
 #endif
 
+#define VOICE_MAX_FILES 8
+
 // ---- package catalogue ----------------------------------------------------
 
 typedef struct {
     const char *path;              // path inside the repository / archive
     const char *dest;              // file name in the installed directory
     unsigned long long bytes;      // exact size at the pinned revision
-    const char *sha256;            // optional archive-member digest
+    const char *sha256;            // optional archive-member/local digest
+    int local;                     // bundled data/<path> instead of the mirror
 } VoiceFile;
 
 typedef struct {
@@ -52,13 +55,14 @@ typedef struct {
     const char *note;
     const char *manifest;          // kepler.json body, or NULL
     int nfiles;
-    VoiceFile files[5];
+    VoiceFile files[VOICE_MAX_FILES];
     // Single ustar archive whose members are listed in files[]. When set the
     // archive (not each member) is downloaded, verified by size and SHA-256,
     // then safely extracted into pinned destination names.
     const char *archive;
     unsigned long long archive_bytes;
     const char *archive_sha256;
+    int check_sha256;              // verify non-archive file digests on pull
 } VoicePackage;
 
 static const char k_asr_manifest[] =
@@ -114,6 +118,23 @@ static const char k_tts_manifest[] =
     "  \"speaker\": 0\n"
     "}\n";
 
+static const char k_silero_manifest[] =
+    "{\n"
+    "  \"kind\": \"tts\",\n"
+    "  \"family\": \"silero\",\n"
+    "  \"name\": \"Silero v5.6 Russian\",\n"
+    "  \"version\": \"5.6\",\n"
+    "  \"graph\": \"acoustic_v5_6_ru.onnx\",\n"
+    "  \"dur_graph\": \"dur_predictor_v5_6_ru.onnx\",\n"
+    "  \"pitch_graph\": \"pitch_predictor_v5_6_ru.onnx\",\n"
+    "  \"vocoder_graph\": \"vocoder_v5_6_ru.onnx\",\n"
+    "  \"text_config\": \"silero_ru.json\",\n"
+    "  \"ngram_graph\": \"ngram_core.onnx\",\n"
+    "  \"ngrams\": \"silero_ngrams.tsv\",\n"
+    "  \"rate\": 48000,\n"
+    "  \"speaker\": \"xenia\"\n"
+    "}\n";
+
 static const char k_vad_manifest[] =
     "{\n"
     "  \"kind\": \"vad\",\n"
@@ -129,10 +150,10 @@ static const VoicePackage g_packages[] = {
         "GigaAM-v4 CTC int8, 64-mel built in, 16 kHz",
         k_asr_manifest, 2,
         {
-            { "v4_ctc.int8.onnx", "model.onnx", 250327515ULL, NULL },
-            { "v4_ctc_e2e_vocab.txt", "v4_ctc_e2e_vocab.txt", 843ULL, NULL },
+            { "v4_ctc.int8.onnx", "model.onnx", 250327515ULL, NULL, 0 },
+            { "v4_ctc_e2e_vocab.txt", "v4_ctc_e2e_vocab.txt", 843ULL, NULL, 0 },
         },
-        NULL, 0, NULL,
+        NULL, 0, NULL, 0,
     },
     {
         "gigaam-v4-rnnt", "asr", "gigaam-v4-rnnt",
@@ -141,14 +162,14 @@ static const VoicePackage g_packages[] = {
         "GigaAM-v4 RNN-T int8 (encoder+decoder+joint), 64-mel built in, 16 kHz",
         k_rnnt_manifest, 4,
         {
-            { "v4_rnnt_encoder.int8.onnx", "model.onnx", 249687548ULL, NULL },
+            { "v4_rnnt_encoder.int8.onnx", "model.onnx", 249687548ULL, NULL, 0 },
             { "v4_rnnt_e2e_decoder.int8.onnx",
-              "v4_rnnt_e2e_decoder.int8.onnx", 2156674ULL, NULL },
+              "v4_rnnt_e2e_decoder.int8.onnx", 2156674ULL, NULL, 0 },
             { "v4_rnnt_e2e_joint.int8.onnx", "v4_rnnt_e2e_joint.int8.onnx",
-              704031ULL, NULL },
-            { "v4_rnnt_e2e_vocab.txt", "v4_rnnt_e2e_vocab.txt", 9982ULL, NULL },
+              704031ULL, NULL, 0 },
+            { "v4_rnnt_e2e_vocab.txt", "v4_rnnt_e2e_vocab.txt", 9982ULL, NULL, 0 },
         },
-        NULL, 0, NULL,
+        NULL, 0, NULL, 0,
     },
     {
         "gigaam-v4-rnnt-stream", "asr", "gigaam-v4-rnnt-stream",
@@ -158,18 +179,19 @@ static const VoicePackage g_packages[] = {
         k_rnnt_stream_manifest, 5,
         {
             { "frontend.onnx", "frontend.onnx", 3228802ULL,
-              "5fd2b06f0a83b1206d88b2a32c5785bcdf261005cc176aa65b74c4d94ca3ac84" },
+              "5fd2b06f0a83b1206d88b2a32c5785bcdf261005cc176aa65b74c4d94ca3ac84", 0 },
             { "step.onnx", "step.onnx", 240140760ULL,
-              "edbf6dea84cdf5fc769026db8ea2ed9cdb095c30b06d9543576d8e7b28596d30" },
+              "edbf6dea84cdf5fc769026db8ea2ed9cdb095c30b06d9543576d8e7b28596d30", 0 },
             { "decoder.onnx", "decoder.onnx", 4599970ULL,
-              "087ea392f825547ecc707e37f091d31ab211ec3ca2ee23dd86298d07621d4545" },
+              "087ea392f825547ecc707e37f091d31ab211ec3ca2ee23dd86298d07621d4545", 0 },
             { "joint.onnx", "joint.onnx", 2712938ULL,
-              "4964b0a350f35c78da1d100705b83fe05dfdf95e8535b970192985385f366ed7" },
+              "4964b0a350f35c78da1d100705b83fe05dfdf95e8535b970192985385f366ed7", 0 },
             { "pieces.txt", "pieces.txt", 5961ULL,
-              "73b3f2e0d0eca5d15cf153d5611108ac8f3552926c2c58df16679ec6829a2c3d" },
+              "73b3f2e0d0eca5d15cf153d5611108ac8f3552926c2c58df16679ec6829a2c3d", 0 },
         },
         "gigaam-v4-rnnt-stream-int8.tar", 250695680ULL,
         "819f8f3bf414c6316543119b3658c8d30d5eac038205f961d08c19518ade13a5",
+        0,
     },
     {
         "gigaam-vad", "vad", "gigaam-vad",
@@ -179,13 +201,48 @@ static const VoicePackage g_packages[] = {
         k_vad_manifest, 3,
         {
             { "vad.onnx", "vad.onnx", 8052755ULL,
-              "d1f2e2626681d7556b4668ef28e8c5b849c845c0be8e792fdf51d2f78d397e0e" },
+              "d1f2e2626681d7556b4668ef28e8c5b849c845c0be8e792fdf51d2f78d397e0e", 0 },
             { "config.json", "config.json", 35ULL,
-              "17f2835760d23bff68edfc014c3053683417f9c98749f8262173a9d019017154" },
+              "17f2835760d23bff68edfc014c3053683417f9c98749f8262173a9d019017154", 0 },
             { "vad.yaml", "vad.yaml", 585ULL,
-              "f153b09d1dda517b5481eec6236489559941a7ca734673d39c57267e2d43131f" },
+              "f153b09d1dda517b5481eec6236489559941a7ca734673d39c57267e2d43131f", 0 },
         },
-        NULL, 0, NULL,
+        NULL, 0, NULL, 0,
+    },
+    {
+        "silero-v5-6-ru", "tts", "silero_v5_6_ru",
+        "aiparkmsg/silero-tts-v5_6_ru",
+        "e292af96a257b3015689647dd31f1b80c092c62f",
+        "Silero TTS v5.6 Russian, 5 speakers, emphasis, 48 kHz (CC BY-NC-SA 4.0)",
+        k_silero_manifest, 7,
+        {
+            { "onnx/acoustic_v5_6_ru.onnx", "acoustic_v5_6_ru.onnx",
+              26440521ULL,
+              "da129dfadbd10741d836b9401508a257e24615d9d60af03811549a8f14bf6a57",
+              0 },
+            { "onnx/dur_predictor_v5_6_ru.onnx",
+              "dur_predictor_v5_6_ru.onnx", 2529033ULL,
+              "0c2b7aa3ecf4b7288ea158228ada75eb966b8a10b5bf38bb1445498247d95c0c",
+              0 },
+            { "onnx/pitch_predictor_v5_6_ru.onnx",
+              "pitch_predictor_v5_6_ru.onnx", 2528662ULL,
+              "b280b2bd65a0f36f750fe9de80a37c605c2af29b97a4d2cd90308c88a920346c",
+              0 },
+            { "onnx/vocoder_v5_6_ru.onnx", "vocoder_v5_6_ru.onnx",
+              150783704ULL,
+              "723df4f52b5dacebfc4fb96505be30f625f66a983e2fcc892ebb480bcd3e4d9a",
+              0 },
+            { "onnx/ngram_core.onnx", "ngram_core.onnx", 8248515ULL,
+              "ba02557b9e135b39dc25626c352c36af633fc94f97aba28949b52bf4dcb190d6",
+              0 },
+            { "silero_ru.json", "silero_ru.json", 2670913ULL,
+              "d3a4d41cd6ba2e1babc7d0e1a5511999ba323531b705194bca89b3e44b7e7c31",
+              0 },
+            { "silero_ngrams.tsv", "silero_ngrams.tsv", 1862053ULL,
+              "138806e763967ce61165132356ae7e02773186ce6dfab1bdcd006769e4edbe50",
+              1 },
+        },
+        NULL, 0, NULL, 1,
     },
     {
         "ru-vits", "tts", "ru_vits",
@@ -194,11 +251,11 @@ static const VoicePackage g_packages[] = {
         "Russian VITS, two speakers, 16 kHz",
         k_tts_manifest, 3,
         {
-            { "model.onnx", "model.onnx", 50849741ULL, NULL },
-            { "vocab.json", "vocab.json", 507ULL, NULL },
-            { "config.json", "config.json", 1741ULL, NULL },
+            { "model.onnx", "model.onnx", 50849741ULL, NULL, 0 },
+            { "vocab.json", "vocab.json", 507ULL, NULL, 0 },
+            { "config.json", "config.json", 1741ULL, NULL, 0 },
         },
-        NULL, 0, NULL,
+        NULL, 0, NULL, 0,
     },
 };
 #define N_PACKAGES ((int)(sizeof g_packages / sizeof g_packages[0]))
@@ -221,7 +278,11 @@ static const VoicePackage *package_find(const char *arg) {
     else if (name_eq(arg, "rnnt-stream") || name_eq(arg, "stream"))
         arg = "gigaam-v4-rnnt-stream";
     else if (name_eq(arg, "vad")) arg = "gigaam-vad";
-    else if (name_eq(arg, "tts")) arg = "ru-vits";
+    else if (name_eq(arg, "tts") || name_eq(arg, "silero") ||
+             name_eq(arg, "silero-v5") || name_eq(arg, "silero-v5-6") ||
+             name_eq(arg, "silero-tts") || name_eq(arg, "v5-6") ||
+             name_eq(arg, "v5-6-ru"))
+        arg = "silero-v5-6-ru";
     for (int i = 0; i < N_PACKAGES; i++)
         if (name_eq(arg, g_packages[i].name) ||
             name_eq(arg, g_packages[i].dir))
@@ -296,6 +357,32 @@ static void voice_home(const char *kind, char *out, size_t cap) {
     snprintf(out, cap, "%s/.local/share/kepler/%s", h, kind);
 }
 
+// Locate a support file shipped in the repository/install prefix under data/.
+// The executable lives in tools/ (source tree) or lib/kepler-llm/bin/ (make
+// install and release archives), so ../data is correct in both layouts.
+static int bundled_data_path(const char *name, char *out, size_t cap) {
+    const char *dir = getenv("KEPLER_DATA_DIR");
+    if (dir && *dir) {
+        snprintf(out, cap, "%s/%s", dir, name);
+        return have_file(out, NULL) ? 0 : -1;
+    }
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;                 // .../tools or .../lib/kepler-llm/bin
+            slash = strrchr(exe, '/');
+            if (slash) *slash = 0;      // .../repo or .../lib/kepler-llm
+            snprintf(out, cap, "%s/data/%s", exe, name);
+            if (have_file(out, NULL)) return 0;
+        }
+    }
+    snprintf(out, cap, "data/%s", name);
+    return have_file(out, NULL) ? 0 : -1;
+}
+
 static void json_print_str(FILE *f, const char *s) {
     fputc('"', f);
     if (s) {
@@ -339,14 +426,22 @@ typedef struct {
 typedef struct {
     int found;
     int ready;
-    int speakers;                  // from config.json, 1 when unknown
+    int silero;                    // Silero v5.6 four-graph chain
+    int speakers;                  // from config.json/silero_ru.json, 1 when unknown
     int speaker_default;           // manifest/env speaker
+    char speaker_name[64];         // Silero speaker name (or empty for VITS)
     int rate;
     char model[PATH_MAX];          // directory or graph path
     char dir[PATH_MAX];            // installed directory when model is a dir
     char graph[PATH_MAX];
     char vocab[PATH_MAX];
     char config[PATH_MAX];
+    char dur_graph[PATH_MAX];
+    char pitch_graph[PATH_MAX];
+    char vocoder_graph[PATH_MAX];
+    char text_config[PATH_MAX];
+    char ngram_graph[PATH_MAX];
+    char ngrams[PATH_MAX];
     char problem[512];
 } TtsStatus;
 
@@ -555,24 +650,196 @@ static void resolve_vad(VadStatus *s) {
     resolve_vad_at(NULL, s);
 }
 
-static void resolve_tts(TtsStatus *s) {
+// Parse the flat "speakers": {"aidar": 0, ...} object in silero_ru.json.
+// Select by name when want is set, otherwise by numeric speaker id.
+static int silero_speaker_info(const char *path, int *count, const char *want,
+                               int want_id, int *found_id, char *matched,
+                               size_t cap) {
+    *count = 0;
+    if (found_id) *found_id = -1;
+    if (matched && cap) matched[0] = 0;
+    char *text = read_text(path, NULL);
+    if (!text) return -1;
+    const char *p = strstr(text, "\"speakers\"");
+    if (!p) { free(text); return -1; }
+    p = strchr(p, '{');
+    if (!p) { free(text); return -1; }
+    p++;
+    while (*p) {
+        while (*p && *p != '"' && *p != '}') p++;
+        if (!*p || *p == '}') break;
+        p++;
+        char name[64];
+        size_t nl = 0;
+        while (*p && *p != '"' && nl + 1 < sizeof name) name[nl++] = *p++;
+        while (*p && *p != '"') p++;
+        if (*p != '"') break;
+        p++;
+        name[nl] = 0;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')
+            p++;
+        char *end = NULL;
+        long id = strtol(p, &end, 10);
+        if (end == p) break;
+        p = end;
+        (*count)++;
+        int hit = (want && *want) ? !strcmp(name, want) : (int)id == want_id;
+        if (hit) {
+            if (found_id) *found_id = (int)id;
+            if (matched && cap) snprintf(matched, cap, "%s", name);
+        }
+    }
+    free(text);
+    return *count > 0 ? 0 : -1;
+}
+
+static void resolve_tts_at(const char *forced_model, TtsStatus *s) {
     memset(s, 0, sizeof *s);
     s->rate = 16000;
     s->speakers = 1;
-    const char *d = tts_default_model();
+    const char *d = forced_model && *forced_model ? forced_model
+                                                  : tts_default_model();
     if (!d || !*d) {
+        s->silero = 1;
+        s->rate = 48000;
         snprintf(s->problem, sizeof s->problem,
-                 "no model (run: kepler voice pull ru-vits)");
+                 "no model (run: kepler voice pull silero-v5-6-ru)");
         return;
     }
     s->found = 1;
     snprintf(s->model, sizeof s->model, "%s", d);
     if (model_is_dir(d)) snprintf(s->dir, sizeof s->dir, "%s", d);
+    // Keep the header/family honest even when the manifest is missing or
+    // malformed: an installed silero_v5_6_ru directory is still Silero.
+    s->silero = strstr(d, "silero_v5_6_ru") != NULL;
+    if (s->silero) s->rate = 48000;
 
     KeplerManifest mf;
     if (manifest_read_checked(d, "KEPLER_TTS_MANIFEST", &mf,
                               s->problem, sizeof s->problem))
         return;
+
+    const char *family = manifest_get(&mf, "family");
+    s->silero = (family && !strcmp(family, "silero")) ||
+                strstr(d, "silero_v5_6_ru") != NULL;
+    if (!s->silero) s->rate = 16000;
+    if (s->silero) {
+        s->rate = 48000;
+        const char *mg = manifest_get(&mf, "graph");
+        if (model_is_dir(d)) {
+            if (mg && *mg)
+                model_side_path(d, mg, s->graph, sizeof s->graph);
+            else
+                model_side_path(d, "acoustic_v5_6_ru.onnx", s->graph,
+                                sizeof s->graph);
+        } else {
+            snprintf(s->graph, sizeof s->graph, "%s", d);
+        }
+        const char *v = manifest_get(&mf, "dur_graph");
+        model_side_path(d, v && *v ? v : "dur_predictor_v5_6_ru.onnx",
+                        s->dur_graph, sizeof s->dur_graph);
+        v = manifest_get(&mf, "pitch_graph");
+        model_side_path(d, v && *v ? v : "pitch_predictor_v5_6_ru.onnx",
+                        s->pitch_graph, sizeof s->pitch_graph);
+        v = manifest_get(&mf, "vocoder_graph");
+        model_side_path(d, v && *v ? v : "vocoder_v5_6_ru.onnx",
+                        s->vocoder_graph, sizeof s->vocoder_graph);
+        v = manifest_get(&mf, "text_config");
+        model_side_path(d, v && *v ? v : "silero_ru.json", s->text_config,
+                        sizeof s->text_config);
+        v = manifest_get(&mf, "ngram_graph");
+        model_side_path(d, v && *v ? v : "ngram_core.onnx", s->ngram_graph,
+                        sizeof s->ngram_graph);
+        v = manifest_get(&mf, "ngrams");
+        model_side_path(d, v && *v ? v : "silero_ngrams.tsv", s->ngrams,
+                        sizeof s->ngrams);
+        int manifest_rate = manifest_int(&mf, "rate", 48000);
+        if (manifest_rate >= 8000 && manifest_rate <= 96000)
+            s->rate = manifest_rate;
+        char sp[64];
+        v = manifest_get(&mf, "speaker");
+        snprintf(sp, sizeof sp, "%s", v && *v ? v : "xenia");
+        manifest_free(&mf);
+        if (!have_file(s->graph, NULL)) {
+            snprintf(s->problem, sizeof s->problem, "graph missing: %s",
+                     s->graph);
+            return;
+        }
+        if (!have_file(s->dur_graph, NULL)) {
+            snprintf(s->problem, sizeof s->problem,
+                     "duration graph missing: %s", s->dur_graph);
+            return;
+        }
+        if (!have_file(s->pitch_graph, NULL)) {
+            snprintf(s->problem, sizeof s->problem, "pitch graph missing: %s",
+                     s->pitch_graph);
+            return;
+        }
+        if (!have_file(s->vocoder_graph, NULL)) {
+            snprintf(s->problem, sizeof s->problem, "vocoder graph missing: %s",
+                     s->vocoder_graph);
+            return;
+        }
+        if (!have_file(s->text_config, NULL)) {
+            snprintf(s->problem, sizeof s->problem, "text config missing: %s",
+                     s->text_config);
+            return;
+        }
+        if (!have_file(s->ngram_graph, NULL)) {
+            snprintf(s->problem, sizeof s->problem, "ngram graph missing: %s",
+                     s->ngram_graph);
+            return;
+        }
+        if (!have_file(s->ngrams, NULL)) {
+            snprintf(s->problem, sizeof s->problem,
+                     "ngram dictionary missing: %s", s->ngrams);
+            return;
+        }
+        const char *esp = getenv("KEPLER_TTS_SPEAKER");
+        if (esp && *esp) snprintf(sp, sizeof sp, "%s", esp);
+        char *send = NULL;
+        long spnum = strtol(sp, &send, 10);
+        int count = 0, id = -1;
+        if (send && send != sp && *send == 0) {
+            if (spnum < 0 || spnum > 1024) {
+                snprintf(s->problem, sizeof s->problem,
+                         "unknown silero speaker '%s'", sp);
+                return;
+            }
+            if (silero_speaker_info(s->text_config, &count, NULL, (int)spnum,
+                                    &id, s->speaker_name,
+                                    sizeof s->speaker_name)) {
+                snprintf(s->problem, sizeof s->problem,
+                         "silero text config missing speakers: %s",
+                         s->text_config);
+                return;
+            }
+            if (id < 0) {
+                snprintf(s->problem, sizeof s->problem,
+                         "unknown silero speaker '%s'", sp);
+                return;
+            }
+            s->speaker_default = (int)spnum;
+        } else {
+            if (silero_speaker_info(s->text_config, &count, sp, -1, &id,
+                                    s->speaker_name,
+                                    sizeof s->speaker_name)) {
+                snprintf(s->problem, sizeof s->problem,
+                         "silero text config missing speakers: %s",
+                         s->text_config);
+                return;
+            }
+            if (id < 0) {
+                snprintf(s->problem, sizeof s->problem,
+                         "unknown silero speaker '%s'", sp);
+                return;
+            }
+            s->speaker_default = id;
+        }
+        s->speakers = count > 0 ? count : 1;
+        s->ready = 1;
+        return;
+    }
 
     const char *mg = manifest_get(&mf, "graph");
     if (model_is_dir(d)) {
@@ -630,6 +897,10 @@ static void resolve_tts(TtsStatus *s) {
     s->ready = 1;
 }
 
+static void resolve_tts(TtsStatus *s) {
+    resolve_tts_at(NULL, s);
+}
+
 // ---- status / check / list ------------------------------------------------
 
 static void print_path_line(const char *label, const char *path, int as_dir) {
@@ -679,22 +950,37 @@ static void print_asr_human(const AsrStatus *a) {
 }
 
 static void print_tts_human(const TtsStatus *t) {
-    printf("TTS (native VITS): %s\n",
+    int silero = t->silero || !t->found;
+    printf("TTS (native %s): %s\n", silero ? "Silero v5.6" : "VITS",
            t->ready ? "ready" : (t->found ? "incomplete" : "not installed"));
     if (!t->found) {
         printf("  %s\n", t->problem);
-        printf("  hint:   kepler voice pull ru-vits\n");
+        printf("  hint:   kepler voice pull silero-v5-6-ru\n");
         return;
     }
     if (t->dir[0]) printf("  dir:    %s/\n", t->dir);
     print_path_line("graph:", t->graph, 0);
-    print_path_line("vocab:", t->vocab, 0);
-    print_path_line("config:", t->config, 0);
+    if (t->silero) {
+        print_path_line("dur:", t->dur_graph, 0);
+        print_path_line("pitch:", t->pitch_graph, 0);
+        print_path_line("vocoder:", t->vocoder_graph, 0);
+        print_path_line("text:", t->text_config, 0);
+        print_path_line("ngram:", t->ngram_graph, 0);
+        print_path_line("dict:", t->ngrams, 0);
+    } else {
+        print_path_line("vocab:", t->vocab, 0);
+        print_path_line("config:", t->config, 0);
+    }
     printf("  rate:   %d Hz\n", t->rate);
     printf("  voices: %d (speaker %d", t->speakers, t->speaker_default);
+    if (t->silero && t->speaker_name[0])
+        printf(" = %s", t->speaker_name);
     if (t->speakers > 1) printf(", KEPLER_TTS_SPEAKER=0..%d", t->speakers - 1);
     printf(")\n");
     if (!t->ready) printf("  problem: %s\n", t->problem);
+    else if (t->silero)
+        printf("  hint:   KEPLER_TTS_SPEAKER=name|0..%d, speak in kepler chat\n",
+               t->speakers > 0 ? t->speakers - 1 : 0);
     else printf("  hint:   KEPLER_TTS_GPU=1/0, speak in kepler chat\n");
 }
 
@@ -778,13 +1064,33 @@ static int status_cmd(int argc, char **argv, int json) {
         fputc(',', f);
         print_json_path(f, "model", t.model);
         fputc(',', f);
+        fputs("\"family\":", f);
+        json_print_str(f, t.silero || !t.found ? "silero" : "vits");
+        fputc(',', f);
         print_json_path(f, "graph", t.graph);
         fputc(',', f);
         print_json_path(f, "vocab", t.vocab);
         fputc(',', f);
         print_json_path(f, "config", t.config);
-        fprintf(f, ",\"rate\":%d,\"speakers\":%d,\"speaker\":%d,\"problem\":",
-                t.rate, t.speakers, t.speaker_default);
+        fputc(',', f);
+        print_json_path(f, "dur_graph", t.silero ? t.dur_graph : NULL);
+        fputc(',', f);
+        print_json_path(f, "pitch_graph", t.silero ? t.pitch_graph : NULL);
+        fputc(',', f);
+        print_json_path(f, "vocoder_graph",
+                        t.silero ? t.vocoder_graph : NULL);
+        fputc(',', f);
+        print_json_path(f, "text_config", t.silero ? t.text_config : NULL);
+        fputc(',', f);
+        print_json_path(f, "ngram_graph", t.silero ? t.ngram_graph : NULL);
+        fputc(',', f);
+        print_json_path(f, "ngrams", t.silero ? t.ngrams : NULL);
+        fprintf(f, ",\"rate\":%d,\"speakers\":%d,\"speaker\":%d,"
+                   "\"speaker_name\":", t.rate, t.speakers,
+                t.speaker_default);
+        if (t.silero && t.speaker_name[0]) json_print_str(f, t.speaker_name);
+        else fputs("null", f);
+        fputs(",\"problem\":", f);
         if (t.problem[0]) json_print_str(f, t.problem);
         else fputs("null", f);
         fputs("}}\n", f);
@@ -1020,7 +1326,7 @@ static int have_cmd(const char *cmd) {
 static int copy_file(const char *src, const char *dst, char *err, size_t cap) {
     FILE *in = fopen(src, "rb");
     if (!in) {
-        snprintf(err, cap, "cannot open local mirror file %s: %s", src,
+        snprintf(err, cap, "cannot open local file %s: %s", src,
                  strerror(errno));
         return -1;
     }
@@ -1238,6 +1544,17 @@ static int sha256_file_hex(const char *path, char hex[65]) {
     return 0;
 }
 
+// A package file is installed when its size matches and, for pinned
+// downloads/local support files, so does its SHA-256.
+static int voice_file_installed(const char *path, const VoiceFile *vf,
+                                int verify_sha) {
+    if (!file_matches(path, vf->bytes)) return 0;
+    if (!vf->sha256 || !(verify_sha || vf->local)) return 1;
+    char hex[65] = {0};
+    return sha256_file_hex(path, hex) == 0 &&
+           strcasecmp(hex, vf->sha256) == 0;
+}
+
 static int tar_octal(const unsigned char *f, size_t n,
                      unsigned long long *out) {
     if (n && (f[0] & 0x80)) {
@@ -1332,8 +1649,8 @@ static int tar_extract_members(const char *tar_path, const char *dir,
         return -1;
     }
     int n = p->nfiles;
-    int seen[5] = {0};
-    int part[5] = {0};
+    int seen[VOICE_MAX_FILES] = {0};
+    int part[VOICE_MAX_FILES] = {0};
     int rc = -1;
     unsigned char h[512], buf[65536];
     for (;;) {
@@ -1481,12 +1798,12 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
 
     int failed = 0;
     if (p->archive) {
-        int need[5] = {0};
+        int need[VOICE_MAX_FILES] = {0};
         int any = 0;
         for (int i = 0; i < p->nfiles; i++) {
             const VoiceFile *vf = &p->files[i];
             snprintf(path, sizeof path, "%s/%s", dir, vf->dest);
-            if (!force && file_matches(path, vf->bytes)) {
+            if (!force && voice_file_installed(path, vf, p->check_sha256)) {
                 printf("  %-28s already installed\n", vf->dest);
             } else {
                 need[i] = 1;
@@ -1556,20 +1873,36 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
         for (int i = 0; i < p->nfiles && !failed; i++) {
             const VoiceFile *vf = &p->files[i];
             snprintf(path, sizeof path, "%s/%s", dir, vf->dest);
-            if (!force && file_matches(path, vf->bytes)) {
+            if (!force && voice_file_installed(path, vf, p->check_sha256)) {
                 printf("  %-28s already installed\n", vf->dest);
                 continue;
             }
-            snprintf(url, sizeof url, "%s/%s/resolve/%s/%s", mirror, p->repo,
-                     p->rev, vf->path);
+            char local[PATH_MAX];
+            if (vf->local) {
+                if (bundled_data_path(vf->path, local, sizeof local)) {
+                    fprintf(stderr, "kepler voice pull: %s: bundled data "
+                                    "file not found under %s\n", p->name,
+                            local[0] ? local : "data/");
+                    failed = 1;
+                    break;
+                }
+            } else {
+                snprintf(url, sizeof url, "%s/%s/resolve/%s/%s", mirror,
+                         p->repo, p->rev, vf->path);
+            }
             if (dry_run) {
-                printf("  %-28s would fetch %s\n", vf->dest, url);
+                if (vf->local)
+                    printf("  %-28s would copy %s\n", vf->dest, local);
+                else
+                    printf("  %-28s would fetch %s\n", vf->dest, url);
                 continue;
             }
             char part[PATH_MAX];
             snprintf(part, sizeof part, "%s.part", path);
             if (force) unlink(part);
-            if (fetch_url(url, part, err, sizeof err)) {
+            int copied = vf->local ? copy_file(local, part, err, sizeof err)
+                                   : fetch_url(url, part, err, sizeof err);
+            if (copied) {
                 fprintf(stderr, "kepler voice pull: %s: %s\n", p->name, err);
                 failed = 1;
                 break;
@@ -1589,6 +1922,19 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
                 failed = 1;
                 break;
             }
+            if (vf->sha256 && (p->check_sha256 || vf->local)) {
+                char hex[65] = {0};
+                if (sha256_file_hex(part, hex) ||
+                    strcasecmp(hex, vf->sha256) != 0) {
+                    fprintf(stderr, "kepler voice pull: %s: %s: sha256 "
+                                    "mismatch (got %s, expected %s)\n",
+                            p->name, vf->dest,
+                            hex[0] ? hex : "(unreadable)", vf->sha256);
+                    unlink(part);
+                    failed = 1;
+                    break;
+                }
+            }
             if (rename(part, path) != 0) {
                 fprintf(stderr, "kepler voice pull: %s: rename %s: %s\n",
                         p->name, path, strerror(errno));
@@ -1599,7 +1945,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
             char hs[32];
             fmt_size(got, hs, sizeof hs);
             printf("  %-28s %s  %s\n", vf->dest,
-                   dry_run ? "would be" : "fetched", hs);
+                   vf->local ? "copied" : "fetched", hs);
         }
     }
     if (!failed && p->manifest) {
@@ -1631,7 +1977,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
             resolve_vad_at(dir, &v);
             ready = v.ready;
         } else {
-            resolve_tts(&t);
+            resolve_tts_at(dir, &t);
             ready = t.ready;
         }
         if (!dry_run) printf("  %s: %s\n", p->name, ready ? "ready" : "not ready yet");
@@ -1657,7 +2003,7 @@ static int pull_cmd(int argc, char **argv, int json) {
                    "[--mirror URL] <package|all>...\n"
                    "packages: gigaam-v4-ctc, gigaam-v4-rnnt, "
                    "gigaam-v4-rnnt-stream (asr), gigaam-vad (vad), "
-                   "ru-vits (tts), all\n"
+                   "silero-v5-6-ru, ru-vits (tts), all\n"
                    "mirror defaults to $KEPLER_VOICE_MIRROR or "
                    "https://huggingface.co\n");
             return 0;
@@ -1671,8 +2017,8 @@ static int pull_cmd(int argc, char **argv, int json) {
         if (!p) {
             fprintf(stderr, "kepler voice pull: unknown package '%s' "
                             "(try: gigaam-v4-ctc, gigaam-v4-rnnt, "
-                            "gigaam-v4-rnnt-stream, gigaam-vad, ru-vits, "
-                            "all)\n",
+                            "gigaam-v4-rnnt-stream, gigaam-vad, "
+                            "silero-v5-6-ru, ru-vits, all)\n",
                     argv[i]);
             return 1;
         }
@@ -1715,7 +2061,7 @@ static void voice_help(FILE *f) {
 "                         fetch pinned packages into ~/.local/share/kepler\n"
 "                         packages: gigaam-v4-ctc, gigaam-v4-rnnt,\n"
 "                                   gigaam-v4-rnnt-stream (asr), gigaam-vad\n"
-"                                   (vad), ru-vits (tts)\n"
+"                                   (vad), silero-v5-6-ru, ru-vits (tts)\n"
 "\n"
 "Global --json is honoured by status, list and check.\n");
 }

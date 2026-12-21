@@ -116,7 +116,7 @@ static int announce_impl(const char *title, const char *message,
         if (err) snprintf(err, errcap, "nothing speakable in the reminder");
         return 2;
     }
-    // The VITS voice clips very short fragments; join them like the chat voice.
+    // The TTS voice clips very short fragments; join them like the chat voice.
     speech_merge_short(sent, &n, 16);
     if (n <= 0) {
         speech_free(sent, 0);

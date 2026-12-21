@@ -47,7 +47,7 @@ typedef struct {
     int  barge_in;        // hands-free: interrupt TTS on wake word while speaking
     char place[16];       // auto | voice_gpu | voice_cpu | llm_cpu | sequential
 
-    // Spoken replies (native VITS on the ONNX executor).
+    // Spoken replies (native VITS or Silero on the ONNX executor).
     int  speak;           // master switch; off by default
     int  speak_auto;      // speak every reply without asking
     char speak_model[512];// TTS directory; empty = KEPLER_TTS_ONNX / default
