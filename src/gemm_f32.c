@@ -417,6 +417,184 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
     }
 }
 
+__attribute__((target("avx")))
+static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
+    __attribute__((aligned(32))) float bp[NN_FAST_KB * NN_FAST_NR];
+    __attribute__((aligned(32))) float tmp[NN_FAST_NR];
+    for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
+        int kend = kb + NN_FAST_KB < j->K ? kb + NN_FAST_KB : j->K;
+        for (int k = kb; k < kend; k++) {
+            const float *b = j->B + (size_t)k * j->N + c0;
+            float *d = bp + (size_t)(k - kb) * NN_FAST_NR;
+            int n = 0;
+            for (; n < nc; n++) d[n] = b[n];
+            for (; n < NN_FAST_NR; n++) d[n] = 0.0f;
+        }
+        int r0 = 0;
+        for (; r0 + NN_FAST_MR <= j->M; r0 += NN_FAST_MR) {
+            const float *a0 = j->A + (size_t)r0 * j->K;
+            const float *a1 = a0 + j->K, *a2 = a1 + j->K, *a3 = a2 + j->K;
+            __m256 acc0[2], acc1[2], acc2[2], acc3[2];
+            if (kb) {
+                float *c0p = j->C + (size_t)r0 * j->N + c0;
+                for (int r = 0; r < NN_FAST_MR; r++) {
+                    memset(tmp, 0, sizeof tmp);
+                    memcpy(tmp, c0p + (size_t)r * j->N, (size_t)nc * sizeof *tmp);
+                    __m256 v0 = _mm256_load_ps(tmp);
+                    __m256 v1 = _mm256_load_ps(tmp + 8);
+                    if (r == 0) { acc0[0] = v0; acc0[1] = v1; }
+                    else if (r == 1) { acc1[0] = v0; acc1[1] = v1; }
+                    else if (r == 2) { acc2[0] = v0; acc2[1] = v1; }
+                    else { acc3[0] = v0; acc3[1] = v1; }
+                }
+            } else {
+                for (int r = 0; r < NN_FAST_MR; r++) {
+                    if (r == 0) { acc0[0] = _mm256_setzero_ps(); acc0[1] = _mm256_setzero_ps(); }
+                    else if (r == 1) { acc1[0] = _mm256_setzero_ps(); acc1[1] = _mm256_setzero_ps(); }
+                    else if (r == 2) { acc2[0] = _mm256_setzero_ps(); acc2[1] = _mm256_setzero_ps(); }
+                    else { acc3[0] = _mm256_setzero_ps(); acc3[1] = _mm256_setzero_ps(); }
+                }
+            }
+            const float *bp0 = bp;
+            for (int k = kb; k < kend; k++) {
+                const float *b = bp0 + (size_t)(k - kb) * NN_FAST_NR;
+                __m256 x0 = _mm256_set1_ps(a0[k]);
+                __m256 x1 = _mm256_set1_ps(a1[k]);
+                __m256 x2 = _mm256_set1_ps(a2[k]);
+                __m256 x3 = _mm256_set1_ps(a3[k]);
+                acc0[0] = _mm256_add_ps(acc0[0], _mm256_mul_ps(x0, _mm256_load_ps(b)));
+                acc0[1] = _mm256_add_ps(acc0[1], _mm256_mul_ps(x0, _mm256_load_ps(b + 8)));
+                acc1[0] = _mm256_add_ps(acc1[0], _mm256_mul_ps(x1, _mm256_load_ps(b)));
+                acc1[1] = _mm256_add_ps(acc1[1], _mm256_mul_ps(x1, _mm256_load_ps(b + 8)));
+                acc2[0] = _mm256_add_ps(acc2[0], _mm256_mul_ps(x2, _mm256_load_ps(b)));
+                acc2[1] = _mm256_add_ps(acc2[1], _mm256_mul_ps(x2, _mm256_load_ps(b + 8)));
+                acc3[0] = _mm256_add_ps(acc3[0], _mm256_mul_ps(x3, _mm256_load_ps(b)));
+                acc3[1] = _mm256_add_ps(acc3[1], _mm256_mul_ps(x3, _mm256_load_ps(b + 8)));
+            }
+            for (int r = 0; r < NN_FAST_MR; r++) {
+                float *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                __m256 v0 = r == 0 ? acc0[0] : r == 1 ? acc1[0] : r == 2 ? acc2[0] : acc3[0];
+                __m256 v1 = r == 0 ? acc0[1] : r == 1 ? acc1[1] : r == 2 ? acc2[1] : acc3[1];
+                _mm256_store_ps(tmp, v0);
+                _mm256_store_ps(tmp + 8, v1);
+                memcpy(c, tmp, (size_t)nc * sizeof *c);
+            }
+        }
+        for (; r0 < j->M; r0++) {
+            const float *a = j->A + (size_t)r0 * j->K;
+            float *c = j->C + (size_t)r0 * j->N + c0;
+            __m256 acc0, acc1;
+            if (kb) {
+                memset(tmp, 0, sizeof tmp);
+                memcpy(tmp, c, (size_t)nc * sizeof *tmp);
+                acc0 = _mm256_load_ps(tmp);
+                acc1 = _mm256_load_ps(tmp + 8);
+            } else {
+                acc0 = _mm256_setzero_ps();
+                acc1 = _mm256_setzero_ps();
+            }
+            for (int k = kb; k < kend; k++) {
+                const float *b = bp + (size_t)(k - kb) * NN_FAST_NR;
+                __m256 x = _mm256_set1_ps(a[k]);
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(x, _mm256_load_ps(b)));
+                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(x, _mm256_load_ps(b + 8)));
+            }
+            _mm256_store_ps(tmp, acc0);
+            _mm256_store_ps(tmp + 8, acc1);
+            memcpy(c, tmp, (size_t)nc * sizeof *c);
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void nn_fast_partial_avx2(const NnFastJob *j, int c0, int nc) {
+    __attribute__((aligned(32))) float bp[NN_FAST_KB * NN_FAST_NR];
+    __attribute__((aligned(32))) float tmp[NN_FAST_NR];
+    for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
+        int kend = kb + NN_FAST_KB < j->K ? kb + NN_FAST_KB : j->K;
+        for (int k = kb; k < kend; k++) {
+            const float *b = j->B + (size_t)k * j->N + c0;
+            float *d = bp + (size_t)(k - kb) * NN_FAST_NR;
+            int n = 0;
+            for (; n < nc; n++) d[n] = b[n];
+            for (; n < NN_FAST_NR; n++) d[n] = 0.0f;
+        }
+        int r0 = 0;
+        for (; r0 + NN_FAST_MR <= j->M; r0 += NN_FAST_MR) {
+            const float *a0 = j->A + (size_t)r0 * j->K;
+            const float *a1 = a0 + j->K, *a2 = a1 + j->K, *a3 = a2 + j->K;
+            __m256 acc0[2], acc1[2], acc2[2], acc3[2];
+            if (kb) {
+                float *c0p = j->C + (size_t)r0 * j->N + c0;
+                for (int r = 0; r < NN_FAST_MR; r++) {
+                    memset(tmp, 0, sizeof tmp);
+                    memcpy(tmp, c0p + (size_t)r * j->N, (size_t)nc * sizeof *tmp);
+                    __m256 v0 = _mm256_load_ps(tmp);
+                    __m256 v1 = _mm256_load_ps(tmp + 8);
+                    if (r == 0) { acc0[0] = v0; acc0[1] = v1; }
+                    else if (r == 1) { acc1[0] = v0; acc1[1] = v1; }
+                    else if (r == 2) { acc2[0] = v0; acc2[1] = v1; }
+                    else { acc3[0] = v0; acc3[1] = v1; }
+                }
+            } else {
+                for (int r = 0; r < NN_FAST_MR; r++) {
+                    if (r == 0) { acc0[0] = _mm256_setzero_ps(); acc0[1] = _mm256_setzero_ps(); }
+                    else if (r == 1) { acc1[0] = _mm256_setzero_ps(); acc1[1] = _mm256_setzero_ps(); }
+                    else if (r == 2) { acc2[0] = _mm256_setzero_ps(); acc2[1] = _mm256_setzero_ps(); }
+                    else { acc3[0] = _mm256_setzero_ps(); acc3[1] = _mm256_setzero_ps(); }
+                }
+            }
+            const float *bp0 = bp;
+            for (int k = kb; k < kend; k++) {
+                const float *b = bp0 + (size_t)(k - kb) * NN_FAST_NR;
+                __m256 x0 = _mm256_set1_ps(a0[k]);
+                __m256 x1 = _mm256_set1_ps(a1[k]);
+                __m256 x2 = _mm256_set1_ps(a2[k]);
+                __m256 x3 = _mm256_set1_ps(a3[k]);
+                acc0[0] = _mm256_fmadd_ps(x0, _mm256_load_ps(b), acc0[0]);
+                acc0[1] = _mm256_fmadd_ps(x0, _mm256_load_ps(b + 8), acc0[1]);
+                acc1[0] = _mm256_fmadd_ps(x1, _mm256_load_ps(b), acc1[0]);
+                acc1[1] = _mm256_fmadd_ps(x1, _mm256_load_ps(b + 8), acc1[1]);
+                acc2[0] = _mm256_fmadd_ps(x2, _mm256_load_ps(b), acc2[0]);
+                acc2[1] = _mm256_fmadd_ps(x2, _mm256_load_ps(b + 8), acc2[1]);
+                acc3[0] = _mm256_fmadd_ps(x3, _mm256_load_ps(b), acc3[0]);
+                acc3[1] = _mm256_fmadd_ps(x3, _mm256_load_ps(b + 8), acc3[1]);
+            }
+            for (int r = 0; r < NN_FAST_MR; r++) {
+                float *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                __m256 v0 = r == 0 ? acc0[0] : r == 1 ? acc1[0] : r == 2 ? acc2[0] : acc3[0];
+                __m256 v1 = r == 0 ? acc0[1] : r == 1 ? acc1[1] : r == 2 ? acc2[1] : acc3[1];
+                _mm256_store_ps(tmp, v0);
+                _mm256_store_ps(tmp + 8, v1);
+                memcpy(c, tmp, (size_t)nc * sizeof *c);
+            }
+        }
+        for (; r0 < j->M; r0++) {
+            const float *a = j->A + (size_t)r0 * j->K;
+            float *c = j->C + (size_t)r0 * j->N + c0;
+            __m256 acc0, acc1;
+            if (kb) {
+                memset(tmp, 0, sizeof tmp);
+                memcpy(tmp, c, (size_t)nc * sizeof *tmp);
+                acc0 = _mm256_load_ps(tmp);
+                acc1 = _mm256_load_ps(tmp + 8);
+            } else {
+                acc0 = _mm256_setzero_ps();
+                acc1 = _mm256_setzero_ps();
+            }
+            for (int k = kb; k < kend; k++) {
+                const float *b = bp + (size_t)(k - kb) * NN_FAST_NR;
+                __m256 x = _mm256_set1_ps(a[k]);
+                acc0 = _mm256_fmadd_ps(x, _mm256_load_ps(b), acc0);
+                acc1 = _mm256_fmadd_ps(x, _mm256_load_ps(b + 8), acc1);
+            }
+            _mm256_store_ps(tmp, acc0);
+            _mm256_store_ps(tmp + 8, acc1);
+            memcpy(c, tmp, (size_t)nc * sizeof *c);
+        }
+    }
+}
+
 static void nn_fast_worker_avx(void *arg, int task) {
     const NnFastJob *j = arg;
     int p0 = task * j->g;
@@ -428,10 +606,11 @@ static void nn_fast_worker_avx(void *arg, int task) {
     if (full > 0) nn_fast_accum_avx(j, c0, full);
     if (full < panels) {
         int cc = c0 + full * NN_FAST_NR;
-        nn_fast_tile_scalar(j, 0, j->M, cc, j->N - cc);
+        nn_fast_partial_avx(j, cc, j->N - cc);
     }
 }
 
+__attribute__((target("avx2,fma")))
 static void nn_fast_worker_avx2(void *arg, int task) {
     const NnFastJob *j = arg;
     int p0 = task * j->g;
@@ -443,7 +622,7 @@ static void nn_fast_worker_avx2(void *arg, int task) {
     if (full > 0) nn_fast_accum_avx2(j, c0, full);
     if (full < panels) {
         int cc = c0 + full * NN_FAST_NR;
-        nn_fast_tile_scalar(j, 0, j->M, cc, j->N - cc);
+        nn_fast_partial_avx2(j, cc, j->N - cc);
     }
 }
 #endif
