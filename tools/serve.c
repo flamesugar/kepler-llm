@@ -116,7 +116,7 @@ static void handle_signal(int s) { (void)s; g_done = 1; }
 #include "serve_internal.h"
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.3.0"
+#define KEPLER_VERSION "0.4.0"
 #endif
 
 

@@ -72,6 +72,9 @@ def main():
         env["KLLM_CHAT_CONFIG"] = conf
         env["KLLM_CHAT_SYS_CONFIG"] = os.path.join(td, "missing.conf")
         env["KLLM_CHAT_LOG_DIR"] = logs
+        # Drive the in-process runtime even when the user's resident engine
+        # (kepler-serve.service) is up: this test checks local compaction.
+        env["KLLM_CHAT_ENGINE"] = "0"
         try:
             proc = subprocess.run(
                 [os.path.join(ROOT, "tools", "chat"), "--repl", "-m", model],

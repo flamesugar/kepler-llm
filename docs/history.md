@@ -4,6 +4,35 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-21 — v0.4.0: голосовой ассистент, инструменты агента и движок
+
+- Собран **v0.4.0**: нативные GigaAM-v4 ASR (CTC, RNN-T и потоковый
+  stateful RNN-T) и VAD, голосовой пакет `kepler voice`, hands-free цикл с
+  wake word, opt-in barge-in, потоковой озвучкой предложений, голосовыми
+  подтверждениями и голосовыми командами планировщика, озвучка сработавших
+  напоминаний.
+- Инструменты агента: рабочий стол и система, файлы/поиск, веб и CDP,
+  нативные документы (txt/md/html/docx/xlsx/pptx/pdf), шаблоны отчётов с
+  источниками, локальная память с CLI/экспортом, планировщик с cron/
+  календарём/watch/web/event-триггерами, очередь задач и `kepler daemon`,
+  HTML-планировщик и интерактивный `kepler planner --serve`.
+- Движок: единый владелец LLM с control API, совместимыми endpoints и
+  KV-снимками, команды `kepler list/use/unload/serve`, подключение TUI как
+  клиента, отзывчивый TUI с фоновой загрузкой/очередью/настройками,
+  вкладки и фоновый session runtime с `/approve`/`/deny`, systemd-юнит
+  `Type=notify` с мягкой остановкой бэкенда и пул HTTP-реплик с пинами по
+  устройствам.
+- Ускорения: GPU-фьюжны decode (RMSNorm+residual, GDN, SWAR Q4/Q4_K,
+  argmax, split-KV), GPU prefix snapshot `RtGpuSnap`, потоковый host-RAM
+  без дублирующих слэбов, быстрый ONNX CPU `MatMulInteger`/SSE2 и
+  `DynamicQuantizeLSTM`.
+- Проверка: `make test-fast` — 69/69, `make test` на
+  Qwen3.5-0.8B-MTP-Q4_K_M — 79/79, строгий `-Werror -fsyntax-only` и
+  `git diff --check` чистые; исправлены `chat_tabs_resume` и вывод итога
+  `/resume` (dangling else), тесты снимков/префикса изолированы от
+  резидентного движка, `test_chat_prefix` расширен под выросший системный
+  блок инструментов.
+
 ## 2026-12-20 — host-RAM streaming без дублирующих слэбов
 
 - `gpu_model.c`/`gpu_stream.c`: streamed-слои читаются для H2D прямо из

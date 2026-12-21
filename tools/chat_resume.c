@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.3.0"
+#define KEPLER_VERSION "0.4.0"
 #endif
 
 // ---- saved sessions: /sessions and /resume -------------------------------
@@ -873,14 +873,17 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
     if (rc != 0)
         if (!quiet) chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
                                        "журнал загружен, но контекст не собран"));
-    if (from_snap > 0 && from_snap < k)
-        if (!quiet) chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot %d + %d]\n",
-                 path, n, keep, k, from_snap, k - from_snap);
-    else if (from_snap > 0)
-        if (!quiet) chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot]\n",
-                 path, n, keep, k);
-    else
-        if (!quiet) chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
+    if (!quiet) {
+        if (from_snap > 0 && from_snap < k)
+            chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot %d + %d]\n",
+                     path, n, keep, k, from_snap, k - from_snap);
+        else if (from_snap > 0)
+            chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot]\n",
+                     path, n, keep, k);
+        else
+            chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n",
+                     path, n, keep, k);
+    }
     return 1;
 }
 

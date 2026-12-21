@@ -147,7 +147,7 @@ static int tabs_switch(Chat *c, int idx, const char *old_hint, int quiet) {
     int old_in_tabs = session_tabs_find(c->tabs, old) >= 0;
     int ok = 0;
     if (chat_model_ready(c)) {
-        ok = resume_session_ex(c, target, 1) != 0;
+        ok = resume_session_ex(c, target, !quiet) != 0;
         if (ok) c->initial_journal[0] = 0;
     } else {
         history_close(c);
@@ -400,7 +400,7 @@ int chat_tabs_resume(Chat *c, const char *arg) {
         }
         idx = c->tabs->active;
     }
-    int rc = tabs_switch(c, idx, NULL, 1);
+    int rc = tabs_switch(c, idx, NULL, 0);
     if (rc != 0) {
         if (existed < 0) session_tabs_close(c->tabs, idx);
         session_tabs_set_active(c->tabs, prev_active);

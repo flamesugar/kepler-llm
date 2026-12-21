@@ -35,11 +35,12 @@ def check(cond, what):
 
 def run_chat(model, conf, prefix_dir, line, extra_env=None):
     env = dict(os.environ)
-    env["KLLM_CPU"] = "1"
     env["KLLM_CHAT_CONFIG"] = conf
     env["KLLM_CHAT_SYS_CONFIG"] = os.path.join(os.path.dirname(conf), "missing.conf")
     env["KLLM_CHAT_LOG_DIR"] = os.path.join(os.path.dirname(conf), "logs")
     env["KLLM_CHAT_PREFIX_DIR"] = prefix_dir
+    # The prefix cache under test belongs to the in-process runtime.
+    env["KLLM_CHAT_ENGINE"] = "0"
     env["KLLM_DBG_PREFIX"] = "1"
     if extra_env:
         env.update(extra_env)
@@ -63,7 +64,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kepler-prefix-") as td:
         conf = os.path.join(td, "chat.conf")
         with open(conf, "w", encoding="utf-8") as f:
-            f.write("ctx 2048\n"
+            # The agent system block with every tool schema is ~5.9k tokens.
+            f.write("ctx 8192\n"
                     "n_predict 2\n"
                     "temp 0\n"
                     "stats on\n"

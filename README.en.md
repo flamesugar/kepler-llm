@@ -6,12 +6,24 @@
 binary, packages and install paths stay `kepler-llm` / `kepler` so existing
 installs and links keep working.
 
-**Local LLMs, speech recognition and synthesis, and image understanding (preview) on NVIDIA Kepler (sm_30) — no CUDA toolkit, no nvcc, no Vulkan.**
+**A local AI engine for old NVIDIA Kepler GPUs (sm_30, including the GT 740M)
+and CPU — and a voice and agent assistant built on it: local LLMs (GGUF,
+Qwen3.5, Gemma 4), speech recognition and synthesis (GigaAM-v4, TTS), vision
+(preview), and tools for files, the web, documents and the Linux desktop.
+With no CUDA toolkit, nvcc, Vulkan or onnxruntime.**
 
-kepler-llm talks to `libcuda` directly and ships its own PTX kernels, which the
-driver JIT-compiles at startup; it also runs on the CPU, just slower. It is a
-small, readable C engine built for old GPUs that modern stacks no longer
-support well.
+The foundation is the engine: a small, readable C/PTX runtime that talks to
+`libcuda` directly and ships its own PTX kernels, which the driver JIT-compiles
+at startup; it also runs on the CPU, just slower. It is built for old GPUs that
+modern stacks no longer support well.
+
+The local assistant is built on top: `kepler serve` owns the models and the
+OpenAI-compatible API, `kepler chat` is a full-screen TUI with tabs and
+background tasks, `kepler voice` and hands-free mode cover speech input and
+spoken replies, `kepler daemon`/`kepler planner` provide scheduling, a task
+queue and a dashboard, and the `agent`/`plan` modes use tools under an access
+policy. Inference runs locally, with no cloud; only the web tools need the
+internet.
 
 > This README is available in English (this file) and Russian
 > ([README.md](README.md)).
@@ -21,12 +33,14 @@ support well.
 > New to Linux or LLMs? Step-by-step beginner guide (in Russian):
 > [docs/beginner.ru.md](docs/beginner.ru.md).
 
-> **Status: a working engine under active development.** It already runs
-> Qwen3.5-0.8B/2B/4B, serves an OpenAI-compatible endpoint and includes a
-> full-screen terminal chat, including a CPU-only path; native TTS/ASR and a
-> Qwen3.5-VL vision preview are included too. The project is young:
-> Kepler (sm_30) and a handful of GGUF quants are tested in depth, the API and
-> config format can still change, and unusual drivers may expose rough edges.
+> **Status: an engine for old GPUs and a local assistant built on it, under
+> active development.** It already runs Qwen3.5-0.8B/2B/4B, serves an
+> OpenAI-compatible endpoint and includes a full-screen terminal chat with tabs
+> and background tasks, including a CPU-only path; native TTS/ASR, a hands-free
+> voice mode, a scheduler daemon and a Qwen3.5-VL vision preview are included
+> too. The project is young: Kepler (sm_30) and a handful of GGUF quants are tested in
+> depth, the API and config format can still change, and unusual drivers may
+> expose rough edges.
 > Fine for personal experiments and small jobs; for production, test your own
 > models and workflows first.
 
@@ -982,8 +996,10 @@ same machine).
 
 ## Status
 
-**A working engine under active development.** Not a release candidate, but
-not a demo either: it runs real models on a 12-year-old laptop.
+**A working engine for old GPUs and a local assistant built on it, under
+active development.** Not a release candidate, but not a demo either: it runs
+real models on a 12-year-old laptop, with a voice and agent assistant built
+around the engine.
 
 What works today:
 
@@ -991,15 +1007,20 @@ What works today:
   weights do not fit in VRAM; experimental Gemma 4 E2B (text, chat, tool
   calls and images via `mmproj`, including the GPU vision encoder) with the
   text path on CPU;
-- `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
-- `kepler chat` with chat/agent/plan modes, model picker, history, settings,
-  MCP tools, automatic context compaction, session journal/`/resume` and a
-  remote llama.cpp engine; saved sessions and local reminders are also
-  available from the CLI (`kepler sessions list|export|delete`,
-  `kepler schedule ...`, `kepler queue ...`, `kepler daemon`, `--json`) and one-shot prompts can
-  return a single JSON document (`kepler chat -p ... --format json --file ...`);
-- native TTS/ASR (spoken replies and streamed `Ctrl+G` dictation) and a
-  Qwen3.5-VL / Gemma 4 vision preview via `--image`;
+- `kepler serve` as the single owner of models and an OpenAI/Ollama-compatible
+  endpoint for scripts and apps (control API, HTTP replica pool, KV snapshots);
+- `kepler chat` with a responsive TUI, background loading, queue, tabs and a
+  background session runtime, chat/agent/plan modes, model picker, history,
+  settings, MCP tools, automatic context compaction, session journal/`/resume`
+  and a remote llama.cpp engine; saved sessions, reminders, the task queue and
+  the planner are also available from the CLI (`kepler sessions
+  list|export|delete`, `kepler schedule ...`, `kepler planner ...`, `kepler
+  queue ...`, `kepler daemon`, `--json`), and one-shot prompts can return a
+  single JSON document (`kepler chat -p ... --format json --file ...`);
+- native TTS/ASR (spoken replies, streamed `Ctrl+G` dictation, hands-free with
+  a wake word and opt-in barge-in), a Qwen3.5-VL / Gemma 4 vision preview via
+  `--image`, and agent tools for files, the web, documents, memory and the
+  Linux desktop;
 - quality gates: `make test` compares logits with llama.cpp, with separate
   tests for quants, offload, long context and HTTP; `make test-fast` runs the
   model-free suite.
@@ -1013,16 +1034,18 @@ Where it is still rough:
   Qwen3.5-VL and Gemma 4, but there is no image or music generation yet, and
   vision has seen less testing than text; Gemma 4 text and audio are
   CPU-only for now (audio is library-only), although its vision tower
-  already runs on the GPU;
+  already runs on the GPU; barge-in is opt-in, has no echo cancellation, and
+  has not been tested on every speaker/microphone;
 - there are no production guarantees: backups, output checks and your own
   tests remain your responsibility.
 
 The project is moving, not frozen: CI builds it, runs the CPU tests and
-`make memcheck`; recent work added a native ONNX runtime, TTS/ASR, vision
-preview, the full-screen chat, MCP servers, automatic context compaction,
-serialised model loads, a safer VRAM plan and a split of the heavy modules.
-See [docs/history.md](docs/history.md) for the changelog and reproducible
-numbers.
+`make memcheck`; recent work added a native ONNX runtime, TTS/ASR and VAD,
+vision preview, the full-screen chat, an engine with model control and a
+replica pool, tabs and a background session runtime, hands-free voice mode, a
+scheduler daemon with a task queue and web planner, agent tools, memory and
+native documents. See [docs/history.md](docs/history.md) for the changelog and
+reproducible numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 

@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.3.0"
+#define KEPLER_VERSION "0.4.0"
 #endif
 
 const char *kepler_version(void) { return KEPLER_VERSION; }

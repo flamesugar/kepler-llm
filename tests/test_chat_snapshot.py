@@ -45,6 +45,9 @@ def run_chat(model, logs, conf, lines, timeout=240, extra_env=None):
     env["KLLM_CHAT_CONFIG"] = conf
     env["KLLM_CHAT_SYS_CONFIG"] = os.path.join(logs, "missing.conf")
     env["KLLM_CHAT_LOG_DIR"] = logs
+    # This test checks the local snapshot beside the journal; do not attach
+    # to a resident engine when one happens to be running on the machine.
+    env["KLLM_CHAT_ENGINE"] = "0"
     if extra_env:
         env.update(extra_env)
     try:
