@@ -50,7 +50,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/gigaam_mel.c src/asr.c src/vad.c src/tts.c src/tts_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
+SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/gigaam_mel.c src/asr.c src/vad.c src/tts.c src/tts_text.c src/tts_silero.c src/tts_silero_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
 SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/runtime.c src/runtime_gpu.c src/runtime_snap.c src/runtime_spec.c src/runtime_media.c src/ngram.c src/chat.c src/chat_render.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c src/gpu_stream.c src/gpu_split.c src/vision.c src/vision_image.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c src/audio_gemma4_mel.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -253,7 +253,7 @@ tools/engine_worker: tools/engine_worker.c src/engine_worker.o $(OBJ_MODEL) $(OB
 tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/tts_text.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_exec_cpu.o src/onnx_exec_cpu_shape.o src/onnx_exec_gpu.o src/onnx_gpu.o src/gpu.o src/gpu_tune.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
+tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/tts_text.o src/tts_silero.o src/tts_silero_text.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_exec_cpu.o src/onnx_exec_cpu_shape.o src/onnx_exec_gpu.o src/onnx_gpu.o src/gpu.o src/gpu_tune.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -lm
 
 tools/serve: tools/serve.c tools/serve_chat.c tools/serve_audio.c tools/serve_image.c tools/serve_queue.c tools/serve_http.c tools/serve_http.h tools/serve_internal.h tools/net_util.h $(OBJ_MODEL) $(OBJ_CORE) $(VISIONFIND_OBJ)
@@ -622,6 +622,7 @@ dist: all
 	done
 	cp README.md README.en.md README.ru.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
+	cp -r data $(DIST)/data
 	cp -r contrib $(DIST)/contrib
 	cp -r python $(DIST)/python
 	find $(DIST)/python -name __pycache__ -type d -exec rm -rf {} +
@@ -649,6 +650,7 @@ install: all lib
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
 	cp README.md README.en.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
+	cp -r data $(LIBDIR)/
 	cp -r contrib $(LIBDIR)/
 	cp -r python $(LIBDIR)/python
 	find $(LIBDIR)/python -name __pycache__ -type d -exec rm -rf {} +

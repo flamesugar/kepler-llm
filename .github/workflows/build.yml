@@ -33,6 +33,7 @@ jobs:
           make release-tarball
           test -x "build/kepler-llm-linux-$(uname -m)/bin/kepler"
           tar tzf kepler-llm-linux-*.tar.gz | grep -q 'lib/kepler-llm/kernels/gemv'
+          tar tzf kepler-llm-linux-*.tar.gz | grep -q 'lib/kepler-llm/data/silero_ngrams.tsv'
       - name: CLI smoke test
         run: |
           ./tools/kepler --help >/dev/null

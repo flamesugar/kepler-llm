@@ -1,4 +1,4 @@
-// tts.c — native VITS text-to-speech (see include/tts.h).
+// tts.c — native VITS and Silero v5.6 text-to-speech (see include/tts.h).
 //
 // Text -> model token ids -> the ONNX graph on src/onnx_exec.c -> mono float
 // waveform. The first model is MMS-TTS Russian (VITS, 16 kHz, 114 MB). The
@@ -8,6 +8,7 @@
 // that quirk and it is what the reference tokenizer does).
 #include "tts.h"
 #include "tts_internal.h"
+#include "tts_silero.h"
 #include "manifest.h"
 #include "families.h"
 #include "model_dir.h"
@@ -33,6 +34,7 @@
 
 struct TtsEngine {
     OnnxPipeline pipe;
+    SileroEngine *silero;         // non-NULL for the Silero v5.6 graph chain
     TtsVocab vocab;
     int rate;
     int mms;                        // MMS normaliser (see tts_vocab_is_mms)
@@ -56,9 +58,10 @@ struct TtsEngine {
 
 // ---- path discovery -------------------------------------------------------
 
-// The default voice lives in tts/ru_vits (utrobinmv's Russian VITS). An
-// older MMS install in tts/mms_rus keeps working, and any other installed
-// directory with a kepler.json of kind=tts is discovered by model_dir.
+// The default voice is Silero v5.6 in tts/silero_v5_6_ru. Older installs in
+// tts/ru_vits (utrobinmv's Russian VITS) and tts/mms_rus keep working, and
+// any other installed directory with a kepler.json of kind=tts is discovered
+// by model_dir.
 static const char *discovered_tts_dir(void) {
     static char buf[512];
     static int tried;
@@ -253,6 +256,28 @@ TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
     if (pipeline_resolve_kind(&t->pipe, "tts", m, err, cap)) goto bad;
     m = t->pipe.graph;
 
+    const char *family = manifest_get(&t->pipe.mf, "family");
+    if (family && !strcmp(family, "silero")) {
+        if (pipeline_open_cpu(&t->pipe, err, cap)) goto bad;
+        t->silero = tts_silero_open(&t->pipe, err, cap);
+        if (!t->silero) goto bad;
+        t->rate = tts_silero_rate(t->silero);
+        t->ram_mb = tts_silero_ram_mb(t->silero);
+        Slot s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.modality, sizeof s.modality, "tts");
+        snprintf(s.file, sizeof s.file, "%s", m);
+        snprintf(s.backend, sizeof s.backend, "cpu");
+        snprintf(s.caps, sizeof s.caps, "speech");
+        s.weights_mb = t->ram_mb;
+        s.ram_mb = t->ram_mb;
+        s.load_ms = (long long)(kllm_dt_ms(t_load0) + 0.5);
+        char serr[128];
+        if (slot_register(&s, serr, sizeof serr) == 0)
+            snprintf(t->slot_id, sizeof t->slot_id, "%s", s.id);
+        return t;
+    }
+
     char vpath[512], cpath[512];
     const char *v = vocab;
     if (!v) v = getenv("KEPLER_TTS_VOCAB");
@@ -342,19 +367,24 @@ void tts_close(TtsEngine *t) {
     if (!t) return;
     slot_unregister(t->slot_id);
     for (int i = 0; i < t->split_n; i++) free(t->split_in[i]);
+    tts_silero_close(t->silero);
     tts_vocab_free(&t->vocab);
     pipeline_close(&t->pipe);
     free(t);
 }
 
 int tts_ready(const TtsEngine *t) {
-    return t && t->pipe.exec && t->vocab.n > 0;
+    if (!t) return 0;
+    if (t->silero) return tts_silero_ready(t->silero);
+    return t->pipe.exec && t->vocab.n > 0;
 }
 
 long long tts_ram_mb(const TtsEngine *t) { return t ? t->ram_mb : 0; }
 
 long long tts_vram_mb(const TtsEngine *t) {
-    if (!t || !t->pipe.exec) return 0;
+    if (!t) return 0;
+    if (t->silero) return tts_silero_vram_mb(t->silero);
+    if (!t->pipe.exec) return 0;
     long long mb = t->vram_peak_mb;
     size_t bytes = ox_dev_bytes(t->pipe.exec);
     long long live = (long long)((bytes + ((1ull << 20) - 1)) >> 20);
@@ -381,6 +411,8 @@ static int tts_run_full(TtsEngine *t, TtsChunkFn cb, void *ctx,
 int tts_synthesize_stream(TtsEngine *t, const char *text,
                           TtsChunkFn cb, void *ctx, char *err, size_t cap) {
     if (!tts_ready(t)) { snprintf(err, cap, "tts: engine is not ready"); return -1; }
+    if (t->silero)
+        return tts_silero_synthesize_stream(t->silero, text, cb, ctx, err, cap);
     int64_t *ids = NULL, *mask = NULL;
     size_t count = 0;
     TtsBound bd[TTS_SPLIT_MAX];

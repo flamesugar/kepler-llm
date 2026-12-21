@@ -483,6 +483,26 @@ int tts_text_to_ids(const TtsVocab *v, const char *text, int mms,
     return 0;
 }
 
+int tts_utf8_decode(const char *s, size_t len, uint32_t *cp, int *used) {
+    return utf8_decode(s, len, cp, used);
+}
+
+int tts_utf8_encode(uint32_t cp, char out[4]) {
+    return utf8_encode(cp, out);
+}
+
+uint32_t tts_lower_cp(uint32_t cp) {
+    return lower_cp(cp);
+}
+
+int tts_is_vowel_cp(uint32_t cp) {
+    return is_vowel_cp(cp);
+}
+
+char *tts_expand_numbers(const char *text) {
+    return expand_numbers(text);
+}
+
 int tts_tokenize(const char *vocab, const char *text,
                  int64_t **ids, size_t *n, char *err, size_t cap) {
     TtsVocab v = {0};

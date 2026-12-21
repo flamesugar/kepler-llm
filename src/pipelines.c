@@ -9,7 +9,9 @@
 
 #include <string.h>
 
-static const char *const tts_preferred[] = { "ru_vits", "mms_rus", NULL };
+static const char *const tts_preferred[] = {
+    "silero_v5_6_ru", "ru_vits", "mms_rus", NULL
+};
 
 static const KllmPipelineKind kinds[] = {
     { "tts", "tts", "KEPLER_TTS_ONNX", "KEPLER_TTS_MANIFEST", "KEPLER_TTS_GPU",
