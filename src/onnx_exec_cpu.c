@@ -2885,26 +2885,69 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (stride == 1 && dil == 1 && p0 >= 0 && p1 >= 0 &&
         qf_isa_at_least(QF_ISA_AVX) && N > 0 && C > 0 && M > 0 && Cg > 0 &&
         K > 0 && L > 0) {
-        int64_t Lp = L + p0 + p1;
-        float *Ap = calloc((size_t)N * (size_t)C * (size_t)Lp, sizeof *Ap);
-        if (Ap) {
-            for (int64_t nn = 0; nn < N; nn++)
-                for (int64_t c = 0; c < C; c++) {
-                    const float *src = A + ((size_t)nn * (size_t)C + (size_t)c) * (size_t)L;
-                    float *dst = Ap + (((size_t)nn * (size_t)C + (size_t)c) *
-                                       (size_t)Lp + (size_t)p0);
-                    memcpy(dst, src, (size_t)L * sizeof *dst);
+        // Dense conv (group=1) is a matrix product over the im2col window:
+        // W [M, C*K] * im2col [C*K, Lout]. The window rows are just shifted
+        // copies of each input channel, so building them is memset+memcpy and
+        // the packed GEMM runs close to AVX peak.
+        double work = (double)N * (double)M * (double)Cg * (double)K * (double)Lout;
+        if (group == 1 && work >= 200000.0 && Lout >= 128) {
+            size_t CK = (size_t)C * (size_t)K;
+            float *Bmat = malloc(CK * (size_t)Lout * sizeof *Bmat);
+            if (Bmat) {
+                for (int64_t nn = 0; nn < N; nn++) {
+                    for (int64_t c = 0; c < C; c++) {
+                        const float *src = A + ((size_t)nn * (size_t)C +
+                                               (size_t)c) * (size_t)L;
+                        for (int64_t k = 0; k < K; k++) {
+                            float *row = Bmat + ((size_t)c * (size_t)K +
+                                                (size_t)k) * (size_t)Lout;
+                            int64_t s = p0 - k;
+                            int64_t l0 = s > 0 ? s : 0;
+                            int64_t l1 = s + L < Lout ? s + L : Lout;
+                            if (l0 > 0) memset(row, 0, (size_t)l0 * sizeof *row);
+                            if (l1 > l0)
+                                memcpy(row + l0, src + (l0 - s),
+                                       (size_t)(l1 - l0) * sizeof *row);
+                            if (l1 < Lout)
+                                memset(row + l1, 0, (size_t)(Lout - l1) * sizeof *row);
+                        }
+                    }
+                    float *On = O + (size_t)nn * (size_t)M * (size_t)Lout;
+                    gemm_f32_nn_fast(W, (int)M, (int)CK, Bmat, (int)Lout, On);
+                    if (bias) {
+                        const float *bv = fp(bias);
+                        for (int64_t m = 0; m < M; m++) {
+                            float *orow = On + (size_t)m * (size_t)Lout;
+                            float b = bv[m];
+                            for (int64_t l = 0; l < Lout; l++) orow[l] += b;
+                        }
+                    }
                 }
-            ConvFastJob j = { Ap, W, bias ? fp(bias) : NULL, O,
-                              N, C, M, Cg, K, Lout, Lp, mg };
-            double work = (double)N * (double)M * (double)Cg * (double)K * (double)Lout;
-            if (work >= 200000.0) {
-                par_run((int)M, conv_avx_worker, &j);
-            } else {
-                for (int64_t m = 0; m < M; m++) conv_avx_worker(&j, (int)m);
+                free(Bmat);
+                used_fast = 1;
             }
-            free(Ap);
-            used_fast = 1;
+        }
+        if (!used_fast) {
+            int64_t Lp = L + p0 + p1;
+            float *Ap = calloc((size_t)N * (size_t)C * (size_t)Lp, sizeof *Ap);
+            if (Ap) {
+                for (int64_t nn = 0; nn < N; nn++)
+                    for (int64_t c = 0; c < C; c++) {
+                        const float *src = A + ((size_t)nn * (size_t)C + (size_t)c) * (size_t)L;
+                        float *dst = Ap + (((size_t)nn * (size_t)C + (size_t)c) *
+                                           (size_t)Lp + (size_t)p0);
+                        memcpy(dst, src, (size_t)L * sizeof *dst);
+                    }
+                ConvFastJob j = { Ap, W, bias ? fp(bias) : NULL, O,
+                                  N, C, M, Cg, K, Lout, Lp, mg };
+                if (work >= 200000.0) {
+                    par_run((int)M, conv_avx_worker, &j);
+                } else {
+                    for (int64_t m = 0; m < M; m++) conv_avx_worker(&j, (int)m);
+                }
+                free(Ap);
+                used_fast = 1;
+            }
         }
     }
 #endif
