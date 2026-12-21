@@ -4,6 +4,13 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Gemm на tiled GEMM для крупных матриц
+
+- `src/onnx_exec_cpu.c`: `Gemm` при `M*K*N >= 100000` вызывает
+  `gemm_f32_nn_fast` вместо скалярного `gemm_f32_nn`; малые и
+  broadcast-C случаи без изменений. Acoustic ~107 → ~98 мс, синтез
+  ~0,92–0,95 с (RTF ~0,26–0,27); waveform ±19/32768; `make test-fast` 70/70.
+
 ## 2026-12-22 — batched MatMul [B,1,K]×[K,N] одним плоским GEMM
 
 - `src/onnx_exec_cpu.c`: если у `MatMul` батчевый `A` без broadcast и `B`

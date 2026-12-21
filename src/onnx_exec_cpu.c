@@ -1261,8 +1261,10 @@ int ox_exec_gemm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 2, od);
     if (!o) { free(As); free(Bs); return ox_fail(err, cap, "out of memory"); }
     const BackendOps *bo = backend_ops_find("cpu");
-    if (!bo || bo->matmul_nn(A, (int)M, (int)K, B, (int)N,
-                             (float *)o->data, NULL)) {
+    if (bo && (double)M * (double)K * (double)N >= 100000.0) {
+        gemm_f32_nn_fast(A, (int)M, (int)K, B, (int)N, (float *)o->data);
+    } else if (!bo || bo->matmul_nn(A, (int)M, (int)K, B, (int)N,
+                                    (float *)o->data, NULL)) {
         free(As); free(Bs); ox_ot_release(o);
         return ox_fail(err, cap, "Gemm: shared GEMM failed");
     }
