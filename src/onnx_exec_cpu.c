@@ -147,6 +147,78 @@ static inline __m128 un_erf_ps(__m128 x) {
     return _mm_or_ps(_mm_andnot_ps(signmask, y), sign);
 }
 
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static inline __m256 un_exp_ps_avx(__m256 x) {
+    const __m256 hi = _mm256_set1_ps(88.0f);
+    const __m256 lo = _mm256_set1_ps(-87.0f);
+    x = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 magic = _mm256_set1_ps(12582912.0f);
+    __m256 y = _mm256_add_ps(_mm256_mul_ps(x, log2e), magic);
+    __m256 nf = _mm256_sub_ps(y, magic);
+    __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(nf, _mm256_set1_ps(0.693145751953125f)));
+    r = _mm256_sub_ps(r, _mm256_mul_ps(nf, _mm256_set1_ps(1.428606765330187e-6f)));
+    __m256 poly = _mm256_set1_ps(1.3888889e-3f);
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, r), _mm256_set1_ps(8.3333338e-3f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, r), _mm256_set1_ps(4.1666668e-2f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, r), _mm256_set1_ps(1.6666667e-1f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, r), _mm256_set1_ps(0.5f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, r), _mm256_set1_ps(1.0f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, r), _mm256_set1_ps(1.0f));
+    __m128i ni0 = _mm_cvttps_epi32(_mm256_castps256_ps128(nf));
+    __m128i ni1 = _mm_cvttps_epi32(_mm256_extractf128_ps(nf, 1));
+    __m128i one = _mm_set1_epi32(127);
+    __m128i b0 = _mm_slli_epi32(_mm_add_epi32(ni0, one), 23);
+    __m128i b1 = _mm_slli_epi32(_mm_add_epi32(ni1, one), 23);
+    __m256i bits = _mm256_insertf128_si256(_mm256_castsi128_si256(b0), b1, 1);
+    return _mm256_mul_ps(poly, _mm256_castsi256_ps(bits));
+}
+
+__attribute__((target("avx")))
+static inline __m256 un_erf_ps_avx(__m256 x) {
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+    __m256 sign = _mm256_and_ps(x, signmask);
+    __m256 ax = _mm256_andnot_ps(signmask, x);
+    __m256 den = _mm256_add_ps(_mm256_set1_ps(1.0f),
+                               _mm256_mul_ps(ax, _mm256_set1_ps(0.3275911f)));
+    __m256 t = _mm256_rcp_ps(den);
+    t = _mm256_mul_ps(t, _mm256_sub_ps(_mm256_set1_ps(2.0f),
+                                        _mm256_mul_ps(den, t)));
+    __m256 poly = _mm256_set1_ps(1.061405429f);
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), _mm256_set1_ps(-1.453152027f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), _mm256_set1_ps(1.421413741f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), _mm256_set1_ps(-0.284496736f));
+    poly = _mm256_add_ps(_mm256_mul_ps(poly, t), _mm256_set1_ps(0.254829592f));
+    poly = _mm256_mul_ps(poly, t);
+    __m256 e = un_exp_ps_avx(_mm256_mul_ps(_mm256_sub_ps(_mm256_setzero_ps(), ax), ax));
+    __m256 y = _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(poly, e));
+    return _mm256_or_ps(_mm256_andnot_ps(signmask, y), sign);
+}
+
+__attribute__((target("avx")))
+static void un_range_erf_avx(const float *va, float *vo, size_t lo, size_t hi) {
+    size_t i = lo;
+    for (; i + 8 <= hi; i += 8) {
+        __m256 v = _mm256_loadu_ps(va + i);
+        _mm256_storeu_ps(vo + i, un_erf_ps_avx(v));
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_NEQ_UQ));
+        if (mask)
+            for (int k = 0; k < 8; k++)
+                if (mask & (1 << k)) vo[i + k] = erff(va[i + k]);
+    }
+    for (; i + 4 <= hi; i += 4) {
+        __m128 v = _mm_loadu_ps(va + i);
+        _mm_storeu_ps(vo + i, un_erf_ps(v));
+        int mask = _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+        if (mask)
+            for (int k = 0; k < 4; k++)
+                if (mask & (1 << k)) vo[i + k] = erff(va[i + k]);
+    }
+    for (; i < hi; i++) vo[i] = erff(va[i]);
+}
+#endif
+
 // Vector sin/cos: double-precision range reduction by pi/2, then degree-9/8
 // float polynomials on [-pi/4, pi/4] with quadrant sign/swap selection.
 static inline __m128 un_sincos_ps(__m128 x, int want_cos) {
@@ -199,6 +271,12 @@ static void un_range(int kind, const float *va, float *vo,
     size_t i = lo;
     switch (kind) {
     case UN_ERF:
+#ifdef KLLM_HAVE_AVX_KERNELS
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            un_range_erf_avx(va, vo, lo, hi);
+            return;
+        }
+#endif
         for (; i + 4 <= hi; i += 4) {
             __m128 v = _mm_loadu_ps(va + i);
             _mm_storeu_ps(vo + i, un_erf_ps(v));
