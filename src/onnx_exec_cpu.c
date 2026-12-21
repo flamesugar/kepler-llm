@@ -602,6 +602,198 @@ static int ew_is_colvec(const OtTensor *t, const int64_t *od, int nd,
     return t->nelem == exp;
 }
 
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static void ew_f32_full_avx(int kind, const float *a, const float *b,
+                            float *o, size_t n) {
+    size_t i = 0;
+    switch (kind) {
+    case EW_ADD:
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(a + i),
+                                                   _mm256_loadu_ps(b + i)));
+        break;
+    case EW_SUB:
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_sub_ps(_mm256_loadu_ps(a + i),
+                                                   _mm256_loadu_ps(b + i)));
+        break;
+    case EW_MUL:
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_loadu_ps(a + i),
+                                                   _mm256_loadu_ps(b + i)));
+        break;
+    case EW_DIV:
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_div_ps(_mm256_loadu_ps(a + i),
+                                                   _mm256_loadu_ps(b + i)));
+        break;
+    }
+    for (; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = a[i] + b[i]; break;
+        case EW_SUB: o[i] = a[i] - b[i]; break;
+        case EW_MUL: o[i] = a[i] * b[i]; break;
+        case EW_DIV: o[i] = a[i] / b[i]; break;
+        case EW_POW: o[i] = powf(a[i], b[i]); break;
+        }
+    }
+}
+
+#define EW_OP_ADD(x, y) _mm256_add_ps(x, y)
+#define EW_OP_SUB(x, y) _mm256_sub_ps(x, y)
+#define EW_OP_MUL(x, y) _mm256_mul_ps(x, y)
+#define EW_OP_DIV(x, y) _mm256_div_ps(x, y)
+#define EW_ROW_AVX_LOOP(OP, SCALAR)                                           \
+    do {                                                                      \
+        for (size_t r = 0; r < rows; r++) {                                   \
+            const float *mr = mat + r * cols;                                 \
+            float *orow = o + r * cols;                                       \
+            size_t j = 0;                                                     \
+            for (; j + 8 <= cols; j += 8) {                                   \
+                __m256 vm = _mm256_loadu_ps(mr + j);                          \
+                __m256 vv = _mm256_loadu_ps(vec + j);                         \
+                _mm256_storeu_ps(orow + j, OP(vm, vv));                       \
+            }                                                                 \
+            for (; j < cols; j++) orow[j] = SCALAR;                           \
+        }                                                                     \
+    } while (0)
+#define EW_ROW_AVX_LOOP_L(OP, SCALAR)                                         \
+    do {                                                                      \
+        for (size_t r = 0; r < rows; r++) {                                   \
+            const float *mr = mat + r * cols;                                 \
+            float *orow = o + r * cols;                                       \
+            size_t j = 0;                                                     \
+            for (; j + 8 <= cols; j += 8) {                                   \
+                __m256 vm = _mm256_loadu_ps(mr + j);                          \
+                __m256 vv = _mm256_loadu_ps(vec + j);                         \
+                _mm256_storeu_ps(orow + j, OP(vv, vm));                       \
+            }                                                                 \
+            for (; j < cols; j++) orow[j] = SCALAR;                           \
+        }                                                                     \
+    } while (0)
+
+__attribute__((target("avx")))
+static void ew_f32_rowvec_avx(int kind, const float *mat, const float *vec,
+                              float *o, size_t rows, size_t cols, int vec_left) {
+    if (!vec_left) {
+        switch (kind) {
+        case EW_ADD: EW_ROW_AVX_LOOP(EW_OP_ADD, mr[j] + vec[j]); break;
+        case EW_SUB: EW_ROW_AVX_LOOP(EW_OP_SUB, mr[j] - vec[j]); break;
+        case EW_MUL: EW_ROW_AVX_LOOP(EW_OP_MUL, mr[j] * vec[j]); break;
+        case EW_DIV: EW_ROW_AVX_LOOP(EW_OP_DIV, mr[j] / vec[j]); break;
+        }
+    } else {
+        switch (kind) {
+        case EW_ADD: EW_ROW_AVX_LOOP_L(EW_OP_ADD, vec[j] + mr[j]); break;
+        case EW_SUB: EW_ROW_AVX_LOOP_L(EW_OP_SUB, vec[j] - mr[j]); break;
+        case EW_MUL: EW_ROW_AVX_LOOP_L(EW_OP_MUL, vec[j] * mr[j]); break;
+        case EW_DIV: EW_ROW_AVX_LOOP_L(EW_OP_DIV, vec[j] / mr[j]); break;
+        }
+    }
+}
+#undef EW_ROW_AVX_LOOP
+#undef EW_ROW_AVX_LOOP_L
+
+#define EW_COL_AVX_LOOP(OP, SCALAR)                                           \
+    do {                                                                      \
+        for (size_t r = 0; r < rows; r++) {                                   \
+            const float *mr = mat + r * cols;                                 \
+            float *orow = o + r * cols;                                       \
+            float s = vec[r];                                                 \
+            __m256 vs = _mm256_set1_ps(s);                                    \
+            size_t j = 0;                                                     \
+            for (; j + 8 <= cols; j += 8) {                                   \
+                __m256 vm = _mm256_loadu_ps(mr + j);                          \
+                _mm256_storeu_ps(orow + j, OP(vm, vs));                       \
+            }                                                                 \
+            for (; j < cols; j++) orow[j] = SCALAR;                           \
+        }                                                                     \
+    } while (0)
+#define EW_COL_AVX_LOOP_L(OP, SCALAR)                                         \
+    do {                                                                      \
+        for (size_t r = 0; r < rows; r++) {                                   \
+            const float *mr = mat + r * cols;                                 \
+            float *orow = o + r * cols;                                       \
+            float s = vec[r];                                                 \
+            __m256 vs = _mm256_set1_ps(s);                                    \
+            size_t j = 0;                                                     \
+            for (; j + 8 <= cols; j += 8) {                                   \
+                __m256 vm = _mm256_loadu_ps(mr + j);                          \
+                _mm256_storeu_ps(orow + j, OP(vs, vm));                       \
+            }                                                                 \
+            for (; j < cols; j++) orow[j] = SCALAR;                           \
+        }                                                                     \
+    } while (0)
+
+__attribute__((target("avx")))
+static void ew_f32_colvec_avx(int kind, const float *mat, const float *vec,
+                              float *o, size_t rows, size_t cols, int vec_left) {
+    if (vec_left) {
+        switch (kind) {
+        case EW_ADD: EW_COL_AVX_LOOP_L(EW_OP_ADD, mr[j] + s); break;
+        case EW_SUB: EW_COL_AVX_LOOP_L(EW_OP_SUB, s - mr[j]); break;
+        case EW_MUL: EW_COL_AVX_LOOP_L(EW_OP_MUL, mr[j] * s); break;
+        case EW_DIV: EW_COL_AVX_LOOP_L(EW_OP_DIV, s / mr[j]); break;
+        }
+    } else {
+        switch (kind) {
+        case EW_ADD: EW_COL_AVX_LOOP(EW_OP_ADD, mr[j] + s); break;
+        case EW_SUB: EW_COL_AVX_LOOP(EW_OP_SUB, mr[j] - s); break;
+        case EW_MUL: EW_COL_AVX_LOOP(EW_OP_MUL, mr[j] * s); break;
+        case EW_DIV: EW_COL_AVX_LOOP(EW_OP_DIV, mr[j] / s); break;
+        }
+    }
+}
+#undef EW_COL_AVX_LOOP
+#undef EW_COL_AVX_LOOP_L
+
+__attribute__((target("avx")))
+static void ew_f32_scalar_avx(int kind, const float *mat, float s, float *o,
+                              size_t n, int scalar_left) {
+    size_t i = 0;
+    __m256 vs = _mm256_set1_ps(s);
+    switch (kind) {
+    case EW_ADD:
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_add_ps(_mm256_loadu_ps(mat + i), vs));
+        break;
+    case EW_SUB:
+        if (!scalar_left)
+            for (; i + 8 <= n; i += 8)
+                _mm256_storeu_ps(o + i, _mm256_sub_ps(_mm256_loadu_ps(mat + i), vs));
+        else
+            for (; i + 8 <= n; i += 8)
+                _mm256_storeu_ps(o + i, _mm256_sub_ps(vs, _mm256_loadu_ps(mat + i)));
+        break;
+    case EW_MUL:
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_loadu_ps(mat + i), vs));
+        break;
+    case EW_DIV:
+        if (!scalar_left)
+            for (; i + 8 <= n; i += 8)
+                _mm256_storeu_ps(o + i, _mm256_div_ps(_mm256_loadu_ps(mat + i), vs));
+        else
+            for (; i + 8 <= n; i += 8)
+                _mm256_storeu_ps(o + i, _mm256_div_ps(vs, _mm256_loadu_ps(mat + i)));
+        break;
+    }
+    for (; i < n; i++) {
+        switch (kind) {
+        case EW_ADD: o[i] = mat[i] + s; break;
+        case EW_SUB: o[i] = scalar_left ? s - mat[i] : mat[i] - s; break;
+        case EW_MUL: o[i] = mat[i] * s; break;
+        case EW_DIV: o[i] = scalar_left ? s / mat[i] : mat[i] / s; break;
+        }
+    }
+}
+#undef EW_OP_ADD
+#undef EW_OP_SUB
+#undef EW_OP_MUL
+#undef EW_OP_DIV
+#endif
+
 #ifdef EW_SSE2
 #define EW_FULL_FN(NAME, EXPR, SCAL)                                          \
     static void NAME(const float *a, const float *b, float *o, size_t n) {    \
@@ -624,6 +816,12 @@ EW_FULL_FN(ew_full_div, _mm_div_ps(va, vb), av / bv)
 #undef EW_FULL_FN
 static void ew_f32_full(int kind, const float *a, const float *b, float *o,
                         size_t n) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if ((unsigned)kind <= EW_DIV && qf_isa_at_least(QF_ISA_AVX)) {
+        ew_f32_full_avx(kind, a, b, o, n);
+        return;
+    }
+#endif
     switch (kind) {
     case EW_ADD: ew_full_add(a, b, o, n); break;
     case EW_SUB: ew_full_sub(a, b, o, n); break;
@@ -681,6 +879,12 @@ EW_ROW_FN(ew_row_div, _mm_div_ps, OP_EW_DIV)
 
 static void ew_f32_rowvec(int kind, const float *mat, const float *vec,
                           float *o, size_t rows, size_t cols, int vec_left) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if ((unsigned)kind <= EW_DIV && qf_isa_at_least(QF_ISA_AVX)) {
+        ew_f32_rowvec_avx(kind, mat, vec, o, rows, cols, vec_left);
+        return;
+    }
+#endif
     switch (kind) {
     case EW_ADD: ew_row_add(mat, vec, o, rows, cols, vec_left); break;
     case EW_SUB: ew_row_sub(mat, vec, o, rows, cols, vec_left); break;
@@ -699,6 +903,12 @@ static void ew_f32_rowvec(int kind, const float *mat, const float *vec,
 
 static void ew_f32_colvec(int kind, const float *mat, const float *vec,
                           float *o, size_t rows, size_t cols, int vec_left) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if ((unsigned)kind <= EW_DIV && qf_isa_at_least(QF_ISA_AVX)) {
+        ew_f32_colvec_avx(kind, mat, vec, o, rows, cols, vec_left);
+        return;
+    }
+#endif
     for (size_t r = 0; r < rows; r++) {
         const float *m = mat + r * cols;
         float *orow = o + r * cols;
@@ -746,6 +956,12 @@ static void ew_f32_colvec(int kind, const float *mat, const float *vec,
 
 static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
                           size_t n, int scalar_left) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if ((unsigned)kind <= EW_DIV && qf_isa_at_least(QF_ISA_AVX)) {
+        ew_f32_scalar_avx(kind, mat, s, o, n, scalar_left);
+        return;
+    }
+#endif
     switch (kind) {
     case EW_ADD: {
         __m128 vs = _mm_set1_ps(s); size_t i = 0;

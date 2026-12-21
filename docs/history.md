@@ -4,6 +4,15 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — AVX 8-ширинные f32-элементные операции
+
+- `src/onnx_exec_cpu.c`: `ew_f32_full/rowvec/colvec/scalar` при `QF_ISA_AVX`
+  уходят в AVX-варианты по 8 float на итерацию (ADD/SUB/MUL/DIV, с корректным
+  порядком операндов для `vec_left`/`scalar_left` и скалярным хвостом);
+  POW и CPU без AVX остаются на SSE. Waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec` (включая `ew fast`),
+  строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — AVX 8-ширинный Erf (и exp внутри него)
 
 - `src/onnx_exec_cpu.c`: `un_range` для `UN_ERF` при `QF_ISA_AVX` вызывает
