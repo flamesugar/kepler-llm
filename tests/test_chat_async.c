@@ -224,7 +224,10 @@ static char *read_all(const char *path, size_t *out_n) {
 }
 
 int main(void) {
-    char root[] = "/home/semen4ik/kchatasync-XXXXXX";
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    char root[PATH_MAX];
+    snprintf(root, sizeof root, "%s/kchatasync-XXXXXX", tmp);
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
     char journal[PATH_MAX + 32];
     snprintf(journal, sizeof journal, "%s/chat-test.jsonl", root);
