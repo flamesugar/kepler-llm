@@ -1715,6 +1715,222 @@ static void bcast_batch_offsets(size_t bt, int bd, const int64_t *od,
     }
 }
 
+// ---- f64 DFT matmul fast path ---------------------------------------------
+//
+// The Silero vocoder iSTFT tail ends with two dense [F,2400] * [2400,2400]
+// f64 MatMuls whose right operands are the cosine and sine transform matrices
+// cos(2*pi*k*n/N) and sin(2*pi*k*n/N). Each product is just the real or
+// imaginary part of an unnormalised inverse DFT of every row, so a mixed-radix
+// FFT (N = 2^a * 3^b * 5^c) replaces ~600 ms of dense double GEMM with a few
+// milliseconds of O(N log N) transforms. The matrices are recognized by
+// spot-checking row/column samples, so an arbitrary dense matrix keeps the
+// regular GEMM path.
+
+typedef struct {
+    int N, M, nf, rad[16];
+    int *perm;
+    double *rc, *rs;
+} DftCtx;
+
+static void dft_ctx_free(DftCtx *c) {
+    free(c->perm); free(c->rc); free(c->rs);
+    c->perm = NULL; c->rc = c->rs = NULL;
+}
+
+// 0 = not a DFT matrix; 1 = cos (real part); 2 = sin (imag part).
+static int dft_recognize(const double *B, DftCtx *ctx) {
+    int N = ctx->N;
+    if (N < 32) return 0;
+    int kind = fabs(B[0] - 1.0) <= 1e-9 ? 1 : (fabs(B[0]) <= 1e-9 ? 2 : 0);
+    if (!kind) return 0;
+    const double *rc = ctx->rc, *rs = ctx->rs;
+    double v0 = kind == 1 ? 1.0 : 0.0;
+    for (int i = 0; i < N; i++) {
+        if (fabs(B[i] - v0) > 1e-9) return 0;              // row 0
+        if (fabs(B[(size_t)i * N] - v0) > 1e-9) return 0;  // column 0
+    }
+    int rows[40], nr = 0;
+    for (int k = 1; k <= 16 && k < N; k++) rows[nr++] = k;
+    for (int k = N / 2 - 4; k <= N / 2 + 4; k++)
+        if (k > 0 && k < N) rows[nr++] = k;
+    for (int k = N - 8; k < N; k++) if (k > 0) rows[nr++] = k;
+    for (int ri = 0; ri < nr; ri++) {
+        int k = rows[ri];
+        const double *row = B + (size_t)k * N;
+        for (int n = 0; n < N; n++) {
+            long long idx = (long long)k * n % N;
+            double want = kind == 1 ? rc[idx] : rs[idx];
+            if (fabs(row[n] - want) > 1e-9) return 0;
+        }
+    }
+    int cols[24], nc = 0;
+    for (int n = 1; n <= 8 && n < N; n++) cols[nc++] = n;
+    for (int n = N / 2 - 2; n <= N / 2 + 2; n++)
+        if (n > 0 && n < N) cols[nc++] = n;
+    for (int n = N - 4; n < N; n++) if (n > 0) cols[nc++] = n;
+    for (int ci = 0; ci < nc; ci++) {
+        int n = cols[ci];
+        for (int k = 0; k < N; k++) {
+            long long idx = (long long)k * n % N;
+            double want = kind == 1 ? rc[idx] : rs[idx];
+            if (fabs(B[(size_t)k * N + n] - want) > 1e-9) return 0;
+        }
+    }
+    return kind;
+}
+
+static int dft_ctx_init(DftCtx *ctx, const double *B, int N) {
+    memset(ctx, 0, sizeof *ctx);
+    if (N < 32 || (N & 1)) return 0;
+    int M = N / 2;
+    int rem = M, nf = 0;
+    int f[3] = { 2, 3, 5 };
+    for (int fi = 0; fi < 3; fi++) {
+        while (rem % f[fi] == 0) {
+            if (nf >= 16) return 0;
+            ctx->rad[nf++] = f[fi];
+            rem /= f[fi];
+        }
+    }
+    if (rem != 1 || nf < 1) return 0;
+    ctx->N = N;
+    ctx->M = M;
+    ctx->nf = nf;
+    ctx->perm = malloc((size_t)M * sizeof *ctx->perm);
+    ctx->rc = malloc((size_t)N * sizeof *ctx->rc);
+    ctx->rs = malloc((size_t)N * sizeof *ctx->rs);
+    if (!ctx->perm || !ctx->rc || !ctx->rs) { dft_ctx_free(ctx); return 0; }
+    const double two_pi = 6.283185307179586476925286766559;
+    for (int t = 0; t < N; t++) {
+        double a = two_pi * (double)t / (double)N;
+        ctx->rc[t] = cos(a);
+        ctx->rs[t] = sin(a);
+    }
+    for (int n = 0; n < M; n++) {
+        int pos = 0, r = n, cur = M;
+        for (int i = 0; i < nf; i++) {
+            int d = r % ctx->rad[i];
+            r /= ctx->rad[i];
+            cur /= ctx->rad[i];
+            pos += d * cur;
+        }
+        ctx->perm[n] = pos;
+    }
+    int kind = dft_recognize(B, ctx);
+    if (!kind) { dft_ctx_free(ctx); return 0; }
+    return kind;
+}
+
+// Unnormalised DFT (+) of length len using the N-root twiddle table; len
+// divides N (here len = N/2, the packed real-input complex transform).
+static void dft_fft_row(double *re, double *im, int len, const DftCtx *c) {
+    const int RN = c->N;
+    int m = 1;
+    for (int si = c->nf - 1; si >= 0; si--) {
+        const int p = c->rad[si];
+        const int L = p * m;
+        const int step = RN / L;
+        const int pstep = RN / p;
+        double tcr[5][5], tsr[5][5];
+        for (int q = 0; q < p; q++) {
+            for (int r = 0; r < p; r++) {
+                int ti = ((q * r) % p) * pstep;
+                tcr[q][r] = c->rc[ti];
+                tsr[q][r] = c->rs[ti];
+            }
+        }
+        for (int base = 0; base < len; base += L) {
+            long long idxq[5] = { 0, 0, 0, 0, 0 };
+            const long long inc[5] = { 0, step, 2LL * step, 3LL * step, 4LL * step };
+            for (int j = 0; j < m; j++) {
+                double tre[5], tim[5];
+                for (int q = 0; q < p; q++) {
+                    int idx = base + j + q * m;
+                    int ti = (int)idxq[q];
+                    double cw = c->rc[ti], sw = c->rs[ti];
+                    double xr = re[idx], xi = im[idx];
+                    tre[q] = xr * cw - xi * sw;
+                    tim[q] = xr * sw + xi * cw;
+                }
+                for (int r = 0; r < p; r++) {
+                    double sr = 0.0, si2 = 0.0;
+                    for (int q = 0; q < p; q++) {
+                        double cw = tcr[q][r], sw = tsr[q][r];
+                        sr += tre[q] * cw - tim[q] * sw;
+                        si2 += tre[q] * sw + tim[q] * cw;
+                    }
+                    int idx = base + j + r * m;
+                    re[idx] = sr;
+                    im[idx] = si2;
+                }
+                for (int q = 1; q < p; q++) {
+                    idxq[q] += inc[q];
+                    if (idxq[q] >= RN) idxq[q] -= RN;
+                }
+            }
+        }
+        m = L;
+    }
+}
+
+// Packed real-input DFT of length N: z[r] = x[2r] + i x[2r+1], length-M
+// complex DFT, then unpack to X[k] and X[k+M] using the half-size symmetry.
+static void dft_real_row(const double *x, double *out, const DftCtx *c,
+                         int kind) {
+    const int M = c->M;
+    double *re = malloc((size_t)M * sizeof *re);
+    double *im = malloc((size_t)M * sizeof *im);
+    if (!re || !im) { free(re); free(im); return; }
+    for (int r = 0; r < M; r++) {
+        int pos = c->perm[r];
+        re[pos] = x[2 * r];
+        im[pos] = x[2 * r + 1];
+    }
+    dft_fft_row(re, im, M, c);
+    for (int k = 0; k < M; k++) {
+        int k2 = k ? M - k : 0;
+        double zr = re[k], zi = im[k];
+        double cr = re[k2], ci = -im[k2];
+        double er = 0.5 * (zr + cr), ei = 0.5 * (zi + ci);
+        double dr = zr - cr, di = zi - ci;
+        // O = -0.5i * D
+        double or_ = 0.5 * di, oi = -0.5 * dr;
+        double wc = c->rc[k], ws = c->rs[k];
+        double wor = or_ * wc - oi * ws;
+        double woi = or_ * ws + oi * wc;
+        double x0r = er + wor, x0i = ei + woi;
+        double x1r = er - wor, x1i = ei - woi;
+        out[k] = kind == 1 ? x0r : x0i;
+        out[k + M] = kind == 1 ? x1r : x1i;
+    }
+    free(re);
+    free(im);
+}
+
+typedef struct {
+    const double *A;
+    double *O;
+    int M;
+    const DftCtx *ctx;
+    int kind;
+} DftJob;
+
+static void dft_worker(void *arg, int id) {
+    const DftJob *j = arg;
+    const DftCtx *c = j->ctx;
+    const int N = c->N;
+    if (id >= j->M) return;
+    const double *x = j->A + (size_t)id * N;
+    double *out = j->O + (size_t)id * N;
+    dft_real_row(x, out, c, j->kind);
+}
+
+static void dft_matmul_rows(const double *A, int M, double *O,
+                            const DftCtx *c, int kind) {
+    DftJob j = { .A = A, .O = O, .M = M, .ctx = c, .kind = kind };
+    par_run(M, dft_worker, &j);
+}
+
 int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *b = ox_map_find(x, n->inputs[1])->t;
@@ -1753,6 +1969,19 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     size_t batches = 1;
     for (int i = 0; i < bd; i++) batches *= (size_t)od[i];
 
+    DftCtx dft;
+    memset(&dft, 0, sizeof dft);
+    int dft_kind = 0;
+    if (isdbl && K == N && !b1 && N <= 8192) {
+        int bfixed = 1;
+        for (int i = 0; i < bbd; i++)
+            if (B->dim[i] != 1) bfixed = 0;
+        if (bfixed) {
+            dft.N = (int)N;
+            dft_kind = dft_ctx_init(&dft, (const double *)B->data, (int)N);
+        }
+    }
+
     // [B..., M, K] * [K, N] with a scalar/broadcast B and a non-broadcast A
     // is one flat [B*M, K] * [K, N] product. The acoustic duration predictor
     // runs this as hundreds of [1,128] * [128,384] batches; flattening lets
@@ -1789,6 +2018,10 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             const double *Ap = (const double *)A->data + ai * (size_t)M * (size_t)K;
             const double *Bp = (const double *)B->data + bi * (size_t)K * (size_t)N;
             double *Op = (double *)o->data + bt * (size_t)M * (size_t)N;
+            if (dft_kind) {
+                dft_matmul_rows(Ap, (int)M, Op, &dft, dft_kind);
+                continue;
+            }
             if (M >= 4 && (double)M * (double)K * (double)N >= 100000.0) {
                 gemm_f64_nn_fast(Ap, (int)M, (int)K, Bp, (int)N, Op);
                 continue;
@@ -1826,6 +2059,7 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             return ox_fail(err, cap, "matmul: shared GEMM failed");
         }
     }
+    if (dft_kind) dft_ctx_free(&dft);
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
