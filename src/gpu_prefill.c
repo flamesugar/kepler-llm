@@ -131,7 +131,7 @@ static int prefill_narrow_b(qfmt_t f) {
 }
 
 int gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, int nb) {
-    if (gpu_tile_available(t->fmt)) {
+    if (gpu_tile_available(t->fmt, t->soa)) {
         int cap = prefill_narrow_b(t->fmt);
         if (cap && nb <= QF_PREFILL_CHUNK) {
             for (int done = 0; done < nb; done += cap) {

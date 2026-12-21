@@ -1066,7 +1066,13 @@ static CUfunction get_tile(qfmt_t f) {
     return GS->fnt[f];
 }
 
-int gpu_tile_available(qfmt_t f) { return get_tile(f) != NULL; }
+// Tile availability for a format. `soa` is the layout of the tensor that would
+// use it (0 = row-major, 8 = Q4_0 SoA-8): a SoA-8 tensor has its own tile PTX,
+// and the row-major gemm_tile_q4.ptx must never answer for it.
+int gpu_tile_available(qfmt_t f, int soa) {
+    if (f == QF_Q4 && soa == 8) return get_tile_q4_soa() != NULL;
+    return get_tile(f) != NULL;
+}
 
 static int launch_tile(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
     CUfunction f = (g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() : get_tile(g->fmt);
@@ -1096,17 +1102,22 @@ int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long yde
         // B=2 (R=8 W=4 prmt, smem=0, lmem=0) and B=3 (R=4 W=16 smem+prmt, lmem=0)
         // outperform B=4..6 R=2 W=32 smem by 15-35% on Kepler sm_30 because they
         // avoid bar.sync stalls and keep contiguous 1024B weight streams.
-        if (B == 4 && get_fnb_q4_soa(2, NULL, NULL)) {
+        // The 2xB2 / B3+B2 / 3xB2 decomposition is GK104-specific: later chips
+        // have global L1/LDG and the single R=2 W=32 smem kernel wins there,
+        // so gate it on sm == 30 (KLLM_NO_Q4_SOA=1 still disables SoA-8 entirely).
+        static int sm30 = -1;
+        if (sm30 < 0) { int sm = 0; gpu_device_caps(&sm, NULL); sm30 = (sm == 30); }
+        if (sm30 && B == 4 && get_fnb_q4_soa(2, NULL, NULL)) {
             if (launch_b(g, xdev, ydev, 2)) return -1;
             return launch_b(g, xdev + (unsigned long long)2 * g->K * 4,
                             ydev + (unsigned long long)2 * g->M * 4, 2);
         }
-        if (B == 5 && get_fnb_q4_soa(3, NULL, NULL) && get_fnb_q4_soa(2, NULL, NULL)) {
+        if (sm30 && B == 5 && get_fnb_q4_soa(3, NULL, NULL) && get_fnb_q4_soa(2, NULL, NULL)) {
             if (launch_b(g, xdev, ydev, 3)) return -1;
             return launch_b(g, xdev + (unsigned long long)3 * g->K * 4,
                             ydev + (unsigned long long)3 * g->M * 4, 2);
         }
-        if (B == 6 && get_fnb_q4_soa(2, NULL, NULL)) {
+        if (sm30 && B == 6 && get_fnb_q4_soa(2, NULL, NULL)) {
             for (int off = 0; off < 6; off += 2) {
                 if (launch_b(g, xdev + (unsigned long long)off * g->K * 4,
                              ydev + (unsigned long long)off * g->M * 4, 2)) return -1;
@@ -1148,13 +1159,16 @@ double gpu_bench_b(GpuTensor *g, int B, int iters) {
     for (int i = 0; i < g->K * B; i++) hx[i] = (float)(i % 17) * 0.01f;
     GD->h2d(&g_drv, xb, hx, (size_t)g->K * 4 * B);
     free(hx);
-    int tile = (B == 64 && get_tile(g->fmt) != NULL);
-    for (int i = 0; i < 10; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
+    // Route through gpu_gemv_b_dev so the benchmark measures the same dispatch
+    // production uses: SoA-8 tile (B=64), the sm_30 B=4/5/6 decomposition, and
+    // the single-kernel / per-row fallbacks. A bare launch_tile/launch_b split
+    // would misreport SoA-8 tensors (row-major kernels or wrong B path).
+    for (int i = 0; i < 10; i++) if (gpu_gemv_b_dev(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
     GD->sync(&g_drv);
     double best = 1e30;
     for (int round = 0; round < 3; round++) {
         double t0 = kllm_now_ms();
-        for (int i = 0; i < iters; i++) if (tile ? launch_tile(g, xb, yb) : launch_b(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
+        for (int i = 0; i < iters; i++) if (gpu_gemv_b_dev(g, xb, yb, B)) { GD->mem_free(&g_drv, xb); GD->mem_free(&g_drv, yb); return -1; }
         GD->sync(&g_drv);
         double ms = kllm_dt_ms(t0) / iters;
         if (ms < best) best = ms;
@@ -1187,6 +1201,14 @@ int gpu_alloc_xy(int kmax, int mmax) {
 int gpu_upload(GpuTensor *g, const QTensor *t) {
     g->fmt = t->fmt; g->M = t->Mp; g->Mlog = t->M; g->K = t->K; g->soa = 0;
     errbuf[0] = 0;
+    // Q4_0 kernels (row-major and SoA-8 alike) stream K in 256-element chunks
+    // (nc = K >> 8); a K that is not a multiple of 256 yields nc=0 -> dropped
+    // tails at B=1/2 and an underflowed chunk count (CUDA error 700) at B>=3.
+    // Fail loudly here instead. All Qwen3.5 hidden/ffn sizes are multiples.
+    if (t->fmt == QF_Q4 && t->K % 256) {
+        snprintf(errbuf, sizeof errbuf, "Q4_0 gpu gemv needs K %% 256 == 0 (K=%d)", t->K);
+        return -1;
+    }
     if (!get_fn(t->fmt)) return -1;
     if (t->fmt == QF_F32) {
         // Dense fp32 row-major, plain dot product (gen_gemv_f32.py). The
@@ -1375,6 +1397,13 @@ int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev)
 int gpu_gemv_cfg(GpuTensor *g, int R, int W,
                  unsigned long long xdev, unsigned long long ydev) {
     errbuf[0] = 0;
+    // The R/W config path launches the row-major kernels, which must never be
+    // pointed at a Q4_0 SoA-8 tensor (the layout is interleaved per row-pair;
+    // reading it as row-major returns garbage while the kernel "succeeds").
+    if (g->fmt == QF_Q4 && g->soa == 8) {
+        snprintf(errbuf, sizeof errbuf, "gpu_gemv_cfg unsupported on SoA-8 tensor");
+        return -1;
+    }
     if (launch_cfg(g->fmt, R, W, g, xdev, ydev)) return -1;
     return 0;
 }

@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
         }
         qf_gemv_cpu_ref(&q, x, ref);                     // token 0 only
 
-        if (B == 64 && !gpu_tile_available(q.fmt)) { skipped++; qf_free(&q); gguf_close(&g); free(x); free(y); free(yr); free(ref); continue; }
+        if (B == 64 && !gpu_tile_available(q.fmt, 0)) { skipped++; qf_free(&q); gguf_close(&g); free(x); free(y); free(yr); free(ref); continue; }
         for (int wi = 0; wi < (B == 64 ? 1 : 3 * 3); wi++) {
             int R = Rs[wi / 3], W = Ws[wi % 3];
             char ptx[512];

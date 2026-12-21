@@ -81,7 +81,7 @@ int  gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long yd
 // Tiled prefill path: BN=64 columns at once, both operands staged in shared.
 // Requires x to hold 64 rows and y to hold 64*M floats.
 int  gpu_gemv_tile_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev);
-int  gpu_tile_available(qfmt_t f);
+int  gpu_tile_available(qfmt_t f, int soa);  // soa: layout of the tensor (0 = row-major, 8 = Q4_0 SoA-8)
 double gpu_bench_b(GpuTensor *g, int B, int iters);
 double gpu_bench(GpuTensor *g, int iters);
 double gpu_bench_async(GpuTensor *g, int iters);
