@@ -1236,6 +1236,81 @@ int ox_exec_scatter_elements(OnnxExec *x, const OnnxNode *n,
     return 0;
 }
 
+#ifdef TR_HAVE_AVX
+__attribute__((target("avx")))
+static void col2im_overlap_avx(const float *A, float *O, int64_t N,
+                               int64_t CH, int64_t L, int64_t BW,
+                               int64_t W, int64_t sw) {
+    enum { CB = 32 };
+    __attribute__((aligned(32))) float tmp[CB][CB];
+    for (int64_t nn = 0; nn < N; nn++) {
+        const float *An = A + (size_t)nn * (size_t)CH * (size_t)L;
+        float *On = O + (size_t)nn * (size_t)W;
+        for (int64_t kw0 = 0; kw0 < BW; kw0 += CB) {
+        int64_t kb = BW - kw0 < CB ? BW - kw0 : CB;
+        for (int64_t l0 = 0; l0 < L; l0 += CB) {
+            int64_t lb = L - l0 < CB ? L - l0 : CB;
+            int rfull = (int)kb & ~7, cfull = (int)lb & ~7;
+            for (int k = 0; k < rfull; k += 8) {
+                const float *src = An + (size_t)(kw0 + k) * L + l0;
+                for (int t = 0; t < cfull; t += 8) {
+                    __m256 r0 = _mm256_loadu_ps(src + t);
+                    __m256 r1 = _mm256_loadu_ps(src + L + t);
+                    __m256 r2 = _mm256_loadu_ps(src + 2 * L + t);
+                    __m256 r3 = _mm256_loadu_ps(src + 3 * L + t);
+                    __m256 r4 = _mm256_loadu_ps(src + 4 * L + t);
+                    __m256 r5 = _mm256_loadu_ps(src + 5 * L + t);
+                    __m256 r6 = _mm256_loadu_ps(src + 6 * L + t);
+                    __m256 r7 = _mm256_loadu_ps(src + 7 * L + t);
+                    __m256 u0 = _mm256_unpacklo_ps(r0, r1);
+                    __m256 u1 = _mm256_unpackhi_ps(r0, r1);
+                    __m256 u2 = _mm256_unpacklo_ps(r2, r3);
+                    __m256 u3 = _mm256_unpackhi_ps(r2, r3);
+                    __m256 u4 = _mm256_unpacklo_ps(r4, r5);
+                    __m256 u5 = _mm256_unpackhi_ps(r4, r5);
+                    __m256 u6 = _mm256_unpacklo_ps(r6, r7);
+                    __m256 u7 = _mm256_unpackhi_ps(r6, r7);
+                    __m256 s0 = _mm256_shuffle_ps(u0, u2, 0x44);
+                    __m256 s1 = _mm256_shuffle_ps(u0, u2, 0xEE);
+                    __m256 s2 = _mm256_shuffle_ps(u1, u3, 0x44);
+                    __m256 s3 = _mm256_shuffle_ps(u1, u3, 0xEE);
+                    __m256 s4 = _mm256_shuffle_ps(u4, u6, 0x44);
+                    __m256 s5 = _mm256_shuffle_ps(u4, u6, 0xEE);
+                    __m256 s6 = _mm256_shuffle_ps(u5, u7, 0x44);
+                    __m256 s7 = _mm256_shuffle_ps(u5, u7, 0xEE);
+                    _mm256_storeu_ps(&tmp[t][k], _mm256_permute2f128_ps(s0, s4, 0x20));
+                    _mm256_storeu_ps(&tmp[t + 1][k], _mm256_permute2f128_ps(s1, s5, 0x20));
+                    _mm256_storeu_ps(&tmp[t + 2][k], _mm256_permute2f128_ps(s2, s6, 0x20));
+                    _mm256_storeu_ps(&tmp[t + 3][k], _mm256_permute2f128_ps(s3, s7, 0x20));
+                    _mm256_storeu_ps(&tmp[t + 4][k], _mm256_permute2f128_ps(s0, s4, 0x31));
+                    _mm256_storeu_ps(&tmp[t + 5][k], _mm256_permute2f128_ps(s1, s5, 0x31));
+                    _mm256_storeu_ps(&tmp[t + 6][k], _mm256_permute2f128_ps(s2, s6, 0x31));
+                    _mm256_storeu_ps(&tmp[t + 7][k], _mm256_permute2f128_ps(s3, s7, 0x31));
+                }
+                for (int t = cfull; t < (int)lb; t++)
+                    for (int q = 0; q < 8; q++)
+                        tmp[t][k + q] = src[(size_t)q * L + t];
+            }
+            for (int k = rfull; k < (int)kb; k++) {
+                const float *src = An + (size_t)(kw0 + k) * L + l0;
+                for (int t = 0; t < (int)lb; t++)
+                    tmp[t][k] = src[t];
+            }
+            for (int t = 0; t < (int)lb; t++) {
+                float *dst = On + (size_t)(l0 + t) * (size_t)sw + kw0;
+                int k = 0;
+                for (; k + 8 <= (int)kb; k += 8)
+                    _mm256_storeu_ps(dst + k,
+                        _mm256_add_ps(_mm256_loadu_ps(dst + k),
+                                      _mm256_loadu_ps(&tmp[t][k])));
+                for (; k < (int)kb; k++) dst[k] += tmp[t][k];
+            }
+        }
+    }
+    }
+}
+#endif
+
 int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *in = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *img = ox_map_find(x, n->inputs[1])->t;
@@ -1293,8 +1368,36 @@ int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         pads[1] == 0 && dils[0] == 1 && dils[1] == 1 && strides[0] == 1 &&
         strides[1] > 0 && L == Lw &&
         (Lw - 1) * strides[1] + BW - 1 < W) {
-        enum { CB = 32 };
         int64_t sw = strides[1];
+        // Non-overlapping vocoder window (stride == block width, output
+        // exactly L*BW): every element has a single contribution, so Col2Im
+        // is just a batched [BW,L] -> [L,BW] transpose. Reuse the tiled AVX
+        // transpose instead of the scalar gather/accumulate loop.
+        if (sw == BW && W == L * sw && BW <= 0x7fffffff && L <= 0x7fffffff &&
+            N <= 0x7fffffff) {
+            Tr2Job tj = { .a = A, .o = O, .rows = (int)BW, .cols = (int)L,
+                          .batches = (int)N,
+                          .col_tiles = ((int)L + TR2_B - 1) / TR2_B,
+                          .nt = (o->nelem >= 65536 && par_threads() > 1)
+                                    ? par_threads() : 1 };
+            par_run(tj.nt, tr2_worker, &tj);
+            if (ox_map_put(x, n->outputs[0], o)) {
+                ox_ot_release(o);
+                return ox_fail(err, cap, "out of memory");
+            }
+            return 0;
+        }
+        enum { CB = 32 };
+#ifdef TR_HAVE_AVX
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            col2im_overlap_avx(A, O, N, CH, L, BW, W, sw);
+            if (ox_map_put(x, n->outputs[0], o)) {
+                ox_ot_release(o);
+                return ox_fail(err, cap, "out of memory");
+            }
+            return 0;
+        }
+#endif
         float tmp[CB][CB];
         for (int64_t nn = 0; nn < N; nn++) {
             const float *An = A + (size_t)nn * (size_t)CH * (size_t)L;

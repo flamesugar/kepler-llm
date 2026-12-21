@@ -4,6 +4,16 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — AVX Col2Im и тайловый транспонирующий путь
+
+- `src/onnx_exec_cpu_shape.c`: `Col2Im` для неперекрывающегося окна
+  (`strides[1] == block_width && W == L*strides[1]`) переиспользует
+  батчевый AVX-транспоз `tr2_worker`; перекрывающийся путь получил
+  `col2im_overlap_avx` (8×8 блоки `__m256`, тайлы 32×32, хвосты скалярно).
+  Col2Im в вокодере ~2.2→~1.3–1.5 мс на узел; waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — AVX 8-ширинные f32-элементные операции
 
 - `src/onnx_exec_cpu.c`: `ew_f32_full/rowvec/colvec/scalar` при `QF_ISA_AVX`
