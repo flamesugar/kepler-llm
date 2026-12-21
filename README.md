@@ -964,7 +964,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `tools/onnx_run`, `make conform` против ONNX Runtime.
 - Речь: нативный TTS на том же ONNX-исполнителе, без onnxruntime и Python:
   Silero v5.6 (четыре CPU-графа, 48 кГц, 5 голосов, ударения/ё/омографы,
-  RTF ~0.35 на CPU с AVX) и запасной VITS (`ru_vits`/MMS-TTS-RUS, RTF ~1.0 на
+  RTF ~0.31–0.33 на CPU с AVX) и запасной VITS (`ru_vits`/MMS-TTS-RUS, RTF ~1.0 на
   GT 740M). Озвучка ответов в чате,
   `/v1/audio/speech` (wav/pcm, chunked), `tools/tts_native` (в дереве
   исходников). Новый голос добавляется манифестом `kepler.json` —

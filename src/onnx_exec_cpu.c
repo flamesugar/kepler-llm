@@ -99,6 +99,191 @@ static void ew_arith_worker(void *arg, int id) {
     }
 }
 
+static inline float un_apply(int kind, float v, float p);
+
+#ifdef EW_SSE2
+// Vector expf with ~1e-7 relative accuracy (degree-6 polynomial after range
+// reduction). Used by Erf/Sigmoid/Tanh, whose scalar libm calls were the last
+// large non-GEMM cost in the Silero graphs.
+static inline __m128 un_exp_ps(__m128 x) {
+    const __m128 hi = _mm_set1_ps(88.0f);
+    const __m128 lo = _mm_set1_ps(-87.0f);
+    x = _mm_min_ps(_mm_max_ps(x, lo), hi);
+    const __m128 log2e = _mm_set1_ps(1.44269504088896341f);
+    const __m128 magic = _mm_set1_ps(12582912.0f); // 1.5 * 2^23
+    __m128 y = _mm_add_ps(_mm_mul_ps(x, log2e), magic);
+    __m128 nf = _mm_sub_ps(y, magic);
+    __m128 r = _mm_sub_ps(x, _mm_mul_ps(nf, _mm_set1_ps(0.693145751953125f)));
+    r = _mm_sub_ps(r, _mm_mul_ps(nf, _mm_set1_ps(1.428606765330187e-6f)));
+    __m128 poly = _mm_set1_ps(1.3888889e-3f);
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(8.3333338e-3f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(4.1666668e-2f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(1.6666667e-1f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(0.5f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(1.0f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, r), _mm_set1_ps(1.0f));
+    __m128i ni = _mm_cvttps_epi32(nf);
+    __m128i bits = _mm_slli_epi32(_mm_add_epi32(ni, _mm_set1_epi32(127)), 23);
+    return _mm_mul_ps(poly, _mm_castsi128_ps(bits));
+}
+
+static inline __m128 un_erf_ps(__m128 x) {
+    const __m128 signmask = _mm_set1_ps(-0.0f);
+    __m128 sign = _mm_and_ps(x, signmask);
+    __m128 ax = _mm_andnot_ps(signmask, x);
+    // Abramowitz & Stegun 7.1.26, max absolute error ~1.5e-7.
+    __m128 t = _mm_div_ps(_mm_set1_ps(1.0f),
+                          _mm_add_ps(_mm_set1_ps(1.0f),
+                                     _mm_mul_ps(ax, _mm_set1_ps(0.3275911f))));
+    __m128 poly = _mm_set1_ps(1.061405429f);
+    poly = _mm_add_ps(_mm_mul_ps(poly, t), _mm_set1_ps(-1.453152027f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, t), _mm_set1_ps(1.421413741f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, t), _mm_set1_ps(-0.284496736f));
+    poly = _mm_add_ps(_mm_mul_ps(poly, t), _mm_set1_ps(0.254829592f));
+    poly = _mm_mul_ps(poly, t);
+    __m128 e = un_exp_ps(_mm_mul_ps(_mm_sub_ps(_mm_setzero_ps(), ax), ax));
+    __m128 y = _mm_sub_ps(_mm_set1_ps(1.0f), _mm_mul_ps(poly, e));
+    return _mm_or_ps(_mm_andnot_ps(signmask, y), sign);
+}
+
+// Vector sin/cos: double-precision range reduction by pi/2, then degree-9/8
+// float polynomials on [-pi/4, pi/4] with quadrant sign/swap selection.
+static inline __m128 un_sincos_ps(__m128 x, int want_cos) {
+    const __m128d pio2 = _mm_set1_pd(1.57079632679489661923);
+    const __m128d invpio2 = _mm_set1_pd(0.63661977236758134308);
+    __m128d x0 = _mm_cvtps_pd(x);
+    __m128d x1 = _mm_cvtps_pd(_mm_movehl_ps(x, x));
+    __m128i q0 = _mm_cvtpd_epi32(_mm_mul_pd(x0, invpio2));
+    __m128i q1 = _mm_cvtpd_epi32(_mm_mul_pd(x1, invpio2));
+    __m128d r0 = _mm_sub_pd(x0, _mm_mul_pd(_mm_cvtepi32_pd(q0), pio2));
+    __m128d r1 = _mm_sub_pd(x1, _mm_mul_pd(_mm_cvtepi32_pd(q1), pio2));
+    __m128 r = _mm_movelh_ps(_mm_cvtpd_ps(r0), _mm_cvtpd_ps(r1));
+    __m128i q = _mm_unpacklo_epi64(q0, q1);
+    __m128 r2 = _mm_mul_ps(r, r);
+    __m128 sp = _mm_add_ps(_mm_set1_ps(1.0f / 362880.0f),
+              _mm_mul_ps(r2, _mm_set1_ps(-1.0f / 5040.0f)));
+    sp = _mm_add_ps(_mm_mul_ps(sp, r2), _mm_set1_ps(1.0f / 120.0f));
+    sp = _mm_add_ps(_mm_mul_ps(sp, r2), _mm_set1_ps(-1.0f / 6.0f));
+    sp = _mm_add_ps(_mm_mul_ps(sp, r2), _mm_set1_ps(1.0f));
+    __m128 sv = _mm_mul_ps(r, sp);
+    __m128 cp = _mm_add_ps(_mm_set1_ps(1.0f / 40320.0f),
+              _mm_mul_ps(r2, _mm_set1_ps(-1.0f / 720.0f)));
+    cp = _mm_add_ps(_mm_mul_ps(cp, r2), _mm_set1_ps(1.0f / 24.0f));
+    cp = _mm_add_ps(_mm_mul_ps(cp, r2), _mm_set1_ps(-0.5f));
+    cp = _mm_add_ps(_mm_mul_ps(cp, r2), _mm_set1_ps(1.0f));
+    __m128i one = _mm_set1_epi32(1);
+    __m128i two = _mm_set1_epi32(2);
+    __m128i swap = _mm_cmpeq_epi32(_mm_and_si128(q, one), one);
+    __m128i neg;
+    if (!want_cos) {
+        neg = _mm_cmpeq_epi32(_mm_and_si128(q, two), two);
+    } else {
+        __m128i qp1 = _mm_add_epi32(q, one);
+        neg = _mm_cmpeq_epi32(_mm_and_si128(qp1, two), two);
+    }
+    __m128 first = want_cos ? cp : sv;
+    __m128 second = want_cos ? sv : cp;
+    __m128 swapf = _mm_castsi128_ps(swap);
+    __m128 v = _mm_or_ps(_mm_and_ps(swapf, second),
+                         _mm_andnot_ps(swapf, first));
+    __m128 sign = _mm_and_ps(_mm_castsi128_ps(neg),
+                             _mm_set1_ps(-0.0f));
+    return _mm_xor_ps(v, sign);
+}
+
+// Apply a unary op over [lo, hi), with SSE2 fast paths for the transcendental
+// kinds that dominate the vocoder/acoustic graphs.
+static void un_range(int kind, const float *va, float *vo,
+                     size_t lo, size_t hi, float p) {
+    size_t i = lo;
+    switch (kind) {
+    case UN_ERF:
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            _mm_storeu_ps(vo + i, un_erf_ps(v));
+            // Non-finite inputs fall back to libm for exact NaN/Inf.
+            int mask = _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (mask)
+                for (int k = 0; k < 4; k++)
+                    if (mask & (1 << k)) vo[i + k] = erff(va[i + k]);
+        }
+        for (; i < hi; i++) vo[i] = erff(va[i]);
+        return;
+    case UN_EXP:
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            __m128 av = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+            int mask = _mm_movemask_ps(_mm_cmpge_ps(av, _mm_set1_ps(87.0f))) |
+                       _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                _mm_storeu_ps(vo + i, un_exp_ps(v));
+            } else {
+                for (int k = 0; k < 4; k++) vo[i + k] = expf(va[i + k]);
+            }
+        }
+        for (; i < hi; i++) vo[i] = expf(va[i]);
+        return;
+    case UN_SIGMOID:
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            int mask = _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                __m128 e = un_exp_ps(_mm_sub_ps(_mm_setzero_ps(), v));
+                _mm_storeu_ps(vo + i,
+                              _mm_div_ps(_mm_set1_ps(1.0f),
+                                         _mm_add_ps(_mm_set1_ps(1.0f), e)));
+            } else {
+                for (int k = 0; k < 4; k++)
+                    vo[i + k] = 1.0f / (1.0f + expf(-va[i + k]));
+            }
+        }
+        for (; i < hi; i++) vo[i] = 1.0f / (1.0f + expf(-va[i]));
+        return;
+    case UN_TANH:
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            int mask = _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                __m128 e = un_exp_ps(_mm_mul_ps(v, _mm_set1_ps(2.0f)));
+                _mm_storeu_ps(vo + i,
+                              _mm_div_ps(_mm_sub_ps(e, _mm_set1_ps(1.0f)),
+                                         _mm_add_ps(e, _mm_set1_ps(1.0f))));
+            } else {
+                for (int k = 0; k < 4; k++) vo[i + k] = tanhf(va[i + k]);
+            }
+        }
+        for (; i < hi; i++) vo[i] = tanhf(va[i]);
+        return;
+    case UN_SIN:
+    case UN_COS: {
+        int is_cos = kind == UN_COS;
+        const __m128 limit = _mm_set1_ps(100000.0f);
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            __m128 av = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+            int mask = _mm_movemask_ps(_mm_cmpgt_ps(av, limit)) |
+                       _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                _mm_storeu_ps(vo + i, un_sincos_ps(v, is_cos));
+            } else {
+                for (int k = 0; k < 4; k++)
+                    vo[i + k] = is_cos ? cosf(va[i + k]) : sinf(va[i + k]);
+            }
+        }
+        for (; i < hi; i++) vo[i] = is_cos ? cosf(va[i]) : sinf(va[i]);
+        return;
+    }
+    default: break;
+    }
+    for (; i < hi; i++) vo[i] = un_apply(kind, va[i], p);
+}
+#else
+static void un_range(int kind, const float *va, float *vo,
+                     size_t lo, size_t hi, float p) {
+    for (size_t i = lo; i < hi; i++) vo[i] = un_apply(kind, va[i], p);
+}
+#endif
+
 static inline float un_apply(int kind, float v, float p) {
     switch (kind) {
     case UN_SQRT: return sqrtf(v);
@@ -140,7 +325,7 @@ static void un_worker(void *arg, int id) {
         for (size_t i = lo; i < hi; i++) ((uint8_t *)j->o)[i] = isnan(va[i]) ? 1 : 0;
         return;
     }
-    for (size_t i = lo; i < hi; i++) vo[i] = un_apply(j->kind, va[i], j->p);
+    un_range(j->kind, va, vo, lo, hi, j->p);
 }
 
 // ---- cast / dynamic quantize workers --------------------------------------
@@ -1093,9 +1278,7 @@ int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param,
                     .n = a->nelem, .chunk = chunk, .p = param };
         par_run(nt, un_worker, &j);
     } else if (kind != UN_NOT) {
-        const float *va = fp(a);
-        float *vo = fw(o);
-        for (size_t i = 0; i < a->nelem; i++) vo[i] = un_apply(kind, va[i], param);
+        un_range(kind, fp(a), fw(o), 0, a->nelem, param);
     }
     if (kind == UN_NOT) {
         const uint8_t *b = a->data;
@@ -1112,6 +1295,18 @@ int ox_exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     int64_t to = 0;
     if (!ox_attr_i(n, "to", &to)) return ox_fail(err, cap, "Cast without 'to'");
+    if (a->dtype == (int)to) {
+        // Casting to the same type is a no-op; share the buffer instead of
+        // copying multi-megabyte activations.
+        OtTensor *alias = ox_ot_alias_view(a->dtype, a->ndim, a->dim, a);
+        if (alias) {
+            if (ox_map_put(x, n->outputs[0], alias)) {
+                ox_ot_release(alias);
+                return ox_fail(err, cap, "out of memory");
+            }
+            return 0;
+        }
+    }
     OtTensor *o = ox_ot_new((int)to, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "unsupported cast to %s", onnx_dtype_name((int)to));
     if (a->nelem >= 65536 && par_threads() > 1) {

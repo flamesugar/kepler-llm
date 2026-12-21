@@ -4,6 +4,25 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — CPU-синтез Silero: im2col-Conv, пул буферов и SIMD-унарные
+
+- `src/onnx_exec.c`: пул host-буферов активаций (классы до 16 МБ) с
+  обнулением при повторной выдаче; убирает `calloc/free` и page fault на
+  каждом узле графа.
+- `src/onnx_exec_cpu.c`: плотный `Conv1d` (`group=1`, `Lout>=128`) через
+  im2col и `gemm_f32_nn_fast` (в acoustic начальный/большие Conv ускорены);
+  f64-элементуайз iSTFT-хвоста; `Cast` f32↔f64 через SSE2 и no-op `Cast`
+  того же типа через alias; SIMD `Erf`/`Exp`/`Sigmoid`/`Tanh`/`Sin`/`Cos`
+  (SSE2, `Erf` A&S 7.1.26, ошибка ~1.5e-7; fallback на libm для
+  неограниченных/нефинитных значений).
+- `src/onnx_exec_cpu_shape.c`: f64 2-D `Transpose` плитками; быстрый
+  `Expand` для строки `[K] → [..., K]` (повторный `memcpy`).
+- Проверка: фраза 3,46 с — синтез ~1,07–1,15 с (RTF ~0,31–0,33), вокодер
+  ~0,86–0,93 с, acoustic ~0,18 с; waveform отличается от базы до ±14/32768
+  (порядок суммирования GEMM), длина и кадры те же; `test_onnx_exec`,
+  `test_backend_ops`, `make test-fast` 70/70, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## 2026-12-22 — CPU-синтез Silero: быстрый GEMM, transpose и Pow²
 
 - `src/gemm_f32.c`: f32 и f64 `MatMul` для вокодера Silero переписаны на

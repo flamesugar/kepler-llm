@@ -608,6 +608,26 @@ int ox_exec_expand(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     size_t sa[OX_MAX_DIM];
     ox_bcast_strides(a, od, nd, sa);
     size_t es = ox_dtype_size(a->dtype);
+    if (nd > 0 && o->nelem > 0 && sa[nd - 1] == 1) {
+        int row_bcast = 1;
+        for (int i = 0; i + 1 < nd; i++)
+            if (sa[i] != 0) { row_bcast = 0; break; }
+        if (row_bcast) {
+            // Input is a contiguous [K] row broadcast across leading dims
+            // (the common [2400] -> [1,F,2400] case): plain repeated copy.
+            size_t row = (size_t)od[nd - 1];
+            size_t bytes = row * es;
+            size_t rows = o->nelem / (row ? row : 1);
+            char *dst = o->data;
+            for (size_t r = 0; r < rows; r++)
+                memcpy(dst + r * bytes, a->data, bytes);
+            if (ox_map_put(x, n->outputs[0], o)) {
+                ox_ot_release(o);
+                return ox_fail(err, cap, "out of memory");
+            }
+            return 0;
+        }
+    }
     int idx[OX_MAX_DIM] = {0};
     for (size_t k = 0; k < o->nelem; k++) {
         size_t src = 0;
