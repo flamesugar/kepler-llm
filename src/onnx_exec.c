@@ -57,17 +57,17 @@ static size_t ota_class(size_t bytes) {
     return c;
 }
 
-static void *ota_alloc(size_t bytes) {
+static void *ota_alloc(size_t bytes, int zero) {
     size_t need = bytes ? bytes : 1;
     size_t cls = ota_class(need);
     for (int i = 0; i < ota_pool_n; i++) {
         if (ota_pool[i].cls != cls) continue;
         void *p = ota_pool[i].p;
         ota_pool[i] = ota_pool[--ota_pool_n];
-        memset(p, 0, need);
+        if (zero) memset(p, 0, need);
         return p;
     }
-    return calloc(1, cls);
+    return zero ? calloc(1, cls) : malloc(cls);
 }
 
 static void ota_free(void *p, size_t bytes) {
@@ -82,7 +82,8 @@ static void ota_free(void *p, size_t bytes) {
     free(p);
 }
 
-OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
+static OtTensor *ot_new_impl(int dtype, int ndim, const int64_t *dims,
+                             int zero) {
     if (ndim < 0 || ndim > OX_MAX_DIM) return NULL;
     size_t n = 1;
     for (int i = 0; i < ndim; i++) {
@@ -102,7 +103,7 @@ OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
     t->nelem = n;
     for (int i = 0; i < ndim; i++) t->dim[i] = dims[i];
     size_t alloc = (n ? n : 1) * es;
-    t->data = ota_alloc(alloc);
+    t->data = ota_alloc(alloc, zero);
     if (!t->data) { free(t); return NULL; }
     t->href = malloc(sizeof *t->href);
     if (!t->href) { ota_free(t->data, alloc); free(t); return NULL; }
@@ -110,6 +111,15 @@ OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
     t->own = 1;
     t->host_ok = 1;
     return t;
+}
+
+OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims) {
+    return ot_new_impl(dtype, ndim, dims, 1);
+}
+
+// Zero-free allocation for operators that overwrite every output element.
+OtTensor *ox_ot_new_raw(int dtype, int ndim, const int64_t *dims) {
+    return ot_new_impl(dtype, ndim, dims, 0);
 }
 
 // Drop the device copy but keep the host values. Used when every intermediate

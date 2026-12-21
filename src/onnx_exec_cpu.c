@@ -947,7 +947,7 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind,
     int cmp = kind == EW_EQ || kind == EW_LESS || kind == EW_GE ||
               kind == EW_LE || kind == EW_GT;
     int out_dtype = cmp ? ONNX_BOOL : a->dtype;
-    OtTensor *o = ox_ot_new(out_dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(out_dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
 
     if (kind == EW_WHERE) {
@@ -1258,7 +1258,7 @@ int ox_exec_gemm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         B = Bs;
     }
     int64_t od[2] = { M, N };
-    OtTensor *o = ox_ot_new(ONNX_FLOAT, 2, od);
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 2, od);
     if (!o) { free(As); free(Bs); return ox_fail(err, cap, "out of memory"); }
     const BackendOps *bo = backend_ops_find("cpu");
     if (!bo || bo->matmul_nn(A, (int)M, (int)K, B, (int)N,
@@ -1334,7 +1334,7 @@ int ox_exec_avgpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                              : span / stride + 1;
     if (Lout <= 0) return ox_fail(err, cap, "AveragePool: empty output");
     int64_t od[3] = { N, C, Lout };
-    OtTensor *o = ox_ot_new(ONNX_FLOAT, 3, od);
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     const float *A = (const float *)a->data;
     float *O = (float *)o->data;
@@ -1368,7 +1368,7 @@ int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param,
                       char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     int dt = kind == UN_NOT || kind == UN_ISNAN ? ONNX_BOOL : a->dtype;
-    OtTensor *o = ox_ot_new(dt, a->ndim, a->dim);
+    OtTensor *o = ox_ot_new_raw(dt, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "out of memory");
     if (kind == UN_ISNAN) {
         const float *va = fp(a);
@@ -1410,7 +1410,7 @@ int ox_exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             return 0;
         }
     }
-    OtTensor *o = ox_ot_new((int)to, a->ndim, a->dim);
+    OtTensor *o = ox_ot_new_raw((int)to, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "unsupported cast to %s", onnx_dtype_name((int)to));
     if (a->nelem >= 65536 && par_threads() > 1) {
         CastJob j = { a->data, o->data, a->dtype, o->dtype, a->nelem };
@@ -1639,7 +1639,7 @@ int ox_exec_softmax(OnnxExec *x, const OnnxNode *n, int kind,
     size_t outer = 1, dim = (size_t)a->dim[axis], inner = 1;
     for (int i = 0; i < axis; i++) outer *= (size_t)a->dim[i];
     for (int i = (int)axis + 1; i < a->ndim; i++) inner *= (size_t)a->dim[i];
-    OtTensor *o = ox_ot_new(a->dtype, a->ndim, a->dim);
+    OtTensor *o = ox_ot_new_raw(a->dtype, a->ndim, a->dim);
     if (!o) return ox_fail(err, cap, "out of memory");
     const BackendOps *bo = backend_ops_find("cpu");
     if (!bo) {
@@ -1745,7 +1745,7 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int nd = bd;
     if (!a1) od[nd++] = M;
     if (!b1) od[nd++] = N;
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
 
     size_t batches = 1;
@@ -3173,7 +3173,7 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t Lout = (L + p0 + p1 - dil * (K - 1) - 1) / stride + 1;
     if (Lout <= 0) return ox_fail(err, cap, "conv: empty output");
     int64_t od[3] = { N, M, Lout };
-    OtTensor *o = ox_ot_new(ONNX_FLOAT, 3, od);
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     float *O = o->data;
     const float *A = a->data, *W = w->data;
@@ -3293,7 +3293,7 @@ int ox_exec_convt(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     int64_t Lout = (L - 1) * stride - p0 - p1 + dil * (K - 1) + opad + 1;
     if (Lout <= 0) return ox_fail(err, cap, "ConvTranspose: empty output");
     int64_t od[3] = { N, M, Lout };
-    OtTensor *o = ox_ot_new(ONNX_FLOAT, 3, od);
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     float *O = o->data;
     const float *A = a->data, *W = w->data;

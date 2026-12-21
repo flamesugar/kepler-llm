@@ -87,6 +87,7 @@ Entry *ox_map_find(const OnnxExec *x, const char *name);
 int ox_map_put(OnnxExec *x, const char *name, OtTensor *t);
 int ox_map_remove(OnnxExec *x, const char *name);
 OtTensor *ox_ot_new(int dtype, int ndim, const int64_t *dims);
+OtTensor *ox_ot_new_raw(int dtype, int ndim, const int64_t *dims);
 OtTensor *ox_ot_alias_view(int dtype, int ndim, const int64_t *dims,
                            const OtTensor *src);
 OtTensor *ox_ot_new_dev(int dtype, int ndim, const int64_t *dims);

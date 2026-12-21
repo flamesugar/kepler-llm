@@ -218,7 +218,7 @@ int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             return 0;
         }
     }
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t as[OX_MAX_DIM], os[OX_MAX_DIM];
     ox_strides_of(a->dim, nd, as);
@@ -296,7 +296,7 @@ int ox_exec_concat(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     od[axis] = 0;
     for (int j = 0; j < n->n_inputs; j++)
         od[axis] += ox_map_find(x, n->inputs[j])->t->dim[axis];
-    OtTensor *o = ox_ot_new(first->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(first->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t es = ox_dtype_size(first->dtype), os[OX_MAX_DIM];
     ox_strides_of(od, nd, os);
@@ -642,7 +642,7 @@ int ox_exec_expand(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         else if (dt == 1) od[i] = da;
         else return ox_fail(err, cap, "expand shape mismatch");
     }
-    OtTensor *o = ox_ot_new(a->dtype, nd, od);
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
     if (!o) return ox_fail(err, cap, "out of memory");
     size_t sa[OX_MAX_DIM];
     ox_bcast_strides(a, od, nd, sa);

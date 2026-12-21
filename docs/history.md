@@ -4,6 +4,16 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — выделение пула без обнуления для пишущих операторов
+
+- `src/onnx_exec.c`/`src/onnx_exec_internal.h`: `ox_ot_new_raw` — буфер из
+  пула без `memset`/`calloc`; используется операторами, которые сами
+  перезаписывают все элементы выхода (elementwise, unary, cast, softmax,
+  matmul, gemm, conv/convtranspose, avgpool, transpose, concat, expand).
+  Операторы с частичной записью (pad, scatter и т.п.) остаются на
+  обнуляемом `ox_ot_new`. Вокодер ~830–840 → ~812–813 мс, синтез
+  ~0,996–1,00 с (RTF ~0,29); waveform ±19/32768; `make test-fast` 70/70.
+
 ## 2026-12-22 — Transpose: alias для size-1 перестановок, батчевые 3-D плитки
 
 - `src/onnx_exec_cpu_shape.c`: `Transpose`, переставляющий только оси
