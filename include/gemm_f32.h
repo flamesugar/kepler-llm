@@ -28,4 +28,9 @@ void gemm_f32_nt(const float *A, int M, int K,
 void gemm_f32_nn_fast(const float *A, int M, int K,
                       const float *B, int N, float *C);
 
+// Double-precision companion used by the Silero vocoder's iSTFT projections.
+// Same layout as gemm_f32_nn, no bias; tiled and multithreaded with AVX/AVX2.
+void gemm_f64_nn_fast(const double *A, int M, int K,
+                      const double *B, int N, double *C);
+
 #endif

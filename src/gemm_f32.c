@@ -361,3 +361,224 @@ void gemm_f32_nn_fast(const float *A, int M, int K,
 #endif
     par_run(j.rowtiles * j.coltiles, nn_fast_worker_scalar, &j);
 }
+
+// ---- f64 companion for the Silero vocoder iSTFT projections --------------
+//
+// The vocoder casts its mel projections to f64 before the two 2400x2400
+// iSTFT matrix products. Those products have a very tall/wide B matrix
+// (2400x2400 doubles = 46 MB), so the f32 tiling below (task = one small row
+// x column tile, full K scan) streamed B from DRAM once per row tile and
+// stayed memory bound. Here a task owns one column panel of B, which fits in
+// L2, and walks M in small row tiles with K blocked so the B panel stays hot
+// in L1. Each output still accumulates k ascending, so the AVX1 path matches
+// the scalar reference bit for bit; AVX2+FMA uses fused multiply-add.
+
+#define NN64_MR 6
+#define NN64_NR 8
+#define NN64_KB 128
+
+typedef struct {
+    const double *A, *B;
+    double *C;
+    int M, K, N;
+    int coltiles;
+} Nn64FastJob;
+
+static void nn64_tile_scalar(const Nn64FastJob *j, int c0, int nc) {
+    for (int r = 0; r < j->M; r++) {
+        const double *a = j->A + (size_t)r * j->K;
+        double *c = j->C + (size_t)r * j->N + c0;
+        for (int n = 0; n < nc; n++) {
+            double s = 0.0;
+            for (int k = 0; k < j->K; k++)
+                s += a[k] * j->B[(size_t)k * j->N + c0 + n];
+            c[n] = s;
+        }
+    }
+}
+
+static void nn64_worker_scalar(void *arg, int task) {
+    const Nn64FastJob *j = arg;
+    int c0 = task * NN64_NR;
+    int nc = j->N - c0 < NN64_NR ? j->N - c0 : NN64_NR;
+    nn64_tile_scalar(j, c0, nc);
+}
+
+#ifdef NT_HAVE_AVX2
+__attribute__((target("avx")))
+static void nn64_accum_avx(const Nn64FastJob *j, int c0) {
+    const int nc = NN64_NR;
+    for (int kb = 0; kb < j->K; kb += NN64_KB) {
+        int kend = kb + NN64_KB < j->K ? kb + NN64_KB : j->K;
+        for (int r0 = 0; r0 < j->M; r0 += NN64_MR) {
+            int mr = j->M - r0 < NN64_MR ? j->M - r0 : NN64_MR;
+            if (mr == NN64_MR) {
+                __m256d acc[NN64_MR][2];
+                if (kb == 0) {
+                    for (int r = 0; r < NN64_MR; r++) {
+                        acc[r][0] = _mm256_setzero_pd();
+                        acc[r][1] = _mm256_setzero_pd();
+                    }
+                } else {
+                    for (int r = 0; r < NN64_MR; r++) {
+                        const double *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                        acc[r][0] = _mm256_loadu_pd(c);
+                        acc[r][1] = _mm256_loadu_pd(c + 4);
+                    }
+                }
+                const double *a0 = j->A + (size_t)r0 * j->K;
+                const double *a1 = a0 + j->K, *a2 = a1 + j->K;
+                const double *a3 = a2 + j->K, *a4 = a3 + j->K;
+                const double *a5 = a4 + j->K;
+                for (int k = kb; k < kend; k++) {
+                    const double *b = j->B + (size_t)k * j->N + c0;
+                    __m256d b0 = _mm256_loadu_pd(b);
+                    __m256d b1 = _mm256_loadu_pd(b + 4);
+                    __m256d x0 = _mm256_set1_pd(a0[k]);
+                    __m256d x1 = _mm256_set1_pd(a1[k]);
+                    __m256d x2 = _mm256_set1_pd(a2[k]);
+                    __m256d x3 = _mm256_set1_pd(a3[k]);
+                    __m256d x4 = _mm256_set1_pd(a4[k]);
+                    __m256d x5 = _mm256_set1_pd(a5[k]);
+                    acc[0][0] = _mm256_add_pd(acc[0][0], _mm256_mul_pd(x0, b0));
+                    acc[0][1] = _mm256_add_pd(acc[0][1], _mm256_mul_pd(x0, b1));
+                    acc[1][0] = _mm256_add_pd(acc[1][0], _mm256_mul_pd(x1, b0));
+                    acc[1][1] = _mm256_add_pd(acc[1][1], _mm256_mul_pd(x1, b1));
+                    acc[2][0] = _mm256_add_pd(acc[2][0], _mm256_mul_pd(x2, b0));
+                    acc[2][1] = _mm256_add_pd(acc[2][1], _mm256_mul_pd(x2, b1));
+                    acc[3][0] = _mm256_add_pd(acc[3][0], _mm256_mul_pd(x3, b0));
+                    acc[3][1] = _mm256_add_pd(acc[3][1], _mm256_mul_pd(x3, b1));
+                    acc[4][0] = _mm256_add_pd(acc[4][0], _mm256_mul_pd(x4, b0));
+                    acc[4][1] = _mm256_add_pd(acc[4][1], _mm256_mul_pd(x4, b1));
+                    acc[5][0] = _mm256_add_pd(acc[5][0], _mm256_mul_pd(x5, b0));
+                    acc[5][1] = _mm256_add_pd(acc[5][1], _mm256_mul_pd(x5, b1));
+                }
+                for (int r = 0; r < NN64_MR; r++) {
+                    double *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                    _mm256_storeu_pd(c, acc[r][0]);
+                    _mm256_storeu_pd(c + 4, acc[r][1]);
+                }
+            } else {
+                for (int r = 0; r < mr; r++) {
+                    const double *a = j->A + (size_t)(r0 + r) * j->K;
+                    double *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                    for (int n = 0; n < nc; n++) {
+                        double s = kb == 0 ? 0.0 : c[n];
+                        for (int k = kb; k < kend; k++)
+                            s += a[k] * j->B[(size_t)k * j->N + c0 + n];
+                        c[n] = s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void nn64_accum_avx2(const Nn64FastJob *j, int c0) {
+    const int nc = NN64_NR;
+    for (int kb = 0; kb < j->K; kb += NN64_KB) {
+        int kend = kb + NN64_KB < j->K ? kb + NN64_KB : j->K;
+        for (int r0 = 0; r0 < j->M; r0 += NN64_MR) {
+            int mr = j->M - r0 < NN64_MR ? j->M - r0 : NN64_MR;
+            if (mr == NN64_MR) {
+                __m256d acc[NN64_MR][2];
+                if (kb == 0) {
+                    for (int r = 0; r < NN64_MR; r++) {
+                        acc[r][0] = _mm256_setzero_pd();
+                        acc[r][1] = _mm256_setzero_pd();
+                    }
+                } else {
+                    for (int r = 0; r < NN64_MR; r++) {
+                        const double *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                        acc[r][0] = _mm256_loadu_pd(c);
+                        acc[r][1] = _mm256_loadu_pd(c + 4);
+                    }
+                }
+                const double *a0 = j->A + (size_t)r0 * j->K;
+                const double *a1 = a0 + j->K, *a2 = a1 + j->K;
+                const double *a3 = a2 + j->K, *a4 = a3 + j->K;
+                const double *a5 = a4 + j->K;
+                for (int k = kb; k < kend; k++) {
+                    const double *b = j->B + (size_t)k * j->N + c0;
+                    __m256d b0 = _mm256_loadu_pd(b);
+                    __m256d b1 = _mm256_loadu_pd(b + 4);
+                    __m256d x0 = _mm256_set1_pd(a0[k]);
+                    __m256d x1 = _mm256_set1_pd(a1[k]);
+                    __m256d x2 = _mm256_set1_pd(a2[k]);
+                    __m256d x3 = _mm256_set1_pd(a3[k]);
+                    __m256d x4 = _mm256_set1_pd(a4[k]);
+                    __m256d x5 = _mm256_set1_pd(a5[k]);
+                    acc[0][0] = _mm256_fmadd_pd(x0, b0, acc[0][0]);
+                    acc[0][1] = _mm256_fmadd_pd(x0, b1, acc[0][1]);
+                    acc[1][0] = _mm256_fmadd_pd(x1, b0, acc[1][0]);
+                    acc[1][1] = _mm256_fmadd_pd(x1, b1, acc[1][1]);
+                    acc[2][0] = _mm256_fmadd_pd(x2, b0, acc[2][0]);
+                    acc[2][1] = _mm256_fmadd_pd(x2, b1, acc[2][1]);
+                    acc[3][0] = _mm256_fmadd_pd(x3, b0, acc[3][0]);
+                    acc[3][1] = _mm256_fmadd_pd(x3, b1, acc[3][1]);
+                    acc[4][0] = _mm256_fmadd_pd(x4, b0, acc[4][0]);
+                    acc[4][1] = _mm256_fmadd_pd(x4, b1, acc[4][1]);
+                    acc[5][0] = _mm256_fmadd_pd(x5, b0, acc[5][0]);
+                    acc[5][1] = _mm256_fmadd_pd(x5, b1, acc[5][1]);
+                }
+                for (int r = 0; r < NN64_MR; r++) {
+                    double *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                    _mm256_storeu_pd(c, acc[r][0]);
+                    _mm256_storeu_pd(c + 4, acc[r][1]);
+                }
+            } else {
+                for (int r = 0; r < mr; r++) {
+                    const double *a = j->A + (size_t)(r0 + r) * j->K;
+                    double *c = j->C + (size_t)(r0 + r) * j->N + c0;
+                    for (int n = 0; n < nc; n++) {
+                        double s = kb == 0 ? 0.0 : c[n];
+                        for (int k = kb; k < kend; k++)
+                            s += a[k] * j->B[(size_t)k * j->N + c0 + n];
+                        c[n] = s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void nn64_worker_avx(void *arg, int task) {
+    const Nn64FastJob *j = arg;
+    int c0 = task * NN64_NR;
+    int nc = j->N - c0 < NN64_NR ? j->N - c0 : NN64_NR;
+    if (nc < NN64_NR) { nn64_tile_scalar(j, c0, nc); return; }
+    nn64_accum_avx(j, c0);
+}
+
+static void nn64_worker_avx2(void *arg, int task) {
+    const Nn64FastJob *j = arg;
+    int c0 = task * NN64_NR;
+    int nc = j->N - c0 < NN64_NR ? j->N - c0 : NN64_NR;
+    if (nc < NN64_NR) { nn64_tile_scalar(j, c0, nc); return; }
+    nn64_accum_avx2(j, c0);
+}
+#endif
+
+void gemm_f64_nn_fast(const double *A, int M, int K,
+                      const double *B, int N, double *C) {
+    if (M <= 0 || N <= 0) return;
+    if (K <= 0) {
+        for (size_t i = 0; i < (size_t)M * (size_t)N; i++) C[i] = 0.0;
+        return;
+    }
+    Nn64FastJob j;
+    j.A = A; j.B = B; j.C = C; j.M = M; j.K = K; j.N = N;
+    j.coltiles = (N + NN64_NR - 1) / NN64_NR;
+#ifdef NT_HAVE_AVX2
+    if (qf_isa_at_least(QF_ISA_AVX2)) {
+        par_run(j.coltiles, nn64_worker_avx2, &j);
+        return;
+    }
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        par_run(j.coltiles, nn64_worker_avx, &j);
+        return;
+    }
+#endif
+    par_run(j.coltiles, nn64_worker_scalar, &j);
+}

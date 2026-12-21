@@ -5,6 +5,8 @@
 // onnx_exec_gpu.c. See onnx_exec.c for the dispatcher and operator tables.
 #include "onnx_exec_internal.h"
 #include "backend_ops.h"
+#include "gemm_f32.h"
+#include "cpu_isa.h"
 #include "par.h"
 
 #include <math.h>
@@ -16,6 +18,11 @@
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #define EW_SSE2 1
+#endif
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define KLLM_HAVE_AVX_KERNELS 1
 #endif
 
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
@@ -1283,6 +1290,10 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             const double *Ap = (const double *)A->data + ai * (size_t)M * (size_t)K;
             const double *Bp = (const double *)B->data + bi * (size_t)K * (size_t)N;
             double *Op = (double *)o->data + bt * (size_t)M * (size_t)N;
+            if (M >= 4 && (double)M * (double)K * (double)N >= 100000.0) {
+                gemm_f64_nn_fast(Ap, (int)M, (int)K, Bp, (int)N, Op);
+                continue;
+            }
             for (int64_t i = 0; i < M; i++) {
                 double *row = Op + (size_t)i * (size_t)N;
                 for (int64_t j = 0; j < N; j++) row[j] = 0;
@@ -1297,6 +1308,12 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         const float *Ap = fp(A) + ai * (size_t)M * (size_t)K;
         const float *Bp = fp(B) + bi * (size_t)K * (size_t)N;
         float *Op = fw(o) + bt * (size_t)M * (size_t)N;
+        // Large products (the Silero vocoder blocks and iSTFT projections) use
+        // the tiled AVX/AVX2 GEMM; small ones keep the reference axpy order.
+        if (M >= 4 && (double)M * (double)K * (double)N >= 100000.0) {
+            gemm_f32_nn_fast(Ap, (int)M, (int)K, Bp, (int)N, Op);
+            continue;
+        }
         // Shared fp32 GEMM through the CPU backend record: rows are split
         // across the worker pool and the summation order over k per element
         // is fixed, so results stay bit-identical to the old local loop.
@@ -2601,6 +2618,78 @@ void ox_conv_attrs(const OnnxNode *n, int64_t *group, int64_t *stride,
     }
 }
 
+// Vectorised Conv1d for the common stride=1, dilation=1 case. The input is
+// copied into a zero-padded [N][C][L + p0 + p1] plane once, so every output
+// window is a contiguous load and no boundary branch sits in the inner loop.
+// Output positions are processed eight at a time with AVX; each output channel
+// is an independent work item for par_run (the output channels of a depthwise
+// layer map one-to-one to the input channels).
+typedef struct {
+    const float *Ap;      // padded input [N][C][Lp]
+    const float *W;
+    const float *bias;
+    float *O;
+    int64_t N, C, M, Cg, K, Lout, Lp, mg;
+} ConvFastJob;
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static void conv_avx_channel(const ConvFastJob *j, int64_t nn, int64_t m,
+                             int64_t g) {
+    const float *Wm = j->W + (size_t)m * (size_t)j->Cg * (size_t)j->K;
+    const float *base = j->Ap +
+        ((size_t)nn * (size_t)j->C + (size_t)g * (size_t)j->Cg) * (size_t)j->Lp;
+    float *Or = j->O + ((size_t)nn * (size_t)j->M + (size_t)m) * (size_t)j->Lout;
+    const float bv = j->bias ? j->bias[m] : 0.0f;
+    int64_t l = 0;
+    for (; l + 7 < j->Lout; l += 8) {
+        __m256 acc0 = _mm256_set1_ps(bv);
+        __m256 acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps();
+        __m256 acc3 = _mm256_setzero_ps();
+        for (int64_t c = 0; c < j->Cg; c++) {
+            const float *Ac = base + (size_t)c * (size_t)j->Lp + (size_t)l;
+            const float *Wc = Wm + (size_t)c * (size_t)j->K;
+            int64_t k = 0;
+            for (; k + 3 < j->K; k += 4) {
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(
+                    _mm256_loadu_ps(Ac + k), _mm256_set1_ps(Wc[k])));
+                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(
+                    _mm256_loadu_ps(Ac + k + 1), _mm256_set1_ps(Wc[k + 1])));
+                acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(
+                    _mm256_loadu_ps(Ac + k + 2), _mm256_set1_ps(Wc[k + 2])));
+                acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(
+                    _mm256_loadu_ps(Ac + k + 3), _mm256_set1_ps(Wc[k + 3])));
+            }
+            for (; k < j->K; k++) {
+                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(
+                    _mm256_loadu_ps(Ac + k), _mm256_set1_ps(Wc[k])));
+            }
+        }
+        __m256 r = _mm256_add_ps(_mm256_add_ps(acc0, acc1),
+                                 _mm256_add_ps(acc2, acc3));
+        _mm256_storeu_ps(Or + l, r);
+    }
+    for (; l < j->Lout; l++) {
+        float acc = bv;
+        for (int64_t c = 0; c < j->Cg; c++) {
+            const float *Ac = base + (size_t)c * (size_t)j->Lp + (size_t)l;
+            const float *Wc = Wm + (size_t)c * (size_t)j->K;
+            for (int64_t k = 0; k < j->K; k++) acc += Ac[k] * Wc[k];
+        }
+        Or[l] = acc;
+    }
+}
+
+static void conv_avx_worker(void *arg, int task) {
+    const ConvFastJob *j = arg;
+    int64_t m = task;
+    int64_t g = m / j->mg;
+    for (int64_t nn = 0; nn < j->N; nn++)
+        conv_avx_channel(j, nn, m, g);
+}
+#endif
+
 int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *w = ox_map_find(x, n->inputs[1])->t;
@@ -2621,24 +2710,54 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     float *O = o->data;
     const float *A = a->data, *W = w->data;
     int64_t mg = M / group;
-    for (int64_t nn = 0; nn < N; nn++)
-        for (int64_t m = 0; m < M; m++) {
-            int64_t g = m / mg;
-            const float *Wm = W + (size_t)m * (size_t)Cg * (size_t)K;
-            for (int64_t l = 0; l < Lout; l++) {
-                float acc = bias ? fp(bias)[m] : 0.0f;
-                for (int64_t c = 0; c < Cg; c++) {
-                    const float *Ac = A + ((size_t)nn * (size_t)C +
-                                           (size_t)(g * Cg + c)) * (size_t)L;
-                    const float *Wc = Wm + (size_t)c * (size_t)K;
-                    for (int64_t k = 0; k < K; k++) {
-                        int64_t pos = l * stride - p0 + k * dil;
-                        if (pos >= 0 && pos < L) acc += Ac[pos] * Wc[k];
-                    }
+    int used_fast = 0;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (stride == 1 && dil == 1 && p0 >= 0 && p1 >= 0 &&
+        qf_isa_at_least(QF_ISA_AVX) && N > 0 && C > 0 && M > 0 && Cg > 0 &&
+        K > 0 && L > 0) {
+        int64_t Lp = L + p0 + p1;
+        float *Ap = calloc((size_t)N * (size_t)C * (size_t)Lp, sizeof *Ap);
+        if (Ap) {
+            for (int64_t nn = 0; nn < N; nn++)
+                for (int64_t c = 0; c < C; c++) {
+                    const float *src = A + ((size_t)nn * (size_t)C + (size_t)c) * (size_t)L;
+                    float *dst = Ap + (((size_t)nn * (size_t)C + (size_t)c) *
+                                       (size_t)Lp + (size_t)p0);
+                    memcpy(dst, src, (size_t)L * sizeof *dst);
                 }
-                O[((size_t)nn * (size_t)M + (size_t)m) * (size_t)Lout + (size_t)l] = acc;
+            ConvFastJob j = { Ap, W, bias ? fp(bias) : NULL, O,
+                              N, C, M, Cg, K, Lout, Lp, mg };
+            double work = (double)N * (double)M * (double)Cg * (double)K * (double)Lout;
+            if (work >= 200000.0) {
+                par_run((int)M, conv_avx_worker, &j);
+            } else {
+                for (int64_t m = 0; m < M; m++) conv_avx_worker(&j, (int)m);
             }
+            free(Ap);
+            used_fast = 1;
         }
+    }
+#endif
+    if (!used_fast) {
+        for (int64_t nn = 0; nn < N; nn++)
+            for (int64_t m = 0; m < M; m++) {
+                int64_t g = m / mg;
+                const float *Wm = W + (size_t)m * (size_t)Cg * (size_t)K;
+                for (int64_t l = 0; l < Lout; l++) {
+                    float acc = bias ? fp(bias)[m] : 0.0f;
+                    for (int64_t c = 0; c < Cg; c++) {
+                        const float *Ac = A + ((size_t)nn * (size_t)C +
+                                               (size_t)(g * Cg + c)) * (size_t)L;
+                        const float *Wc = Wm + (size_t)c * (size_t)K;
+                        for (int64_t k = 0; k < K; k++) {
+                            int64_t pos = l * stride - p0 + k * dil;
+                            if (pos >= 0 && pos < L) acc += Ac[pos] * Wc[k];
+                        }
+                    }
+                    O[((size_t)nn * (size_t)M + (size_t)m) * (size_t)Lout + (size_t)l] = acc;
+                }
+            }
+    }
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }

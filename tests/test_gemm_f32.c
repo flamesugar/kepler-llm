@@ -87,6 +87,38 @@ int main(void) {
     gemm_f32_nn_fast(A, M, K, B, N, C);
     check(close_enough(C, want, M * N), "nn_fast matches the reference");
 
+    // f64 companion used by the Silero vocoder iSTFT projections: K larger
+    // than one cache block and partial row/column tiles at the edges.
+    {
+        const int M6 = 37, K6 = 300, N6 = 23;
+        double *A6 = malloc((size_t)M6 * K6 * sizeof *A6);
+        double *B6 = malloc((size_t)K6 * N6 * sizeof *B6);
+        double *C6 = malloc((size_t)M6 * N6 * sizeof *C6);
+        check(A6 && B6 && C6, "f64 fixtures allocated");
+        if (A6 && B6 && C6) {
+            for (int m = 0; m < M6; m++)
+                for (int k = 0; k < K6; k++)
+                    A6[(size_t)m * K6 + k] =
+                        (double)((m * 17 + k * 29) % 23 - 11) / 7.0;
+            for (int k = 0; k < K6; k++)
+                for (int n = 0; n < N6; n++)
+                    B6[(size_t)k * N6 + n] =
+                        (double)(((k + 3) * 13 + n * 7) % 19 - 9) / 5.0;
+            gemm_f64_nn_fast(A6, M6, K6, B6, N6, C6);
+            int ok64 = 1;
+            for (int m = 0; m < M6 && ok64; m++)
+                for (int n = 0; n < N6; n++) {
+                    double s = 0;
+                    for (int k = 0; k < K6; k++)
+                        s += A6[(size_t)m * K6 + k] * B6[(size_t)k * N6 + n];
+                    double got = C6[(size_t)m * N6 + n];
+                    if (fabs(got - s) > 1e-9 * (1.0 + fabs(s))) ok64 = 0;
+                }
+            check(ok64, "f64 nn_fast matches the reference across k blocks");
+        }
+        free(A6); free(B6); free(C6);
+    }
+
     free(A); free(B); free(C); free(Bt); free(Ct); free(want); free(bias); free(bias_nt);
     printf(fails ? "test_gemm_f32: %d failure(s)\n"
                  : "test_gemm_f32: all checks passed\n", fails);

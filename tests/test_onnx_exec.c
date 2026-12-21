@@ -676,6 +676,81 @@ static void check_regressions(void) {
     free(path);
 }
 
+// Conv1d with stride=1 and no dilation goes through the padded AVX kernel:
+// exercise 8-wide output blocks, the scalar tail, kernel tail, bias and a
+// grouped layer in one small graph.
+static void check_conv_fast(void) {
+    Shape sin = {{1, 2, 11}, 3}, sw = {{4, 1, 5}, 3}, sb = {{4}, 1};
+    Shape sout = {{1, 4, 10}, 3};
+    float ca[22], cw[20], cb[4] = { 0.5f, -0.25f, 1.0f, -1.0f };
+    for (int i = 0; i < 22; i++) ca[i] = (float)((i * 7) % 11 - 5) / 3.0f;
+    for (int i = 0; i < 20; i++) cw[i] = (float)((i * 5) % 9 - 4) / 4.0f;
+    float want[40];
+    for (int m = 0; m < 4; m++) {
+        int g = m / 2;
+        for (int l = 0; l < 10; l++) {
+            float acc = cb[m];
+            for (int k = 0; k < 5; k++) {
+                int pos = l - 2 + k;
+                if (pos >= 0 && pos < 11)
+                    acc += ca[g * 11 + pos] * cw[m * 5 + k];
+            }
+            want[m * 10 + l] = acc;
+        }
+    }
+    Buf t_w = tensor_proto("cw", ONNX_FLOAT, &sw, cw, sizeof cw);
+    Buf t_b = tensor_proto("cb", ONNX_FLOAT, &sb, cb, sizeof cb);
+    Buf in_a = value_info("ca", ONNX_FLOAT, &sin);
+    Buf out = value_info("cf_out", ONNX_FLOAT, &sout);
+    Buf n = {0}, ap = {0}, ag = {0};
+    fld_str(&n, 1, "ca");
+    fld_str(&n, 1, "cw");
+    fld_str(&n, 1, "cb");
+    fld_str(&n, 2, "cf_out");
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, "Conv");
+    fld_str(&ap, 1, "pads");
+    fld_varint(&ap, 8, 2);
+    fld_varint(&ap, 8, 1);
+    fld_varint(&ap, 20, 7);
+    fld_msg(&n, 5, &ap);
+    fld_str(&ag, 1, "group");
+    fld_varint(&ag, 3, 2);
+    fld_varint(&ag, 20, 2);
+    fld_msg(&n, 5, &ag);
+    Buf graph = {0}, model = {0}, opset = {0};
+    fld_msg(&graph, 1, &n);
+    fld_msg(&graph, 5, &t_w);
+    fld_msg(&graph, 5, &t_b);
+    fld_msg(&graph, 11, &in_a);
+    fld_msg(&graph, 12, &out);
+    fld_varint(&model, 1, 8);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 17);
+    fld_msg(&model, 8, &opset);
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "conv_fast: temp file");
+    free(n.p); free(ap.p); free(ag.p); free(t_w.p); free(t_b.p);
+    free(in_a.p); free(out.p); free(graph.p); free(model.p); free(opset.p);
+    if (!path) return;
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    OnnxExec *x = g ? ox_create(g, err, sizeof err) : NULL;
+    check(g && x, "conv_fast: model loads");
+    if (x) {
+        int64_t d[3] = { 1, 2, 11 };
+        check(ox_set_input(x, "ca", ONNX_FLOAT, d, 3, ca) == 0, "conv_fast: input");
+        check(ox_run(x, err, sizeof err) == 0, "conv_fast: run");
+        const OtTensor *t = ox_get(x, "cf_out");
+        check(t && t->nelem == 40 && close_enough(t->data, want, 40),
+              "conv_fast: grouped padded conv matches the reference");
+        ox_free(x);
+    }
+    if (g) onnx_free(g);
+    unlink(path);
+    free(path);
+}
+
 // Arithmetic edge cases found by the broader ORT operator suite: Range must
 // use exact int64 math for large starts, Mod handles all integer dtypes with
 // signed floor semantics, and MatMul accepts 1-D operands.
@@ -2211,6 +2286,7 @@ int main(void) {
     free(m.p);
     free(path);
     check_regressions();
+    check_conv_fast();
     check_math_regressions();
     check_dqlstm();
     check_lstm();
