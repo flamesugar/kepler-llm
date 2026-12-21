@@ -1823,6 +1823,12 @@ static int dft_ctx_init(DftCtx *ctx, const double *B, int N) {
 
 // Unnormalised DFT (+) of length len using the N-root twiddle table; len
 // divides N (here len = N/2, the packed real-input complex transform).
+static inline void dft_cmul(double ar, double ai, double br, double bi,
+                            double *cr, double *ci) {
+    *cr = ar * br - ai * bi;
+    *ci = ar * bi + ai * br;
+}
+
 static void dft_fft_row(double *re, double *im, int len, const DftCtx *c) {
     const int RN = c->N;
     int m = 1;
@@ -1831,41 +1837,75 @@ static void dft_fft_row(double *re, double *im, int len, const DftCtx *c) {
         const int L = p * m;
         const int step = RN / L;
         const int pstep = RN / p;
-        double tcr[5][5], tsr[5][5];
-        for (int q = 0; q < p; q++) {
-            for (int r = 0; r < p; r++) {
-                int ti = ((q * r) % p) * pstep;
-                tcr[q][r] = c->rc[ti];
-                tsr[q][r] = c->rs[ti];
+        if (p == 2) {
+            for (int base = 0; base < len; base += L) {
+                long long idx1 = 0;
+                for (int j = 0; j < m; j++) {
+                    int i0 = base + j, i1 = i0 + m;
+                    double tr, ti;
+                    dft_cmul(re[i1], im[i1], c->rc[idx1], c->rs[idx1], &tr, &ti);
+                    double a0r = re[i0], a0i = im[i0];
+                    re[i0] = a0r + tr; im[i0] = a0i + ti;
+                    re[i1] = a0r - tr; im[i1] = a0i - ti;
+                    idx1 += step;
+                    if (idx1 >= RN) idx1 -= RN;
+                }
             }
-        }
-        for (int base = 0; base < len; base += L) {
-            long long idxq[5] = { 0, 0, 0, 0, 0 };
-            const long long inc[5] = { 0, step, 2LL * step, 3LL * step, 4LL * step };
-            for (int j = 0; j < m; j++) {
-                double tre[5], tim[5];
-                for (int q = 0; q < p; q++) {
-                    int idx = base + j + q * m;
-                    int ti = (int)idxq[q];
-                    double cw = c->rc[ti], sw = c->rs[ti];
-                    double xr = re[idx], xi = im[idx];
-                    tre[q] = xr * cw - xi * sw;
-                    tim[q] = xr * sw + xi * cw;
+        } else if (p == 3) {
+            double w3c = c->rc[pstep], w3s = c->rs[pstep];
+            double w3c2 = c->rc[2 * pstep], w3s2 = c->rs[2 * pstep];
+            for (int base = 0; base < len; base += L) {
+                long long idx1 = 0, idx2 = 0;
+                for (int j = 0; j < m; j++) {
+                    int i0 = base + j, i1 = i0 + m, i2 = i1 + m;
+                    double t1r, t1i, t2r, t2i;
+                    dft_cmul(re[i1], im[i1], c->rc[idx1], c->rs[idx1], &t1r, &t1i);
+                    dft_cmul(re[i2], im[i2], c->rc[idx2], c->rs[idx2], &t2r, &t2i);
+                    double a0r = re[i0], a0i = im[i0];
+                    re[i0] = a0r + t1r + t2r; im[i0] = a0i + t1i + t2i;
+                    double u1r, u1i, u2r, u2i;
+                    dft_cmul(t1r, t1i, w3c, w3s, &u1r, &u1i);
+                    dft_cmul(t2r, t2i, w3c2, w3s2, &u2r, &u2i);
+                    re[i1] = a0r + u1r + u2r; im[i1] = a0i + u1i + u2i;
+                    dft_cmul(t1r, t1i, w3c2, w3s2, &u1r, &u1i);
+                    dft_cmul(t2r, t2i, w3c, w3s, &u2r, &u2i);
+                    re[i2] = a0r + u1r + u2r; im[i2] = a0i + u1i + u2i;
+                    idx1 += step; if (idx1 >= RN) idx1 -= RN;
+                    idx2 += 2LL * step; if (idx2 >= RN) idx2 -= RN;
                 }
-                for (int r = 0; r < p; r++) {
-                    double sr = 0.0, si2 = 0.0;
-                    for (int q = 0; q < p; q++) {
-                        double cw = tcr[q][r], sw = tsr[q][r];
-                        sr += tre[q] * cw - tim[q] * sw;
-                        si2 += tre[q] * sw + tim[q] * cw;
+            }
+        } else if (p == 5) {
+            double fcr[5][5], fsr[5][5];
+            for (int q = 0; q < 5; q++)
+                for (int r = 0; r < 5; r++) {
+                    int ti = ((q * r) % 5) * pstep;
+                    fcr[q][r] = c->rc[ti];
+                    fsr[q][r] = c->rs[ti];
+                }
+            for (int base = 0; base < len; base += L) {
+                long long idxq[5] = { 0, 0, 0, 0, 0 };
+                for (int j = 0; j < m; j++) {
+                    double tr[5], ti2[5];
+                    for (int q = 0; q < 5; q++) {
+                        int idx = base + j + q * m;
+                        if (q == 0) { tr[0] = re[idx]; ti2[0] = im[idx]; }
+                        else dft_cmul(re[idx], im[idx], c->rc[idxq[q]],
+                                      c->rs[idxq[q]], &tr[q], &ti2[q]);
                     }
-                    int idx = base + j + r * m;
-                    re[idx] = sr;
-                    im[idx] = si2;
-                }
-                for (int q = 1; q < p; q++) {
-                    idxq[q] += inc[q];
-                    if (idxq[q] >= RN) idxq[q] -= RN;
+                    for (int r = 0; r < 5; r++) {
+                        double sr = 0.0, si2 = 0.0;
+                        for (int q = 0; q < 5; q++) {
+                            sr += tr[q] * fcr[q][r] - ti2[q] * fsr[q][r];
+                            si2 += tr[q] * fsr[q][r] + ti2[q] * fcr[q][r];
+                        }
+                        int idx = base + j + r * m;
+                        re[idx] = sr;
+                        im[idx] = si2;
+                    }
+                    for (int q = 1; q < 5; q++) {
+                        idxq[q] += (long long)q * step;
+                        if (idxq[q] >= RN) idxq[q] -= RN;
+                    }
                 }
             }
         }
