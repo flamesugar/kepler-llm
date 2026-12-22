@@ -613,10 +613,31 @@
    передаётся через `agent_tools_set_journal` из `tools/chat_turn.c`.
    Тесты: новый `tests/test_session_search.c`, обновлён
    `tests/test_agent_tools.c`; `make test-fast` 72/72, строгий
-   `-Werror -fsyntax-only` и `git diff --check` чистые. Остаётся:
-   дочерние сессии/задачи со структурированным результатом, краткий
-   `spoken_answer` для TTS, опциональный перестраиваемый боковой индекс и
-   постоянный `chatd`/голосовой сервис.
+   `-Werror -fsyntax-only` и `git diff --check` чистые.
+   Девятый срез (дочерние сессии/задачи) готов: `tools/chat` получил
+   `--session-journal FILE` (полный ход headless-чата в отдельный JSONL,
+   каталоги и `0600` через `slog_open_path_create`), а JSON-конверт ответа
+   и ошибки — `summary`, короткий `spoken_answer` для TTS (из финального
+   ответа через `speech_prepare`, ~480 байт по предложению/слову),
+   `findings`, `sources`, `artifacts`, `open_questions` и `actions`
+   (`name`, `summary`, `ok`, `at`). Агентные задачи очереди стали
+   дочерними сессиями: `task_id` (по умолчанию `task-<id>`), собственный
+   журнал `task-<id>.jsonl` в каталоге сессий (виден
+   `session_search`/`session_read`), `parent_session` (путь или id;
+   `queue_add` по умолчанию подставляет журнал текущего чата),
+   `started`/`finished`, сохранённый конверт результата и компактная
+   запись `{"role":"task_result","content":"{...}"}` в родительском
+   журнале только по терминальному `done`/`failed` (без ретраев,
+   прерываний и отмены; полный дочерний лог не копируется). В
+   `tools/queue_cli.c` добавлены `--task-id`/`--parent-session`, поля
+   видны в `show`/`list` и JSON (`AgentQueueTaskInfo`); `session_log`
+   получил `slog_append_path` (одна O_APPEND-запись полной JSON-строки).
+   Тесты: расширены `tests/test_queue_cli.c` (журнал ребёнка, конверт,
+   `task_result` в родителе без полного лога, валидация id/родителя) и
+   `tests/test_chat_oneshot.c` (пустой конверт в JSON-ошибках,
+   `spoken_answer`/`actions` и `--session-journal` в модельном тесте).
+   Остаётся: опциональный перестраиваемый боковой индекс и постоянный
+   `chatd`/голосовой сервис.
 
 Ближайшие практические срезы в этом направлении: развитие встроенной
 памяти (гибридный поиск, автоизвлечение фактов), планировщик/триггеры с

@@ -369,7 +369,13 @@ cancel ID`, удалить завершённые — `kepler queue clear`. `kep
 `--plan` (режим только чтения) с `--max-steps N`, `--policy RULE`,
 `--allow-tools`/`--auto` и опциональными `--model`/`--ctx`/`-n`; воркер
 запустит headless `chat --format json` и сохранит ответ или ошибку (по
-умолчанию таймаут 300 с). Агенту доступны инструменты `queue_list`
+умолчанию таймаут 300 с). У каждой такой дочерней задачи свой журнал
+`task-<id>.jsonl` в каталоге сессий (его можно найти через
+`session_search`/`session_read`), имя `--task-id`, а `--parent-session`
+(у `queue_add` — текущий чат по умолчанию) получает компактную запись
+`task_result` с `summary` и коротким `spoken_answer` для озвучки, а не
+весь дочерний лог. В JSON-ответе headless-чата тоже есть `spoken_answer`
+и `actions`. Агенту доступны инструменты `queue_list`
 (только чтение, в том числе в `plan`), `queue_add` и `queue_cancel`
 (с подтверждением и политикой). Задача переживает
 перезапуск, а `kepler daemon` из юнита выше обрабатывает очередь на каждом

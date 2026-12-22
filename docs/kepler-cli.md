@@ -811,14 +811,28 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 
 ```sh
 kepler chat -m model.gguf -p "Что в файле?" --file notes.txt --format json
-# {"type":"response","answer":"...","ptok":23,"gtok":10,"prefill_ms":961.6,
-#  "decode_ms":1064.4,"ttfb_ms":963.1,"exit_code":0,"error":null}
+# {"type":"response","answer":"...","summary":"...",
+#  "spoken_answer":"...","actions":[...],"findings":[],"sources":[],
+#  "artifacts":[],"open_questions":[],"ptok":23,"gtok":10,
+#  "prefill_ms":961.6,"decode_ms":1064.4,"ttfb_ms":963.1,
+#  "exit_code":0,"error":null}
 kepler chat -p "Кратко: что тут?" --file a.c --file b.h -q
 printf 'контекст\n' | kepler chat -p "вопрос" -q
 ```
 
 - `--format json` (`--json`) печатает один документ: `answer`, счётчики,
-  времена, `exit_code`, `error`. `--file PATH` (до 2 МиБ на файл)
+  времена, `exit_code`, `error`, а также компактный конверт результата:
+  `summary`, `spoken_answer` (короткий текст для TTS, не сырой вывод
+  инструментов; получается из финального ответа через `speech_prepare`,
+  пробелы схлопываются, ~480 байт с обрезкой по предложению/слову и
+  UTF-8), `findings`, `sources`, `artifacts`, `open_questions`,
+  `actions` (`{"name","summary","ok","at"}` по каждому вызову
+  инструмента); при ошибке до генерации конверт пуст
+  (`spoken_answer:""`, массивы `[]`). `--session-journal FILE` (только с
+  `-p`/headless stdin) пишет полный ход `user`/`tool`/`assistant` в
+  указанный JSONL-журнал, создавая каталоги и файл `0600`; так фоновые
+  дочерние задачи получают отдельный журнал, который находят
+  `session_search`/`session_read`. `--file PATH` (до 2 МиБ на файл)
   оборачивает файл в `<<<FILE path>>> … <<<END FILE>>>` перед промптом.
 - При `-p` и непустом stdin stdin приклеивается к промпту как контекст.
   `-q` оставляет только ответ в stdout (служебное — в stderr). У `kepler
@@ -1162,7 +1176,9 @@ web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и
 `attempts` 1..20, по умолчанию 3; `timeout` 1..86400 с, по умолчанию 300;
 `policy` — JSON-массив до 32 правил `"tool pattern allow|ask|deny"`;
 `allow_tools`, `auto`; опционально `model`, `ctx` и `npred` 0..максимума
-токенов) и `queue_cancel` (требует подтверждения; `id`). Сводки —
+токенов, а также `task_id` и `parent_session` — по умолчанию
+`parent_session` — журнал текущего чата) и `queue_cancel` (требует
+подтверждения; `id`). Сводки —
 `queue_list(limit N, status S)`, `queue_add(mode, "prompt-oneline")`
 (длинный промпт обрезается с `...`), `queue_cancel(#N)`. `queue_add`
 создаёт фоновую headless-задачу, которую позже выполняет `kepler queue
@@ -1177,8 +1193,9 @@ kepler queue add [--in DURATION | --at UNIX_TIME] [--attempts N] \
     [--timeout DURATION] [--json] -- COMMAND [ARG...]
 kepler queue add --agent|--plan -p PROMPT [--max-steps N] \
     [--policy RULE]... [--allow-tools] [--auto] [--model PATH] \
-    [--ctx N] [-n N] [--in DURATION | --at UNIX_TIME] \
-    [--attempts N] [--timeout DURATION] [--json]
+    [--ctx N] [-n N] [--task-id ID] [--parent-session SESSION] \
+    [--in DURATION | --at UNIX_TIME] [--attempts N] \
+    [--timeout DURATION] [--json]
 kepler queue show ID [--json]             # детали и хвост вывода
 kepler queue cancel ID [--json]           # убрать задачу из очереди
 kepler queue clear [--json]               # удалить завершённые (done/failed)
@@ -1209,19 +1226,38 @@ prompt 1..4096 байт (`\n`/`\t` разрешены, прочие управл
 одноимённые флаги `chat`, `--model PATH` (до 512 байт без управляющих),
 `--ctx N` и `-n/--n-predict N` (0 — по умолчанию). Агентные опции без
 `--agent`/`--plan` отклоняются; `--agent` и `--plan` можно указывать
-повторно (побеждает последний). Воркер запускает headless-фронтенд
+повторно (побеждает последний). `--task-id ID` (1..64 байт из букв, цифр,
+`.`, `_`, `-`, `:`; по умолчанию `task-<id>`) и `--parent-session SESSION`
+(1..1024 байт без управляющих символов; путь журнала с `/`/`~` или id
+сессии в каталоге `KLLM_CHAT_LOG_DIR`/`sessions`, с `.jsonl` или без)
+задают родословную дочерней задачи. Каждая агентная задача получает
+собственный журнал `task-<id>.jsonl` в каталоге сессий (при занятом имени
+после очистки очереди — `task-<id>-<время>[-<pid>].jsonl`), который виден
+`session_search`/`session_read`. Воркер запускает headless-фронтенд
 `sibling chat` (или `$KEPLER_CHAT_BIN`, иначе `chat` из `PATH`) как
 `chat --mode MODE --max-steps N [--policy RULE]... [--allow-tools]
-[--auto] [--model PATH] [--ctx N] [-n N] --format json -p PROMPT` с
-раздельным захватом stdout (до 1 МиБ) и stderr (до 64 КиБ). Успех —
-выход 0, JSON-документ `{"type":"response",...}` с `exit_code:0` и пустым
-`error`; сохранённый `output` — финальный `answer`, `error` пуст.
-Невалидный JSON, ненулевой `exit_code`/статус процесса или JSON-ошибка
-считаются неудачной попыткой: `error` — текст JSON-ошибки, `exited with
-status N`, `agent returned invalid JSON` или ошибка exec/таймаута, а
-`output` — безопасно очищенный хвост stdout (или stderr) для отладки.
-Ретраи, backoff и восстановление после падения работают так же, как для
-argv-задач.
+[--auto] [--model PATH] [--ctx N] [-n N] [--session-journal FILE]
+--format json -p PROMPT` с раздельным захватом stdout (до 1 МиБ) и stderr
+(до 64 КиБ). Успех — выход 0, JSON-документ `{"type":"response",...}` с
+`exit_code:0` и пустым `error`; сохранённый `output` — финальный `answer`,
+`error` пуст. Из JSON-конверта сохраняются `summary` (если пуст —
+из `spoken_answer`/`answer`), `spoken_answer` (если пуст — короткая версия
+ответа), `findings`, `sources`, `artifacts`, `open_questions`, `actions`
+(отсутствующие массивы — `[]`, текст очищается от управляющих символов и
+ограничивается). Невалидный JSON, ненулевой `exit_code`/статус процесса
+или JSON-ошибка считаются неудачной попыткой: `error` — текст
+JSON-ошибки, `exited with status N`, `agent returned invalid JSON` или
+ошибка exec/таймаута, а `output` — безопасно очищенный хвост stdout (или
+stderr) для отладки. Ретраи, backoff и восстановление после падения
+работают так же, как для argv-задач. По завершении (`done` или `failed`
+после исчерпания попыток; не при ретрае/прерывании/отмене) в журнал
+`parent_session` дописывается компактная запись `{"role":"task_result",
+"content":"{...}","ts":...}`, где `content` — JSON с `type:"task_result"`,
+`task_id`, `queue_id`, `status`, `child_session`, `journal`,
+`parent_session`, `started`, `finished`, `updated`, `attempts`,
+`max_attempts`, `exit_code`, `error`, `summary`, `spoken_answer`,
+`findings`, `sources`, `artifacts`, `open_questions`, `actions`; полный
+дочерний журнал в родителя не копируется.
 
 Хранилище — `$KEPLER_QUEUE_DIR/queue.jsonl`, иначе абсолютный
 `$XDG_DATA_HOME/kepler/queue/queue.jsonl`, иначе
@@ -1234,14 +1270,19 @@ running`). Задача хранит `id`, `kind` (`argv` или `agent`), дл�
 `allow_tools`, `auto`, опционально `model`, `ctx`, `npred`, а также общие
 `due`, `attempts`, `max_attempts`, `timeout`, `status` (`pending`,
 `running`, `done`, `failed`), `exit_code`, `output`, `error`, `created`,
-`updated`, `last_run`. Старые строки без `kind` считаются argv-задачами;
+`updated`, `last_run`, а для агентной — `task_id`, `parent_session`,
+`journal`, `started`, `finished`, `summary`, `spoken_answer`, `findings`,
+`sources`, `artifacts`, `open_questions`, `actions`. Старые строки без
+`kind` считаются argv-задачами;
 неизвестный `kind` отклоняется. `list` сортирует активные
 (`pending`/`running`) по `due` и `id`, завершённые — по времени обновления;
 для агентной задачи в человекочитаемом выводе метка —
 `agent[режим] <однострочный prompt до 160 байт>` (переводы строк и
 табуляция заменяются пробелами, при обрезке добавляется `...`). `show`
 печатает команду в shell-подобном виде или поля агентной задачи (prompt,
-mode, max steps, policy, allow tools, auto, model/ctx/npred при наличии)
+mode, max steps, policy, allow tools, auto, model/ctx/npred при наличии,
+а также `task id`, `parent session`, `journal`, `started`/`finished`,
+`summary`, `spoken answer`, непустые массивы результата)
 только для чтения, счётчики, коды и хвост вывода; `cancel` удаляет задачу
 (если она выполнялась, результат будет отброшен, а в сводке `run`
 увеличится `cancelled`); `clear` оставляет только активные.
@@ -1282,7 +1323,9 @@ JSON-формы: `add` — `{"format":"kepler-queue","version":1,"action":"add",
 "retried":N,"failed":N,"cancelled":N,"recovered":N,"next_due":T}`; `path` —
 `{"path":"..."}`. У агентной задачи в JSON есть `"kind":"agent"`, `prompt`,
 `mode`, `max_steps`, `policy`, `allow_tools`, `auto` (и опциональные
-`model`, `ctx`, `npred`) вместо `argv`. Повреждённая строка JSONL,
+`model`, `ctx`, `npred`), а также `task_id`, `parent_session`, `journal`,
+`started`, `finished`, `summary`, `spoken_answer`, `findings`, `sources`,
+`artifacts`, `open_questions`, `actions` вместо `argv`. Повреждённая строка JSONL,
 неизвестный статус, дубликат `id`, превышение размера/числа задач или
 символическая ссылка вместо `queue.jsonl` отклоняются конкретной ошибкой
 без перезаписи хранилища. Агентные задачи для очереди — `queue_list`
