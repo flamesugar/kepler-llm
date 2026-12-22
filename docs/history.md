@@ -4,6 +4,15 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Оконная Mul iSTFT слита в DFT-хвост
+
+- `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: в `IstftDft` добавлен 11-й узел
+  `Mul(window)` — окно `[1,N,1]` применяется сразу при конвертации FFT-выхода
+  в f32, без промежуточного буфера `_to_copy_2` и отдельного прохода Mul.
+  Узел 235 (~1,8 мс) исчез, `IstftDft` остался ~9,2 мс; waveform побитово
+  совпадает с эталоном. Проверки: `test_onnx_exec`, `make test-fast`,
+  строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн iSTFT DFT-хвоста с векторным FFT по 4 кадрам
 
 - `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: цепочка Transpose→Cast→

@@ -3417,31 +3417,39 @@ static void dft_real_row4(const float *src, int F, int f0, double *out,
 
 __attribute__((target("avx")))
 static void istft_dft_combine4(const double *cos4, const double *sin4,
-                               float *out, int F, int f0, int N, double div) {
+                               float *out, int F, int f0, int N, double div,
+                               const float *win) {
     const __m256d vdiv = _mm256_set1_pd(div);
     for (int k = 0; k < N; k++) {
         __m256d cv = _mm256_loadu_pd(cos4 + (size_t)k * 4);
         __m256d sv = _mm256_loadu_pd(sin4 + (size_t)k * 4);
         __m256d rv = _mm256_div_pd(_mm256_sub_pd(cv, sv), vdiv);
-        _mm_storeu_ps(out + (size_t)k * F + f0, _mm256_cvtpd_ps(rv));
+        __m128 fv = _mm256_cvtpd_ps(rv);
+        if (win)
+            fv = _mm_mul_ps(fv, _mm_set1_ps(win[k]));
+        _mm_storeu_ps(out + (size_t)k * F + f0, fv);
     }
 }
 #endif
 
 static void istft_dft_scalar_frame(const float *a, const float *b, int F,
                                    int f, int N, const DftCtx *c, double div,
-                                   float *dst, double *x, double *cosout,
-                                   double *sinout, double *re, double *im) {
+                                   const float *win, float *dst, double *x,
+                                   double *cosout, double *sinout, double *re,
+                                   double *im) {
     for (int k = 0; k < N; k++) x[k] = (double)a[(size_t)k * F + f];
     dft_real_row(x, cosout, c, 1, re, im);
     for (int k = 0; k < N; k++) x[k] = (double)b[(size_t)k * F + f];
     dft_real_row(x, sinout, c, 2, re, im);
-    for (int k = 0; k < N; k++)
-        dst[(size_t)k * F + f] = (float)((cosout[k] - sinout[k]) / div);
+    for (int k = 0; k < N; k++) {
+        float v = (float)((cosout[k] - sinout[k]) / div);
+        if (win) v *= win[k];
+        dst[(size_t)k * F + f] = v;
+    }
 }
 
 typedef struct {
-    const float *a, *b;
+    const float *a, *b, *win;
     float *out;
     double *scratch;
     size_t stride;
@@ -3472,42 +3480,44 @@ static void istft_dft_worker(void *arg, int task) {
             int f0 = task * 4;
             dft_real_row4(j->a, j->F, f0, cos4, j->ctx, 1, re4, im4);
             dft_real_row4(j->b, j->F, f0, sin4, j->ctx, 2, re4, im4);
-            istft_dft_combine4(cos4, sin4, j->out, j->F, f0, N, j->div);
+            istft_dft_combine4(cos4, sin4, j->out, j->F, f0, N, j->div,
+                               j->win);
             return;
         }
 #endif
         for (int q = 0; q < 4; q++)
             istft_dft_scalar_frame(j->a, j->b, j->F, task * 4 + q, N,
-                                   j->ctx, j->div, j->out, x, cos1, sin1,
-                                   re1, im1);
+                                   j->ctx, j->div, j->win, j->out, x, cos1,
+                                   sin1, re1, im1);
     } else {
         int f = j->full_groups * 4 + (task - j->full_groups);
         istft_dft_scalar_frame(j->a, j->b, j->F, f, N, j->ctx, j->div,
-                               j->out, x, cos1, sin1, re1, im1);
+                               j->win, j->out, x, cos1, sin1, re1, im1);
     }
 }
 
 int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
-    static const char *const ops[10] = {
+    static const char *const ops[11] = {
         "Transpose", "Cast", "Transpose", "Cast", "MatMul",
-        "MatMul", "Sub", "Div", "Transpose", "Cast"
+        "MatMul", "Sub", "Div", "Transpose", "Cast", "Mul"
     };
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 11; i++) {
         if (!ns[i] || !ns[i]->op_type || strcmp(ns[i]->op_type, ops[i]))
             return 0;
         if (ns[i]->n_outputs < 1 || !ns[i]->outputs[0]) return 0;
     }
     const OnnxNode *t0 = ns[0], *c0 = ns[1], *t1 = ns[2], *c1 = ns[3];
     const OnnxNode *m0 = ns[4], *m1 = ns[5], *sub = ns[6], *div = ns[7];
-    const OnnxNode *t2 = ns[8], *c2 = ns[9];
+    const OnnxNode *t2 = ns[8], *c2 = ns[9], *mul = ns[10];
     if (t0->n_inputs != 1 || c0->n_inputs != 1 || t1->n_inputs != 1 ||
         c1->n_inputs != 1 || m0->n_inputs != 2 || m1->n_inputs != 2 ||
         sub->n_inputs != 2 || div->n_inputs != 2 || t2->n_inputs != 1 ||
-        c2->n_inputs != 1)
+        c2->n_inputs != 1 || mul->n_inputs != 2)
         return 0;
     if (!t0->inputs[0] || !t0->inputs[0][0] || !t1->inputs[0] ||
         !t1->inputs[0][0] || !m0->inputs[1] || !m1->inputs[1] ||
-        !div->inputs[1])
+        !div->inputs[1] || !mul->inputs[0] || !mul->inputs[1] ||
+        !mul->inputs[1][0])
         return 0;
     if (!c0->inputs[0] || strcmp(c0->inputs[0], t0->outputs[0]) ||
         !m0->inputs[0] || strcmp(m0->inputs[0], c0->outputs[0]) ||
@@ -3517,7 +3527,8 @@ int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
         !sub->inputs[1] || strcmp(sub->inputs[1], m1->outputs[0]) ||
         !div->inputs[0] || strcmp(div->inputs[0], sub->outputs[0]) ||
         !t2->inputs[0] || strcmp(t2->inputs[0], div->outputs[0]) ||
-        !c2->inputs[0] || strcmp(c2->inputs[0], t2->outputs[0]))
+        !c2->inputs[0] || strcmp(c2->inputs[0], t2->outputs[0]) ||
+        !mul->inputs[1] || strcmp(mul->inputs[0], c2->outputs[0]))
         return 0;
     const OnnxNode *trs[3] = { t0, t1, t2 };
     for (int q = 0; q < 3; q++) {
@@ -3535,12 +3546,13 @@ int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
     Entry *ce = ox_map_find(x, m0->inputs[1]);
     Entry *se = ox_map_find(x, m1->inputs[1]);
     Entry *de = ox_map_find(x, div->inputs[1]);
-    if (!ae || !be || !ce || !se || !de || !ae->t || !be->t || !ce->t ||
-        !se->t || !de->t || !ae->t->data || !be->t->data || !ce->t->data ||
-        !se->t->data || !de->t->data)
+    Entry *we = ox_map_find(x, mul->inputs[1]);
+    if (!ae || !be || !ce || !se || !de || !we || !ae->t || !be->t ||
+        !ce->t || !se->t || !de->t || !we->t || !ae->t->data || !be->t->data ||
+        !ce->t->data || !se->t->data || !de->t->data || !we->t->data)
         return 0;
     const OtTensor *a = ae->t, *b = be->t, *cm = ce->t, *sm = se->t;
-    const OtTensor *dt = de->t;
+    const OtTensor *dt = de->t, *wt = we->t;
     if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT ||
         a->ndim != 3 || b->ndim != 3 || a->dim[0] != 1 || b->dim[0] != 1)
         return 0;
@@ -3554,6 +3566,9 @@ int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
         cm->dim[1] != N || sm->dim[0] != N || sm->dim[1] != N)
         return 0;
     if (dt->dtype != ONNX_DOUBLE || dt->nelem != 1) return 0;
+    if (wt->dtype != ONNX_FLOAT || wt->ndim != 3 || wt->dim[0] != 1 ||
+        wt->dim[1] != N || wt->dim[2] != 1)
+        return 0;
     DftCtx c1c, c2c;
     memset(&c1c, 0, sizeof c1c);
     memset(&c2c, 0, sizeof c2c);
@@ -3566,12 +3581,13 @@ int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
 int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
                       char *err, size_t cap) {
     const OnnxNode *t0 = ns[0], *t1 = ns[2], *m0 = ns[4], *m1 = ns[5];
-    const OnnxNode *div = ns[7], *cout = ns[9];
+    const OnnxNode *div = ns[7], *cout = ns[10];
     const OtTensor *a = ox_map_find(x, t0->inputs[0])->t;
     const OtTensor *b = ox_map_find(x, t1->inputs[0])->t;
     const OtTensor *cm = ox_map_find(x, m0->inputs[1])->t;
     const OtTensor *sm = ox_map_find(x, m1->inputs[1])->t;
     const OtTensor *dt = ox_map_find(x, div->inputs[1])->t;
+    const OtTensor *wt = ox_map_find(x, ns[10]->inputs[1])->t;
     int N = (int)a->dim[1], F = (int)a->dim[2];
     DftCtx c1c, c2c;
     memset(&c1c, 0, sizeof c1c);
@@ -3597,6 +3613,7 @@ int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
     }
     IstftDftJob j = { .a = (const float *)a->data,
                       .b = (const float *)b->data,
+                      .win = (const float *)wt->data,
                       .out = (float *)o->data,
                       .scratch = scratch, .stride = stride,
                       .F = F, .N = N, .M = M,
