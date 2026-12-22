@@ -4,6 +4,19 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Scale+Transpose+Add слиты в один проход остаточных блоков
+
+- `src/onnx_exec_cpu_shape.c`, `src/onnx_exec.c`, `src/onnx_exec_internal.h`:
+  новый фьюжн `ScaleTrAdd` объединяет `Mul` на вектор `gamma`, `Transpose`
+  `[0,2,1]` и `Add` остатка в 8 остаточных блоках вокодера. Умножение
+  выполняется до транспонирования в AVX-плитке 8×8, сложение с остатком —
+  при записи; промежуточные тензоры не создаются. Порядок операций над
+  каждым элементом сохранён, waveform побитово совпадает с эталоном.
+  В профиле 8 вызовов `ScaleTrAdd` ~2,8 мс вместо ~3,9 мс у `Mul`+`Transpose`+
+  `Add`; TTS-замер шумный, но медиана вокодера та же или немного ниже.
+  Проверки: `test_onnx_exec`, `make test-fast`, строгий `-Werror
+  -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — IstftPrep слит с IstftDft в один проход
 
 - `src/onnx_exec_cpu.c`, `src/onnx_exec.c`, `src/onnx_exec_internal.h`:

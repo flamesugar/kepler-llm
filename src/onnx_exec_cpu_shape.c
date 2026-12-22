@@ -796,6 +796,233 @@ int ox_exec_transpose_split(OnnxExec *x, const OnnxNode *tr, const OnnxNode *sp,
     return 0;
 }
 
+// ---- fused scale (last-dim vector) -> transpose -> residual add ------------
+// Vocoder residual blocks apply a per-channel gamma, transpose [B,T,C] to
+// [B,C,T] and add a residual plane of the transposed shape. The multiply
+// commutes with the transpose, so one tiled pass writes the sum directly and
+// skips both the scaled intermediate and the transposed intermediate.
+
+typedef struct {
+    const float *a, *g, *r;
+    float *o;
+    int batches, rows, cols, col_tiles, nt, tr_first;
+} ScaleTrAddJob;
+
+static void scaletradd_tile_scalar(const ScaleTrAddJob *j, int b, int i0,
+                                   int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const float *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    const float *rbp = j->r + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    float *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    for (int r = 0; r < rb; r++)
+        for (int c = 0; c < cb; c++) {
+            float m = ab[(size_t)(i0 + r) * j->cols + j0 + c] * j->g[j0 + c];
+            size_t di = (size_t)(j0 + c) * j->rows + i0 + r;
+            ob[di] = j->tr_first ? m + rbp[di] : rbp[di] + m;
+        }
+}
+
+#ifdef TR_HAVE_AVX
+__attribute__((target("avx")))
+static void scaletradd_tile_avx(const ScaleTrAddJob *j, int b, int i0,
+                                int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const float *ab = j->a + (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    const float *rbp = j->r + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    float *ob = j->o + (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    int rfull = rb & ~7, cfull = cb & ~7;
+    for (int r = 0; r < rfull; r += 8) {
+        for (int c = 0; c < cfull; c += 8) {
+            const float *src = ab + (size_t)(i0 + r) * j->cols + j0 + c;
+            __m256 g = _mm256_loadu_ps(j->g + j0 + c);
+            __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(src), g);
+            __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(src + j->cols), g);
+            __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(src + 2 * j->cols), g);
+            __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(src + 3 * j->cols), g);
+            __m256 r4 = _mm256_mul_ps(_mm256_loadu_ps(src + 4 * j->cols), g);
+            __m256 r5 = _mm256_mul_ps(_mm256_loadu_ps(src + 5 * j->cols), g);
+            __m256 r6 = _mm256_mul_ps(_mm256_loadu_ps(src + 6 * j->cols), g);
+            __m256 r7 = _mm256_mul_ps(_mm256_loadu_ps(src + 7 * j->cols), g);
+            __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+            __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+            __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+            __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+            __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+            __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+            __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+            __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+            __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+            __m256 s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+            __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+            __m256 s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+            __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+            __m256 s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+            __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+            __m256 s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+            __m256 c0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+            __m256 c1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+            __m256 c2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+            __m256 c3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+            __m256 c4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+            __m256 c5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+            __m256 c6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+            __m256 c7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+            float *dst = ob + (size_t)(j0 + c) * j->rows + i0 + r;
+            const float *rp = rbp + (size_t)(j0 + c) * j->rows + i0 + r;
+            __m256 v0 = _mm256_loadu_ps(rp);
+            __m256 v1 = _mm256_loadu_ps(rp + j->rows);
+            __m256 v2 = _mm256_loadu_ps(rp + 2 * j->rows);
+            __m256 v3 = _mm256_loadu_ps(rp + 3 * j->rows);
+            __m256 v4 = _mm256_loadu_ps(rp + 4 * j->rows);
+            __m256 v5 = _mm256_loadu_ps(rp + 5 * j->rows);
+            __m256 v6 = _mm256_loadu_ps(rp + 6 * j->rows);
+            __m256 v7 = _mm256_loadu_ps(rp + 7 * j->rows);
+            if (j->tr_first) {
+                c0 = _mm256_add_ps(c0, v0); c1 = _mm256_add_ps(c1, v1);
+                c2 = _mm256_add_ps(c2, v2); c3 = _mm256_add_ps(c3, v3);
+                c4 = _mm256_add_ps(c4, v4); c5 = _mm256_add_ps(c5, v5);
+                c6 = _mm256_add_ps(c6, v6); c7 = _mm256_add_ps(c7, v7);
+            } else {
+                c0 = _mm256_add_ps(v0, c0); c1 = _mm256_add_ps(v1, c1);
+                c2 = _mm256_add_ps(v2, c2); c3 = _mm256_add_ps(v3, c3);
+                c4 = _mm256_add_ps(v4, c4); c5 = _mm256_add_ps(v5, c5);
+                c6 = _mm256_add_ps(v6, c6); c7 = _mm256_add_ps(v7, c7);
+            }
+            _mm256_storeu_ps(dst, c0);
+            _mm256_storeu_ps(dst + j->rows, c1);
+            _mm256_storeu_ps(dst + 2 * j->rows, c2);
+            _mm256_storeu_ps(dst + 3 * j->rows, c3);
+            _mm256_storeu_ps(dst + 4 * j->rows, c4);
+            _mm256_storeu_ps(dst + 5 * j->rows, c5);
+            _mm256_storeu_ps(dst + 6 * j->rows, c6);
+            _mm256_storeu_ps(dst + 7 * j->rows, c7);
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++) {
+            float m = ab[(size_t)(i0 + r) * j->cols + j0 + c] * j->g[j0 + c];
+            size_t di = (size_t)(j0 + c) * j->rows + i0 + r;
+            ob[di] = j->tr_first ? m + rbp[di] : rbp[di] + m;
+        }
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++) {
+            float m = ab[(size_t)(i0 + r) * j->cols + j0 + c] * j->g[j0 + c];
+            size_t di = (size_t)(j0 + c) * j->rows + i0 + r;
+            ob[di] = j->tr_first ? m + rbp[di] : rbp[di] + m;
+        }
+}
+#endif
+
+static void scaletradd_worker(void *arg, int id) {
+    const ScaleTrAddJob *j = arg;
+    int tasks = j->batches * j->col_tiles;
+#ifdef TR_HAVE_AVX
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        for (int t = id; t < tasks; t += j->nt) {
+            int b = t / j->col_tiles;
+            int j0 = (t % j->col_tiles) * TR2_B;
+            for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+                scaletradd_tile_avx(j, b, i0, j0);
+        }
+        return;
+    }
+#endif
+    for (int t = id; t < tasks; t += j->nt) {
+        int b = t / j->col_tiles;
+        int j0 = (t % j->col_tiles) * TR2_B;
+        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+            scaletradd_tile_scalar(j, b, i0, j0);
+    }
+}
+
+static const OtTensor *scaletradd_pick(OnnxExec *x, const OnnxNode *mul,
+                                      const OnnxNode *tr, const OnnxNode *add,
+                                      const OtTensor **pin,
+                                      const OtTensor **pscale,
+                                      const OtTensor **pres) {
+    if (!mul || !tr || !add || !mul->op_type || !tr->op_type || !add->op_type)
+        return NULL;
+    if (strcmp(mul->op_type, "Mul") || strcmp(tr->op_type, "Transpose") ||
+        strcmp(add->op_type, "Add"))
+        return NULL;
+    if (mul->n_inputs != 2 || tr->n_inputs != 1 || add->n_inputs != 2 ||
+        mul->n_outputs < 1 || tr->n_outputs < 1 || add->n_outputs < 1)
+        return NULL;
+    if (!mul->outputs[0] || !tr->outputs[0] || !add->outputs[0] ||
+        !mul->inputs[0] || !mul->inputs[1] || !tr->inputs[0] ||
+        !add->inputs[0] || !add->inputs[1])
+        return NULL;
+    if (strcmp(tr->inputs[0], mul->outputs[0])) return NULL;
+    const char *res_name = NULL;
+    if (!strcmp(add->inputs[0], tr->outputs[0])) res_name = add->inputs[1];
+    else if (!strcmp(add->inputs[1], tr->outputs[0])) res_name = add->inputs[0];
+    else return NULL;
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    if (!pa || pa->n_ints != 3 || pa->ints[0] != 0 || pa->ints[1] != 2 ||
+        pa->ints[2] != 1)
+        return NULL;
+    Entry *em0 = ox_map_find(x, mul->inputs[0]);
+    Entry *em1 = ox_map_find(x, mul->inputs[1]);
+    Entry *er = ox_map_find(x, res_name);
+    if (!er || !er->t || er->t->dtype != ONNX_FLOAT || !er->t->data)
+        return NULL;
+    for (int k = 0; k < 2; k++) {
+        Entry *ein = k ? em1 : em0;
+        Entry *esc = k ? em0 : em1;
+        if (!ein || !esc || !ein->t || !esc->t || !ein->t->data ||
+            !esc->t->data || ein->t->dtype != ONNX_FLOAT ||
+            esc->t->dtype != ONNX_FLOAT || ein->t->ndim != 3)
+            continue;
+        const OtTensor *in = ein->t, *sc = esc->t, *res = er->t;
+        int64_t B = in->dim[0], T = in->dim[1], C = in->dim[2];
+        if (B <= 0 || T <= 0 || C <= 0 || B > 0x7fffffff ||
+            T > 0x7fffffff || C > 0x7fffffff)
+            continue;
+        if ((int64_t)sc->nelem != C) continue;
+        if (!(sc->ndim == 1 ||
+              (sc->ndim == 3 && sc->dim[0] == 1 && sc->dim[1] == 1 &&
+               sc->dim[2] == C)))
+            continue;
+        if (res->ndim != 3 || res->dim[0] != B || res->dim[1] != C ||
+            res->dim[2] != T)
+            continue;
+        if (pin) *pin = in;
+        if (pscale) *pscale = sc;
+        if (pres) *pres = res;
+        return in;
+    }
+    return NULL;
+}
+
+int ox_scale_transpose_add_supported(OnnxExec *x, const OnnxNode *mul,
+                                     const OnnxNode *tr, const OnnxNode *add) {
+    return scaletradd_pick(x, mul, tr, add, NULL, NULL, NULL) != NULL;
+}
+
+int ox_exec_scale_transpose_add(OnnxExec *x, const OnnxNode *mul,
+                                const OnnxNode *tr, const OnnxNode *add,
+                                char *err, size_t cap) {
+    const OtTensor *in = NULL, *sc = NULL, *res = NULL;
+    if (!scaletradd_pick(x, mul, tr, add, &in, &sc, &res))
+        return ox_fail(err, cap, "scale+transpose+add: unsupported shapes");
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, res->dim);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    int B = (int)in->dim[0], T = (int)in->dim[1], C = (int)in->dim[2];
+    int tr_first = !strcmp(add->inputs[0], tr->outputs[0]);
+    int nt = (o->nelem >= 65536 && par_threads() > 1) ? par_threads() : 1;
+    ScaleTrAddJob j = { (const float *)in->data, (const float *)sc->data,
+                        (const float *)res->data, (float *)o->data,
+                        B, T, C, (C + TR2_B - 1) / TR2_B, nt, tr_first };
+    par_run(nt, scaletradd_worker, &j);
+    if (ox_map_put(x, add->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 int ox_exec_transpose_cast(OnnxExec *x, const OnnxNode *tr, const OnnxNode *cast,
                            char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;

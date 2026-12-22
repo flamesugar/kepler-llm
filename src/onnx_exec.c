@@ -1640,6 +1640,60 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 continue;
             }
         }
+        // Fuse Mul(per-channel scale) -> Transpose([0,2,1]) -> Add(residual)
+        // in the vocoder residual blocks into one tiled pass.
+        if (!x->accel && !getenv("OX_DUMP") && i + 2 < x->range_last) {
+            const OnnxNode *m0 = &x->m->nodes[i];
+            const OnnxNode *t1 = &x->m->nodes[i + 1];
+            const OnnxNode *a2 = &x->m->nodes[i + 2];
+            if (m0->op_type && t1->op_type && a2->op_type &&
+                !strcmp(m0->op_type, "Mul") &&
+                !strcmp(t1->op_type, "Transpose") &&
+                !strcmp(a2->op_type, "Add") && m0->n_outputs >= 1 &&
+                t1->n_outputs >= 1 && a2->n_outputs >= 1 &&
+                m0->outputs[0] && t1->outputs[0] && a2->outputs[0] &&
+                !ox_map_find(x, m0->outputs[0]) &&
+                !ox_map_find(x, t1->outputs[0]) &&
+                !ox_map_find(x, a2->outputs[0]) &&
+                planned_use_count(x, m0->outputs[0]) == 1 &&
+                planned_use_count(x, t1->outputs[0]) == 1 &&
+                ox_scale_transpose_add_supported(x, m0, t1, a2)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = a2->name ? strdup(a2->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec ta, tb;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &ta);
+                if (ox_exec_scale_transpose_add(x, m0, t1, a2, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (ScaleTrAdd): %s",
+                                   i, msg);
+                release_inputs(x, m0);
+                release_inputs(x, t1);
+                release_inputs(x, a2);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &tb);
+                    double dt = (double)(tb.tv_sec - ta.tv_sec) +
+                                (double)(tb.tv_nsec - ta.tv_nsec) / 1e9;
+                    const char *op = "ScaleTrAdd";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, a2->name ? a2->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 2;
+                continue;
+            }
+        }
         // Fuse Transpose -> Split(axis 1, two halves) for the iSTFT
         // tail: write the two split halves straight from the source
         // without materialising the full transposed matrix.
