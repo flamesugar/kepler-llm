@@ -260,12 +260,14 @@ static double run_attn(KvPool *kpg, KvPool *vpg, int q8, int gate_type) {
                                             KVH, GROUP, H, BPB,
                                             kv_pool_block_bytes(kpg),
                                             kv_pool_block_bytes(vpg), rb,
+                                            (unsigned long long)H * D * 4,
                                             scale, gate_type)
                     : gpu_ops_attn_paged_f32(dq, base_k, base_v, dkt, dvt,
                                              dout, dsc, dpos, B, MAXBL, 32, D,
                                              KVH, GROUP, H, BPB,
                                              kv_pool_block_bytes(kpg),
                                              kv_pool_block_bytes(vpg), rb,
+                                             (unsigned long long)H * D * 4,
                                              scale, gate_type);
         float out[3][4][8];
         if (kr == 0 && gpu_mem_d2h(out, dout, sizeof out) == 0) {

@@ -223,8 +223,9 @@ static int prep_kernel_tests(void) {
                                         kv_pool_device_base(vp),
                                         dkt, dvt, d_qw, d_kw, d_rope, dpos, 0,
                                         0, 0, 0, HD, NROT, H, KVH, BPB,
+                                        1, maxb,
                                         page_f32, page_f32, (unsigned long long)rowf32 * 4,
-                                        EPS)) {
+                                        0, 0, 0, EPS)) {
             printf("FAIL f32 paged prep launch: %s\n", gpu_last_error());
             fails++;
         }
@@ -317,8 +318,9 @@ static int prep_kernel_tests(void) {
                                        kv_pool_device_base(vp),
                                        dkt, dvt, d_qw, d_kw, d_rope, dpos, 0,
                                        0, 0, 0, HD, NROT, H, KVH, BPB,
+                                       1, maxb,
                                        page_q8, page_q8, (unsigned long long)rowq8,
-                                       EPS) ||
+                                       0, 0, 0, EPS) ||
             gpu_ops_attn_prep_q8_mrope(d_q2, d_k2, d_v2, d_kc, d_ks, d_vc, d_vs,
                                        d_qw, d_kw, d_rope, dpos, 0, 0, 0, 0,
                                        HD, NROT, H, KVH, KV_Q8, KV_Q8, EPS)) {

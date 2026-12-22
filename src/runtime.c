@@ -9,6 +9,7 @@
 #include "forward.h"
 #include "gpu_model.h"
 #include "gpu_split.h"
+#include "gpu_batch.h"
 #include "gpu.h"
 #include "kv_fmt.h"
 #include "qfmt.h"
@@ -301,6 +302,11 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
 
 void rt_model_free(RtModel *r) {
     if (!r) return;
+    if (r->paged_share) {
+        if (r->g && gpu_slot_select(r->g->dev_slot) == 0)
+            qw_gpu_paged_share_free(r->paged_share);
+        r->paged_share = NULL;
+    }
     slot_unregister(r->slot_id);
     free(r->ffn_gpu);
     if (r->n_stages > 1) {
@@ -351,7 +357,19 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         rt->split = gpu_split_new(&r->m, r->n_stages, r->sg, rt->sgs);
         if (!rt->split) { why = "split-stage handoff buffers"; goto fail; }
     } else if (r->g) {
-        rt->gs = qw_gpu_state_new(&r->m, r->g, rt->n_ctx);
+        int pkind = -1;
+        if (r->g->il0 == 0 && qw_gpu_paged_kind(&r->m, r->g, &pkind)) {
+            if (!r->paged_share) {
+                int maxb = (r->n_ctx + 63) / 64;
+                r->paged_share = qw_gpu_paged_share_new(&r->m, r->g, maxb, &pkind);
+            }
+            if (r->paged_share)
+                rt->gs = qw_gpu_state_new_shared(&r->m, r->g, rt->n_ctx,
+                                                 r->paged_share);
+        }
+        if (!rt->gs) {
+            rt->gs = qw_gpu_state_new(&r->m, r->g, rt->n_ctx);
+        }
         if (!rt->gs) { why = "device KV/recurrent/scratch state"; goto fail; }
         rt->il0 = r->g->il0;
     }
@@ -461,6 +479,116 @@ void rt_session_free(Runtime *rt) {
 }
 
 void rt_free(Runtime *rt) { rt_session_free(rt); }
+
+Runtime *rt_session_fork(Runtime *src) {
+    if (!src || !src->mdl || !src->gs || !src->gs->paged ||
+        !src->gs->paged_share || src->mdl->n_stages > 1 || src->split ||
+        src->mdl->arch == RT_ARCH_GEMMA4 || !src->mdl->paged_share ||
+        src->gs->paged_share != src->mdl->paged_share) {
+        rt_set_error("fork requires a paged single-device GPU session");
+        return NULL;
+    }
+    if (src->spec_n_pending > src->spec_confirmed) {
+        rt_set_error("cannot fork with unconfirmed speculative tokens");
+        return NULL;
+    }
+    Runtime *dst = session_new(src->mdl, 0, src->n_ctx);
+    if (!dst) return NULL;
+    if (src->pos < 0 || src->pos > src->n_ctx ||
+        src->n_hist < 0 || src->n_hist > src->n_ctx ||
+        qw_gpu_state_clone_prefix(dst->gs, src->gs, &src->mdl->m)) {
+        rt_set_error("paged prefix fork failed");
+        rt_session_free(dst);
+        return NULL;
+    }
+    if (src->n_hist > 0)
+        memcpy(dst->hist, src->hist, (size_t)src->n_hist * sizeof *dst->hist);
+    const int V = rt_m_vocab(src->mdl);
+    if (src->logits && dst->logits)
+        memcpy(dst->logits, src->logits, (size_t)V * sizeof *dst->logits);
+    dst->pos = src->pos;
+    dst->n_hist = src->n_hist;
+    dst->rng = src->rng;
+    dst->spec_ready = 0;
+    return dst;
+}
+
+struct RtBatch {
+    RtModel *mdl;
+    GpuPagedBatch *gb;
+    Runtime **rts;
+    int B;
+};
+
+RtBatch *rt_batch_new(Runtime *const *rts, int B) {
+    if (!rts || B <= 0 || B > GPU_PAGED_BATCH_MAX) return NULL;
+    RtModel *mdl = rts[0] ? rts[0]->mdl : NULL;
+    if (!mdl || !mdl->g || mdl->n_stages > 1 || mdl->arch == RT_ARCH_GEMMA4 ||
+        !mdl->paged_share) return NULL;
+    QwGpuState *S[GPU_PAGED_BATCH_MAX];
+    int cols = rts[0]->n_ctx;
+    for (int j = 0; j < B; j++) {
+        Runtime *rt = rts[j];
+        if (!rt || rt->mdl != mdl || !rt->gs || !rt->gs->paged ||
+            rt->gs->paged_share != mdl->paged_share ||
+            rt->n_ctx != cols || rt->gs->max_t != rts[0]->gs->max_t ||
+            rt->gs->paged_kind != rts[0]->gs->paged_kind ||
+            rt->gs->paged_bpb != rts[0]->gs->paged_bpb)
+            return NULL;
+        S[j] = rt->gs;
+    }
+    RtBatch *b = calloc(1, sizeof *b);
+    if (!b) return NULL;
+    b->rts = malloc((size_t)B * sizeof *b->rts);
+    if (!b->rts) { free(b); return NULL; }
+    for (int j = 0; j < B; j++) b->rts[j] = rts[j];
+    b->mdl = mdl;
+    b->B = B;
+    b->gb = gpu_paged_batch_new(&mdl->m, mdl->g, S, B,
+                                mdl->paged_share->max_blocks);
+    if (!b->gb) { free(b->rts); free(b); return NULL; }
+    return b;
+}
+
+void rt_batch_free(RtBatch *b) {
+    if (!b) return;
+    gpu_paged_batch_free(b->gb);
+    free(b->rts);
+    free(b);
+}
+
+int rt_batch_size(const RtBatch *b) { return b ? b->B : 0; }
+
+int rt_batch_feed(RtBatch *b, const int *tokens, int with_head,
+                  float *logits, int *argmax) {
+    if (!b || !tokens || (with_head && !logits && !argmax)) return -1;
+    const int V = rt_m_vocab(b->mdl);
+    QwGpuState *S[GPU_PAGED_BATCH_MAX];
+    int pos[GPU_PAGED_BATCH_MAX];
+    for (int j = 0; j < b->B; j++) {
+        Runtime *rt = b->rts[j];
+        if (!rt || rt->pos < 0 || rt->pos >= rt->n_ctx ||
+            rt->pos != rt->n_hist || rt->spec_n_pending > rt->spec_confirmed ||
+            tokens[j] < 0 || tokens[j] >= V)
+            return -1;
+        pos[j] = rt->pos;
+        S[j] = rt->gs;
+    }
+    if (gpu_paged_batch_step(b->gb, &b->mdl->m, b->mdl->g, S, tokens, pos,
+                             b->B, with_head, logits, argmax)) {
+        rt_set_error("paged batch step failed: %s", gpu_last_error());
+        return -1;
+    }
+    for (int j = 0; j < b->B; j++) {
+        Runtime *rt = b->rts[j];
+        rt->hist[rt->n_hist++] = tokens[j];
+        rt->pos++;
+        if (with_head && logits)
+            memcpy(rt->logits, logits + (size_t)j * V, (size_t)V * 4);
+        rt->spec_ready = 0;
+    }
+    return 0;
+}
 
 int rt_n_ctx(Runtime *rt)     { return rt ? rt->n_ctx : 0; }
 int rt_n_vocab(Runtime *rt)   { return rt ? rt_m_vocab(rt->mdl) : 0; }

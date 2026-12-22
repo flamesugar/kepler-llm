@@ -152,6 +152,8 @@ int gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, i
     return 0;
 }
 
+int gpu_bb_ensure(const QwHparams *h) { return bb_ensure(h); }
+
 // Run layers [il_start, n_layer) over `nb` rows already staged in gpu_bb.x.
 // This is the single batched body shared by full-GPU prefill (il_start=0) and
 // hybrid prefill (il_start=g->il0, rows uploaded from the CPU hidden state).
@@ -161,6 +163,7 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
     const int E = h->n_embd, F = h->n_ff;
     BatchBuf *B = &gpu_bb;
 
+    if (S->paged && qw_gpu_state_reserve(S, pos0 + nb)) return;
     qw_gpu_stream_pass_begin(G);
     for (int il = il_start; il < G->il1; il++) {
         QwLayer *L = &m->layers[il];

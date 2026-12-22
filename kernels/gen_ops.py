@@ -64,7 +64,7 @@ def bfly_ord(fval, fidx, fout, reg_r, reg_t):
         e(f"    shfl.sync.idx.b32 %r{reg_r}, %r{reg_r}, %r{reg_t}, 0x1f, 0xffffffff;")
         e(f"    mov.b32 %f{fout}, %r{reg_r};")
 
-def mrope_sel(tag):
+def mrope_sel(tag, breg=None):
     """Emit the interleaved-mrope position pick for pair index %r21.
 
     The scalar position stays the default; with a non-null mpos_ptr the
@@ -72,12 +72,16 @@ def mrope_sel(tag):
     rope_sections sum (s3 is zero for imrope models), sectors cycle t/h/w
     while s stays within the section budgets, and the tail uses position 0.
     The Qwen3.5-VL projector uses this for image pads; plain decode passes a
-    matching (pos,pos,pos) triple.
+    matching (pos,pos,pos) triple. `breg` selects a row of an [B][3] array.
     """
     e("    mov.u32 %mx4, %r4;")
     e("    ld.param.u64 %mxd0, [mpos_ptr];")
     e("    setp.eq.u64 %mxp0, %mxd0, 0;")
     e(f"    @%mxp0 bra {tag}_MPDONE;")
+    if breg:
+        e(f"    cvt.u64.u32 %mxd1, {breg};")
+        e("    mul.lo.u64 %mxd1, %mxd1, 12;")
+        e("    add.s64 %mxd0, %mxd0, %mxd1;")
     e("    ld.param.u32 %mx1, [s0];")
     e("    ld.param.u32 %mx2, [s1];")
     e("    add.u32 %mx3, %mx1, %mx2;")
@@ -3234,9 +3238,11 @@ def _emit_paged_prep(name, pfx, q8):
               "vtable", "qwn_ptr", "kwn_ptr", "rope_ptr", "pos_ptr",
               "mpos_ptr"):
         e(f"    .param .u64 {p},")
-    for p in ("s0", "s1", "s2", "hd", "nrot", "nhead", "nkv", "bpb"):
+    for p in ("s0", "s1", "s2", "hd", "nrot", "nhead", "nkv", "bpb", "B",
+              "max_blocks"):
         e(f"    .param .u32 {p},")
-    for p in ("kpage_stride", "vpage_stride", "row_stride"):
+    for p in ("kpage_stride", "vpage_stride", "row_stride", "qstride",
+              "kstride", "vstride"):
         e(f"    .param .u64 {p},")
     e("    .param .f32 eps")
     e(")")
@@ -3256,10 +3262,17 @@ def _emit_paged_prep(name, pfx, q8):
     e("    ld.param.u32 %r2, [nhead];")
     e("    ld.param.u32 %r3, [nkv];")
     e("    ld.param.u32 %r35, [bpb];")
-    e("    ld.param.u64 %rd32, [pos_ptr];")
-    e("    ld.global.u32 %r4, [%rd32];")
+    e("    ld.param.u32 %r50, [max_blocks];")
     e("    mov.u32 %r5, %tid.x;")
-    e("    mov.u32 %r6, %ctaid.x;")
+    e("    mov.u32 %r48, %ctaid.x;")
+    e("    add.u32 %r47, %r2, %r3;")          # nhead + nkv
+    e("    div.u32 %r45, %r48, %r47;")        # sequence row b
+    e("    rem.u32 %r6, %r48, %r47;")         # head index within the row
+    e("    mul.lo.u32 %r46, %r45, %r50;")     # b * max_blocks (table base)
+    e("    ld.param.u64 %rd32, [pos_ptr];")
+    e("    mul.wide.u32 %rd54, %r45, 4;")
+    e("    add.s64 %rd32, %rd32, %rd54;")
+    e("    ld.global.u32 %r4, [%rd32];")
     e("    shr.u32 %r7, %r5, 5;")
     e("    and.b32 %r8, %r5, 31;")
     e("    setp.ge.u32 %p12, %r6, %r2;")
@@ -3267,12 +3280,17 @@ def _emit_paged_prep(name, pfx, q8):
     e(f"    @%p0 bra {pfx}_Q;")
     # ---- KV head setup: K src/weight and K page row destination ----------
     e("    ld.param.u64 %rd5, [k_ptr];")
+    e("    ld.param.u64 %rd55, [kstride];")
+    e("    cvt.u64.u32 %rd56, %r45;")
+    e("    mul.lo.u64 %rd56, %rd56, %rd55;")
+    e("    add.s64 %rd5, %rd5, %rd56;")
     e("    sub.u32 %r10, %r6, %r2;")
     e("    mul.lo.u32 %r11, %r10, %r0;")
     e("    mul.wide.u32 %rd6, %r11, 4;")
     e("    add.s64 %rd2, %rd5, %rd6;")
     e("    ld.param.u64 %rd3, [kwn_ptr];")
     e("    div.u32 %r12, %r4, %r35;")
+    e("    add.u32 %r12, %r12, %r46;")
     e("    rem.u32 %r13, %r4, %r35;")
     e("    ld.param.u64 %rd7, [ktable];")
     e("    mul.wide.u32 %rd8, %r12, 4;")
@@ -3295,6 +3313,10 @@ def _emit_paged_prep(name, pfx, q8):
     # ---- Q head setup ----------------------------------------------------
     e(f"{pfx}_Q:")
     e("    ld.param.u64 %rd0, [q_ptr];")
+    e("    ld.param.u64 %rd55, [qstride];")
+    e("    cvt.u64.u32 %rd56, %r45;")
+    e("    mul.lo.u64 %rd56, %rd56, %rd55;")
+    e("    add.s64 %rd0, %rd0, %rd56;")
     e("    mul.lo.u32 %r9, %r6, %r0;")
     e("    shl.b32 %r9, %r9, 1;")
     e("    mul.wide.u32 %rd1, %r9, 4;")
@@ -3372,7 +3394,7 @@ def _emit_paged_prep(name, pfx, q8):
     e("    ld.shared.f32 %f11, [%r27];")
     e("    ld.param.u64 %rd18, [rope_ptr];")
     e("    mov.u32 %mx4, %r4;")
-    mrope_sel(pfx)
+    mrope_sel(pfx, "%r45")
     e("    mul.lo.u32 %r28, %mx4, %r1;")
     e("    add.u32 %r28, %r28, %r21;")
     e("    mul.wide.u32 %rd19, %r28, 4;")
@@ -3434,9 +3456,14 @@ def _emit_paged_prep(name, pfx, q8):
         e("    sub.u32 %r10, %r6, %r2;")
         e("    mul.lo.u32 %r11, %r10, %r0;")
         e("    ld.param.u64 %rd15, [v_ptr];")
+        e("    ld.param.u64 %rd55, [vstride];")
+        e("    cvt.u64.u32 %rd56, %r45;")
+        e("    mul.lo.u64 %rd56, %rd56, %rd55;")
+        e("    add.s64 %rd15, %rd15, %rd56;")
         e("    mul.wide.u32 %rd16, %r11, 4;")
         e("    add.s64 %rd25, %rd15, %rd16;")
         e("    div.u32 %r12, %r4, %r35;")
+        e("    add.u32 %r12, %r12, %r46;")
         e("    rem.u32 %r13, %r4, %r35;")
         e("    ld.param.u64 %rd17, [vtable];")
         e("    mul.wide.u32 %rd18, %r12, 4;")
@@ -3552,6 +3579,7 @@ def _emit_paged_prep(name, pfx, q8):
     # V: page row base, source row, absmax and quantise
     e("    sub.u32 %r31, %r6, %r2;")
     e("    div.u32 %r33, %r4, %r35;")
+    e("    add.u32 %r33, %r33, %r46;")
     e("    rem.u32 %r36, %r4, %r35;")
     e("    ld.param.u64 %rd40, [vtable];")
     e("    mul.wide.u32 %rd41, %r33, 4;")
@@ -3567,6 +3595,10 @@ def _emit_paged_prep(name, pfx, q8):
     e("    mul.lo.u64 %rd45, %rd45, %rd46;")
     e("    add.s64 %rd42, %rd42, %rd45;")
     e("    ld.param.u64 %rd48, [v_ptr];")
+    e("    ld.param.u64 %rd55, [vstride];")
+    e("    cvt.u64.u32 %rd56, %r45;")
+    e("    mul.lo.u64 %rd56, %rd56, %rd55;")
+    e("    add.s64 %rd48, %rd48, %rd56;")
     e("    mul.lo.u32 %r38, %r31, %r0;")
     e("    mul.wide.u32 %rd49, %r38, 4;")
     e("    add.s64 %rd47, %rd48, %rd49;")

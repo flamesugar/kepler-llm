@@ -58,6 +58,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb,
 // Prefill GEMV dispatch (gpu_prefill.c): a tiled format runs one 64-row block,
 // the rest fall back to the shared-memory width.
 int  gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, int nb);
+int  gpu_bb_ensure(const QwHparams *h);
 
 // ffn_cpu is only used by the decode graph when a layer's FFN did not fit in
 // VRAM; keep it in gpu_decode.c but let the public prefill code share nothing.

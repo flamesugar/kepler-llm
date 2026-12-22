@@ -113,10 +113,14 @@ int gpu_ops_attn_prep_paged_f32(unsigned long long q, unsigned long long k,
                                 unsigned long long pos_ptr,
                                 unsigned long long mpos_ptr,
                                 int s0, int s1, int s2, int hd, int nrot,
-                                int nhead, int nkv, int bpb,
+                                int nhead, int nkv, int bpb, int B,
+                                int max_blocks,
                                 unsigned long long kpage_stride,
                                 unsigned long long vpage_stride,
-                                unsigned long long row_stride, float eps);
+                                unsigned long long row_stride,
+                                unsigned long long qstride,
+                                unsigned long long kstride,
+                                unsigned long long vstride, float eps);
 int gpu_ops_attn_prep_paged_q8(unsigned long long q, unsigned long long k,
                                unsigned long long v,
                                unsigned long long kblocks,
@@ -128,10 +132,14 @@ int gpu_ops_attn_prep_paged_q8(unsigned long long q, unsigned long long k,
                                unsigned long long pos_ptr,
                                unsigned long long mpos_ptr,
                                int s0, int s1, int s2, int hd, int nrot,
-                               int nhead, int nkv, int bpb,
+                               int nhead, int nkv, int bpb, int B,
+                               int max_blocks,
                                unsigned long long kpage_stride,
                                unsigned long long vpage_stride,
-                               unsigned long long row_stride, float eps);
+                               unsigned long long row_stride,
+                               unsigned long long qstride,
+                               unsigned long long kstride,
+                               unsigned long long vstride, float eps);
 int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
                            unsigned long long vc, unsigned long long vs, unsigned long long out,
                            unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,
@@ -178,7 +186,8 @@ int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
                            int rep, int nhead, int bpb,
                            unsigned long long kpage_stride,
                            unsigned long long vpage_stride,
-                           unsigned long long row_stride, float scale,
+                           unsigned long long row_stride,
+                           unsigned long long out_stride, float scale,
                            int gate_type);
 
 // Paged q8 attention: same arguments as paged_f32, but every token row in a
@@ -192,7 +201,8 @@ int gpu_ops_attn_paged_q8(unsigned long long q, unsigned long long kblocks,
                           int rep, int nhead, int bpb,
                           unsigned long long kpage_stride,
                           unsigned long long vpage_stride,
-                          unsigned long long row_stride, float scale,
+                          unsigned long long row_stride,
+                          unsigned long long out_stride, float scale,
                           int gate_type);
 
 // legacy host-facing GDN (used by the CPU-validation path)

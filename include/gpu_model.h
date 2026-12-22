@@ -88,6 +88,22 @@ typedef struct {
     unsigned long long stream_copies;
 } QwGpu;
 
+// Shared pool arena for several paged sequences (batch/fork). Each full
+// attention layer has one K/V device pool; per-sequence page tables live in
+// the owning QwGpuState. Pages are reference counted by KvPool, so forked
+// sequences share full pages and copy-on-write their partial tail.
+// Arena capacity covers up to QW_PAGED_SHARE_SEQS concurrent sequences (batch
+// rows or forks), each bounded by the per-sequence page-table limit max_blocks.
+#define QW_PAGED_SHARE_SEQS 8
+typedef struct QwGpuPagedShare {
+    int n_layer;
+    int bpb, max_blocks, kind;
+    int pool_blocks;            // total pages in each arena (>= max_blocks)
+    size_t row_bytes;
+    KvPool *kpool[QW_MAX_LAYER];
+    KvPool *vpool[QW_MAX_LAYER];
+} QwGpuPagedShare;
+
 // One session's device state: KV caches, recurrent/conv state, position,
 // split-K scratch, the per-token scratch and this session's captured graphs.
 typedef struct {
@@ -106,12 +122,14 @@ typedef struct {
     int paged_kind;                              // 0 = f32 rows, 1 = packed q8
     int paged_bpb;                               // tokens per page
     int paged_max_blocks;
+    int paged_len;                               // live tokens reserved in KvSeq
     KvPool *kpool[QW_MAX_LAYER];
     KvPool *vpool[QW_MAX_LAYER];
     KvSeq  *kseq[QW_MAX_LAYER];
     KvSeq  *vseq[QW_MAX_LAYER];
     unsigned long long d_ktbl[QW_MAX_LAYER];
     unsigned long long d_vtbl[QW_MAX_LAYER];
+    QwGpuPagedShare *paged_share;              // borrowed pools (batch/fork)
     unsigned long long d_scores;                // batched decode score stage (attn_ng*n_head*max_t)
     unsigned long long d_pos;                   // current position (device scalar)
     unsigned long long d_mpos;                  // (t, h, w) mrope positions on device
@@ -208,6 +226,18 @@ void   qw_gpu_free(QwGpu *g);
 // RoPE table is shared and sized for the model, which covers any smaller
 // context). Each live session needs its own state; the weights stay shared.
 QwGpuState *qw_gpu_state_new(const QwModel *m, const QwGpu *w, int max_t);
+// Shared-pool paged state: all sequences in a batch/fork borrow the same
+// device page arenas (QwGpuPagedShare) and start with empty page tables.
+int  qw_gpu_paged_kind(const QwModel *m, const QwGpu *w, int *kind_out);
+QwGpuPagedShare *qw_gpu_paged_share_new(const QwModel *m, const QwGpu *w,
+                                        int max_blocks, int *kind_out);
+void             qw_gpu_paged_share_free(QwGpuPagedShare *sh);
+QwGpuState *qw_gpu_state_new_shared(const QwModel *m, const QwGpu *w,
+                                    int max_t, QwGpuPagedShare *sh);
+void        qw_gpu_state_sync_tables(QwGpuState *s);
+int         qw_gpu_state_reserve(QwGpuState *s, int n_tokens);
+int         qw_gpu_state_clone_prefix(QwGpuState *dst, const QwGpuState *src,
+                                      const QwModel *m);
 void        qw_gpu_state_free(QwGpuState *s);
 
 // Zero the recurrent state (conv ring + delta-net state) for a new sequence.

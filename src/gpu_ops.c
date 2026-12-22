@@ -268,18 +268,24 @@ static int attn_prep_paged_launch(void *fn, unsigned long long q,
                                   unsigned long long pos_ptr,
                                   unsigned long long mpos_ptr,
                                   int s0, int s1, int s2, int hd, int nrot,
-                                  int nhead, int nkv, int bpb,
+                                  int nhead, int nkv, int bpb, int B,
+                                  int max_blocks,
                                   unsigned long long kpage_stride,
                                   unsigned long long vpage_stride,
-                                  unsigned long long row_stride, float eps) {
-    if (!fn || hd <= 0 || hd > 256 || nhead <= 0 || nkv <= 0 || bpb <= 0)
+                                  unsigned long long row_stride,
+                                  unsigned long long qstride,
+                                  unsigned long long kstride,
+                                  unsigned long long vstride, float eps) {
+    if (!fn || hd <= 0 || hd > 256 || nhead <= 0 || nkv <= 0 || bpb <= 0 ||
+        B <= 0 || max_blocks <= 0)
         return -1;
     void *args[] = { &q, &k, &v, &kblocks, &vblocks, &ktable, &vtable,
                      &qw, &kw, &rope, &pos_ptr, &mpos_ptr,
-                     &s0, &s1, &s2, &hd, &nrot, &nhead, &nkv, &bpb,
-                     &kpage_stride, &vpage_stride, &row_stride, &eps };
-    return gpu_kernel_launch(fn, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0,
-                             args);
+                     &s0, &s1, &s2, &hd, &nrot, &nhead, &nkv, &bpb, &B,
+                     &max_blocks, &kpage_stride, &vpage_stride, &row_stride,
+                     &qstride, &kstride, &vstride, &eps };
+    return gpu_kernel_launch(fn, (unsigned)((nhead + nkv) * B), 1, 1, 256,
+                             1, 1, 0, args);
 }
 
 int gpu_ops_attn_prep_paged_f32(unsigned long long q, unsigned long long k,
@@ -293,15 +299,20 @@ int gpu_ops_attn_prep_paged_f32(unsigned long long q, unsigned long long k,
                                 unsigned long long pos_ptr,
                                 unsigned long long mpos_ptr,
                                 int s0, int s1, int s2, int hd, int nrot,
-                                int nhead, int nkv, int bpb,
+                                int nhead, int nkv, int bpb, int B,
+                                int max_blocks,
                                 unsigned long long kpage_stride,
                                 unsigned long long vpage_stride,
-                                unsigned long long row_stride, float eps) {
+                                unsigned long long row_stride,
+                                unsigned long long qstride,
+                                unsigned long long kstride,
+                                unsigned long long vstride, float eps) {
     return attn_prep_paged_launch(OS->fn_aprepp, q, k, v, kblocks, vblocks,
                                   ktable, vtable, qw, kw, rope, pos_ptr,
                                   mpos_ptr, s0, s1, s2, hd, nrot, nhead, nkv,
-                                  bpb, kpage_stride, vpage_stride, row_stride,
-                                  eps);
+                                  bpb, B, max_blocks, kpage_stride,
+                                  vpage_stride, row_stride, qstride, kstride,
+                                  vstride, eps);
 }
 
 int gpu_ops_attn_prep_paged_q8(unsigned long long q, unsigned long long k,
@@ -315,15 +326,20 @@ int gpu_ops_attn_prep_paged_q8(unsigned long long q, unsigned long long k,
                                unsigned long long pos_ptr,
                                unsigned long long mpos_ptr,
                                int s0, int s1, int s2, int hd, int nrot,
-                               int nhead, int nkv, int bpb,
+                               int nhead, int nkv, int bpb, int B,
+                               int max_blocks,
                                unsigned long long kpage_stride,
                                unsigned long long vpage_stride,
-                               unsigned long long row_stride, float eps) {
+                               unsigned long long row_stride,
+                               unsigned long long qstride,
+                               unsigned long long kstride,
+                               unsigned long long vstride, float eps) {
     return attn_prep_paged_launch(OS->fn_aprepp8, q, k, v, kblocks, vblocks,
                                   ktable, vtable, qw, kw, rope, pos_ptr,
                                   mpos_ptr, s0, s1, s2, hd, nrot, nhead, nkv,
-                                  bpb, kpage_stride, vpage_stride, row_stride,
-                                  eps);
+                                  bpb, B, max_blocks, kpage_stride,
+                                  vpage_stride, row_stride, qstride, kstride,
+                                  vstride, eps);
 }
 
 int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
@@ -430,17 +446,19 @@ int gpu_ops_attn_paged_f32(unsigned long long q, unsigned long long kblocks,
                            int rep, int nhead, int bpb,
                            unsigned long long kpage_stride,
                            unsigned long long vpage_stride,
-                           unsigned long long row_stride, float scale,
+                           unsigned long long row_stride,
+                           unsigned long long out_stride, float scale,
                            int gate_type) {
     if (!OS->fn_apaged || B <= 0 || nhead <= 0 || hd <= 0 || rep <= 0 ||
         nkv <= 0 || nhead != nkv * rep || bpb <= 0 || max_blocks <= 0 ||
         hd > 256)
         return -1;
+    if (!out_stride) out_stride = (unsigned long long)nhead * (unsigned long long)hd * 4;
     unsigned grid = (unsigned)(B * nhead);
     void *args[] = { &q, &kblocks, &vblocks, &ktable, &vtable, &out, &scores,
                      &qpos, &kpage_stride, &vpage_stride, &row_stride,
-                     &B, &max_blocks, &max_t, &hd, &nkv, &rep, &nhead, &bpb,
-                     &gate_type, &scale };
+                     &out_stride, &B, &max_blocks, &max_t, &hd, &nkv, &rep,
+                     &nhead, &bpb, &gate_type, &scale };
     return gpu_kernel_launch(OS->fn_apaged, grid, 1, 1, 32, 1, 1, 0, args);
 }
 
@@ -452,16 +470,18 @@ int gpu_ops_attn_paged_q8(unsigned long long q, unsigned long long kblocks,
                           int rep, int nhead, int bpb,
                           unsigned long long kpage_stride,
                           unsigned long long vpage_stride,
-                          unsigned long long row_stride, float scale,
+                          unsigned long long row_stride,
+                          unsigned long long out_stride, float scale,
                           int gate_type) {
     if (!OS->fn_apaged8 || B <= 0 || nhead <= 0 || hd <= 0 || rep <= 0 ||
         nkv <= 0 || nhead != nkv * rep || bpb <= 0 || max_blocks <= 0 ||
         hd > 256 || (size_t)nkv * (4 + (size_t)hd) > row_stride)
         return -1;
+    if (!out_stride) out_stride = (unsigned long long)nhead * (unsigned long long)hd * 4;
     unsigned grid = (unsigned)(B * nhead);
     void *args[] = { &q, &kblocks, &vblocks, &ktable, &vtable, &out, &scores,
                      &qpos, &kpage_stride, &vpage_stride, &row_stride,
-                     &B, &max_blocks, &max_t, &hd, &nkv, &rep, &nhead, &bpb,
-                     &gate_type, &scale };
+                     &out_stride, &B, &max_blocks, &max_t, &hd, &nkv, &rep,
+                     &nhead, &bpb, &gate_type, &scale };
     return gpu_kernel_launch(OS->fn_apaged8, grid, 1, 1, 32, 1, 1, 0, args);
 }

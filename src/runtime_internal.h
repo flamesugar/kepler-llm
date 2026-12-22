@@ -42,6 +42,7 @@ struct RtModel {
     unsigned char *ffn_gpu;            // core plan mask, for the reported VRAM
     int        streamed;               // layers streamed from host RAM
     int        stream_from;            // first streamed layer (KLLM_STREAM)
+    QwGpuPagedShare *paged_share;      // shared paged KV arena for forks/batches
 };
 
 struct Runtime {

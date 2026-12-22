@@ -5,67 +5,35 @@
 // (they are GEMVs, not attention), which also keeps the profile boundaries in
 // the same place as before the split.
 #include "forward_gpu_internal.h"
+#include "paged_ops_internal.h"
 
-// ---- paged KV path (KLLM_PAGED=1, phase 1 full resident models) ----------
+// ---- paged KV path (KLLM_PAGED=1, phase 2 B=1 side) -------------------
 // Prep normalises+rotates Q in place and writes K/V straight into the page
 // row resolved by the device page table at the current S->d_pos. The read-out
 // is the paged attention kernel over those device pages (B = 1 per token).
+// The typed argument fill/launch helpers are shared with gpu_batch.c.
 static void gpu_attn_paged_prep(QwModel *m, QwGpu *G, QwGpuState *S, int il,
                                 unsigned long long dq, unsigned long long dk,
                                 unsigned long long dv) {
-    const QwHparams *h = &m->hp;
-    QwGpuLayer *GL = &G->layers[il];
     KvPool *kp = S->kpool[il], *vp = S->vpool[il];
     if (!kp || !vp) return;
-    const unsigned long long kb = kv_pool_device_base(kp);
-    const unsigned long long vb = kv_pool_device_base(vp);
-    const unsigned long long kps = kv_pool_block_bytes(kp);
-    const unsigned long long vps = kv_pool_block_bytes(vp);
-    const unsigned long long rs = kv_pool_row_bytes(kp);
-    if (S->paged_kind == 0) {
-        gpu_ops_attn_prep_paged_f32(dq, dk, dv, kb, vb, S->d_ktbl[il],
-                                    S->d_vtbl[il], GL->d_q_norm, GL->d_k_norm,
-                                    G->d_rope, S->d_pos,
-                                    h->imrope ? S->d_mpos : 0,
-                                    h->rope_sections[0], h->rope_sections[1],
-                                    h->rope_sections[2], h->head_dim, h->n_rot,
-                                    h->n_head, h->n_head_kv, S->paged_bpb,
-                                    kps, vps, rs, h->eps);
-    } else {
-        gpu_ops_attn_prep_paged_q8(dq, dk, dv, kb, vb, S->d_ktbl[il],
-                                   S->d_vtbl[il], GL->d_q_norm, GL->d_k_norm,
-                                   G->d_rope, S->d_pos,
-                                   h->imrope ? S->d_mpos : 0,
-                                   h->rope_sections[0], h->rope_sections[1],
-                                   h->rope_sections[2], h->head_dim, h->n_rot,
-                                   h->n_head, h->n_head_kv, S->paged_bpb,
-                                   kps, vps, rs, h->eps);
-    }
+    PagedPrepArgs a;
+    paged_prep_fill(&a, m, G, il, S->paged_kind, 1, S->paged_max_blocks,
+                    S->paged_bpb, kp, vp, dq, dk, dv,
+                    S->d_ktbl[il], S->d_vtbl[il], S->d_pos,
+                    m->hp.imrope ? S->d_mpos : 0, 0, 0, 0);
+    paged_prep_launch(&a);
 }
 
 static void gpu_attn_paged_read(QwModel *m, QwGpuState *S, int il,
                                 unsigned long long dq, unsigned long long dout) {
-    const QwHparams *h = &m->hp;
     KvPool *kp = S->kpool[il], *vp = S->vpool[il];
     if (!kp || !vp) return;
-    const unsigned long long kb = kv_pool_device_base(kp);
-    const unsigned long long vb = kv_pool_device_base(vp);
-    const unsigned long long kps = kv_pool_block_bytes(kp);
-    const unsigned long long vps = kv_pool_block_bytes(vp);
-    const unsigned long long rs = kv_pool_row_bytes(kp);
-    const int D = h->head_dim, H = h->n_head, KVH = h->n_head_kv;
-    const float scale = 1.0f / sqrtf((float)D);
-    if (S->paged_kind == 0) {
-        gpu_ops_attn_paged_f32(dq, kb, vb, S->d_ktbl[il], S->d_vtbl[il],
-                               dout, S->d_scores, S->d_pos, 1, S->paged_max_blocks,
-                               S->max_t, D, KVH, H / KVH, H, S->paged_bpb,
-                               kps, vps, rs, scale, h->output_gate_type);
-    } else {
-        gpu_ops_attn_paged_q8(dq, kb, vb, S->d_ktbl[il], S->d_vtbl[il],
-                              dout, S->d_scores, S->d_pos, 1, S->paged_max_blocks,
-                              S->max_t, D, KVH, H / KVH, H, S->paged_bpb,
-                              kps, vps, rs, scale, h->output_gate_type);
-    }
+    PagedReadArgs a;
+    paged_read_fill(&a, m, S->paged_kind, kp, vp, 1, S->paged_max_blocks,
+                    S->paged_bpb, S->max_t, S->d_ktbl[il], S->d_vtbl[il],
+                    dq, dout, S->d_scores, S->d_pos, 0);
+    paged_read_launch(&a);
 }
 
 // One token: norm+rope+KV append, then the attention read-out into S->d_out.
