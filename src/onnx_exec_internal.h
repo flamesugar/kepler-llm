@@ -139,6 +139,9 @@ int ox_exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_reduce(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
 int ox_exec_softmax(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
 int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_matmul_add_supported(OnnxExec *x, const OnnxNode *mm, const OnnxNode *add);
+int ox_exec_matmul_fused_add(OnnxExec *x, const OnnxNode *mm, const OnnxNode *add,
+                             char *err, size_t cap);
 int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_dynquant(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_dynamic_quantize_lstm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);

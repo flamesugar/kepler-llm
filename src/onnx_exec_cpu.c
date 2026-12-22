@@ -2621,7 +2621,8 @@ static void dft_matmul_rows(const double *A, int M, double *O,
     free(scratch);
 }
 
-int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+static int matmul_impl(OnnxExec *x, const OnnxNode *n, const OtTensor *bias_t,
+                       const char *out_name, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *b = ox_map_find(x, n->inputs[1])->t;
     if (a->ndim < 1 || b->ndim < 1)
@@ -2645,6 +2646,18 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     // allocated anyway, so refuse instead of truncating the shape.
     if (M > INT32_MAX || K > INT32_MAX || N > INT32_MAX)
         return ox_fail(err, cap, "matmul shape exceeds int32");
+    const float *bias = NULL;
+    if (bias_t) {
+        if (isdbl || b1 || bias_t->dtype != ONNX_FLOAT || !bias_t->data)
+            return ox_fail(err, cap, "matmul: bad fused bias");
+        if (bias_t->ndim == 1 && bias_t->dim[0] == N)
+            bias = (const float *)bias_t->data;
+        else if (bias_t->ndim == 2 && bias_t->dim[0] == 1 &&
+                 bias_t->dim[1] == N)
+            bias = (const float *)bias_t->data;
+        else
+            return ox_fail(err, cap, "matmul: bad fused bias shape");
+    }
 
     int abd, bbd, bd;
     int64_t od[OX_MAX_DIM];
@@ -2689,10 +2702,16 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
                 const float *Bp = fp(B);
                 float *Op = fw(o);
                 if ((double)Mf * K * N >= 100000.0)
-                    gemm_f32_nn_fast(Ap, (int)Mf, (int)K, Bp, (int)N, Op);
-                else
+                    gemm_f32_nn_fast_bias(Ap, (int)Mf, (int)K, Bp, (int)N,
+                                          Op, bias);
+                else {
                     gemm_f32_nn(Ap, (int)Mf, (int)K, Bp, (int)N, Op, NULL);
-                if (ox_map_put(x, n->outputs[0], o)) {
+                    if (bias)
+                        for (int64_t i = 0; i < Mf; i++)
+                            for (int64_t j = 0; j < N; j++)
+                                Op[i * N + j] += bias[j];
+                }
+                if (ox_map_put(x, out_name, o)) {
                     ox_ot_release(o);
                     return ox_fail(err, cap, "out of memory");
                 }
@@ -2733,7 +2752,7 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         // Large products (the Silero vocoder blocks and iSTFT projections) use
         // the tiled AVX/AVX2 GEMM; small ones keep the reference axpy order.
         if (M >= 4 && (double)M * (double)K * (double)N >= 100000.0) {
-            gemm_f32_nn_fast(Ap, (int)M, (int)K, Bp, (int)N, Op);
+            gemm_f32_nn_fast_bias(Ap, (int)M, (int)K, Bp, (int)N, Op, bias);
             continue;
         }
         // Shared fp32 GEMM through the CPU backend record: rows are split
@@ -2748,10 +2767,58 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
             ox_ot_release(o);
             return ox_fail(err, cap, "matmul: shared GEMM failed");
         }
+        if (bias)
+            for (int64_t i = 0; i < M; i++)
+                for (int64_t j = 0; j < N; j++)
+                    Op[i * N + j] += bias[j];
     }
     if (dft_kind) dft_ctx_free(&dft);
-    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    if (ox_map_put(x, out_name, o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
+}
+
+int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    return matmul_impl(x, n, NULL, n->outputs[0], err, cap);
+}
+
+int ox_matmul_add_supported(OnnxExec *x, const OnnxNode *mm,
+                            const OnnxNode *add) {
+    if (!mm || !add || mm->n_outputs < 1 || !mm->outputs[0] ||
+        mm->n_inputs < 2 || add->n_inputs != 2)
+        return 0;
+    const char *mout = mm->outputs[0];
+    const char *bname = NULL;
+    if (add->inputs[0] && !strcmp(add->inputs[0], mout))
+        bname = add->inputs[1];
+    else if (add->inputs[1] && !strcmp(add->inputs[1], mout))
+        bname = add->inputs[0];
+    if (!bname || !bname[0]) return 0;
+    Entry *be = ox_map_find(x, bname);
+    if (!be || !be->t) return 0;
+    const OtTensor *bt = be->t;
+    if (bt->dtype != ONNX_FLOAT || !bt->data) return 0;
+    Entry *ae = ox_map_find(x, mm->inputs[0]);
+    Entry *ce = ox_map_find(x, mm->inputs[1]);
+    if (!ae || !ce || !ae->t || !ce->t) return 0;
+    const OtTensor *a = ae->t, *b = ce->t;
+    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT) return 0;
+    if (b->ndim < 2) return 0;
+    int64_t N = b->dim[b->ndim - 1];
+    if (N <= 0 || N > INT32_MAX) return 0;
+    if (bt->ndim == 1 && bt->dim[0] == N) return 1;
+    if (bt->ndim == 2 && bt->dim[0] == 1 && bt->dim[1] == N) return 1;
+    return 0;
+}
+
+int ox_exec_matmul_fused_add(OnnxExec *x, const OnnxNode *mm,
+                             const OnnxNode *add, char *err, size_t cap) {
+    const char *mout = mm->outputs[0];
+    const char *bname = !strcmp(add->inputs[0], mout) ? add->inputs[1]
+                                                     : add->inputs[0];
+    Entry *be = ox_map_find(x, bname);
+    const OtTensor *bias = be ? be->t : NULL;
+    if (!bias) return ox_fail(err, cap, "matmul+add: missing bias");
+    return matmul_impl(x, mm, bias, add->outputs[0], err, cap);
 }
 
 #ifdef __SSE4_1__

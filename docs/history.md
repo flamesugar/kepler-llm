@@ -4,6 +4,19 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн MatMul→Add(bias) в эпилоге GEMM
+
+- `src/gemm_f32.c`, `include/gemm_f32.h`: `gemm_f32_nn_fast_bias` добавляет
+  векторный bias один раз в эпилоге (на последнем k-блоке, до сохранения;
+  для неполной панели — по `nc` столбцам), сохраняя порядок округления
+  «MatMul, затем Add».
+- `src/onnx_exec.c`, `src/onnx_exec_cpu.c`: соседние узлы MatMul→Add, где
+  второй операнд — f32 bias `[N]`/`[1,N]`, а выход MatMul имеет одного
+  потребителя, исполняются `ox_exec_matmul_fused_add`. Add-узлы вокодера:
+  ~13.2→~5.6 мс суммарно; waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec`, `test_gemm_f32`,
+  строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн Transpose→Cast (f32↔f64)
 
 - `src/onnx_exec.c`, `src/onnx_exec_cpu_shape.c`: соседние узлы

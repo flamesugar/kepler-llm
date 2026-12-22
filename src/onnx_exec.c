@@ -1276,6 +1276,49 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     continue;
                 }
             }
+            // Fuse MatMul -> Add(per-column bias): add the bias in the GEMM
+            // epilogue instead of a separate full-tensor pass and allocation.
+            if (tr->op_type && c->op_type &&
+                !strcmp(tr->op_type, "MatMul") &&
+                !strcmp(c->op_type, "Add") && tr->n_outputs >= 1 &&
+                tr->outputs[0] && c->n_inputs == 2 &&
+                !ox_map_find(x, tr->outputs[0]) &&
+                planned_use_count(x, tr->outputs[0]) == 1 &&
+                ox_matmul_add_supported(x, tr, c)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = c->name ? strdup(c->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_matmul_fused_add(x, tr, c, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (MatMul+Add): %s",
+                                   i, msg);
+                release_inputs(x, tr);
+                release_inputs(x, c);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "MatMulAdd";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, c->name ? c->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i++;
+                continue;
+            }
         }
         const OnnxNode *n = &x->m->nodes[i];
         x->last_node = i;

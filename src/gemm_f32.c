@@ -201,7 +201,7 @@ void gemm_f32_nt(const float *A, int M, int K,
 // ---- blocked nn for attention and the Silero vocoder -----------------------
 
 typedef struct {
-    const float *A, *B;
+    const float *A, *B, *bias;
     float *C;
     int M, K, N;
     int coltiles, g;
@@ -221,7 +221,7 @@ static void nn_fast_tile_scalar(const NnFastJob *j, int r0, int mr,
             float s = 0.0f;
             for (int k = 0; k < j->K; k++)
                 s += a[k] * j->B[(size_t)k * j->N + c0 + n];
-            c[n] = s;
+            c[n] = j->bias ? s + j->bias[c0 + n] : s;
         }
     }
 }
@@ -292,6 +292,14 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
                         acc[3][0] = _mm256_add_ps(acc[3][0], _mm256_mul_ps(x3, b0));
                         acc[3][1] = _mm256_add_ps(acc[3][1], _mm256_mul_ps(x3, b1));
                     }
+                    if (kb + NN_FAST_KB >= j->K && j->bias) {
+                        __m256 b0 = _mm256_loadu_ps(j->bias + cc);
+                        __m256 b1 = _mm256_loadu_ps(j->bias + cc + 8);
+                        for (int r = 0; r < NN_FAST_MR; r++) {
+                            acc[r][0] = _mm256_add_ps(acc[r][0], b0);
+                            acc[r][1] = _mm256_add_ps(acc[r][1], b1);
+                        }
+                    }
                     for (int r = 0; r < NN_FAST_MR; r++) {
                         float *cp = j->C + (size_t)(r0 + r) * j->N + cc;
                         _mm256_storeu_ps(cp, acc[r][0]);
@@ -320,6 +328,12 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
                             __m256 x = _mm256_set1_ps(a[k]);
                             acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(x, _mm256_load_ps(b)));
                             acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(x, _mm256_load_ps(b + 8)));
+                        }
+                        if (kb + NN_FAST_KB >= j->K && j->bias) {
+                            acc0 = _mm256_add_ps(acc0,
+                                _mm256_loadu_ps(j->bias + cc));
+                            acc1 = _mm256_add_ps(acc1,
+                                _mm256_loadu_ps(j->bias + cc + 8));
                         }
                         _mm256_storeu_ps(c, acc0);
                         _mm256_storeu_ps(c + 8, acc1);
@@ -381,6 +395,14 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
                         acc[3][0] = _mm256_fmadd_ps(x3, b0, acc[3][0]);
                         acc[3][1] = _mm256_fmadd_ps(x3, b1, acc[3][1]);
                     }
+                    if (kb + NN_FAST_KB >= j->K && j->bias) {
+                        __m256 b0 = _mm256_loadu_ps(j->bias + cc);
+                        __m256 b1 = _mm256_loadu_ps(j->bias + cc + 8);
+                        for (int r = 0; r < NN_FAST_MR; r++) {
+                            acc[r][0] = _mm256_add_ps(acc[r][0], b0);
+                            acc[r][1] = _mm256_add_ps(acc[r][1], b1);
+                        }
+                    }
                     for (int r = 0; r < NN_FAST_MR; r++) {
                         float *cp = j->C + (size_t)(r0 + r) * j->N + cc;
                         _mm256_storeu_ps(cp, acc[r][0]);
@@ -407,6 +429,12 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
                             __m256 x = _mm256_set1_ps(a[k]);
                             acc0 = _mm256_fmadd_ps(x, _mm256_load_ps(b), acc0);
                             acc1 = _mm256_fmadd_ps(x, _mm256_load_ps(b + 8), acc1);
+                        }
+                        if (kb + NN_FAST_KB >= j->K && j->bias) {
+                            acc0 = _mm256_add_ps(acc0,
+                                _mm256_loadu_ps(j->bias + cc));
+                            acc1 = _mm256_add_ps(acc1,
+                                _mm256_loadu_ps(j->bias + cc + 8));
                         }
                         _mm256_storeu_ps(c, acc0);
                         _mm256_storeu_ps(c + 8, acc1);
@@ -477,6 +505,8 @@ static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
                 __m256 v1 = r == 0 ? acc0[1] : r == 1 ? acc1[1] : r == 2 ? acc2[1] : acc3[1];
                 _mm256_store_ps(tmp, v0);
                 _mm256_store_ps(tmp + 8, v1);
+                if (kb + NN_FAST_KB >= j->K && j->bias)
+                    for (int n = 0; n < nc; n++) tmp[n] += j->bias[c0 + n];
                 memcpy(c, tmp, (size_t)nc * sizeof *c);
             }
         }
@@ -501,6 +531,8 @@ static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
             }
             _mm256_store_ps(tmp, acc0);
             _mm256_store_ps(tmp + 8, acc1);
+            if (kb + NN_FAST_KB >= j->K && j->bias)
+                for (int n = 0; n < nc; n++) tmp[n] += j->bias[c0 + n];
             memcpy(c, tmp, (size_t)nc * sizeof *c);
         }
     }
@@ -566,6 +598,8 @@ static void nn_fast_partial_avx2(const NnFastJob *j, int c0, int nc) {
                 __m256 v1 = r == 0 ? acc0[1] : r == 1 ? acc1[1] : r == 2 ? acc2[1] : acc3[1];
                 _mm256_store_ps(tmp, v0);
                 _mm256_store_ps(tmp + 8, v1);
+                if (kb + NN_FAST_KB >= j->K && j->bias)
+                    for (int n = 0; n < nc; n++) tmp[n] += j->bias[c0 + n];
                 memcpy(c, tmp, (size_t)nc * sizeof *c);
             }
         }
@@ -590,6 +624,8 @@ static void nn_fast_partial_avx2(const NnFastJob *j, int c0, int nc) {
             }
             _mm256_store_ps(tmp, acc0);
             _mm256_store_ps(tmp + 8, acc1);
+            if (kb + NN_FAST_KB >= j->K && j->bias)
+                for (int n = 0; n < nc; n++) tmp[n] += j->bias[c0 + n];
             memcpy(c, tmp, (size_t)nc * sizeof *c);
         }
     }
@@ -627,15 +663,18 @@ static void nn_fast_worker_avx2(void *arg, int task) {
 }
 #endif
 
-void gemm_f32_nn_fast(const float *A, int M, int K,
-                      const float *B, int N, float *C) {
+void gemm_f32_nn_fast_bias(const float *A, int M, int K,
+                           const float *B, int N, float *C,
+                           const float *bias) {
     if (M <= 0 || N <= 0) return;
     if (K <= 0) {
-        for (int i = 0; i < M * N; i++) C[i] = 0.0f;
+        for (int i = 0; i < M; i++)
+            for (int q = 0; q < N; q++)
+                C[(size_t)i * N + q] = bias ? bias[q] : 0.0f;
         return;
     }
     NnFastJob j;
-    j.A = A; j.B = B; j.C = C; j.M = M; j.K = K; j.N = N;
+    j.A = A; j.B = B; j.bias = bias; j.C = C; j.M = M; j.K = K; j.N = N;
     j.coltiles = (N + NN_FAST_NR - 1) / NN_FAST_NR;
     // Two panels per task reuse each A tile better, but on small N the
     // coarser tasks leave workers idle. Pick G=2 only when it does not
@@ -657,6 +696,11 @@ void gemm_f32_nn_fast(const float *A, int M, int K,
     }
 #endif
     par_run(groups, nn_fast_worker_scalar, &j);
+}
+
+void gemm_f32_nn_fast(const float *A, int M, int K,
+                      const float *B, int N, float *C) {
+    gemm_f32_nn_fast_bias(A, M, K, B, N, C, NULL);
 }
 
 // ---- f64 companion for the Silero vocoder iSTFT projections --------------

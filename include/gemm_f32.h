@@ -28,6 +28,13 @@ void gemm_f32_nt(const float *A, int M, int K,
 void gemm_f32_nn_fast(const float *A, int M, int K,
                       const float *B, int N, float *C);
 
+// Same as gemm_f32_nn_fast, plus a per-column bias added once in the
+// epilogue (C[m][n] = sum_k A[m][k]*B[k][n] + bias[n]). The final rounding
+// matches a separate MatMul followed by Add(bias).
+void gemm_f32_nn_fast_bias(const float *A, int M, int K,
+                           const float *B, int N, float *C,
+                           const float *bias);
+
 // Double-precision companion used by the Silero vocoder's iSTFT projections.
 // Same layout as gemm_f32_nn, no bias; tiled and multithreaded with AVX/AVX2.
 void gemm_f64_nn_fast(const double *A, int M, int K,
