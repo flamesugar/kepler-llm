@@ -766,9 +766,13 @@ opt-in without echo cancellation: barge-in needs a wake word, and the
 speaker's own voice may trigger it falsely. Tool approval in this mode is
 spoken too: say "yes", "no" or
 "always" instead of pressing a key (an unclear answer counts as no). Say
-`стоп`/`stop` or press `Ctrl+C` to return to the prompt, `выход`/`exit`
-leaves the session, and `повтори`/`repeat` replays the last answer without a
-new model request. Hands-free mode also understands deterministic spoken
+`стоп`/`stop` to stop playback and the current turn without leaving the
+mode: the chat keeps listening. Only `Ctrl+C` in the terminal or
+`/hands-free off` turns hands-free off; spoken `выход`/`exit`/`goodbye`
+explain this and do not end the session. "Enable hands-free mode" (and
+Russian variants) confirms that the mode is on. `повтори`/`repeat` replays
+the last answer without a new model request. Hands-free mode also understands
+deterministic spoken
 planner commands — `remind me in 5 minutes to drink tea`, `set a reminder
 every day at 9 to drink water`, `show reminders` or `show reminder history`,
 `cancel reminder number 3`, plus Russian equivalents and relative spellings
