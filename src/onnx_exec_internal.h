@@ -152,6 +152,9 @@ int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_istft_prep_supported(OnnxExec *x, const OnnxNode *const *ns);
 int ox_exec_istft_prep(OnnxExec *x, const OnnxNode *const *ns,
                        char *err, size_t cap);
+int ox_istft_prepdft_supported(OnnxExec *x, const OnnxNode *const *ns);
+int ox_exec_istft_prepdft(OnnxExec *x, const OnnxNode *const *ns,
+                          char *err, size_t cap);
 int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns);
 int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
                       char *err, size_t cap);

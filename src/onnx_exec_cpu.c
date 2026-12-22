@@ -3912,16 +3912,8 @@ static void dft_fft_row4(double *re, double *im, int len, const DftCtx *c) {
 }
 
 __attribute__((target("avx")))
-static void dft_real_row4(const float *src, int F, int f0, double *out,
-                          const DftCtx *c, int kind, double *re, double *im) {
-    const int M = c->M;
-    for (int r = 0; r < M; r++) {
-        int pos = c->perm[r];
-        __m128 v0 = _mm_loadu_ps(src + (size_t)(2 * r) * F + f0);
-        __m128 v1 = _mm_loadu_ps(src + (size_t)(2 * r + 1) * F + f0);
-        _mm256_storeu_pd(re + (size_t)pos * 4, _mm256_cvtps_pd(v0));
-        _mm256_storeu_pd(im + (size_t)pos * 4, _mm256_cvtps_pd(v1));
-    }
+static void dft_fft_unpack4(double *re, double *im, double *out, int M,
+                            const DftCtx *c, int kind) {
     dft_fft_row4(re, im, M, c);
     const __m256d half = _mm256_set1_pd(0.5);
     const __m256d nhalf = _mm256_set1_pd(-0.5);
@@ -3951,6 +3943,20 @@ static void dft_real_row4(const float *src, int F, int f0, double *out,
         _mm256_storeu_pd(out + (size_t)k * 4, kind == 1 ? x0r : x0i);
         _mm256_storeu_pd(out + (size_t)(k + M) * 4, kind == 1 ? x1r : x1i);
     }
+}
+
+__attribute__((target("avx")))
+static void dft_real_row4(const float *src, int F, int f0, double *out,
+                          const DftCtx *c, int kind, double *re, double *im) {
+    const int M = c->M;
+    for (int r = 0; r < M; r++) {
+        int pos = c->perm[r];
+        __m128 v0 = _mm_loadu_ps(src + (size_t)(2 * r) * F + f0);
+        __m128 v1 = _mm_loadu_ps(src + (size_t)(2 * r + 1) * F + f0);
+        _mm256_storeu_pd(re + (size_t)pos * 4, _mm256_cvtps_pd(v0));
+        _mm256_storeu_pd(im + (size_t)pos * 4, _mm256_cvtps_pd(v1));
+    }
+    dft_fft_unpack4(re, im, out, M, c, kind);
 }
 
 __attribute__((target("avx")))
@@ -4034,7 +4040,8 @@ static void istft_dft_worker(void *arg, int task) {
     }
 }
 
-int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
+static int istft_dft_nodes_ok(OnnxExec *x, const OnnxNode *const *ns,
+                              int64_t N) {
     static const char *const ops[11] = {
         "Transpose", "Cast", "Transpose", "Cast", "MatMul",
         "MatMul", "Sub", "Div", "Transpose", "Cast", "Mul"
@@ -4079,26 +4086,15 @@ int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
     if (!ox_attr_i(c0, "to", &to0) || to0 != ONNX_DOUBLE) return 0;
     if (!ox_attr_i(c1, "to", &to1) || to1 != ONNX_DOUBLE) return 0;
     if (!ox_attr_i(c2, "to", &to2) || to2 != ONNX_FLOAT) return 0;
-    Entry *ae = ox_map_find(x, t0->inputs[0]);
-    Entry *be = ox_map_find(x, t1->inputs[0]);
     Entry *ce = ox_map_find(x, m0->inputs[1]);
     Entry *se = ox_map_find(x, m1->inputs[1]);
     Entry *de = ox_map_find(x, div->inputs[1]);
     Entry *we = ox_map_find(x, mul->inputs[1]);
-    if (!ae || !be || !ce || !se || !de || !we || !ae->t || !be->t ||
-        !ce->t || !se->t || !de->t || !we->t || !ae->t->data || !be->t->data ||
+    if (!ce || !se || !de || !we || !ce->t || !se->t || !de->t || !we->t ||
         !ce->t->data || !se->t->data || !de->t->data || !we->t->data)
         return 0;
-    const OtTensor *a = ae->t, *b = be->t, *cm = ce->t, *sm = se->t;
+    const OtTensor *cm = ce->t, *sm = se->t;
     const OtTensor *dt = de->t, *wt = we->t;
-    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT ||
-        a->ndim != 3 || b->ndim != 3 || a->dim[0] != 1 || b->dim[0] != 1)
-        return 0;
-    for (int i = 0; i < 3; i++)
-        if (a->dim[i] != b->dim[i]) return 0;
-    int64_t N = a->dim[1], F = a->dim[2];
-    if (N < 32 || N > 8192 || F <= 0 || F > 0x7fffffff || N > 0x7fffffff)
-        return 0;
     if (cm->dtype != ONNX_DOUBLE || sm->dtype != ONNX_DOUBLE ||
         cm->ndim != 2 || sm->ndim != 2 || cm->dim[0] != N ||
         cm->dim[1] != N || sm->dim[0] != N || sm->dim[1] != N)
@@ -4114,6 +4110,28 @@ int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
     if (dft_ctx_init(&c1c, (const double *)cm->data, (int)N) != 1) return 0;
     if (dft_ctx_init(&c2c, (const double *)sm->data, (int)N) != 2) return 0;
     return 1;
+}
+
+int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
+    const OnnxNode *t0 = ns[0], *t1 = ns[2];
+    if (!t0 || !t1 || t0->n_inputs != 1 || !t0->inputs[0] ||
+        !t0->inputs[0][0] || t1->n_inputs != 1 || !t1->inputs[0] ||
+        !t1->inputs[0][0])
+        return 0;
+    Entry *ae = ox_map_find(x, t0->inputs[0]);
+    Entry *be = ox_map_find(x, t1->inputs[0]);
+    if (!ae || !be || !ae->t || !be->t || !ae->t->data || !be->t->data)
+        return 0;
+    const OtTensor *a = ae->t, *b = be->t;
+    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT ||
+        a->ndim != 3 || b->ndim != 3 || a->dim[0] != 1 || b->dim[0] != 1)
+        return 0;
+    for (int i = 0; i < 3; i++)
+        if (a->dim[i] != b->dim[i]) return 0;
+    int64_t N = a->dim[1], F = a->dim[2];
+    if (N < 32 || N > 8192 || F <= 0 || F > 0x7fffffff || N > 0x7fffffff)
+        return 0;
+    return istft_dft_nodes_ok(x, ns, N);
 }
 
 int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
@@ -4159,6 +4177,412 @@ int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
                       .div = ((const double *)dt->data)[0],
                       .ctx = &c1c };
     par_run(tasks, istft_dft_worker, &j);
+    free(scratch);
+    if (ox_map_put(x, cout->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
+// ---- fused iSTFT prep + DFT tail (26 nodes) -------------------------------
+//
+// The prep chain writes two [N,F] f32 buffers and the DFT tail immediately
+// transposes them into f64, runs two length-N DFTs and windows the result.
+// Computing the prep values straight into the DFT input buffers skips both
+// ~2.7 MB intermediates and the extra parallel dispatch. The prep values and
+// the per-frame FFT operation order are identical, so the waveform stays
+// bit-identical.
+
+int ox_istft_prepdft_supported(OnnxExec *x, const OnnxNode *const *ns) {
+    if (!ox_istft_prep_supported(x, ns)) return 0;
+    const OnnxNode *tr = ns[0], *c0 = ns[10], *c1 = ns[14];
+    const OnnxNode *dn[11];
+    for (int q = 0; q < 11; q++) dn[q] = ns[15 + q];
+    if (!dn[0] || dn[0]->n_inputs != 1 || !dn[0]->inputs[0] ||
+        strcmp(dn[0]->inputs[0], c0->outputs[0]) ||
+        !dn[2] || dn[2]->n_inputs != 1 || !dn[2]->inputs[0] ||
+        strcmp(dn[2]->inputs[0], c1->outputs[0]))
+        return 0;
+    const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;
+    int64_t K = a->dim[2];
+    int64_t H = K / 2, N = 2 * H - 2;
+    if (N < 32 || N > 8192) return 0;
+    return istft_dft_nodes_ok(x, dn, N);
+}
+
+typedef struct {
+    int r, f;
+    unsigned char kind;  // 0 = AVX fast path, 1 = SSE chunk, 2 = scalar tail
+} PrepDftFix;
+
+typedef struct {
+    const float *prep, *win;
+    float *out;
+    double *scratch;
+    size_t stride;
+    int F, K, H, N, M, out_rows, full_groups, tasks;
+    float himax;
+    double div;
+    const DftCtx *ctx;
+    const PrepDftFix *fix;
+    int nfix;
+} IstftPrepDftJob;
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static inline void prepdft_prep8(__m256 vx0, __m256 vx1, float himax,
+                                 __m256 *ore, __m256 *oim) {
+    const __m256 vhi = _mm256_set1_ps(himax);
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+    const __m256 hi87 = _mm256_set1_ps(87.0f);
+    const __m256 lim = _mm256_set1_ps(100000.0f);
+    __m256 ve;
+    int m0 = _mm256_movemask_ps(_mm256_cmp_ps(
+                 _mm256_andnot_ps(signmask, vx0), hi87, _CMP_GE_OQ)) |
+             _mm256_movemask_ps(_mm256_cmp_ps(vx0, vx0, _CMP_NEQ_UQ));
+    if (!m0) {
+        ve = un_exp_ps_avx(vx0);
+    } else {
+        float x[8], e[8];
+        _mm256_storeu_ps(x, vx0);
+        for (int q = 0; q < 8; q++) e[q] = expf(x[q]);
+        ve = _mm256_loadu_ps(e);
+    }
+    ve = _mm256_blendv_ps(ve, vhi,
+                           _mm256_cmp_ps(ve, vhi, _CMP_GT_OQ));
+    __m256 vco, vsi;
+    int m1 = _mm256_movemask_ps(_mm256_cmp_ps(
+                 _mm256_andnot_ps(signmask, vx1), lim, _CMP_GT_OQ)) |
+             _mm256_movemask_ps(_mm256_cmp_ps(vx1, vx1, _CMP_NEQ_UQ));
+    if (!m1) {
+        un_sincos2_ps_avx(vx1, &vco, &vsi);
+    } else {
+        float x[8], c[8], sn[8];
+        _mm256_storeu_ps(x, vx1);
+        for (int q = 0; q < 8; q++) {
+            c[q] = cosf(x[q]);
+            sn[q] = sinf(x[q]);
+        }
+        vco = _mm256_loadu_ps(c);
+        vsi = _mm256_loadu_ps(sn);
+    }
+    *ore = _mm256_mul_ps(ve, vco);
+    *oim = _mm256_mul_ps(ve, vsi);
+}
+
+__attribute__((target("avx")))
+static inline void prepdft_put_row4(double *ar, double *ai,
+                                    double *br, double *bi,
+                                    const int *perm, int R,
+                                    __m128 vr, __m128 vi) {
+    int pos = perm[R >> 1];
+    __m256d dr = _mm256_cvtps_pd(vr);
+    __m256d di = _mm256_cvtps_pd(vi);
+    if (R & 1) {
+        _mm256_storeu_pd(ai + (size_t)pos * 4, dr);
+        _mm256_storeu_pd(bi + (size_t)pos * 4, di);
+    } else {
+        _mm256_storeu_pd(ar + (size_t)pos * 4, dr);
+        _mm256_storeu_pd(br + (size_t)pos * 4, di);
+    }
+}
+
+__attribute__((target("avx")))
+static void prepdft_fill4(const IstftPrepDftJob *j, int f0,
+                          double *ar, double *ai,
+                          double *br, double *bi) {
+    const int K = j->K, H = j->H, out_rows = j->out_rows;
+    const int *perm = j->ctx->perm;
+    const float *prep = j->prep;
+    const __m128 sign = _mm_set1_ps(-0.0f);
+    for (int rr = 0; rr < H; rr += 2) {
+        int rr1 = rr + 1 < H ? rr + 1 : rr;
+        float x0[8], x1[8];
+        for (int q = 0; q < 4; q++) {
+            const float *row = prep + (size_t)(f0 + q) * K;
+            x0[q] = row[rr];
+            x1[q] = row[H + rr];
+            x0[4 + q] = row[rr1];
+            x1[4 + q] = row[H + rr1];
+        }
+        __m256 vr256, vi256;
+        prepdft_prep8(_mm256_loadu_ps(x0), _mm256_loadu_ps(x1),
+                      j->himax, &vr256, &vi256);
+        __m128 vr = _mm256_castps256_ps128(vr256);
+        __m128 vi = _mm256_castps256_ps128(vi256);
+        prepdft_put_row4(ar, ai, br, bi, perm, rr, vr, vi);
+        if (rr >= 1 && rr <= H - 2) {
+            int Rm = out_rows - rr;
+            prepdft_put_row4(ar, ai, br, bi, perm, Rm, vr,
+                             _mm_xor_ps(vi, sign));
+        }
+        if (rr + 1 < H) {
+            int r1 = rr + 1;
+            vr = _mm256_extractf128_ps(vr256, 1);
+            vi = _mm256_extractf128_ps(vi256, 1);
+            prepdft_put_row4(ar, ai, br, bi, perm, r1, vr, vi);
+            if (r1 >= 1 && r1 <= H - 2) {
+                int Rm = out_rows - r1;
+                prepdft_put_row4(ar, ai, br, bi, perm, Rm, vr,
+                                 _mm_xor_ps(vi, sign));
+            }
+        }
+    }
+}
+
+__attribute__((target("avx")))
+static void prepdft_one_avx(const float *row, int H, int rr, float himax,
+                            float *vre, float *vim) {
+    __m256 vr, vi;
+    prepdft_prep8(_mm256_set1_ps(row[rr]),
+                  _mm256_set1_ps(row[H + rr]), himax, &vr, &vi);
+    *vre = _mm_cvtss_f32(_mm256_castps256_ps128(vr));
+    *vim = _mm_cvtss_f32(_mm256_castps256_ps128(vi));
+}
+#endif
+
+__attribute__((target("avx")))
+static void prepdft_one_sse(const float *row, int H, int rr, float himax,
+                            float *vre, float *vim) {
+    const __m128 signmask = _mm_set1_ps(-0.0f);
+    __m128 vx0 = _mm_set1_ps(row[rr]);
+    __m128 vx1 = _mm_set1_ps(row[H + rr]);
+    int m0 = _mm_movemask_ps(_mm_cmpge_ps(
+                 _mm_andnot_ps(signmask, vx0), _mm_set1_ps(87.0f))) |
+             _mm_movemask_ps(_mm_cmpneq_ps(vx0, vx0));
+    __m128 ve = m0 ? _mm_set1_ps(expf(row[rr])) : un_exp_ps(vx0);
+    __m128 vhi = _mm_set1_ps(himax);
+    ve = _mm_blendv_ps(ve, vhi, _mm_cmpgt_ps(ve, vhi));
+    int m1 = _mm_movemask_ps(_mm_cmpgt_ps(
+                 _mm_andnot_ps(signmask, vx1), _mm_set1_ps(100000.0f))) |
+             _mm_movemask_ps(_mm_cmpneq_ps(vx1, vx1));
+    __m128 vco, vsi;
+    if (!m1) {
+        vco = un_sincos_ps(vx1, 1);
+        vsi = un_sincos_ps(vx1, 0);
+    } else {
+        vco = _mm_set1_ps(cosf(row[H + rr]));
+        vsi = _mm_set1_ps(sinf(row[H + rr]));
+    }
+    *vre = _mm_cvtss_f32(_mm_mul_ps(ve, vco));
+    *vim = _mm_cvtss_f32(_mm_mul_ps(ve, vsi));
+}
+
+static void prepdft_one_fix(const IstftPrepDftJob *j, int kind,
+                            const float *row, int rr,
+                            float *vre, float *vim) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (kind == 0 && qf_isa_at_least(QF_ISA_AVX)) {
+        prepdft_one_avx(row, j->H, rr, j->himax, vre, vim);
+        return;
+    }
+    if (kind == 1 && qf_isa_at_least(QF_ISA_AVX)) {
+        prepdft_one_sse(row, j->H, rr, j->himax, vre, vim);
+        return;
+    }
+#endif
+    (void)kind;
+    float vc = expf(row[rr]);
+    if (vc > j->himax) vc = j->himax;
+    *vre = vc * cosf(row[j->H + rr]);
+    *vim = vc * sinf(row[j->H + rr]);
+}
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static inline void prepdft_put_one(double *ar, double *ai,
+                                   double *br, double *bi,
+                                   const int *perm, int R, int foff,
+                                   float vr, float vi) {
+    int pos = perm[R >> 1];
+    size_t off = (size_t)pos * 4 + (size_t)foff;
+    if (R & 1) {
+        ai[off] = (double)vr;
+        bi[off] = (double)vi;
+    } else {
+        ar[off] = (double)vr;
+        br[off] = (double)vi;
+    }
+}
+
+__attribute__((target("avx")))
+static void prepdft_correct4(const IstftPrepDftJob *j, int f0,
+                             double *ar, double *ai,
+                             double *br, double *bi) {
+    const int K = j->K, H = j->H, out_rows = j->out_rows;
+    const int *perm = j->ctx->perm;
+    for (int q = 0; q < j->nfix; q++) {
+        int f = j->fix[q].f;
+        if (f < f0 || f >= f0 + 4) continue;
+        int rr = j->fix[q].r;
+        const float *row = j->prep + (size_t)f * K;
+        float vr, vi;
+        prepdft_one_fix(j, j->fix[q].kind, row, rr, &vr, &vi);
+        int foff = f - f0;
+        prepdft_put_one(ar, ai, br, bi, perm, rr, foff, vr, vi);
+        if (rr >= 1 && rr <= H - 2)
+            prepdft_put_one(ar, ai, br, bi, perm, out_rows - rr, foff,
+                            vr, -vi);
+    }
+}
+#endif
+
+static void prepdft_scalar_frame(const IstftPrepDftJob *j, int f,
+                                 double *x, double *cosout,
+                                 double *sinout, double *re, double *im) {
+    const int F = j->F, K = j->K, H = j->H, N = j->N;
+    const int out_rows = j->out_rows;
+    const float *row = j->prep + (size_t)f * K;
+    for (int rr = 0; rr < H; rr++) {
+        float vr, vi;
+        prepdft_one_fix(j, 0, row, rr, &vr, &vi);
+        x[rr] = (double)vr;
+        sinout[rr] = (double)vi;
+        if (rr >= 1 && rr <= H - 2) {
+            int Rm = out_rows - rr;
+            x[Rm] = (double)vr;
+            sinout[Rm] = (double)(-vi);
+        }
+    }
+    for (int q = 0; q < j->nfix; q++) {
+        if (j->fix[q].f != f) continue;
+        int rr = j->fix[q].r;
+        float vr, vi;
+        prepdft_one_fix(j, j->fix[q].kind, row, rr, &vr, &vi);
+        x[rr] = (double)vr;
+        sinout[rr] = (double)vi;
+        if (rr >= 1 && rr <= H - 2) {
+            int Rm = out_rows - rr;
+            x[Rm] = (double)vr;
+            sinout[Rm] = (double)(-vi);
+        }
+    }
+    dft_real_row(x, cosout, j->ctx, 1, re, im);
+    dft_real_row(sinout, x, j->ctx, 2, re, im);
+    for (int k = 0; k < N; k++) {
+        float v = (float)((cosout[k] - x[k]) / j->div);
+        if (j->win) v *= j->win[k];
+        j->out[(size_t)k * F + f] = v;
+    }
+}
+
+static void istft_prepdft_worker(void *arg, int task) {
+    const IstftPrepDftJob *j = arg;
+    double *s = j->scratch + (size_t)par_tid() * j->stride;
+    const int M = j->M, N = j->N;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    double *reA = s, *imA = reA + (size_t)M * 4;
+    double *reB = imA + (size_t)M * 4, *imB = reB + (size_t)M * 4;
+    double *cos4 = imB + (size_t)M * 4;
+    double *sin4 = cos4 + (size_t)N * 4;
+    double *x = sin4 + (size_t)N * 4;
+#else
+    double *x = s;
+#endif
+    double *cos1 = x + N;
+    double *sin1 = cos1 + N;
+    double *re1 = sin1 + N;
+    double *im1 = re1 + M;
+    if (task < j->full_groups) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            int f0 = task * 4;
+            prepdft_fill4(j, f0, reA, imA, reB, imB);
+            prepdft_correct4(j, f0, reA, imA, reB, imB);
+            dft_fft_unpack4(reA, imA, cos4, M, j->ctx, 1);
+            dft_fft_unpack4(reB, imB, sin4, M, j->ctx, 2);
+            istft_dft_combine4(cos4, sin4, j->out, j->F, f0, N, j->div,
+                               j->win);
+            return;
+        }
+#endif
+        for (int q = 0; q < 4; q++)
+            prepdft_scalar_frame(j, task * 4 + q, x, cos1, sin1, re1, im1);
+    } else {
+        int f = j->full_groups * 4 + (task - j->full_groups);
+        prepdft_scalar_frame(j, f, x, cos1, sin1, re1, im1);
+    }
+}
+
+int ox_exec_istft_prepdft(OnnxExec *x, const OnnxNode *const *ns,
+                          char *err, size_t cap) {
+    const OnnxNode *tr = ns[0], *cl = ns[3];
+    const OnnxNode *m0 = ns[19], *m1 = ns[20], *div = ns[22], *cout = ns[25];
+    const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;
+    const OtTensor *ht = ox_map_find(x, cl->inputs[2])->t;
+    const OtTensor *cm = ox_map_find(x, m0->inputs[1])->t;
+    const OtTensor *sm = ox_map_find(x, m1->inputs[1])->t;
+    const OtTensor *dt = ox_map_find(x, div->inputs[1])->t;
+    const OtTensor *wt = ox_map_find(x, ns[25]->inputs[1])->t;
+    int F = (int)a->dim[1], K = (int)a->dim[2];
+    int H = K / 2, N = 2 * H - 2, M = N / 2;
+    DftCtx c1c, c2c;
+    memset(&c1c, 0, sizeof c1c);
+    memset(&c2c, 0, sizeof c2c);
+    c1c.N = N; c2c.N = N;
+    if (dft_ctx_init(&c1c, (const double *)cm->data, N) != 1 ||
+        dft_ctx_init(&c2c, (const double *)sm->data, N) != 2)
+        return ox_fail(err, cap, "istft_prepdft: matrices not recognised");
+    int64_t od[3] = { 1, N, F };
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    int full_groups = F / 4;
+    int tasks = full_groups + (F % 4);
+    size_t stride = (size_t)18 * (size_t)M + (size_t)11 * (size_t)N;
+    int nt = par_threads();
+    double *scratch = malloc((size_t)nt * stride * sizeof(double));
+    if (!scratch) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    // The standalone prep splits its linear row-major range across threads and
+    // uses SSE/scalar helpers for each chunk tail; keep those few elements on
+    // the same path so the waveform stays bit-identical.
+    size_t ntotal = (size_t)H * (size_t)F;
+    size_t chunk = (ntotal + (size_t)nt - 1) / (size_t)nt;
+    if (chunk < 1) chunk = 1;
+    size_t nfix = 0;
+    for (size_t lo = 0; lo < ntotal; lo += chunk) {
+        size_t hi = lo + chunk;
+        if (hi > ntotal) hi = ntotal;
+        size_t len = hi - lo;
+        nfix += len % 8;
+    }
+    PrepDftFix *fix = nfix ? malloc(nfix * sizeof *fix) : NULL;
+    if (nfix && !fix) {
+        free(scratch);
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    size_t fi = 0;
+    for (size_t lo = 0; lo < ntotal; lo += chunk) {
+        size_t hi = lo + chunk;
+        if (hi > ntotal) hi = ntotal;
+        size_t len = hi - lo;
+        size_t tail = len % 8;
+        size_t start = hi - tail;
+        for (size_t t = start; t < hi; t++) {
+            size_t off = t - start;
+            fix[fi].r = (int)(t / (size_t)F);
+            fix[fi].f = (int)(t % (size_t)F);
+            fix[fi].kind = (tail >= 4 && off < 4) ? 1 : 2;
+            fi++;
+        }
+    }
+    IstftPrepDftJob j = { .prep = (const float *)a->data,
+                          .win = (const float *)wt->data,
+                          .out = (float *)o->data,
+                          .scratch = scratch, .stride = stride,
+                          .F = F, .K = K, .H = H, .N = N, .M = M,
+                          .out_rows = N,
+                          .full_groups = full_groups, .tasks = tasks,
+                          .himax = fp(ht)[0],
+                          .div = ((const double *)dt->data)[0],
+                          .ctx = &c1c,
+                          .fix = fix, .nfix = (int)nfix };
+    par_run(tasks, istft_prepdft_worker, &j);
+    free(fix);
     free(scratch);
     if (ox_map_put(x, cout->outputs[0], o)) {
         ox_ot_release(o);
