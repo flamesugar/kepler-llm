@@ -309,6 +309,7 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --mode plan
 
 - `plan` — модель только читает (`read_file`, `list_dir`, `find_files`,
   `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`,
+  `session_search`, `session_read`,
   `schedule_list`, `queue_list`, `check_command`, `system_info`,
   `list_processes`, `list_windows`, `active_window`, `clipboard_read`, а с
   vision-проектором ещё `view_image`) и предлагает план. `check_command`

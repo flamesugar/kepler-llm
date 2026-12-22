@@ -71,7 +71,7 @@ CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o
 MCP_OBJ := src/mcp.o src/mcp_http.o
 REMOTE_OBJ := src/remote.o src/remote_cloud.o
 # Append-only journal of a chat session; frontend-only.
-SESSIONLOG_OBJ := src/session_log.o
+SESSIONLOG_OBJ := src/session_log.o src/session_search.o
 # `kepler sessions` frontend over the journal; frontend-only.
 SESSIONS_OBJ := tools/sessions_cli.o
 # `kepler memory` editor/exporter over agent_memory.o; frontend-only.

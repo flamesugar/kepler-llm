@@ -31,6 +31,12 @@ char *agent_tool_summary(const char *name, const char *args);
 // text) and must be freed by the caller. Returns 0 on success, -1 on failure.
 int agent_tool_run(const char *name, const char *args, char **out);
 
+// Journal context for session_search/session_read: the path of the current
+// chat journal (NULL when logging is off). The frontend updates this before
+// running a tool turn; session tools then default to that journal, while
+// scope=all or an explicit session id/path still works without one.
+void agent_tools_set_journal(const char *path);
+
 // Permission-policy resource for a call: expanded path for file tools, the
 // command for run_command, URL/path for screenshot. Caller frees.
 char *agent_tool_resource(const char *name, const char *args);

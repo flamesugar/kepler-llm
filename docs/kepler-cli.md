@@ -415,8 +415,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
   `chat.conf`. `/model [путь]`, `/models`, `/ctx [N]` — смена модели/ctx
@@ -477,7 +477,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`,
+  `fetch_url`, `web_search`, `memory_recall`, `session_search`,
+  `session_read`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
   `calculate` и `check_command` (только разрешённые read-only проверки) читают и
   разрешены без вопроса, как и `screenshot`. Ресурс политики для
@@ -791,6 +792,15 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   отклоняется с предложением увеличить `/ctx`. `/sessions clean [дней] [yes]`
   удаляет старые сессии (`keep_days`, `keep_mb`, `keep_auto`; текущая не
   трогается). `/save` собирает полный текст диалога из журнала.
+- `session_search` ищет по JSONL-журналам только на чтение (без SQLite и
+  боковых индексов): слова ASCII/кириллицы без учёта регистра, общий
+  префикс/основа, ранжирование BM25, фильтры `role`/`since`/`until`,
+  `scope=current` (по умолчанию) или `all`, либо `session=<id|path>`.
+  Пустой запрос выдаёт новые записи; результат содержит `session`,
+  `record`, `role`, `time`, `ts`, `score` и сниппет. `session_read` читает
+  полный текст по `session`+`record` или `offset`/`limit`. Оба инструмента
+  read-only, доступны в `plan` и не требуют подтверждения; битый хвост
+  журнала не читается и не обрезается.
 - Общий кэш системного блока для новых сессий —
   `$XDG_CACHE_HOME/kepler/prefix/pfx-<hash>.kv`: ключ — модель, ctx и текст
   system+tools; на 0.8B первый запуск 20.1 с до первого токена, повторный —

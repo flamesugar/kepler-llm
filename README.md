@@ -362,8 +362,9 @@ kepler chat model.gguf --ctx auto
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
 `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`,
-`memory_save`, `memory_recall`, `memory_forget`, `schedule_add`,
-`schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`,
+`memory_save`, `memory_recall`, `memory_forget`, `session_search`,
+`session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`,
+`queue_list`, `queue_add`, `queue_cancel`,
 `write_file`, `write_doc`, `write_report`, `run_command`,
 `check_command`, `calculate`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
@@ -372,8 +373,9 @@ kepler chat model.gguf --ctx auto
 `clipboard_read`, `clipboard_write`, `type_text`, `press_key` и `mouse`; в
 `plan` — только
 чтение: `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`,
-`fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`,
-`queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`,
+`fetch_url`, `web_search`, `read_page`, `memory_recall`, `session_search`,
+`session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
+`system_info`, `list_processes`,
 `list_windows`, `active_window` и `clipboard_read` (запись, команды и
 управление рабочим столом недоступны). `check_command` выполняет одну read-only проверку без
 shell: `git status/log/diff/show` (плюс списочные `branch`/`tag`/`remote`/
@@ -643,7 +645,9 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `session_search`,
+`session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
+`active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `write_report`,
 `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`,
 `schedule_cancel`, `queue_add`, `queue_cancel`, буфер обмена, ввод, запуск
@@ -1031,7 +1035,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными

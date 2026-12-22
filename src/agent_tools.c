@@ -6,6 +6,8 @@
 #include "clocksub.h"
 #include "kl_json.h"
 #include "kl_util.h"
+#include "session_search.h"
+#include <pthread.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -34,6 +36,25 @@
 #define WRITE_MAX_BYTES (1024 * 1024)
 #define RUN_MAX_BYTES   (64 * 1024)
 #define RUN_TIMEOUT_MS  30000
+
+static pthread_mutex_t g_journal_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char *g_journal_path;
+
+void agent_tools_set_journal(const char *path) {
+    char *copy = path && *path ? strdup(path) : NULL;
+    if (path && *path && !copy) return;
+    pthread_mutex_lock(&g_journal_mtx);
+    free(g_journal_path);
+    g_journal_path = copy;
+    pthread_mutex_unlock(&g_journal_mtx);
+}
+
+static char *journal_path_dup(void) {
+    pthread_mutex_lock(&g_journal_mtx);
+    char *copy = g_journal_path ? strdup(g_journal_path) : NULL;
+    pthread_mutex_unlock(&g_journal_mtx);
+    return copy;
+}
 
 // Expand tool paths: ~/... and the desktop aliases (Desktop/..., Рабочий
 // стол/... and ~/Desktop/...) resolve to real directories.
@@ -161,6 +182,26 @@ static const ChatTool g_agent[] = {
       "\"key\":{\"type\":\"string\",\"description\":\"Key to delete (default scope global).\"},"
       "\"scope\":{\"type\":\"string\",\"description\":\"Scope/namespace (default global; with all=true limits to this scope).\"},"
       "\"all\":{\"type\":\"boolean\",\"description\":\"Delete all in scope, or all memories if scope omitted (default false).\"}},"
+      "\"required\":[]}" },
+    { "session_search",
+      "Search past chat session journals (local JSONL, read-only) by words. Matching is case-insensitive for ASCII and Cyrillic and accepts word prefixes; records are ranked across the selected journals with BM25. Returns session id, 0-based record number, role, time, score and a text snippet. Empty query lists newest records; scope=all searches every saved session (default current). Use session_read with session and record for the full text. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"query\":{\"type\":\"string\",\"description\":\"Words to find (up to 16 terms); omit or empty to list newest records.\"},"
+      "\"scope\":{\"type\":\"string\",\"description\":\"current (default, this session) or all saved sessions.\"},"
+      "\"session\":{\"type\":\"string\",\"description\":\"Optional session id, \\\"current\\\", or .jsonl path; overrides scope.\"},"
+      "\"role\":{\"type\":\"string\",\"description\":\"Optional role filter: user, assistant, tool or system.\"},"
+      "\"since\":{\"type\":\"integer\",\"description\":\"Optional minimum Unix timestamp, inclusive.\"},"
+      "\"until\":{\"type\":\"integer\",\"description\":\"Optional maximum Unix timestamp, inclusive.\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max records (default 10, max 100).\"},"
+      "\"snippet_chars\":{\"type\":\"integer\",\"description\":\"Snippet window in bytes (default 160, 20..500).\"}},"
+      "\"required\":[]}" },
+    { "session_read",
+      "Read full records from a chat session journal (local JSONL, read-only) by session id/path (default current) and record number or offset/limit. Returns 0-based record numbers, role, time and full text. Use the session id and record number from session_search. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"session\":{\"type\":\"string\",\"description\":\"Session id, \\\"current\\\", or .jsonl path (default current).\"},"
+      "\"record\":{\"type\":\"integer\",\"description\":\"Exact 0-based record number from session_search; overrides offset/limit.\"},"
+      "\"offset\":{\"type\":\"integer\",\"description\":\"0-based first record for a range (default 0).\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max records in a range (default 20, max 100).\"}},"
       "\"required\":[]}" },
     { "schedule_add",
       "Schedule a local desktop reminder for a future time, file/page change or system event, optionally repeating. Stored locally and delivered via desktop notifications by kepler daemon or kepler schedule run. Give exactly one trigger: in (seconds), at (Unix timestamp), cron (5-field local cron or @hourly/@daily/@weekly/@monthly/@yearly), watch (file/dir path; fires on metadata change), web (http/https URL; fires on readable-text change), or event (proc:NAME, power:ac, net:IFACE; fires on state change). Triggers re-arm after firing; every > 0 repeats at a fixed interval (collapses missed runs; cannot combine with cron/watch/web/event). Needs approval.",
@@ -374,6 +415,7 @@ static int tool_read_only(const char *name) {
     static const char *const names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
+        "session_search", "session_read",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
         "clipboard_read",
@@ -657,6 +699,31 @@ char *agent_tool_summary(const char *name, const char *args) {
         char *r = kl_asprintf("memory_forget(%s)", ident ? ident : "*");
         free(ident);
         return r;
+    } else if (!strcmp(name, "session_search")) {
+        char *query = tool_arg_trimmed_dup(args, "query");
+        char *scope = tool_arg_trimmed_dup(args, "scope");
+        char *r;
+        if (query && *query) {
+            for (char *p = query; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            char shown[100];
+            snprintf(shown, sizeof shown, "%.80s%s", query,
+                     strlen(query) > 80 ? "..." : "");
+            if (scope && *scope && strcmp(scope, "current"))
+                r = kl_asprintf("session_search(\"%s\", %s)", shown, scope);
+            else
+                r = kl_asprintf("session_search(\"%s\")", shown);
+        } else {
+            r = strdup("session_search(recent)");
+        }
+        free(query);
+        free(scope);
+        return r;
+    } else if (!strcmp(name, "session_read")) {
+        long long record = -1;
+        if (tool_arg_ll(args, "record", &record) == 0 && record >= 0)
+            return kl_asprintf("session_read(record %lld)", record);
+        return strdup("session_read(range)");
     } else if (!strcmp(name, "schedule_add")) {
         char *title = tool_arg_trimmed_dup(args, "title");
         if (!title || !*title) {
@@ -1688,6 +1755,197 @@ static int tool_memory_forget(const char *args, char **out) {
     return 0;
 }
 
+static void session_fmt_time(long long ts, char *out, size_t cap) {
+    if (ts <= 0) {
+        snprintf(out, cap, "unknown");
+        return;
+    }
+    time_t t = (time_t)ts;
+    struct tm tm;
+    if (!gmtime_r(&t, &tm) ||
+        strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
+        snprintf(out, cap, "unknown");
+}
+
+static int tool_session_search(const char *args, char **out) {
+    char *query = agent_arg_dup(args, "query");
+    char *scope = tool_arg_trimmed_dup(args, "scope");
+    char *session = tool_arg_trimmed_dup(args, "session");
+    char *role = tool_arg_trimmed_dup(args, "role");
+    if (scope && !*scope) { free(scope); scope = NULL; }
+    if (session && !*session) { free(session); session = NULL; }
+    if (role && !*role) { free(role); role = NULL; }
+
+    long long since = 0, until = 0, limit = 10, snippet = 160;
+    int hs = tool_arg_ll(args, "since", &since);
+    int hu = tool_arg_ll(args, "until", &until);
+    int hl = tool_arg_ll(args, "limit", &limit);
+    int hsc = tool_arg_ll(args, "snippet_chars", &snippet);
+    int rc = -1;
+    if (hs == -1 || (hs == 0 && since < 0)) {
+        *out = strdup("ERROR: session_search \"since\" must be a non-negative "
+                      "integer Unix timestamp.");
+        goto done;
+    }
+    if (hu == -1 || (hu == 0 && until < 0)) {
+        *out = strdup("ERROR: session_search \"until\" must be a non-negative "
+                      "integer Unix timestamp.");
+        goto done;
+    }
+    if (hl == -1 || (hl == 0 && (limit < 1 || limit > SESSION_SEARCH_MAX_LIMIT))) {
+        *out = strdup("ERROR: session_search \"limit\" must be between 1 and "
+                      "100.");
+        goto done;
+    }
+    if (hsc == -1 || (hsc == 0 && (snippet < 20 || snippet > 500))) {
+        *out = strdup("ERROR: session_search \"snippet_chars\" must be "
+                      "between 20 and 500.");
+        goto done;
+    }
+
+    char *current = journal_path_dup();
+    SessionSearchQuery q;
+    memset(&q, 0, sizeof q);
+    q.query = query ? query : "";
+    q.session = session;
+    q.role = role;
+    q.scope = scope;
+    q.current = current;
+    q.since = hs == 0 ? since : 0;
+    q.until = hu == 0 ? until : 0;
+    q.limit = hl == 0 ? (int)limit : SESSION_SEARCH_DEFAULT_LIMIT;
+    q.snippet_chars = hsc == 0 ? (int)snippet : 160;
+
+    char *err = NULL;
+    SessionSearchHit *hits = NULL;
+    int nhits = 0;
+    if (session_search_run(&q, &hits, &nhits, &err) != 0) {
+        *out = err ? err : strdup("ERROR: session_search failed.");
+        free(err);
+        free(current);
+        goto done;
+    }
+    free(current);
+    if (nhits == 0) {
+        *out = strdup("(no matching session records)");
+        session_search_hits_free(hits, nhits);
+        rc = *out ? 0 : -1;
+        goto done;
+    }
+
+    KlBuf b = {0};
+    int bad = 0;
+    for (int i = 0; i < nhits; i++) {
+        char tb[40];
+        session_fmt_time(hits[i].ts, tb, sizeof tb);
+        if (i > 0) bad |= kl_buf_c(&b, '\n');
+        bad |= kl_buf_addf(&b,
+                           "%d. session=%s record=%d role=%s time=%s ts=%lld "
+                           "score=%.3f\n   %s\n",
+                           i + 1,
+                           hits[i].session_id ? hits[i].session_id : "",
+                           hits[i].record,
+                           hits[i].role ? hits[i].role : "",
+                           tb, hits[i].ts, hits[i].score,
+                           hits[i].snippet ? hits[i].snippet : "");
+    }
+    session_search_hits_free(hits, nhits);
+    if (bad) {
+        kl_buf_free(&b);
+        *out = strdup("ERROR: out of memory.");
+        goto done;
+    }
+    *out = b.p ? b.p : strdup("");
+    rc = *out ? 0 : -1;
+
+done:
+    free(query);
+    free(scope);
+    free(session);
+    free(role);
+    return rc;
+}
+
+static int tool_session_read(const char *args, char **out) {
+    char *session = tool_arg_trimmed_dup(args, "session");
+    if (session && !*session) { free(session); session = NULL; }
+
+    long long record = -1, offset = 0, limit = 20;
+    int hr = tool_arg_ll(args, "record", &record);
+    int ho = tool_arg_ll(args, "offset", &offset);
+    int hl = tool_arg_ll(args, "limit", &limit);
+    int rc = -1;
+    if (hr == -1 || (hr == 0 && (record < 0 || record > INT_MAX))) {
+        *out = strdup("ERROR: session_read \"record\" must be a non-negative "
+                      "integer record number.");
+        goto done;
+    }
+    if (ho == -1 || (ho == 0 && (offset < 0 || offset > INT_MAX))) {
+        *out = strdup("ERROR: session_read \"offset\" must be a non-negative "
+                      "integer.");
+        goto done;
+    }
+    if (hl == -1 || (hl == 0 && (limit < 1 || limit > SESSION_READ_MAX_LIMIT))) {
+        *out = strdup("ERROR: session_read \"limit\" must be between 1 and "
+                      "100.");
+        goto done;
+    }
+
+    char *current = journal_path_dup();
+    char *err = NULL;
+    SessionRecord *recs = NULL;
+    int n = 0, total = 0;
+    int want_record = hr == 0 ? (int)record : -1;
+    int want_offset = ho == 0 ? (int)offset : 0;
+    int want_limit = hl == 0 ? (int)limit : SESSION_READ_DEFAULT_LIMIT;
+    if (session_read_records(session, current, NULL, want_record,
+                             want_offset, want_limit, &recs, &n, &total,
+                             &err) != 0) {
+        *out = err ? err : strdup("ERROR: session_read failed.");
+        free(err);
+        free(current);
+        goto done;
+    }
+    free(current);
+    if (n == 0) {
+        if (want_record >= 0)
+            *out = kl_asprintf("No record %d; session has %d records.",
+                               want_record, total);
+        else
+            *out = kl_asprintf("No records in that range; session has %d "
+                               "records.", total);
+        session_read_records_free(recs, n);
+        rc = *out ? 0 : -1;
+        goto done;
+    }
+
+    KlBuf b = {0};
+    int bad = kl_buf_addf(&b, "session=%s records=%d total=%d\n",
+                          session ? session : "current", n, total);
+    for (int i = 0; i < n && !bad; i++) {
+        char tb[40];
+        session_fmt_time(recs[i].ts, tb, sizeof tb);
+        bad |= kl_buf_addf(&b, "\n--- record=%d role=%s time=%s ts=%lld ---\n"
+                               "%s\n",
+                           recs[i].record,
+                           recs[i].role ? recs[i].role : "",
+                           tb, recs[i].ts,
+                           recs[i].text ? recs[i].text : "");
+    }
+    session_read_records_free(recs, n);
+    if (bad) {
+        kl_buf_free(&b);
+        *out = strdup("ERROR: out of memory.");
+        goto done;
+    }
+    *out = b.p ? b.p : strdup("");
+    rc = *out ? 0 : -1;
+
+done:
+    free(session);
+    return rc;
+}
+
 static int tool_schedule_add(const char *args, char **out) {
     char *message = agent_arg_dup(args, "message");
     char *title = agent_arg_dup(args, "title");
@@ -2641,6 +2899,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "memory_save")) return tool_memory_save(args, out);
     if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
     if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
+    if (!strcmp(name, "session_search")) return tool_session_search(args, out);
+    if (!strcmp(name, "session_read")) return tool_session_read(args, out);
     if (!strcmp(name, "schedule_add")) return tool_schedule_add(args, out);
     if (!strcmp(name, "schedule_list")) return tool_schedule_list(args, out);
     if (!strcmp(name, "schedule_cancel")) return tool_schedule_cancel(args, out);
@@ -2673,6 +2933,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_forget, "
+                       "session_search, session_read, "
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, "
                        "write_file, write_doc, write_report, run_command, "

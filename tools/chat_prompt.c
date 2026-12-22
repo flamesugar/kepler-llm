@@ -273,6 +273,7 @@ char *mode_rules_alloc(const Chat *c) {
                "read_file, list_dir, find_files, search_text, check_command "
                "(git status/log/diff/show and similar inspections), "
                "fetch_url, web_search, read_page, memory_recall, "
+               "session_search, session_read, "
                "schedule_list, queue_list, system_info, list_processes, "
                "list_windows, "
                "active_window and clipboard_read (plus view_image with a "
@@ -282,6 +283,8 @@ char *mode_rules_alloc(const Chat *c) {
     else if (c->mode == MODE_AGENT)
         base = "You are in agent mode. Use read_file and list_dir to understand "
                "the workspace, and write_file or run_command to complete the task. "
+               "Use session_search/session_read to recall details from past "
+               "chat sessions without loading their full histories. "
                "For the screen use screenshot with target=\"active\" (or "
                "active_window to identify the focused window). clipboard_read, "
                "clipboard_write, type_text, press_key and mouse can read or "

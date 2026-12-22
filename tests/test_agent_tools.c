@@ -851,10 +851,11 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 40 && plan.n == 18, "tools: agent has 40, plan has 18");
+    check(all.n == 42 && plan.n == 20, "tools: agent has 42, plan has 20");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
+        "session_search", "session_read",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window", "clipboard_read"
     };

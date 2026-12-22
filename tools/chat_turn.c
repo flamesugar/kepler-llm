@@ -4,6 +4,7 @@
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "oneshot.h"
+#include "session_log.h"
 #include "think.h"
 #include "clocksub.h"
 #include <stdio.h>
@@ -560,6 +561,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                     int shell_id = 0;
                     if (is_cmd && !trivial && ui_on())
                         shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
+                    agent_tools_set_journal(c->log ? slog_path(c->log) : NULL);
                     if (local_tool(name))
                         ok = agent_tool_run(name, args, &res) == 0;
                     else

@@ -427,3 +427,45 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     fclose(f);
     return rc;
 }
+
+int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
+    if (!path || !*path || !fn) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char *line = NULL;
+    size_t lc = 0;
+    int idx = 0, rc = 0;
+    for (;;) {
+        off_t at = ftello(f);
+        if (at < 0 || at > LONG_MAX) { rc = -1; break; }
+        ssize_t got = getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;   // torn final line: not a record
+        char *role = NULL, *text = NULL;
+        long long ts = 0;
+        int ok = parse_line(line, &role, &text, &ts) == 0;
+        int stop = 0;
+        if (ok) stop = fn(ctx, idx, role, text, ts, (long long)at);
+        free(role);
+        free(text);
+        idx++;
+        if (stop) break;
+    }
+    free(line);
+    fclose(f);
+    return rc;
+}
+
+int slog_read_offset(const char *path, long long off, char **role,
+                     char **text, long long *ts) {
+    if (role) *role = NULL;
+    if (text) *text = NULL;
+    if (ts) *ts = 0;
+    if (!path || !*path || off < 0 || off > LONG_MAX) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int rc = read_at(f, (long)off, role, text, ts);
+    fclose(f);
+    return rc;
+}

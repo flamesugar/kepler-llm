@@ -71,6 +71,19 @@ int slog_read_ts(SessionLog *l, int i, char **role, char **text, long long *ts);
 // Walk records [from, to) in order. `to` may be -1 for "until the end".
 int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx);
 
+// Read-only streaming scan of a journal file, without opening it for append
+// or touching a torn tail. `index` counts complete lines from 0, matching the
+// SessionLog record numbering; malformed lines are skipped but still consume
+// an index. `off` is the byte offset of the record's line. Return non-zero
+// from `fn` to stop early. Returns 0 on success, -1 if the file cannot open.
+typedef int (*SlogScanVisit)(void *ctx, int index, const char *role,
+                             const char *text, long long ts, long long off);
+int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx);
+
+// Read one record at a known byte offset (read-only; no truncation).
+int slog_read_offset(const char *path, long long off, char **role,
+                     char **text, long long *ts);
+
 // Escape a string as JSON (without the surrounding quotes). Used to write the
 // journal and to export it as one JSON document.
 void slog_json_escape(FILE *f, const char *s);
