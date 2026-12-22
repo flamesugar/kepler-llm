@@ -4,6 +4,16 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — AVX 8-ширинные Exp/Sigmoid/Tanh/Sin/Cos
+
+- `src/onnx_exec_cpu.c`: `un_range` при `QF_ISA_AVX` для Exp, Sigmoid, Tanh,
+  Sin, Cos уходит в `un_range_tr_avx` (8 float на итерацию, тем же порядком
+  операций; `un_sincos_ps_avx` на `__m256d`-редукции; маски fallback на libm
+  и SSE-хвост сохранены). Exp в вокодере ~2.3→~1.1 мс, Sin ~2.1→~1.1 мс,
+  Cos ~1.5→~0.6 мс; waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — AVX Col2Im и тайловый транспонирующий путь
 
 - `src/onnx_exec_cpu_shape.c`: `Col2Im` для неперекрывающегося окна

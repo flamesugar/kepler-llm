@@ -147,6 +147,8 @@ static inline __m128 un_erf_ps(__m128 x) {
     return _mm_or_ps(_mm_andnot_ps(signmask, y), sign);
 }
 
+static inline __m128 un_sincos_ps(__m128 x, int want_cos);
+
 #ifdef KLLM_HAVE_AVX_KERNELS
 __attribute__((target("avx")))
 static inline __m256 un_exp_ps_avx(__m256 x) {
@@ -217,6 +219,177 @@ static void un_range_erf_avx(const float *va, float *vo, size_t lo, size_t hi) {
     }
     for (; i < hi; i++) vo[i] = erff(va[i]);
 }
+
+__attribute__((target("avx")))
+static inline __m256 un_sincos_ps_avx(__m256 x, int want_cos) {
+    const __m256d pio2 = _mm256_set1_pd(1.57079632679489661923);
+    const __m256d invpio2 = _mm256_set1_pd(0.63661977236758134308);
+    __m256d x0 = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
+    __m256d x1 = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
+    __m128i q0 = _mm256_cvtpd_epi32(_mm256_mul_pd(x0, invpio2));
+    __m128i q1 = _mm256_cvtpd_epi32(_mm256_mul_pd(x1, invpio2));
+    __m256d r0 = _mm256_sub_pd(x0, _mm256_mul_pd(_mm256_cvtepi32_pd(q0), pio2));
+    __m256d r1 = _mm256_sub_pd(x1, _mm256_mul_pd(_mm256_cvtepi32_pd(q1), pio2));
+    __m256 r = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm256_cvtpd_ps(r0)), _mm256_cvtpd_ps(r1), 1);
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 sp = _mm256_add_ps(_mm256_set1_ps(1.0f / 362880.0f),
+                  _mm256_mul_ps(r2, _mm256_set1_ps(-1.0f / 5040.0f)));
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(1.0f / 120.0f));
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.0f / 6.0f));
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(1.0f));
+    __m256 sv = _mm256_mul_ps(r, sp);
+    __m256 cp = _mm256_add_ps(_mm256_set1_ps(1.0f / 40320.0f),
+                  _mm256_mul_ps(r2, _mm256_set1_ps(-1.0f / 720.0f)));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(1.0f / 24.0f));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-0.5f));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(1.0f));
+    __m128i one = _mm_set1_epi32(1);
+    __m128i two = _mm_set1_epi32(2);
+    __m128i swap0 = _mm_cmpeq_epi32(_mm_and_si128(q0, one), one);
+    __m128i swap1 = _mm_cmpeq_epi32(_mm_and_si128(q1, one), one);
+    __m128i neg0, neg1;
+    if (!want_cos) {
+        neg0 = _mm_cmpeq_epi32(_mm_and_si128(q0, two), two);
+        neg1 = _mm_cmpeq_epi32(_mm_and_si128(q1, two), two);
+    } else {
+        __m128i qp0 = _mm_add_epi32(q0, one);
+        __m128i qp1 = _mm_add_epi32(q1, one);
+        neg0 = _mm_cmpeq_epi32(_mm_and_si128(qp0, two), two);
+        neg1 = _mm_cmpeq_epi32(_mm_and_si128(qp1, two), two);
+    }
+    __m256 first = want_cos ? cp : sv;
+    __m256 second = want_cos ? sv : cp;
+    __m256 swapf = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(swap0)),
+        _mm_castsi128_ps(swap1), 1);
+    __m256 v = _mm256_or_ps(_mm256_and_ps(swapf, second),
+                            _mm256_andnot_ps(swapf, first));
+    __m256 negf = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(neg0)),
+        _mm_castsi128_ps(neg1), 1);
+    __m256 sign = _mm256_and_ps(negf, _mm256_set1_ps(-0.0f));
+    return _mm256_xor_ps(v, sign);
+}
+
+__attribute__((target("avx")))
+static void un_range_tr_avx(int kind, const float *va, float *vo,
+                            size_t lo, size_t hi) {
+    size_t i = lo;
+    if (kind == UN_EXP) {
+        const __m256 hi_v = _mm256_set1_ps(87.0f);
+        for (; i + 8 <= hi; i += 8) {
+            __m256 v = _mm256_loadu_ps(va + i);
+            __m256 av = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), v);
+            int mask = _mm256_movemask_ps(_mm256_cmp_ps(av, hi_v, _CMP_GE_OQ)) |
+                       _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_NEQ_UQ));
+            if (!mask) {
+                _mm256_storeu_ps(vo + i, un_exp_ps_avx(v));
+            } else {
+                for (int k = 0; k < 8; k++) vo[i + k] = expf(va[i + k]);
+            }
+        }
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            __m128 av = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+            int mask = _mm_movemask_ps(_mm_cmpge_ps(av, _mm_set1_ps(87.0f))) |
+                       _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                _mm_storeu_ps(vo + i, un_exp_ps(v));
+            } else {
+                for (int k = 0; k < 4; k++) vo[i + k] = expf(va[i + k]);
+            }
+        }
+        for (; i < hi; i++) vo[i] = expf(va[i]);
+        return;
+    }
+    if (kind == UN_SIGMOID) {
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        for (; i + 8 <= hi; i += 8) {
+            __m256 v = _mm256_loadu_ps(va + i);
+            int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_NEQ_UQ));
+            if (!mask) {
+                __m256 e = un_exp_ps_avx(_mm256_sub_ps(zero, v));
+                _mm256_storeu_ps(vo + i, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+            } else {
+                for (int k = 0; k < 8; k++)
+                    vo[i + k] = 1.0f / (1.0f + expf(-va[i + k]));
+            }
+        }
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            int mask = _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                __m128 e = un_exp_ps(_mm_sub_ps(_mm_setzero_ps(), v));
+                _mm_storeu_ps(vo + i, _mm_div_ps(_mm_set1_ps(1.0f),
+                                                 _mm_add_ps(_mm_set1_ps(1.0f), e)));
+            } else {
+                for (int k = 0; k < 4; k++)
+                    vo[i + k] = 1.0f / (1.0f + expf(-va[i + k]));
+            }
+        }
+        for (; i < hi; i++) vo[i] = 1.0f / (1.0f + expf(-va[i]));
+        return;
+    }
+    if (kind == UN_TANH) {
+        const __m256 one = _mm256_set1_ps(1.0f);
+        for (; i + 8 <= hi; i += 8) {
+            __m256 v = _mm256_loadu_ps(va + i);
+            int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_NEQ_UQ));
+            if (!mask) {
+                __m256 e = un_exp_ps_avx(_mm256_mul_ps(v, _mm256_set1_ps(2.0f)));
+                _mm256_storeu_ps(vo + i, _mm256_div_ps(_mm256_sub_ps(e, one),
+                                                       _mm256_add_ps(e, one)));
+            } else {
+                for (int k = 0; k < 8; k++) vo[i + k] = tanhf(va[i + k]);
+            }
+        }
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            int mask = _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                __m128 e = un_exp_ps(_mm_mul_ps(v, _mm_set1_ps(2.0f)));
+                _mm_storeu_ps(vo + i, _mm_div_ps(_mm_sub_ps(e, _mm_set1_ps(1.0f)),
+                                                 _mm_add_ps(e, _mm_set1_ps(1.0f))));
+            } else {
+                for (int k = 0; k < 4; k++) vo[i + k] = tanhf(va[i + k]);
+            }
+        }
+        for (; i < hi; i++) vo[i] = tanhf(va[i]);
+        return;
+    }
+    int is_cos = kind == UN_COS;
+    const __m256 limit = _mm256_set1_ps(100000.0f);
+    for (; i + 8 <= hi; i += 8) {
+        __m256 v = _mm256_loadu_ps(va + i);
+        __m256 av = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), v);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(av, limit, _CMP_GT_OQ)) |
+                   _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_NEQ_UQ));
+        if (!mask) {
+            _mm256_storeu_ps(vo + i, un_sincos_ps_avx(v, is_cos));
+        } else {
+            for (int k = 0; k < 8; k++)
+                vo[i + k] = is_cos ? cosf(va[i + k]) : sinf(va[i + k]);
+        }
+    }
+    {
+        const __m128 limit4 = _mm_set1_ps(100000.0f);
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            __m128 av = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+            int mask = _mm_movemask_ps(_mm_cmpgt_ps(av, limit4)) |
+                       _mm_movemask_ps(_mm_cmpneq_ps(v, v));
+            if (!mask) {
+                _mm_storeu_ps(vo + i, un_sincos_ps(v, is_cos));
+            } else {
+                for (int k = 0; k < 4; k++)
+                    vo[i + k] = is_cos ? cosf(va[i + k]) : sinf(va[i + k]);
+            }
+        }
+    }
+    for (; i < hi; i++) vo[i] = is_cos ? cosf(va[i]) : sinf(va[i]);
+}
 #endif
 
 // Vector sin/cos: double-precision range reduction by pi/2, then degree-9/8
@@ -269,6 +442,14 @@ static inline __m128 un_sincos_ps(__m128 x, int want_cos) {
 static void un_range(int kind, const float *va, float *vo,
                      size_t lo, size_t hi, float p) {
     size_t i = lo;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (qf_isa_at_least(QF_ISA_AVX) &&
+        (kind == UN_EXP || kind == UN_SIGMOID || kind == UN_TANH ||
+         kind == UN_SIN || kind == UN_COS)) {
+        un_range_tr_avx(kind, va, vo, lo, hi);
+        return;
+    }
+#endif
     switch (kind) {
     case UN_ERF:
 #ifdef KLLM_HAVE_AVX_KERNELS
