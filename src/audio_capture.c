@@ -290,7 +290,7 @@ int audio_vad_bounds(const short *pcm, int n, int rate,
     }
     double noise = sorted[nf / 10];
     double thr = noise * 3.0;
-    if (thr < 180.0) thr = 180.0;
+    if (thr < 100.0) thr = 100.0;
     int first = -1, last = -1;
     for (int i = 0; i < nf; i++)
         if (rms[i] > thr) { if (first < 0) first = i; last = i; }
@@ -328,11 +328,11 @@ static int record_capture(AudioCapture *cap, int rate, int max_ms,
     // A quiet close microphone can put real speech barely above the room
     // floor. Track the floor, but do not require a 3x jump over it: with the
     // old multiplier a 140 RMS room raised the gate to ~420 and clipped the
-    // first half of a normal phrase. A 250 RMS absolute floor still rejects
-    // steady hiss, a laptop fan and the short 200-350 RMS wake-up pops that
-    // used to start a turn before the user said anything.
+    // first half of a normal phrase. A 110 RMS absolute floor still rejects
+    // steady hiss and a laptop fan, while a quiet internal mic (around
+    // 150-250 RMS for speech) can arm instead of waiting forever.
     v.mult = 1.5;
-    v.abs_floor = 250.0;
+    v.abs_floor = 110.0;
     int n = 0, speech = 0, silence_ms = 0, spoke_ms = 0;
     const int quiet_start_ms = 250;
     int quiet_ms = 0;

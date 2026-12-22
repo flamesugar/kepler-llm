@@ -210,6 +210,13 @@ static void test_hands_free_text(void) {
           speech_wake_match("Кеплер, open browser", "Kepler") == 1 &&
           speech_wake_match("kepler", "кеплер") == 1,
           "wake match: configured word alone or with a request");
+    check(speech_wake_match("Теплер, проверь погоду в Омске", "кеплер") == 1 &&
+          speech_wake_match("Кэплер, привет", "кеплер") == 1 &&
+          speech_wake_match("Кеплер, привет", "кеплер") == 1 &&
+          speech_wake_strip("Теплер, проверь погоду в Омске", "кеплер") &&
+          !strcmp(speech_wake_strip("Теплер, проверь погоду в Омске", "кеплер"),
+                  "проверь погоду в Омске"),
+          "fuzzy wake keeps a one-letter ASR slip");
     check(speech_wake_match("кеплеровец тут", "кеплер") == 0 &&
           speech_wake_match("keplerovets", "кеплер") == 0 &&
           speech_wake_match("Джарвис, привет", "кеплер") == 0 &&

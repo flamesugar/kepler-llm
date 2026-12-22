@@ -632,9 +632,9 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     int wake_heard = 0, stream_failed = 0;
     char stream_err[512] = {0};
     if (wake_gated) {
-        if (rc || clip.n == 0) {
+        if (rc) {
             // Capture stopped by stop_poll (e.g. TTS finished during a
-            // barge-in listen) before any speech: do not spend a model flush.
+            // barge-in listen): do not spend a model flush.
             voice_stream_stop(&vs);
         } else if (voice_stream_finish(&vs, &stream_text, &wake_heard,
                                        stream_err, sizeof stream_err) != 0) {
@@ -644,20 +644,29 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         voice_stream_stop(&vs);
     }
     audio_capture_close(cap);
-    if (rc || clip.n == 0) {
-        free(stream_text);
-        if (rc && failed) *failed = 1;
-        else if (!quiet_idle)
-            chat_log(ru ? "[voice: речь не обнаружена]\n"
-                        : "[voice: no speech detected]\n");
-        audio_clip_free(&clip);
-        return NULL;
-    }
     if (wake_gated && !stream_failed) {
+        // The streaming worker already heard every captured block, including
+        // a quiet phrase that never tripped the energy VAD (clip.n == 0).
+        // Use its final transcript instead of discarding it on a silent
+        // 20 s window; an idle window has no text and stays quiet.
+        const int had_audio = clip.n > 0 || (stream_text && *stream_text);
+        const char *vdbg = getenv("KEPLER_VOICE_DEBUG");
+        if (vdbg && *vdbg && *vdbg != '0') {
+            if (clip.n > 0)
+                audio_write_wav("/tmp/opencode/kepler-voice-debug.wav",
+                                clip.pcm, clip.n, 16000);
+            chat_log("[voice: debug heard=\"%s\" wake=%d]\n",
+                     stream_text ? stream_text : "(null)", wake_heard);
+        }
         audio_clip_free(&clip);
+        if (rc) {
+            free(stream_text);
+            if (failed) *failed = 1;
+            return NULL;
+        }
         if (!wake_heard) {
             free(stream_text);
-            if (wake_missed) *wake_missed = 1;
+            if (wake_missed && had_audio) *wake_missed = 1;
             return NULL;
         }
         if (!stream_text || !*stream_text) {
@@ -668,6 +677,15 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         }
         chat_log("[voice: %s]\n", stream_text);
         return stream_text;
+    }
+    if (rc || clip.n == 0) {
+        free(stream_text);
+        if (rc && failed) *failed = 1;
+        else if (!quiet_idle)
+            chat_log(ru ? "[voice: речь не обнаружена]\n"
+                        : "[voice: no speech detected]\n");
+        audio_clip_free(&clip);
+        return NULL;
     }
     if (stream_failed) {
         chat_log(ru ? "[voice: потоковый ASR: %s; полный проход]\n"

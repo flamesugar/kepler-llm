@@ -663,36 +663,102 @@ static int wake_boundary(const unsigned char *p) {
     return 1;
 }
 
-// True when folded `text` starts with folded `word` on a word boundary.
-static int wake_prefix(const char *folded, const char *word) {
-    size_t n = strlen(word);
-    if (n == 0 || strncmp(folded, word, n)) return 0;
-    return wake_boundary((const unsigned char *)folded + n);
+// Byte length of the leading word in folded text (punctuation/space ends it).
+static size_t folded_token_len(const char *s) {
+    size_t i = 0;
+    while (s[i]) {
+        unsigned char c = (unsigned char)s[i];
+        if (wake_boundary((const unsigned char *)s + i)) break;
+        i += c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 :
+             (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 1;
+    }
+    return i;
 }
 
-// Byte length in `s` of the prefix whose canonical wake form is exactly
-// `canon`. Latin-to-Cyrillic mapping changes byte length ("Kepler" is 6 bytes
-// but canonical "кеплер" is 12), so the cut cannot reuse the folded length.
-static size_t wake_consume_len(const char *s, const char *canon) {
+static int wake_cp_len(unsigned char c) {
+    return c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 :
+           (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 1;
+}
+
+// UTF-8 codepoints of a short folded token.
+static int wake_codepoints(const char *s, size_t n, int *out, int max) {
+    int k = 0;
+    for (size_t i = 0; i < n && k < max; ) {
+        unsigned char c = (unsigned char)s[i];
+        int l = wake_cp_len(c);
+        if (i + (size_t)l > n) l = (int)(n - i);
+        unsigned cp = l == 1 ? c :
+                      l == 2 ? ((unsigned)(c & 0x1f) << 6) |
+                               ((unsigned char)s[i + 1] & 0x3f) : 0;
+        out[k++] = (int)cp;
+        i += (size_t)l;
+    }
+    return k;
+}
+
+// Levenshtein distance <= 1 between short folded words. Speech recognition
+// often substitutes one consonant ("Кеплер" -> "Теплер" or "Чеплер");
+// accepting one edit keeps the wake word usable without matching a
+// longer unrelated word. Words shorter than four letters require an exact
+// match to avoid false wakes.
+static int wake_close1(const char *a, size_t an, const char *b, size_t bn) {
+    int ca[32], cb[32];
+    int na = wake_codepoints(a, an, ca, 32);
+    int nb = wake_codepoints(b, bn, cb, 32);
+    if (na < 4 || nb < 4 || na == 0 || nb == 0) return 0;
+    int d = na - nb;
+    if (d < -1 || d > 1) return 0;
+    int prev[33], cur[33];
+    for (int j = 0; j <= nb; j++) prev[j] = j;
+    for (int i = 1; i <= na; i++) {
+        cur[0] = i;
+        for (int j = 1; j <= nb; j++) {
+            int cost = ca[i - 1] == cb[j - 1] ? 0 : 1;
+            int v = prev[j - 1] + cost;
+            if (prev[j] + 1 < v) v = prev[j] + 1;
+            if (cur[j - 1] + 1 < v) v = cur[j - 1] + 1;
+            cur[j] = v;
+        }
+        for (int j = 0; j <= nb; j++) prev[j] = cur[j];
+    }
+    return prev[nb] <= 1;
+}
+
+// True when folded `text` starts with folded `word` on a word boundary.
+static int wake_prefix(const char *folded, const char *word, int fuzzy) {
+    size_t n = strlen(word);
+    if (n == 0) return 0;
+    if (!strncmp(folded, word, n) && wake_boundary((const unsigned char *)folded + n))
+        return 1;
+    if (!fuzzy) return 0;
+    size_t tl = folded_token_len(folded);
+    return tl > 0 && wake_close1(folded, tl, word, n);
+}
+
+// Byte length in `s` of the prefix whose canonical wake form matches `canon`.
+// Latin-to-Cyrillic mapping changes byte length ("Kepler" is 6 bytes but
+// canonical "кеплер" is 12), so the cut cannot reuse the folded length.
+static size_t wake_consume_len(const char *s, const char *canon, int fuzzy) {
     size_t target = strlen(canon);
     if (!s || !*s || !target) return 0;
     for (size_t i = 0; s[i]; ) {
         unsigned char c = (unsigned char)s[i];
-        size_t l = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 :
-                   (c >> 4) == 0xe ? 3 : (c >> 3) == 0x1e ? 4 : 1;
-        i += l;
+        i += wake_cp_len(c);
         if (i > 128) return 0;               // a wake word is short
+        if (s[i] && !wake_boundary((const unsigned char *)s + i)) continue;
         char sub[129];
         if (i >= sizeof sub) return 0;
         memcpy(sub, s, i);
         sub[i] = 0;
         Buf f = {0};
         fold_wake_utf8(sub, &f);
-        if (!f.p || f.n > target) { free(f.p); return 0; }
-        if (memcmp(f.p, canon, f.n)) { free(f.p); return 0; }
-        int exact = f.n == target;
+        if (!f.p || f.n < target - 4 || f.n > target + 4) { free(f.p); continue; }
+        int exact = f.n == target && !memcmp(f.p, canon, target);
+        if (exact || (fuzzy && wake_close1(f.p, f.n, canon, target))) {
+            free(f.p);
+            return i;
+        }
         free(f.p);
-        if (exact) return i;
     }
     return 0;
 }
@@ -708,8 +774,8 @@ char *speech_wake_strip(const char *text, const char *wake) {
     if (wake && *wake) {
         Buf wf = {0};
         fold_wake_utf8(skip_voice_space(wake), &wf);
-        int hit = wf.p && wake_prefix(folded.p, wf.p);
-        if (hit) cut = wake_consume_len(s, wf.p);
+        int hit = wf.p && wake_prefix(folded.p, wf.p, 1);
+        if (hit) cut = wake_consume_len(s, wf.p, 1);
         free(wf.p);
         if (!hit || !cut) { free(folded.p); return NULL; }
     } else {
@@ -719,8 +785,8 @@ char *speech_wake_strip(const char *text, const char *wake) {
         for (size_t i = 0; i < sizeof builtins / sizeof builtins[0]; i++) {
             Buf bf = {0};
             fold_wake_utf8(builtins[i], &bf);
-            if (bf.p && bf.n && wake_prefix(folded.p, bf.p)) {
-                cut = wake_consume_len(s, bf.p);
+            if (bf.p && bf.n && wake_prefix(folded.p, bf.p, 1)) {
+                cut = wake_consume_len(s, bf.p, 1);
                 free(bf.p);
                 if (cut) break;
             } else {
@@ -742,7 +808,7 @@ int speech_wake_match(const char *text, const char *wake) {
     Buf folded = {0}, wf = {0};
     fold_wake_utf8(s, &folded);
     fold_wake_utf8(skip_voice_space(wake), &wf);
-    int hit = folded.p && wf.p && wake_prefix(folded.p, wf.p);
+    int hit = folded.p && wf.p && wake_prefix(folded.p, wf.p, 1);
     free(folded.p);
     free(wf.p);
     return hit;
