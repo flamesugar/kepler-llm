@@ -353,9 +353,10 @@ int ox_exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 typedef struct {
     const void *a;
     void *o;
-    int rows, cols, batches, col_tiles, nt;
+    int rows, cols, batches, col_tiles, row_tiles, nt;
     int to_double;
 } TrCastJob;
+#define TRCAST_RB 256
 
 #ifdef TR_HAVE_AVX
 __attribute__((target("avx")))
@@ -459,25 +460,31 @@ static void trcast_tile_scalar(const TrCastJob *j, int b, int i0, int j0) {
 
 static void trcast_worker(void *arg, int id) {
     const TrCastJob *j = arg;
-    int tasks = j->batches * j->col_tiles;
+    int tasks = j->batches * j->col_tiles * j->row_tiles;
 #ifdef TR_HAVE_AVX
     if (qf_isa_at_least(QF_ISA_AVX)) {
         for (int t = id; t < tasks; t += j->nt) {
-            int b = t / j->col_tiles;
-            int j0 = (t % j->col_tiles) * TR2_B;
-            for (int i0 = 0; i0 < j->rows; i0 += TR2_B) {
-                if (j->to_double) trcast_tile_f32_f64(j, b, i0, j0);
-                else trcast_tile_f64_f32(j, b, i0, j0);
+            int b = t / (j->col_tiles * j->row_tiles);
+            int r = t % (j->col_tiles * j->row_tiles);
+            int j0 = (r / j->row_tiles) * TR2_B;
+            int i0 = (r % j->row_tiles) * TRCAST_RB;
+            int i1 = i0 + TRCAST_RB < j->rows ? i0 + TRCAST_RB : j->rows;
+            for (int i = i0; i < i1; i += TR2_B) {
+                if (j->to_double) trcast_tile_f32_f64(j, b, i, j0);
+                else trcast_tile_f64_f32(j, b, i, j0);
             }
         }
         return;
     }
 #endif
     for (int t = id; t < tasks; t += j->nt) {
-        int b = t / j->col_tiles;
-        int j0 = (t % j->col_tiles) * TR2_B;
-        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
-            trcast_tile_scalar(j, b, i0, j0);
+        int b = t / (j->col_tiles * j->row_tiles);
+        int r = t % (j->col_tiles * j->row_tiles);
+        int j0 = (r / j->row_tiles) * TR2_B;
+        int i0 = (r % j->row_tiles) * TRCAST_RB;
+        int i1 = i0 + TRCAST_RB < j->rows ? i0 + TRCAST_RB : j->rows;
+        for (int i = i0; i < i1; i += TR2_B)
+            trcast_tile_scalar(j, b, i, j0);
     }
 }
 
@@ -818,6 +825,7 @@ int ox_exec_transpose_cast(OnnxExec *x, const OnnxNode *tr, const OnnxNode *cast
     TrCastJob j = { .a = a->data, .o = o->data, .rows = r2, .cols = c2,
                     .batches = batches,
                     .col_tiles = (c2 + TR2_B - 1) / TR2_B,
+                    .row_tiles = (r2 + TRCAST_RB - 1) / TRCAST_RB,
                     .nt = nt, .to_double = to_double };
     par_run(nt, trcast_worker, &j);
     if (ox_map_put(x, cast->outputs[0], o)) {

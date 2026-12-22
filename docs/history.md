@@ -4,6 +4,14 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Балансировка задач Transpose+Cast по строкам
+
+- `src/onnx_exec_cpu_shape.c`: задачи Transpose+Cast теперь режутся и по
+  строкам (блоки по 256 строк) в дополнение к колонкам, чтобы 9 колоночных
+  тайлов равномерно ложились на 4 потока; для iSTFT-узлов 225/227
+  ~4,0→~3,05 мс каждый. Побитовое совпадение сохранено, `make test-fast`
+  70/70, `test_onnx_exec`, строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн Expand→Transpose→Col2Im для нормировки окна iSTFT
 
 - `src/onnx_exec_cpu_shape.c`, `src/onnx_exec.c`: развёрнутое окно `pow[k]`
