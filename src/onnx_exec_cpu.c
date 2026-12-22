@@ -273,6 +273,57 @@ static inline __m256 un_sincos_ps_avx(__m256 x, int want_cos) {
 }
 
 __attribute__((target("avx")))
+static inline void un_sincos2_ps_avx(__m256 x, __m256 *out_cos, __m256 *out_sin) {
+    const __m256d pio2 = _mm256_set1_pd(1.57079632679489661923);
+    const __m256d invpio2 = _mm256_set1_pd(0.63661977236758134308);
+    __m256d x0 = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
+    __m256d x1 = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
+    __m128i q0 = _mm256_cvtpd_epi32(_mm256_mul_pd(x0, invpio2));
+    __m128i q1 = _mm256_cvtpd_epi32(_mm256_mul_pd(x1, invpio2));
+    __m256d r0 = _mm256_sub_pd(x0, _mm256_mul_pd(_mm256_cvtepi32_pd(q0), pio2));
+    __m256d r1 = _mm256_sub_pd(x1, _mm256_mul_pd(_mm256_cvtepi32_pd(q1), pio2));
+    __m256 r = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm256_cvtpd_ps(r0)), _mm256_cvtpd_ps(r1), 1);
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 sp = _mm256_add_ps(_mm256_set1_ps(1.0f / 362880.0f),
+                  _mm256_mul_ps(r2, _mm256_set1_ps(-1.0f / 5040.0f)));
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(1.0f / 120.0f));
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.0f / 6.0f));
+    sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(1.0f));
+    __m256 sv = _mm256_mul_ps(r, sp);
+    __m256 cp = _mm256_add_ps(_mm256_set1_ps(1.0f / 40320.0f),
+                  _mm256_mul_ps(r2, _mm256_set1_ps(-1.0f / 720.0f)));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(1.0f / 24.0f));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-0.5f));
+    cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(1.0f));
+    __m128i one = _mm_set1_epi32(1);
+    __m128i two = _mm_set1_epi32(2);
+    __m128i swap0 = _mm_cmpeq_epi32(_mm_and_si128(q0, one), one);
+    __m128i swap1 = _mm_cmpeq_epi32(_mm_and_si128(q1, one), one);
+    __m128i sneg0 = _mm_cmpeq_epi32(_mm_and_si128(q0, two), two);
+    __m128i sneg1 = _mm_cmpeq_epi32(_mm_and_si128(q1, two), two);
+    __m128i qp0 = _mm_add_epi32(q0, one);
+    __m128i qp1 = _mm_add_epi32(q1, one);
+    __m128i cneg0 = _mm_cmpeq_epi32(_mm_and_si128(qp0, two), two);
+    __m128i cneg1 = _mm_cmpeq_epi32(_mm_and_si128(qp1, two), two);
+    __m256 swapf = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(swap0)),
+        _mm_castsi128_ps(swap1), 1);
+    __m256 vsin = _mm256_or_ps(_mm256_and_ps(swapf, cp),
+                               _mm256_andnot_ps(swapf, sv));
+    __m256 vcos = _mm256_or_ps(_mm256_and_ps(swapf, sv),
+                               _mm256_andnot_ps(swapf, cp));
+    __m256 snegf = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(sneg0)),
+        _mm_castsi128_ps(sneg1), 1);
+    __m256 cnegf = _mm256_insertf128_ps(
+        _mm256_castps128_ps256(_mm_castsi128_ps(cneg0)),
+        _mm_castsi128_ps(cneg1), 1);
+    *out_sin = _mm256_xor_ps(vsin, _mm256_and_ps(snegf, _mm256_set1_ps(-0.0f)));
+    *out_cos = _mm256_xor_ps(vcos, _mm256_and_ps(cnegf, _mm256_set1_ps(-0.0f)));
+}
+
+__attribute__((target("avx")))
 static void un_range_tr_avx(int kind, const float *va, float *vo,
                             size_t lo, size_t hi) {
     size_t i = lo;
@@ -3219,6 +3270,348 @@ static void dft_matmul_rows(const double *A, int M, double *O,
                  .ctx = c, .kind = kind };
     par_run(M, dft_worker, &j);
     free(scratch);
+}
+
+// ---- fused iSTFT prep (15 nodes) ------------------------------------------
+//
+// Transpose -> Split -> Exp -> Clip -> Cos/Sin -> complex mirror + concat.
+// The source is the f32 [1,F,2H] linear projection; its two halves become
+// magnitude (exp/clip) and phase (cos/sin), and the mirrored real/imaginary
+// buffers [1,2H-2,F] are written directly without intermediate tensors.
+
+int ox_istft_prep_supported(OnnxExec *x, const OnnxNode *const *ns) {
+    static const char *const ops[15] = {
+        "Transpose", "Split", "Exp", "Clip", "Cos", "Sin", "Mul", "Mul",
+        "Slice", "Slice", "Concat", "Slice", "Slice", "Neg", "Concat"
+    };
+    for (int i = 0; i < 15; i++) {
+        if (!ns[i] || !ns[i]->op_type || strcmp(ns[i]->op_type, ops[i]))
+            return 0;
+        if (ns[i]->n_outputs < 1 || !ns[i]->outputs[0]) return 0;
+    }
+    const OnnxNode *tr = ns[0], *sp = ns[1], *ex = ns[2], *cl = ns[3];
+    const OnnxNode *co = ns[4], *si = ns[5], *m0 = ns[6], *m1 = ns[7];
+    const OnnxNode *s0 = ns[8], *f0 = ns[9], *c0 = ns[10];
+    const OnnxNode *s1 = ns[11], *f1 = ns[12], *ng = ns[13], *c1 = ns[14];
+    if (tr->n_inputs != 1 || !tr->inputs[0] || !tr->inputs[0][0] ||
+        sp->n_inputs != 1 || !sp->inputs[0] || !sp->inputs[1] ||
+        sp->n_outputs != 2 || !sp->outputs[0] || !sp->outputs[1] ||
+        ex->n_inputs != 1 || !ex->inputs[0] ||
+        cl->n_inputs < 2 || !cl->inputs[0] ||
+        co->n_inputs != 1 || !co->inputs[0] ||
+        si->n_inputs != 1 || !si->inputs[0] ||
+        m0->n_inputs != 2 || !m0->inputs[0] || !m0->inputs[1] ||
+        m1->n_inputs != 2 || !m1->inputs[0] || !m1->inputs[1] ||
+        s0->n_inputs != 5 || f0->n_inputs != 5 || c0->n_inputs != 2 ||
+        s1->n_inputs != 5 || f1->n_inputs != 5 || ng->n_inputs != 1 ||
+        c1->n_inputs != 2)
+        return 0;
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    if (!pa || pa->n_ints != 3 || pa->ints[0] != 0 || pa->ints[1] != 2 ||
+        pa->ints[2] != 1)
+        return 0;
+    int64_t axis = 0;
+    if (!ox_attr_i(sp, "axis", &axis) || axis != 1) return 0;
+    if (strcmp(sp->inputs[0], tr->outputs[0]) ||
+        strcmp(ex->inputs[0], sp->outputs[0]) ||
+        strcmp(cl->inputs[0], ex->outputs[0]) ||
+        strcmp(co->inputs[0], sp->outputs[1]) ||
+        strcmp(si->inputs[0], sp->outputs[1]) ||
+        strcmp(m0->inputs[0], cl->outputs[0]) ||
+        strcmp(m0->inputs[1], co->outputs[0]) ||
+        strcmp(m1->inputs[0], cl->outputs[0]) ||
+        strcmp(m1->inputs[1], si->outputs[0]))
+        return 0;
+    if (!s0->inputs[0] || strcmp(s0->inputs[0], m0->outputs[0]) ||
+        !f0->inputs[0] || strcmp(f0->inputs[0], s0->outputs[0]) ||
+        !c0->inputs[0] || strcmp(c0->inputs[0], m0->outputs[0]) ||
+        !c0->inputs[1] || strcmp(c0->inputs[1], f0->outputs[0]) ||
+        !s1->inputs[0] || strcmp(s1->inputs[0], m1->outputs[0]) ||
+        !f1->inputs[0] || strcmp(f1->inputs[0], s1->outputs[0]) ||
+        !ng->inputs[0] || strcmp(ng->inputs[0], f1->outputs[0]) ||
+        !c1->inputs[0] || strcmp(c1->inputs[0], m1->outputs[0]) ||
+        !c1->inputs[1] || strcmp(c1->inputs[1], ng->outputs[0]))
+        return 0;
+    if (!slice_forward1(x, s0) || !slice_reverse1(x, f0) ||
+        !slice_forward1(x, s1) || !slice_reverse1(x, f1))
+        return 0;
+    int64_t ax0 = 0, ax1 = 0;
+    ox_attr_i(c0, "axis", &ax0);
+    ox_attr_i(c1, "axis", &ax1);
+    if (ax0 != 1 || ax1 != 1) return 0;
+    if (cl->inputs[1] && cl->inputs[1][0]) return 0; // no min clamp
+    const char *himax = cl->n_inputs > 2 ? cl->inputs[2] : NULL;
+    if (!himax || !himax[0]) return 0;
+    Entry *ae = ox_map_find(x, tr->inputs[0]);
+    Entry *he = ox_map_find(x, himax);
+    if (!ae || !he || !ae->t || !he->t || !ae->t->data || !he->t->data)
+        return 0;
+    const OtTensor *a = ae->t, *ht = he->t;
+    if (a->dtype != ONNX_FLOAT || a->ndim != 3 || a->dim[0] != 1)
+        return 0;
+    if (ht->dtype != ONNX_FLOAT || ht->nelem != 1) return 0;
+    int64_t F = a->dim[1], K = a->dim[2];
+    if (F <= 0 || K < 6 || K > 0x7fffffff || (K & 1)) return 0;
+    return 1;
+}
+
+typedef struct {
+    const float *a;
+    float *oa, *ob;
+    int F, K, H, out_rows, chunk;
+    size_t ntotal;
+    float himax;
+} IstftPrepJob;
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static inline void istft_prep_group(__m256 vx0, __m256 vx1, float himax,
+                                    __m256 *out_re, __m256 *out_im) {
+    const __m256 vhi = _mm256_set1_ps(himax);
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+    const __m256 hi87 = _mm256_set1_ps(87.0f);
+    const __m256 lim = _mm256_set1_ps(100000.0f);
+    __m256 ve;
+    __m256 av0 = _mm256_andnot_ps(signmask, vx0);
+    int mask0 = _mm256_movemask_ps(_mm256_cmp_ps(av0, hi87, _CMP_GE_OQ)) |
+                _mm256_movemask_ps(_mm256_cmp_ps(vx0, vx0, _CMP_NEQ_UQ));
+    if (!mask0) {
+        ve = un_exp_ps_avx(vx0);
+    } else {
+        float x0[8], e[8];
+        _mm256_storeu_ps(x0, vx0);
+        for (int q = 0; q < 8; q++) e[q] = expf(x0[q]);
+        ve = _mm256_loadu_ps(e);
+    }
+    __m256 gt = _mm256_cmp_ps(ve, vhi, _CMP_GT_OQ);
+    ve = _mm256_blendv_ps(ve, vhi, gt);
+    __m256 vco, vsi;
+    __m256 av1 = _mm256_andnot_ps(signmask, vx1);
+    int mask1 = _mm256_movemask_ps(_mm256_cmp_ps(av1, lim, _CMP_GT_OQ)) |
+                _mm256_movemask_ps(_mm256_cmp_ps(vx1, vx1, _CMP_NEQ_UQ));
+    if (!mask1) {
+        un_sincos2_ps_avx(vx1, &vco, &vsi);
+    } else {
+        float x1[8], c[8], sn[8];
+        _mm256_storeu_ps(x1, vx1);
+        for (int q = 0; q < 8; q++) {
+            c[q] = cosf(x1[q]);
+            sn[q] = sinf(x1[q]);
+        }
+        vco = _mm256_loadu_ps(c);
+        vsi = _mm256_loadu_ps(sn);
+    }
+    *out_re = _mm256_mul_ps(ve, vco);
+    *out_im = _mm256_mul_ps(ve, vsi);
+}
+
+__attribute__((target("avx")))
+static inline void istft_prep_store8(float *oa, float *ob,
+                                     int F, int H, int out_rows,
+                                     size_t idx, __m256 vr, __m256 vi) {
+    float re[8], im[8];
+    _mm256_storeu_ps(re, vr);
+    _mm256_storeu_ps(im, vi);
+    int r = (int)(idx / (size_t)F);
+    int f = (int)(idx % (size_t)F);
+    for (int q = 0; q < 8; q++) {
+        while (f >= F) { f -= F; r++; }
+        size_t pos = (size_t)r * F + (size_t)f;
+        oa[pos] = re[q];
+        ob[pos] = im[q];
+        if (r >= 1 && r <= H - 2) {
+            size_t mpos = (size_t)(out_rows - r) * F + (size_t)f;
+            oa[mpos] = re[q];
+            ob[mpos] = -im[q];
+        }
+        f++;
+    }
+}
+
+__attribute__((target("avx")))
+static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
+                                        int r, int f, size_t idx) {
+    const int F = j->F, K = j->K, H = j->H, out_rows = j->out_rows;
+    float x0[8], x1[8];
+    int rr = r, ff = f;
+    for (int q = 0; q < 8; q++) {
+        while (ff >= F) { ff -= F; rr++; }
+        const float *row = j->a + (size_t)ff * K;
+        x0[q] = row[rr];
+        x1[q] = row[H + rr];
+        ff++;
+    }
+    __m256 vr, vi;
+    istft_prep_group(_mm256_loadu_ps(x0), _mm256_loadu_ps(x1), j->himax,
+                     &vr, &vi);
+    if (f + 8 <= F) {
+        size_t pos = (size_t)r * F + (size_t)f;
+        _mm256_storeu_ps(j->oa + pos, vr);
+        _mm256_storeu_ps(j->ob + pos, vi);
+        if (r >= 1 && r <= H - 2) {
+            size_t mpos = (size_t)(out_rows - r) * F + (size_t)f;
+            _mm256_storeu_ps(j->oa + mpos, vr);
+            _mm256_storeu_ps(j->ob + mpos,
+                             _mm256_xor_ps(vi, _mm256_set1_ps(-0.0f)));
+        }
+    } else {
+        istft_prep_store8(j->oa, j->ob, F, H, out_rows, idx, vr, vi);
+    }
+}
+#endif
+
+
+
+static void istft_prep_worker(void *arg, int task) {
+    const IstftPrepJob *j = arg;
+    const int F = j->F, K = j->K, H = j->H, out_rows = j->out_rows;
+    size_t lo = (size_t)task * (size_t)j->chunk;
+    size_t hi = lo + (size_t)j->chunk;
+    if (hi > j->ntotal) hi = j->ntotal;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        int r = (int)(lo / (size_t)F);
+        int f = (int)(lo % (size_t)F);
+        size_t idx = lo;
+        for (; idx + 8 <= hi; idx += 8) {
+            istft_prep_chunk_avx(j, r, f, idx);
+            f += 8;
+            while (f >= F) { f -= F; r++; }
+        }
+        if (idx + 4 <= hi) {
+            float x0[4], x1[4];
+            int rr = r, ff = f;
+            for (int q = 0; q < 4; q++) {
+                while (ff >= F) { ff -= F; rr++; }
+                const float *row = j->a + (size_t)ff * K;
+                x0[q] = row[rr];
+                x1[q] = row[H + rr];
+                ff++;
+            }
+            __m128 vx0 = _mm_loadu_ps(x0), vx1 = _mm_loadu_ps(x1);
+            const __m128 hi87 = _mm_set1_ps(87.0f);
+            const __m128 lim = _mm_set1_ps(100000.0f);
+            __m128 av0 = _mm_andnot_ps(_mm_set1_ps(-0.0f), vx0);
+            int m0 = _mm_movemask_ps(_mm_cmpge_ps(av0, hi87)) |
+                     _mm_movemask_ps(_mm_cmpneq_ps(vx0, vx0));
+            __m128 ve = m0 ? _mm_loadu_ps((const float[4]){ expf(x0[0]),
+                expf(x0[1]), expf(x0[2]), expf(x0[3]) }) : un_exp_ps(vx0);
+            __m128 vhi = _mm_set1_ps(j->himax);
+            ve = _mm_blendv_ps(ve, vhi, _mm_cmpgt_ps(ve, vhi));
+            __m128 av1 = _mm_andnot_ps(_mm_set1_ps(-0.0f), vx1);
+            int m1 = _mm_movemask_ps(_mm_cmpgt_ps(av1, lim)) |
+                     _mm_movemask_ps(_mm_cmpneq_ps(vx1, vx1));
+            __m128 vco, vsi;
+            float c[4], sn[4];
+            if (!m1) {
+                vco = un_sincos_ps(vx1, 1);
+                vsi = un_sincos_ps(vx1, 0);
+            } else {
+                for (int q = 0; q < 4; q++) {
+                    c[q] = cosf(x1[q]);
+                    sn[q] = sinf(x1[q]);
+                }
+                vco = _mm_loadu_ps(c);
+                vsi = _mm_loadu_ps(sn);
+            }
+            float re[4], im[4];
+            _mm_storeu_ps(re, _mm_mul_ps(ve, vco));
+            _mm_storeu_ps(im, _mm_mul_ps(ve, vsi));
+            rr = r; ff = f;
+            for (int q = 0; q < 4; q++) {
+                while (ff >= F) { ff -= F; rr++; }
+                size_t pos = (size_t)rr * F + (size_t)ff;
+                j->oa[pos] = re[q];
+                j->ob[pos] = im[q];
+                if (rr >= 1 && rr <= H - 2) {
+                    size_t mpos = (size_t)(out_rows - rr) * F + (size_t)ff;
+                    j->oa[mpos] = re[q];
+                    j->ob[mpos] = -im[q];
+                }
+                ff++;
+            }
+            f += 4;
+            while (f >= F) { f -= F; r++; }
+            idx += 4;
+        }
+        for (; idx < hi; idx++) {
+            const float *row = j->a + (size_t)f * K;
+            float ev = expf(row[r]);
+            if (ev > j->himax) ev = j->himax;
+            float re = ev * cosf(row[H + r]);
+            float im = ev * sinf(row[H + r]);
+            size_t pos = (size_t)r * F + (size_t)f;
+            j->oa[pos] = re;
+            j->ob[pos] = im;
+            if (r >= 1 && r <= H - 2) {
+                size_t mpos = (size_t)(out_rows - r) * F + (size_t)f;
+                j->oa[mpos] = re;
+                j->ob[mpos] = -im;
+            }
+            f++;
+            if (f >= F) { f -= F; r++; }
+        }
+        return;
+    }
+#endif
+    for (size_t i = lo; i < hi; i++) {
+        int r = (int)(i / (size_t)F);
+        int f = (int)(i % (size_t)F);
+        const float *row = j->a + (size_t)f * K;
+        float vc = expf(row[r]);
+        if (vc > j->himax) vc = j->himax;
+        float vr = vc * cosf(row[H + r]);
+        float vi = vc * sinf(row[H + r]);
+        j->oa[(size_t)r * F + f] = vr;
+        j->ob[(size_t)r * F + f] = vi;
+        if (r >= 1 && r <= H - 2) {
+            j->oa[(size_t)(out_rows - r) * F + f] = vr;
+            j->ob[(size_t)(out_rows - r) * F + f] = -vi;
+        }
+    }
+}
+
+int ox_exec_istft_prep(OnnxExec *x, const OnnxNode *const *ns,
+                       char *err, size_t cap) {
+    const OnnxNode *tr = ns[0], *cl = ns[3], *c0 = ns[10], *c1 = ns[14];
+    const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;
+    const OtTensor *ht = ox_map_find(x, cl->inputs[2])->t;
+    int64_t F = a->dim[1], K = a->dim[2];
+    int H = (int)(K / 2);
+    int out_rows = 2 * H - 2;
+    int64_t od[3] = { 1, out_rows, F };
+    OtTensor *oa = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    OtTensor *ob = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    if (!oa || !ob) {
+        if (oa) ox_ot_release(oa);
+        if (ob) ox_ot_release(ob);
+        return ox_fail(err, cap, "out of memory");
+    }
+    size_t ntotal = (size_t)H * (size_t)F;
+    int nt = par_threads();
+    if (nt < 1) nt = 1;
+    size_t chunk = (ntotal + (size_t)nt - 1) / (size_t)nt;
+    int tasks = (int)((ntotal + chunk - 1) / chunk);
+    if (tasks < 1) tasks = 1;
+    IstftPrepJob j = { .a = (const float *)a->data,
+                       .oa = (float *)oa->data, .ob = (float *)ob->data,
+                       .F = (int)F, .K = (int)K, .H = H,
+                       .out_rows = out_rows,
+                       .chunk = (int)chunk, .ntotal = ntotal,
+                       .himax = fp(ht)[0] };
+    par_run(tasks, istft_prep_worker, &j);
+    if (ox_map_put(x, c0->outputs[0], oa)) {
+        ox_ot_release(oa);
+        ox_ot_release(ob);
+        return ox_fail(err, cap, "out of memory");
+    }
+    if (ox_map_put(x, c1->outputs[0], ob)) {
+        ox_map_remove(x, c0->outputs[0]);
+        ox_ot_release(oa);
+        ox_ot_release(ob);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
 }
 
 // ---- fused iSTFT DFT tail (10 nodes) --------------------------------------

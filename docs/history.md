@@ -4,6 +4,20 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Подготовка iSTFT слита в один проход IstftPrep
+
+- `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: 15 узлов iSTFT
+  (`Transpose, Split, Exp, Clip, Cos, Sin, 2 Mul, Slice/Slice/Concat` для
+  real и `Slice/Slice/Neg/Concat` для imag) слиты в `IstftPrep`. Он читает
+  линейную проекцию `[1,F,2H]`, сразу считает `exp(clip())` и `cos/sin`
+  AVX-циклом по 8 кадров и пишет сразу два зеркальных буфера `[1,2H-2,F]`
+  без промежуточных транспонирований и копий; границы 8/4/скалярных
+  хвостов совпадают с прежним разбиением unary-воркеров, поэтому waveform
+  побитово совпадает с эталоном при 4 потоках. На профиле подготовка
+  ~6,8 мс вместо ~7,5 мс у цепочки узлов, и несколько промежуточных буферов.
+  Проверки: `test_onnx_exec`, `make test-fast`, строгий `-Werror
+  -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Оконная Mul iSTFT слита в DFT-хвост
 
 - `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: в `IstftDft` добавлен 11-й узел

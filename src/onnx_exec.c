@@ -1279,6 +1279,69 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 continue;
             }
         }
+        // Fuse the iSTFT prep chain: Transpose -> Split -> Exp -> Clip ->
+        // Cos/Sin -> complex mirror/concat. Writes the two real/imaginary
+        // f32 buffers for IstftDft without intermediates.
+        if (!x->accel && !getenv("OX_DUMP") && i + 14 < x->range_last) {
+            const OnnxNode *pn[15];
+            int ok = 1;
+            for (int q = 0; q < 15; q++) pn[q] = &x->m->nodes[i + q];
+            for (int q = 0; q < 15 && ok; q++) {
+                if (pn[q]->n_outputs < 1) { ok = 0; break; }
+                for (int o = 0; o < pn[q]->n_outputs; o++) {
+                    const char *on = pn[q]->outputs[o];
+                    if (!on || ox_map_find(x, on)) { ok = 0; break; }
+                    int internal = 0;
+                    for (int aa = 0; aa < 15; aa++)
+                        for (int bb = 0; bb < pn[aa]->n_inputs; bb++)
+                            if (pn[aa]->inputs[bb] &&
+                                !strcmp(pn[aa]->inputs[bb], on))
+                                internal++;
+                    if (q == 10 || q == 14) {
+                        if (internal != 0) ok = 0;
+                    } else if (internal < 1 ||
+                               internal != planned_use_count(x, on)) {
+                        ok = 0;
+                    }
+                    if (!ok) break;
+                }
+            }
+            if (ok && ox_istft_prep_supported(x, pn)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = pn[14]->name ? strdup(pn[14]->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_istft_prep(x, pn, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (IstftPrep): %s",
+                                   i, msg);
+                for (int q = 0; q < 15; q++) release_inputs(x, pn[q]);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "IstftPrep";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, pn[14]->name ? pn[14]->name : "?",
+                                dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 14;
+                continue;
+            }
+        }
         // Fuse the iSTFT DFT tail: Transpose, Cast, Transpose, Cast,
         // MatMul, MatMul, Sub, Div, Transpose, Cast, Mul(window). The two
         // MatMuls are recognised DFT matrices; evaluate them as vectorised
