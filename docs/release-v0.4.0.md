@@ -103,6 +103,9 @@ notes are intentional for this release.
 - Host-RAM streaming reuses host weights instead of allocating pinned slabs
   and defers host release until the GPU plan succeeds.
 - Vision fixes for the Qwen3.5-VL GPU tower and batched image prefill.
+- Phase-2 paged/batched KV (`KLLM_PAGED=1`): shared page arenas for forked
+  and batched sessions, copy-on-write page tables, per-session sequence
+  tables, and B>1 paged prefill/decode (`rt_session_fork`, `rt_batch_*`).
 - `install.sh` replaces installed binaries atomically during updates.
 
 ## Verification
@@ -150,6 +153,8 @@ Model assets for voice/vision are documented in `docs/kepler-cli.md` and
   generation and no classification endpoint. Audio/vision remain previews.
 - AVX2 code is built but has not been validated on an AVX2-only host.
 - Multi-GPU execution uses layer split; tensor parallelism is not
-  implemented. Phase-2 paged/batched KV work remains on its work branch.
+  implemented. Paged/batched KV remains opt-in (`KLLM_PAGED=1`) for
+  full-resident q8/q8 plans; other KV formats and split/streamed plans
+  stay dense.
 - The API, `chat.conf` and flags may still change; production guarantees
   such as backups and output validation remain the user's responsibility.
