@@ -4,6 +4,18 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн Transpose→Cast (f32↔f64)
+
+- `src/onnx_exec.c`, `src/onnx_exec_cpu_shape.c`: соседние узлы
+  `Transpose`→`Cast` для single-consumer 2-D/3-D транспонирований
+  (f32↔f64) исполняются одним проходом `ox_exec_transpose_cast`: 4×4 AVX
+  тайлы конвертируют и сразу пишут в транспонированный буфер, без
+  промежуточного многомегабайтного тензора. Для прочих случаев (GPU,
+  OX_DUMP, keep_all, многопотребительские выходы) путь прежний.
+  iSTFT-хвост: ~11→~7.6 мс на три пары узлов; waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — AVX 8-ширинные Exp/Sigmoid/Tanh/Sin/Cos
 
 - `src/onnx_exec_cpu.c`: `un_range` при `QF_ISA_AVX` для Exp, Sigmoid, Tanh,

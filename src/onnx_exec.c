@@ -1164,6 +1164,14 @@ static void drain_outputs(OnnxExec *x, const OnnxNode *n) {
     }
 }
 
+static int planned_use_count(const OnnxExec *x, const char *name) {
+    if (!x->ub || !name) return -1;
+    size_t b = hash_str(name) % x->nub;
+    const UseCount *u = x->ub[b];
+    while (u && strcmp(u->name, name)) u = u->next;
+    return u ? u->n : -1;
+}
+
 static void release_inputs(OnnxExec *x, const OnnxNode *n) {
     if (x->keep_all) return;
     for (int j = 0; j < n->n_inputs; j++) {
@@ -1216,6 +1224,59 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     struct { char op[24]; double sec; long n; } tab[64];
     int ntab = 0;
     for (int i = x->range_first; i < x->range_last; i++) {
+        // Fuse Transpose -> Cast(f32<->f64) for single-consumer 2-D/3-D
+        // transposes: transposing directly into the destination width avoids
+        // materialising a multi-megabyte intermediate tensor.
+        if (!x->accel && !getenv("OX_DUMP") && i + 1 < x->range_last) {
+            const OnnxNode *tr = &x->m->nodes[i];
+            const OnnxNode *c = &x->m->nodes[i + 1];
+            if (tr->op_type && c->op_type &&
+                !strcmp(tr->op_type, "Transpose") &&
+                !strcmp(c->op_type, "Cast") && tr->n_outputs >= 1 &&
+                tr->outputs[0] && c->n_inputs >= 1 && c->inputs[0] &&
+                !strcmp(tr->outputs[0], c->inputs[0]) &&
+                !ox_map_find(x, tr->outputs[0]) &&
+                planned_use_count(x, tr->outputs[0]) == 1 &&
+                tr->n_inputs >= 1 && tr->inputs[0] &&
+                ox_map_find(x, tr->inputs[0])) {
+                const OtTensor *ta = ox_map_find(x, tr->inputs[0])->t;
+                if (ox_transpose_cast_supported(ta, tr, c)) {
+                    x->last_node = i;
+                    free(x->last_op);
+                    x->last_op = c->name ? strdup(c->name) : NULL;
+                    char msg[256];
+                    msg[0] = 0;
+                    struct timespec a, b;
+                    if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                    if (ox_exec_transpose_cast(x, tr, c, msg, sizeof msg))
+                        return ox_fail(err, errcap, "node %d (Transpose+Cast): %s",
+                                       i, msg);
+                    release_inputs(x, tr);
+                    release_inputs(x, c);
+                    if (prof) {
+                        clock_gettime(CLOCK_MONOTONIC, &b);
+                        double dt = (double)(b.tv_sec - a.tv_sec) +
+                                    (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                        const char *op = "TransposeCast";
+                        if (getenv("OX_TRACE")) {
+                            fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                    i, op, c->name ? c->name : "?", dt * 1e3);
+                        }
+                        int k = 0;
+                        for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                        if (k == ntab && ntab < 64) {
+                            ntab++;
+                            snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                            tab[k].sec = 0;
+                            tab[k].n = 0;
+                        }
+                        if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                    }
+                    i++;
+                    continue;
+                }
+            }
+        }
         const OnnxNode *n = &x->m->nodes[i];
         x->last_node = i;
         free(x->last_op);

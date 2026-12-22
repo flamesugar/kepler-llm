@@ -350,6 +350,198 @@ int ox_exec_reshape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+typedef struct {
+    const void *a;
+    void *o;
+    int rows, cols, batches, col_tiles, nt;
+    int to_double;
+} TrCastJob;
+
+#ifdef TR_HAVE_AVX
+__attribute__((target("avx")))
+static void trcast_tile_f32_f64(const TrCastJob *j, int b, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const float *ab = (const float *)j->a +
+        (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    double *ob = (double *)j->o +
+        (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    int rfull = rb & ~3, cfull = cb & ~3;
+    for (int r = 0; r < rfull; r += 4) {
+        for (int c = 0; c < cfull; c += 4) {
+            const float *src = ab + (size_t)(i0 + r) * j->cols + j0 + c;
+            __m256d r0 = _mm256_cvtps_pd(_mm_loadu_ps(src));
+            __m256d r1 = _mm256_cvtps_pd(_mm_loadu_ps(src + j->cols));
+            __m256d r2 = _mm256_cvtps_pd(_mm_loadu_ps(src + 2 * j->cols));
+            __m256d r3 = _mm256_cvtps_pd(_mm_loadu_ps(src + 3 * j->cols));
+            __m256d t0 = _mm256_unpacklo_pd(r0, r1);
+            __m256d t1 = _mm256_unpackhi_pd(r0, r1);
+            __m256d t2 = _mm256_unpacklo_pd(r2, r3);
+            __m256d t3 = _mm256_unpackhi_pd(r2, r3);
+            double *dst = ob + (size_t)(j0 + c) * j->rows + i0 + r;
+            _mm256_storeu_pd(dst, _mm256_permute2f128_pd(t0, t2, 0x20));
+            _mm256_storeu_pd(dst + j->rows,
+                             _mm256_permute2f128_pd(t1, t3, 0x20));
+            _mm256_storeu_pd(dst + 2 * j->rows,
+                             _mm256_permute2f128_pd(t0, t2, 0x31));
+            _mm256_storeu_pd(dst + 3 * j->rows,
+                             _mm256_permute2f128_pd(t1, t3, 0x31));
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (double)ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (double)ab[(size_t)(i0 + r) * j->cols + j0 + c];
+}
+
+__attribute__((target("avx")))
+static void trcast_tile_f64_f32(const TrCastJob *j, int b, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const double *ab = (const double *)j->a +
+        (size_t)b * (size_t)j->rows * (size_t)j->cols;
+    float *ob = (float *)j->o +
+        (size_t)b * (size_t)j->cols * (size_t)j->rows;
+    int rfull = rb & ~3, cfull = cb & ~3;
+    for (int r = 0; r < rfull; r += 4) {
+        for (int c = 0; c < cfull; c += 4) {
+            const double *src = ab + (size_t)(i0 + r) * j->cols + j0 + c;
+            __m128 r0 = _mm256_cvtpd_ps(_mm256_loadu_pd(src));
+            __m128 r1 = _mm256_cvtpd_ps(_mm256_loadu_pd(src + j->cols));
+            __m128 r2 = _mm256_cvtpd_ps(_mm256_loadu_pd(src + 2 * j->cols));
+            __m128 r3 = _mm256_cvtpd_ps(_mm256_loadu_pd(src + 3 * j->cols));
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            float *dst = ob + (size_t)(j0 + c) * j->rows + i0 + r;
+            _mm_storeu_ps(dst, r0);
+            _mm_storeu_ps(dst + j->rows, r1);
+            _mm_storeu_ps(dst + 2 * j->rows, r2);
+            _mm_storeu_ps(dst + 3 * j->rows, r3);
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (float)ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (float)ab[(size_t)(i0 + r) * j->cols + j0 + c];
+}
+#endif
+
+static void trcast_tile_scalar(const TrCastJob *j, int b, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    if (j->to_double) {
+        const float *ab = (const float *)j->a +
+            (size_t)b * (size_t)j->rows * (size_t)j->cols;
+        double *ob = (double *)j->o +
+            (size_t)b * (size_t)j->cols * (size_t)j->rows;
+        for (int r = 0; r < rb; r++)
+            for (int c = 0; c < cb; c++)
+                ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                    (double)ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    } else {
+        const double *ab = (const double *)j->a +
+            (size_t)b * (size_t)j->rows * (size_t)j->cols;
+        float *ob = (float *)j->o +
+            (size_t)b * (size_t)j->cols * (size_t)j->rows;
+        for (int r = 0; r < rb; r++)
+            for (int c = 0; c < cb; c++)
+                ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                    (float)ab[(size_t)(i0 + r) * j->cols + j0 + c];
+    }
+}
+
+static void trcast_worker(void *arg, int id) {
+    const TrCastJob *j = arg;
+    int tasks = j->batches * j->col_tiles;
+#ifdef TR_HAVE_AVX
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        for (int t = id; t < tasks; t += j->nt) {
+            int b = t / j->col_tiles;
+            int j0 = (t % j->col_tiles) * TR2_B;
+            for (int i0 = 0; i0 < j->rows; i0 += TR2_B) {
+                if (j->to_double) trcast_tile_f32_f64(j, b, i0, j0);
+                else trcast_tile_f64_f32(j, b, i0, j0);
+            }
+        }
+        return;
+    }
+#endif
+    for (int t = id; t < tasks; t += j->nt) {
+        int b = t / j->col_tiles;
+        int j0 = (t % j->col_tiles) * TR2_B;
+        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+            trcast_tile_scalar(j, b, i0, j0);
+    }
+}
+
+int ox_transpose_cast_supported(const OtTensor *a, const OnnxNode *tr,
+                                const OnnxNode *cast) {
+    if (!a || !tr || !cast || !a->data) return 0;
+    int64_t to = 0;
+    if (!ox_attr_i(cast, "to", &to)) return 0;
+    if (!((a->dtype == ONNX_FLOAT && to == ONNX_DOUBLE) ||
+          (a->dtype == ONNX_DOUBLE && to == ONNX_FLOAT)))
+        return 0;
+    int nd = a->ndim;
+    int perm[OX_MAX_DIM];
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    for (int i = 0; i < nd; i++)
+        perm[i] = pa && i < (int)pa->n_ints ? (int)pa->ints[i] : nd - 1 - i;
+    if (nd == 2 && perm[0] == 1 && perm[1] == 0 &&
+        a->dim[0] <= 0x7fffffff && a->dim[1] <= 0x7fffffff)
+        return 1;
+    if (nd == 3 && perm[0] == 0 && perm[1] == 2 && perm[2] == 1 &&
+        a->dim[0] <= 0x7fffffff && a->dim[1] <= 0x7fffffff &&
+        a->dim[2] <= 0x7fffffff)
+        return 1;
+    return 0;
+}
+
+int ox_exec_transpose_cast(OnnxExec *x, const OnnxNode *tr, const OnnxNode *cast,
+                           char *err, size_t cap) {
+    const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;
+    int nd = a->ndim;
+    int perm[OX_MAX_DIM];
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    for (int i = 0; i < nd; i++)
+        perm[i] = pa && i < (int)pa->n_ints ? (int)pa->ints[i] : nd - 1 - i;
+    int64_t od[OX_MAX_DIM] = {0};
+    for (int i = 0; i < nd; i++) od[i] = a->dim[perm[i]];
+    int64_t to = 0;
+    if (!ox_attr_i(cast, "to", &to))
+        return ox_fail(err, cap, "Cast without 'to'");
+    OtTensor *o = ox_ot_new_raw((int)to, nd, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    int r2, c2, batches = 1;
+    if (nd == 2) {
+        r2 = (int)a->dim[0];
+        c2 = (int)a->dim[1];
+    } else {
+        batches = (int)a->dim[0];
+        r2 = (int)a->dim[1];
+        c2 = (int)a->dim[2];
+    }
+    int to_double = to == ONNX_DOUBLE;
+    int nt = (o->nelem >= 65536 && par_threads() > 1) ? par_threads() : 1;
+    TrCastJob j = { .a = a->data, .o = o->data, .rows = r2, .cols = c2,
+                    .batches = batches,
+                    .col_tiles = (c2 + TR2_B - 1) / TR2_B,
+                    .nt = nt, .to_double = to_double };
+    par_run(nt, trcast_worker, &j);
+    if (ox_map_put(x, cast->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     int nd = a->ndim;
