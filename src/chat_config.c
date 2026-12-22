@@ -27,6 +27,21 @@ int chatc_sys_path(char *out, size_t cap) {
     return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
 }
 
+// Interface language from the POSIX locale (LC_ALL > LC_MESSAGES > LANG >
+// LANGUAGE). Only ru* and C/POSIX are distinguished; anything else stays en.
+static const char *locale_lang(void) {
+    static const char *vars[] = { "LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE" };
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++) {
+        const char *v = getenv(vars[i]);
+        if (!v || !*v) continue;
+        int ru = (v[0] == 'r' || v[0] == 'R') && (v[1] == 'u' || v[1] == 'U') &&
+                 (v[2] == 0 || v[2] == '_' || v[2] == '-' || v[2] == '.' ||
+                  v[2] == '@' || v[2] == ':');
+        return ru ? "ru" : "en";
+    }
+    return "en";
+}
+
 void chatc_defaults(ChatConfig *c) {
     memset(c, 0, sizeof *c);
     snprintf(c->mode, sizeof c->mode, "chat");
@@ -55,7 +70,7 @@ void chatc_defaults(ChatConfig *c) {
     // terminals; /set mouse off (or Ctrl+O) disables capture when needed.
     c->mouse = 1;
     c->update_check = 1;
-    snprintf(c->lang, sizeof c->lang, "en");
+    snprintf(c->lang, sizeof c->lang, "%s", locale_lang());
     snprintf(c->asr_model, sizeof c->asr_model, "gigaam-v4-e2e-ctc");
     c->asr_cmd[0] = 0;
     c->asr_auto_pull = 0;

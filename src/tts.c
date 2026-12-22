@@ -64,13 +64,14 @@ struct TtsEngine {
 // by model_dir.
 static const char *discovered_tts_dir(void) {
     static char buf[512];
-    static int tried;
-    if (!tried) {
-        tried = 1;
+    static int found;
+    if (!found) {
         char dir[512];
         if (kllm_pipeline_find_installed(kllm_pipeline_find("tts"), dir,
-                                         sizeof dir))
+                                         sizeof dir)) {
             snprintf(buf, sizeof buf, "%s", dir);
+            found = 1;
+        }
     }
     return buf[0] ? buf : NULL;
 }

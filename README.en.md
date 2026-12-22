@@ -803,7 +803,10 @@ full browser form with voice and model lives in `kepler planner --serve`
 no flags; these keys never break `-p`, piped input, `--mic`, `--repl` or
 `--json` (the voice loop only engages on an interactive TTY). With no
 `chat.conf` yet and ASR/TTS installed, the first interactive launch enables
-the voice assistant by itself. On
+the voice assistant by itself. If the voice packages are missing, the first
+interactive launch offers once to download them (`gigaam-v4-ctc` and
+`silero-v5-6-ru`); without a saved config or `--lang`, the interface language
+follows the locale (`ru*` → Russian, otherwise English). On
 startup the chat checks GitHub for a newer release; when one is available,
 a clickable `↑ vX.Y.Z` badge appears next to the version. Clicking it or
 running `/update` updates the installed copy (with confirmation),

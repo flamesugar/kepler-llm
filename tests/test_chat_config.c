@@ -53,6 +53,11 @@ int main(void) {
     setenv("XDG_CONFIG_HOME", cfgdir, 1);
     setenv("KLLM_CHAT_SYS_CONFIG", sys, 1);
     unsetenv("KLLM_CHAT_CONFIG");
+    // Keep the default-language checks independent of the developer's locale.
+    setenv("LC_ALL", "C", 1);
+    unsetenv("LC_MESSAGES");
+    setenv("LANG", "C", 1);
+    unsetenv("LANGUAGE");
 
     char path[1024];
     check(chatc_user_path(path, sizeof path) == 0 && !strcmp(path, user),
@@ -77,6 +82,26 @@ int main(void) {
     check(c.hands_free == 0 && c.wake_word[0] == 0 && c.barge_in == 0,
           "defaults: hands-free off, any speech accepted, barge-in off");
     check(!strcmp(c.place, "auto"), "defaults: device layout auto");
+
+    // Interface language follows the POSIX locale unless a config/flag wins.
+    unsetenv("LC_ALL");
+    setenv("LC_MESSAGES", "ru_RU.UTF-8", 1);
+    setenv("LANG", "en_US.UTF-8", 1);
+    chatc_defaults(&c);
+    check(!strcmp(c.lang, "ru"), "locale: LC_MESSAGES=ru wins over LANG=en");
+    setenv("LC_ALL", "C", 1);
+    chatc_defaults(&c);
+    check(!strcmp(c.lang, "en"), "locale: LC_ALL=C wins over LANG/MESSAGES");
+    unsetenv("LC_ALL");
+    unsetenv("LC_MESSAGES");
+    setenv("LANG", "ru_RU.UTF-8", 1);
+    chatc_defaults(&c);
+    check(!strcmp(c.lang, "ru"), "locale: LANG=ru_RU.UTF-8 selects ru");
+    setenv("LANG", "en_US.UTF-8", 1);
+    chatc_defaults(&c);
+    check(!strcmp(c.lang, "en"), "locale: non-Russian locale falls back to en");
+    setenv("LC_ALL", "C", 1);
+    setenv("LANG", "C", 1);
 
     // Missing files are fine.
     check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");

@@ -105,6 +105,87 @@ static void usage(const char *a0) {
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
 
+// ---- first-run voice setup ------------------------------------------------
+
+// A small marker in $XDG_STATE_HOME keeps the optional package offer to the
+// first interactive launch; delete it (or run `kepler voice pull ...`) to see
+// the offer again.
+static int voice_prompt_path(char *out, size_t cap) {
+    const char *state = getenv("XDG_STATE_HOME");
+    int n;
+    if (state && *state) {
+        n = snprintf(out, cap, "%s/kepler/voice-prompted", state);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || !*home) home = ".";
+        n = snprintf(out, cap, "%s/.local/state/kepler/voice-prompted", home);
+    }
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+static int voice_prompt_seen(void) {
+    char path[1024];
+    return voice_prompt_path(path, sizeof path) == 0 && access(path, F_OK) == 0;
+}
+
+static void voice_prompt_mark(void) {
+    char path[1024];
+    if (voice_prompt_path(path, sizeof path)) return;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    for (char *q = dir + 1; *q; q++) {
+        if (*q != '/') continue;
+        *q = 0;
+        mkdir(dir, 0755);
+        *q = '/';
+    }
+    mkdir(dir, 0755);
+    FILE *f = fopen(path, "wb");
+    if (f) fclose(f);
+}
+
+static int yes_answer(const char *s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == 'y' || *s == 'Y') return 1;
+    const unsigned char *u = (const unsigned char *)s;
+    // UTF-8 Cyrillic "д"/"Д": both start with D0, followed by B4 or 94.
+    return u[0] == 0xD0 && (u[1] == 0xB4 || u[1] == 0x94);
+}
+
+static int run_kepler_voice_pull(int need_asr, int need_tts) {
+    char exe[PATH_MAX], kpath[PATH_MAX];
+    snprintf(exe, sizeof exe, "%s", g_exe ? g_exe : "");
+    int sibling = 0;
+    char *slash = strrchr(exe, '/');
+    if (slash) {
+        *slash = 0;
+        if (snprintf(kpath, sizeof kpath, "%s/kepler", exe) < (int)sizeof kpath &&
+            access(kpath, X_OK) == 0)
+            sibling = 1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        char *av[8];
+        int n = 0;
+        av[n++] = (char *)"kepler";
+        av[n++] = (char *)"voice";
+        av[n++] = (char *)"pull";
+        if (need_asr) av[n++] = (char *)"gigaam-v4-ctc";
+        if (need_tts) av[n++] = (char *)"silero-v5-6-ru";
+        av[n] = NULL;
+        if (sibling) execv(kpath, av);
+        else execvp("kepler", av);
+        _exit(127);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+
 int main(int argc, char **argv) {
     static char exe[4096];
     ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
@@ -300,7 +381,9 @@ int main(int argc, char **argv) {
 
     // First run (no chat.conf yet): turn on the voice assistant when the
     // recogniser and voice are installed, so `kepler chat` is usable with no
-    // flags. A saved config always wins, and non-interactive runs stay quiet.
+    // flags. If a package is missing, offer to fetch the default ASR/TTS
+    // packages once; a saved config always wins, and non-interactive runs
+    // stay quiet.
     {
         char cp[1024] = "";
         int have_cfg = 0;
@@ -310,12 +393,42 @@ int main(int argc, char **argv) {
             have_cfg = 1;
         if (!have_cfg && !settings_only && !want_json && !want_quiet &&
             isatty(STDOUT_FILENO)) {
-            if (asr_default_model() && !c.cfg.hands_free) {
+            int have_asr = asr_default_model() != NULL;
+            int have_tts = tts_default_model() != NULL;
+            int can_offer = isatty(STDIN_FILENO) && !prompt && !mic_on &&
+                            !image_path && !n_attach && !asr_list && !asr_pull;
+            if (can_offer && (!have_asr || !have_tts) && !voice_prompt_seen()) {
+                int ru = !strcmp(c.cfg.lang, "ru");
+                const char *missing = !have_asr && !have_tts
+                    ? "gigaam-v4-ctc + silero-v5-6-ru"
+                    : !have_asr ? "gigaam-v4-ctc" : "silero-v5-6-ru";
+                fprintf(stdout, ru
+                    ? "Голосовые пакеты не установлены (%s).\nСкачать сейчас? [y/N] "
+                    : "Voice packages are not installed (%s).\nDownload now? [y/N] ",
+                    missing);
+                fflush(stdout);
+                char ans[64] = "";
+                int yes = fgets(ans, sizeof ans, stdin) && yes_answer(ans);
+                if (yes) {
+                    int rc = run_kepler_voice_pull(!have_asr, !have_tts);
+                    if (rc == 0) {
+                        have_asr = have_tts = 1;
+                        voice_prompt_mark();
+                    } else {
+                        fprintf(stderr, ru
+                            ? "Не удалось скачать голосовые пакеты; позже: kepler voice pull gigaam-v4-ctc silero-v5-6-ru\n"
+                            : "Voice packages were not installed; later: kepler voice pull gigaam-v4-ctc silero-v5-6-ru\n");
+                    }
+                } else {
+                    voice_prompt_mark();
+                }
+            }
+            if (have_asr && !c.cfg.hands_free) {
                 c.cfg.hands_free = 1;
                 if (!c.cfg.wake_word[0])
                     snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
             }
-            if (tts_default_model() && !c.cfg.speak) {
+            if (have_tts && !c.cfg.speak) {
                 c.cfg.speak = 1;
                 c.cfg.speak_auto = 1;
             }
