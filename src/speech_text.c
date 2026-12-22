@@ -1074,6 +1074,121 @@ static int voice_eq(const char *folded, const char *phrase) {
     return !strncmp(folded, phrase, n) && folded[n] == 0;
 }
 
+// Rough semantic endpointing for hands-free streaming partials: true when
+// the text starts with the wake word and the request after it already looks
+// finished (sentence punctuation, two or more words not ending in a
+// conjunction/preposition, or a known one-word voice command). The audio VAD
+// still has to confirm the silence; this only lets a complete request finish
+// after a short pause while a bare wake word or a half-spoken sentence keeps
+// the full 4-second pause.
+static int endpoint_word_char(unsigned char c) {
+    if (c >= 0xd0 && c <= 0xd1) return 1;         // Cyrillic letter start
+    if (c >= 0x80) return 0;                      // continuation or other punct
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') || c == '-' || c == '\'';
+}
+
+static int endpoint_continuation(const char *folded) {
+    static const char *const words[] = {
+        "и", "а", "но", "или", "либо", "что", "чтобы", "как", "когда",
+        "где", "куда", "откуда", "почему", "зачем", "который", "которая",
+        "которое", "которые", "если", "то", "так", "вот", "же", "ли",
+        "не", "ни", "в", "во", "на", "за", "под", "над", "с", "со", "к",
+        "ко", "у", "о", "об", "обо", "от", "ото", "до", "по", "при",
+        "про", "для", "без", "через", "между", "перед", "после", "около",
+        "также", "тоже", "ещё", "еще", "уже", "только", "очень", "самый",
+        "самая", "самое", "самые", "этот", "эта", "это", "эти", "тот",
+        "та", "те", "мой", "моя", "моё", "мое", "мои", "твой", "наш",
+        "ваш", "его", "её", "ее", "их", "мне", "тебя", "меня", "нам",
+        "вам", "них", "the", "a", "an", "and", "or", "but", "that", "to",
+        "of", "in", "on", "at", "for", "with", "from", "by", "if", "when",
+        "where", "because", "so", "is", "are", "was", "were"
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+        if (!strcmp(folded, words[i])) return 1;
+    return 0;
+}
+
+int speech_request_complete(const char *text, const char *wake) {
+    const char *s = skip_voice_space(text ? text : "");
+    if (!*s) return 0;
+    char *rest = speech_wake_strip(s, wake);
+    if (!rest) return 0;
+    const char *p = skip_voice_space(rest);
+    size_t n = strlen(p);
+    while (n && (p[n - 1] == ' ' || p[n - 1] == '\t' ||
+                 p[n - 1] == '\r' || p[n - 1] == '\n'))
+        n--;
+    int complete = 0;
+    if (n) {
+        // A trailing comma/dash/colon is an explicit continuation cue.
+        int trailing_break = p[n - 1] == ',' || p[n - 1] == ';' ||
+                             p[n - 1] == ':' || p[n - 1] == '-';
+        if (!trailing_break && n >= 3 &&
+            (unsigned char)p[n - 3] == 0xe2 &&
+            (unsigned char)p[n - 2] == 0x80 &&
+            ((unsigned char)p[n - 1] == 0x93 ||
+             (unsigned char)p[n - 1] == 0x94))
+            trailing_break = 1;
+        if (!trailing_break) {
+            size_t e = n;
+            while (e > 0) {
+                unsigned char c = (unsigned char)p[e - 1];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+                    c == '"' || c == '\'' || c == ')' || c == ']' ||
+                    c == '}') { e--; continue; }
+                if (e >= 2 && (unsigned char)p[e - 2] == 0xd0 &&
+                    (unsigned char)p[e - 1] == 0xbb) { e -= 2; continue; }
+                if (e >= 3 && (unsigned char)p[e - 3] == 0xe2 &&
+                    (unsigned char)p[e - 2] == 0x80 &&
+                    (unsigned char)p[e - 1] == 0x9d) { e -= 3; continue; }
+                break;
+            }
+            int terminal = 0;
+            if (e && (p[e - 1] == '.' || p[e - 1] == '!' || p[e - 1] == '?'))
+                terminal = 1;
+            else if (e >= 3 && (unsigned char)p[e - 3] == 0xe2 &&
+                     (unsigned char)p[e - 2] == 0x80 &&
+                     (unsigned char)p[e - 1] == 0xa6)
+                terminal = 1;
+            int words = 0;
+            size_t last_start = 0, last_len = 0;
+            for (size_t i = 0; i < n; ) {
+                unsigned char c = (unsigned char)p[i];
+                if (!endpoint_word_char(c)) { i++; continue; }
+                size_t st = i;
+                while (i < n) {
+                    unsigned char q = (unsigned char)p[i];
+                    if (q >= 0xd0 && q <= 0xd1) { i += 2; continue; }
+                    if (q >= 0x80) { i++; continue; }
+                    if ((q >= '0' && q <= '9') || (q >= 'a' && q <= 'z') ||
+                        (q >= 'A' && q <= 'Z') || q == '-' || q == '\'')
+                        i++;
+                    else break;
+                }
+                words++;
+                last_start = st;
+                last_len = i - st;
+            }
+            if (terminal && words >= 1) {
+                complete = 1;
+            } else if (words >= 2 && last_len < 64) {
+                char tok[64];
+                memcpy(tok, p + last_start, last_len);
+                tok[last_len] = 0;
+                Buf f = {0};
+                fold_utf8(tok, &f);
+                if (f.p) complete = !endpoint_continuation(f.p);
+                free(f.p);
+            } else if (words == 1) {
+                complete = speech_voice_command(rest) != 0;
+            }
+        }
+    }
+    free(rest);
+    return complete;
+}
+
 int speech_voice_command(const char *text) {
     const char *s = skip_voice_space(text ? text : "");
     size_t n = strlen(s);

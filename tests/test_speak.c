@@ -270,6 +270,27 @@ static void test_hands_free_text(void) {
     check(!s, "wake: NULL text is empty");
     free(s);
 
+    // Hybrid endpoint: only a request that already looks finished may leave
+    // the full 4-second pause; bare wake words, fragments, trailing
+    // conjunctions and trailing commas keep waiting.
+    check(speech_request_complete("Кеплер, открой браузер", "кеплер") == 1 &&
+          speech_request_complete("Кеплер, погода?", "кеплер") == 1 &&
+          speech_request_complete("Кеплер, привет.", "кеплер") == 1 &&
+          speech_request_complete("Kepler, turn on the lights", "kepler") == 1 &&
+          speech_request_complete("Kepler, turn on the lights?", "kepler") == 1 &&
+          speech_request_complete("Кеплер, стоп", "кеплер") == 1,
+          "endpoint: complete requests are ready for the fast silence probe");
+    check(speech_request_complete("Кеплер", "кеплер") == 0 &&
+          speech_request_complete("Кеплер, открой", "кеплер") == 0 &&
+          speech_request_complete("Kepler, status", "kepler") == 0 &&
+          speech_request_complete("Кеплер, открой браузер,", "кеплер") == 0 &&
+          speech_request_complete("Кеплер, включи свет в", "кеплер") == 0 &&
+          speech_request_complete("Кеплер, если дождь то", "кеплер") == 0 &&
+          speech_request_complete("Kepler, turn on the", "kepler") == 0 &&
+          speech_request_complete("привет, как дела", "кеплер") == 0 &&
+          speech_request_complete("", "кеплер") == 0,
+          "endpoint: bare wake, fragments and continuations wait");
+
     // Spoken controls for the loop.
     check(speech_voice_command("стоп") == 1 &&
           speech_voice_command("Стоп.") == 1 &&

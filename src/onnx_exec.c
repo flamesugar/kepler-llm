@@ -1172,13 +1172,19 @@ static int planned_use_count(const OnnxExec *x, const char *name) {
     return u ? u->n : -1;
 }
 
+static int live_debug_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("OX_LIVE_DEBUG") != NULL;
+    return v;
+}
+
 static void release_inputs(OnnxExec *x, const OnnxNode *n) {
     if (x->keep_all) return;
     for (int j = 0; j < n->n_inputs; j++) {
         if (!n->inputs[j] || !n->inputs[j][0]) continue;
         Entry *e = ox_map_find(x, n->inputs[j]);
         if (!e || e->pinned) continue;
-        if (getenv("OX_LIVE_DEBUG") && !strcmp(n->inputs[j], "val_2"))
+        if (live_debug_on() && !strcmp(n->inputs[j], "val_2"))
             fprintf(stderr, "[live] node %s uses val_2 -> %d\n", n->name, e->refs - 1);
         if (--e->refs > 0) continue;
         OtTensor *t = e->t;
@@ -1189,6 +1195,8 @@ static void release_inputs(OnnxExec *x, const OnnxNode *n) {
 
 int ox_run(OnnxExec *x, char *err, size_t errcap) {
     int prof = getenv("OX_PROF") != NULL;
+    int trace = prof && getenv("OX_TRACE") != NULL;
+    int dump = getenv("OX_DUMP") != NULL;
     // Opt-in: bracket every GPU node with events and synchronise, so the
     // printed time is what the card spent on that node rather than host
     // submission time. Serialises the pipeline, use it for attribution only.
@@ -1227,7 +1235,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Fuse Sub -> Div(scalar) -> Transpose -> Cast(f64->f32) in the
         // iSTFT magnitude tail: compute and transpose in one pass straight
         // to f32 instead of three full multi-megabyte tensor passes.
-        if (!x->accel && !getenv("OX_DUMP") && i + 3 < x->range_last) {
+        if (!x->accel && !dump && i + 3 < x->range_last) {
             const OnnxNode *s0 = &x->m->nodes[i];
             const OnnxNode *d0 = &x->m->nodes[i + 1];
             const OnnxNode *t0 = &x->m->nodes[i + 2];
@@ -1261,7 +1269,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "SubDivTrCast";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, c0->name ? c0->name : "?", dt * 1e3);
                     }
@@ -1282,7 +1290,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Fuse the iSTFT prep chain directly into the DFT tail: compute the
         // real/imaginary prep values into the DFT input buffers, skipping the
         // two [N,F] intermediates and a parallel dispatch.
-        if (!x->accel && !getenv("OX_DUMP") && i + 25 < x->range_last) {
+        if (!x->accel && !dump && i + 25 < x->range_last) {
             const OnnxNode *pd[26];
             int ok = 1;
             for (int q = 0; q < 26; q++) pd[q] = &x->m->nodes[i + q];
@@ -1322,7 +1330,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "IstftPrepDft";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, pd[25]->name ? pd[25]->name : "?",
                                 dt * 1e3);
@@ -1344,7 +1352,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Fuse the iSTFT prep chain: Transpose -> Split -> Exp -> Clip ->
         // Cos/Sin -> complex mirror/concat. Writes the two real/imaginary
         // f32 buffers for IstftDft without intermediates.
-        if (!x->accel && !getenv("OX_DUMP") && i + 14 < x->range_last) {
+        if (!x->accel && !dump && i + 14 < x->range_last) {
             const OnnxNode *pn[15];
             int ok = 1;
             for (int q = 0; q < 15; q++) pn[q] = &x->m->nodes[i + q];
@@ -1385,7 +1393,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "IstftPrep";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, pn[14]->name ? pn[14]->name : "?",
                                 dt * 1e3);
@@ -1409,7 +1417,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // MatMuls are recognised DFT matrices; evaluate them as vectorised
         // FFTs straight from the f32 [1,N,F] inputs and write the final
         // windowed f32 buffer, skipping all f64 intermediates.
-        if (!x->accel && !getenv("OX_DUMP") && i + 10 < x->range_last) {
+        if (!x->accel && !dump && i + 10 < x->range_last) {
             const OnnxNode *dn[11];
             int ok = 1;
             for (int q = 0; q < 11; q++) dn[q] = &x->m->nodes[i + q];
@@ -1447,7 +1455,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "IstftDft";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, dn[10]->name ? dn[10]->name : "?", dt * 1e3);
                     }
@@ -1468,7 +1476,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Fuse Expand(window^2) -> Transpose -> Col2Im overlap-add: the
         // expanded tensor is just the 1-D window repeated per frame, so the
         // overlap sum is written straight from it without the 2-D buffer.
-        if (!x->accel && !getenv("OX_DUMP") && i + 2 < x->range_last) {
+        if (!x->accel && !dump && i + 2 < x->range_last) {
             const OnnxNode *e0 = &x->m->nodes[i];
             const OnnxNode *t0 = &x->m->nodes[i + 1];
             const OnnxNode *c0 = &x->m->nodes[i + 2];
@@ -1504,7 +1512,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "WinSqCol2Im";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, c0->name ? c0->name : "?", dt * 1e3);
                     }
@@ -1524,7 +1532,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         }
         // Fuse the iSTFT complex-mirror chain: 2 Mul, 4 Slice, Neg and
         // 2 Concat into one pass writing the mirrored real/imag buffers.
-        if (!x->accel && !getenv("OX_DUMP") && i + 8 < x->range_last) {
+        if (!x->accel && !dump && i + 8 < x->range_last) {
             const OnnxNode *cn[9];
             int ok = 1;
             for (int q = 0; q < 9; q++) cn[q] = &x->m->nodes[i + q];
@@ -1564,7 +1572,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "CmplxCat";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, cn[8]->name ? cn[8]->name : "?", dt * 1e3);
                     }
@@ -1584,7 +1592,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         }
         // Fuse the nine-node RMSNorm chain (ReduceMean, Sub, Pow,
         // ReduceMean, Add, Sqrt, Div, Mul, Add) into one row-wise pass.
-        if (!x->accel && !getenv("OX_DUMP") && i + 8 < x->range_last) {
+        if (!x->accel && !dump && i + 8 < x->range_last) {
             const OnnxNode *rn[9];
             int ok = 1;
             for (int q = 0; q < 9; q++) rn[q] = &x->m->nodes[i + q];
@@ -1622,7 +1630,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "RMSNormChain";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, rn[8]->name ? rn[8]->name : "?", dt * 1e3);
                     }
@@ -1642,7 +1650,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         }
         // Fuse Mul(per-channel scale) -> Transpose([0,2,1]) -> Add(residual)
         // in the vocoder residual blocks into one tiled pass.
-        if (!x->accel && !getenv("OX_DUMP") && i + 2 < x->range_last) {
+        if (!x->accel && !dump && i + 2 < x->range_last) {
             const OnnxNode *m0 = &x->m->nodes[i];
             const OnnxNode *t1 = &x->m->nodes[i + 1];
             const OnnxNode *a2 = &x->m->nodes[i + 2];
@@ -1676,7 +1684,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(tb.tv_sec - ta.tv_sec) +
                                 (double)(tb.tv_nsec - ta.tv_nsec) / 1e9;
                     const char *op = "ScaleTrAdd";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, a2->name ? a2->name : "?", dt * 1e3);
                     }
@@ -1697,7 +1705,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Fuse Transpose -> Split(axis 1, two halves) for the iSTFT
         // tail: write the two split halves straight from the source
         // without materialising the full transposed matrix.
-        if (!x->accel && !getenv("OX_DUMP") && i + 1 < x->range_last) {
+        if (!x->accel && !dump && i + 1 < x->range_last) {
             const OnnxNode *tr = &x->m->nodes[i];
             const OnnxNode *c = &x->m->nodes[i + 1];
             if (tr->op_type && c->op_type &&
@@ -1731,7 +1739,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                         double dt = (double)(b.tv_sec - a.tv_sec) +
                                     (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                         const char *op = "TransposeSplit";
-                        if (getenv("OX_TRACE")) {
+                        if (trace) {
                             fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                     i, op, c->name ? c->name : "?", dt * 1e3);
                         }
@@ -1753,7 +1761,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Fuse Transpose -> Cast(f32<->f64) for single-consumer 2-D/3-D
         // transposes: transposing directly into the destination width avoids
         // materialising a multi-megabyte intermediate tensor.
-        if (!x->accel && !getenv("OX_DUMP") && i + 1 < x->range_last) {
+        if (!x->accel && !dump && i + 1 < x->range_last) {
             const OnnxNode *tr = &x->m->nodes[i];
             const OnnxNode *c = &x->m->nodes[i + 1];
             if (tr->op_type && c->op_type &&
@@ -1784,7 +1792,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                         double dt = (double)(b.tv_sec - a.tv_sec) +
                                     (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                         const char *op = "TransposeCast";
-                        if (getenv("OX_TRACE")) {
+                        if (trace) {
                             fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                     i, op, c->name ? c->name : "?", dt * 1e3);
                         }
@@ -1828,7 +1836,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     double dt = (double)(b.tv_sec - a.tv_sec) +
                                 (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                     const char *op = "MatMulAdd";
-                    if (getenv("OX_TRACE")) {
+                    if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                 i, op, c->name ? c->name : "?", dt * 1e3);
                     }
@@ -1887,7 +1895,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                         double dt = (double)(b.tv_sec - a.tv_sec) +
                                     (double)(b.tv_nsec - a.tv_nsec) / 1e9;
                         const char *op = "GeluChain";
-                        if (getenv("OX_TRACE")) {
+                        if (trace) {
                             fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
                                     i, op, g4->name ? g4->name : "?", dt * 1e3);
                         }
@@ -1947,7 +1955,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
             clock_gettime(CLOCK_MONOTONIC, &b);
             double dt = (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
             const char *op = n->op_type ? n->op_type : "?";
-            if (getenv("OX_TRACE")) {
+            if (trace) {
                 const Entry *eo = n->n_outputs ? ox_map_find(x, n->outputs[0]) : NULL;
                 const OtTensor *to = eo ? eo->t : NULL;
                 fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up %zu dn %zu", i, op,

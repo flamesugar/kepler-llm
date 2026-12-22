@@ -129,6 +129,7 @@ static VadEngine *native_vad_get(int ru, int log) {
 // changes nothing when it is not (or with KEPLER_VAD=0).
 #define VOICE_EARLY_PROBE_MS 900
 #define VOICE_WAKE_PROBE_MS  4000   // hands-free: allow a ~4 s thinking/breath pause
+#define VOICE_WAKE_FAST_MS   900    // complete request: hybrid energy+semantic pause
 #define VOICE_HANG_MS        1600
 #define VOICE_WAKE_HANG_MS   4400
 #define VOICE_VAD_WINDOW_MS  2000
@@ -143,7 +144,7 @@ typedef struct {
 } VoiceEarlyVad;
 
 static int voice_early_vad_block(void *ctx, const short *pcm, int n,
-                                 int speech, int silence_ms) {
+                                 int speech, int silence_ms, int fast_ok) {
     VoiceEarlyVad *e = ctx;
     if (!e || !e->stream || e->failed) return 0;
     char err[256] = {0};
@@ -152,6 +153,7 @@ static int voice_early_vad_block(void *ctx, const short *pcm, int n,
         return 0;
     }
     int need = e->min_silence_ms > 0 ? e->min_silence_ms : VOICE_EARLY_PROBE_MS;
+    if (fast_ok && need > VOICE_WAKE_FAST_MS) need = VOICE_WAKE_FAST_MS;
     if (!speech || silence_ms < need) return 0;
     int r = vad_stream_step(e->stream, err, sizeof err);
     if (r < 0) {
@@ -318,6 +320,20 @@ static int voice_stream_wake_only(VoiceStream *v) {
     free(rest);
     free(p);
     return only;
+}
+
+// True when the streaming partial already carries a semantically complete
+// request after the wake word. The VAD still has to confirm the pause; this
+// only chooses between the short hybrid endpoint and the full 4 s fallback.
+static int voice_stream_request_complete(VoiceStream *v) {
+    if (!v || !v->wake[0]) return 0;
+    pthread_mutex_lock(&v->mu);
+    char *p = v->partial ? strdup(v->partial) : NULL;
+    pthread_mutex_unlock(&v->mu);
+    if (!p) return 0;
+    int complete = speech_request_complete(p, v->wake);
+    free(p);
+    return complete;
 }
 
 static void *voice_stream_worker(void *arg) {
@@ -633,7 +649,10 @@ static int voice_probe_block(void *ctx, const short *pcm, int n,
         }
     }
     if (p->early && p->early->stream) {
-        if (!voice_early_vad_block(p->early, pcm, n, speech, silence_ms))
+        int fast_ok = p->gate_stream && p->early->min_silence_ms > VOICE_WAKE_FAST_MS &&
+                      silence_ms >= VOICE_WAKE_FAST_MS &&
+                      voice_stream_request_complete(p->vs);
+        if (!voice_early_vad_block(p->early, pcm, n, speech, silence_ms, fast_ok))
             return 0;
         if (p->vs) {
             // Do not cut a wake-gated turn before the gate has actually

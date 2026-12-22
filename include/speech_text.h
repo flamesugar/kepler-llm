@@ -46,6 +46,13 @@ char *speech_wake_strip(const char *text, const char *wake);
 // partials before the full pass.
 int speech_wake_match(const char *text, const char *wake);
 
+// True when a wake-gated streaming partial already contains a request that
+// looks semantically finished, so the hands-free endpoint may use a shorter
+// silence probe instead of the full 4-second pause. Bare wake words,
+// one-word fragments and phrases ending in a conjunction/preposition or
+// comma return 0.
+int speech_request_complete(const char *text, const char *wake);
+
 // Classify an already stripped hands-free transcript: 0 = ordinary request,
 // 1 = leave hands-free listening (стоп/stop/...), 2 = leave the session
 // (выход/quit/...), 3 = replay the last answer (повтори/repeat/...).
