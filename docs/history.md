@@ -4,6 +4,16 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — GELU-цепочка развёрнута на два AVX-вектора
+
+- `src/onnx_exec_cpu.c`: в `gelu5_range_avx` основной цикл обрабатывает 16
+  float за итерацию — две независимые цепочки Div→Erf→Add→Mul→Mul рядом,
+  чтобы скрыть длинные latency `vdivps` и полинома `erf`. Результаты и
+  fallback для NaN побитово те же, waveform совпадает с эталоном.
+  Суммарное время 8 `GeluChain` в профиле ~13,6→~9,0–9,6 мс.
+  Проверки: `test_onnx_exec`, `make test-fast`, строгий `-Werror
+  -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Подготовка iSTFT слита в один проход IstftPrep
 
 - `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: 15 узлов iSTFT

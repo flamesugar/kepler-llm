@@ -2059,6 +2059,33 @@ static void gelu5_range_avx(const float *va, float *vo, size_t lo, size_t hi,
     const __m256 vdiv = _mm256_set1_ps(divv);
     const __m256 vadd = _mm256_set1_ps(addv);
     const __m256 vmul = _mm256_set1_ps(mulv);
+    for (; i + 16 <= hi; i += 16) {
+        __m256 vx0 = _mm256_loadu_ps(va + i);
+        __m256 vx1 = _mm256_loadu_ps(va + i + 8);
+        __m256 vd0 = _mm256_div_ps(vx0, vdiv);
+        __m256 vd1 = _mm256_div_ps(vx1, vdiv);
+        __m256 ve0 = un_erf_ps_avx(vd0);
+        __m256 ve1 = un_erf_ps_avx(vd1);
+        __m256 vt0 = _mm256_mul_ps(vmul, _mm256_add_ps(ve0, vadd));
+        __m256 vt1 = _mm256_mul_ps(vmul, _mm256_add_ps(ve1, vadd));
+        _mm256_storeu_ps(vo + i, _mm256_mul_ps(vx0, vt0));
+        _mm256_storeu_ps(vo + i + 8, _mm256_mul_ps(vx1, vt1));
+        int m0 = _mm256_movemask_ps(_mm256_cmp_ps(vd0, vd0, _CMP_NEQ_UQ));
+        int m1 = _mm256_movemask_ps(_mm256_cmp_ps(vd1, vd1, _CMP_NEQ_UQ));
+        if (m0 | m1) {
+            for (int k = 0; k < 8; k++) {
+                int bit = 1 << k;
+                if (m0 & bit) {
+                    float e = erff(va[i + k] / divv);
+                    vo[i + k] = va[i + k] * (mulv * (e + addv));
+                }
+                if (m1 & bit) {
+                    float e = erff(va[i + 8 + k] / divv);
+                    vo[i + 8 + k] = va[i + 8 + k] * (mulv * (e + addv));
+                }
+            }
+        }
+    }
     for (; i + 8 <= hi; i += 8) {
         __m256 vx = _mm256_loadu_ps(va + i);
         __m256 vd = _mm256_div_ps(vx, vdiv);
