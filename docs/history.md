@@ -44,6 +44,12 @@
   один раз предлагает скачать `gigaam-v4-ctc` и `silero-v5-6-ru`; после
   успешной загрузки сразу включает голосовой режим, а отказ/попытка
   запоминаются в `$XDG_STATE_HOME/kepler/voice-prompted`.
+- `tools/kepler_pull.c`: `kepler pull` теперь принимает обычные ссылки
+  Hugging Face на файл (`/blob/main/...`, `/raw/main/...` автоматически
+  становятся `/resolve/main/...`) и сокращение `owner/repo/file.gguf` без
+  `hf:`. Ссылка на страницу модели без файла отклоняется с подсказкой, а не
+  скачивает HTML; при ошибке HTTP не пишется ложное «part kept», если файл
+  не создан.
 - Проверка: `make test-fast` 70/70, строгий `-Werror -fsyntax-only`,
   `git diff --check`.
 

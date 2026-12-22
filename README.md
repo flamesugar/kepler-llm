@@ -233,8 +233,10 @@ kepler pull --list            # встроенный список
 
 `kepler pull` качает с Hugging Face, докачивает после обрыва, проверяет
 сигнатуру GGUF и кладёт файл в `[model].dir` (по умолчанию `~/models`).
-Можно указать любой файл: `kepler pull hf:owner/repo/file.gguf` или прямую
-ссылку `https://`. Встроенный список — `qwen3.5-0.8b`, `qwen3.5-2b` и
+Можно указать любой файл: `kepler pull hf:owner/repo/file.gguf` (или короче
+`kepler pull owner/repo/file.gguf`), обычную ссылку на файл с Hugging Face
+(`.../blob/main/...` или `.../resolve/main/...`) или прямую ссылку
+`https://`. Встроенный список — `qwen3.5-0.8b`, `qwen3.5-2b` и
 `qwen3.5-4b` (4B рассчитан на карту побольше или GPU+CPU offload). Вместе
 с каждой встроенной Qwen3.5 скачивается парный vision-проектор
 `mmproj-Qwen3.5-<size>-F16.gguf`, поэтому картинки работают сразу.

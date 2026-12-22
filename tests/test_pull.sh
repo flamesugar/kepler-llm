@@ -27,5 +27,18 @@ test ! -e "$tmp/bad/bad.gguf"
 "$kepler" pull qwen3.5-0.8b --dry-run | grep -q 'mmproj-Qwen3.5-0.8B-F16.gguf'
 "$kepler" pull qwen3.5-4b --dry-run | grep -q 'mmproj-Qwen3.5-4B-F16.gguf'
 "$kepler" pull hf:owner/repo/sub/file.gguf --dry-run | grep -q 'huggingface.co/owner/repo/resolve/main/sub/file.gguf'
+"$kepler" pull owner/repo/sub/file.gguf --dry-run | grep -q 'huggingface.co/owner/repo/resolve/main/sub/file.gguf'
+"$kepler" pull 'https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/blob/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf' --dry-run | grep -q 'huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
+"$kepler" pull 'https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf' --dry-run | grep -q 'huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf'
+if "$kepler" pull 'https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF' --dry-run >"$tmp/page.out" 2>&1; then
+    echo "test_pull: model page URL was accepted as a file" >&2
+    exit 1
+fi
+grep -q 'model page' "$tmp/page.out"
+if "$kepler" pull bare-file-name.gguf --dry-run >"$tmp/bare.out" 2>&1; then
+    echo "test_pull: bare file name was accepted" >&2
+    exit 1
+fi
+grep -q 'bare file name is not enough' "$tmp/bare.out"
 
 echo "test_pull: all checks passed"

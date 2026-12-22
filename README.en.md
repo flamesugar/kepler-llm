@@ -237,8 +237,10 @@ kepler pull --list            # the built-in list
 
 `kepler pull` downloads from Hugging Face, resumes an interrupted download,
 checks the GGUF signature, and saves into `[model].dir` (default `~/models`).
-It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
-`https://` URL. The built-in list is `qwen3.5-0.8b`, `qwen3.5-2b` and
+It also accepts any file: `kepler pull hf:owner/repo/file.gguf` (or simply
+`kepler pull owner/repo/file.gguf`), a normal Hugging Face file link
+(`.../blob/main/...` or `.../resolve/main/...`), or a direct `https://` URL.
+The built-in list is `qwen3.5-0.8b`, `qwen3.5-2b` and
 `qwen3.5-4b` (4B expects a bigger card or GPU+CPU offload). Each built-in
 Qwen3.5 entry also downloads the matching vision projector
 `mmproj-Qwen3.5-<size>-F16.gguf`, so images work out of the box.

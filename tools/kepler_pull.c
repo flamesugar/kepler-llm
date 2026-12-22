@@ -69,6 +69,55 @@ static int pull_basename(const char *url, char *out, size_t cap) {
     return 0;
 }
 
+// Normalize a Hugging Face browser URL to a raw file URL:
+//   https://huggingface.co/owner/repo/blob/main/file.gguf
+//   https://huggingface.co/owner/repo/resolve/main/file.gguf?download=true
+// Other URLs pass through unchanged. Returns 0 when the URL is usable, -1 when
+// it points at a model page without a file path (or does not fit).
+static int pull_norm_url(const char *in, char *out, size_t cap) {
+    static const char *const prefixes[] = {
+        "https://huggingface.co/", "http://huggingface.co/",
+        "https://www.huggingface.co/", "http://www.huggingface.co/",
+    };
+    const char *prefix = NULL, *rest = NULL;
+    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        size_t n = strlen(prefixes[i]);
+        if (!strncmp(in, prefixes[i], n)) {
+            prefix = prefixes[i];
+            rest = in + n;
+            break;
+        }
+    }
+    if (!rest) {
+        int n = snprintf(out, cap, "%s", in);
+        return n > 0 && (size_t)n < cap ? 0 : -1;
+    }
+    const char *s1 = strchr(rest, '/');
+    const char *s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+    if (!s2 || !s2[1]) return -1;   // owner/repo only: no file to download
+    const char *tail = s2 + 1;
+    if (!strncmp(tail, "blob/", 5)) {
+        int n = snprintf(out, cap, "%s%.*s/resolve/%s",
+                         prefix, (int)(s2 - rest), rest, tail + 5);
+        return n > 0 && (size_t)n < cap ? 0 : -1;
+    }
+    if (!strncmp(tail, "raw/", 4)) {
+        int n = snprintf(out, cap, "%s%.*s/resolve/%s",
+                         prefix, (int)(s2 - rest), rest, tail + 4);
+        return n > 0 && (size_t)n < cap ? 0 : -1;
+    }
+    int n = snprintf(out, cap, "%s", in);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+// True for "owner/repo/path.gguf" (the hf: shorthand without the prefix).
+static int pull_looks_hf_path(const char *s) {
+    if (!s || !*s || s[0] == '/' || s[0] == '.' || strchr(s, ':')) return 0;
+    const char *s1 = strchr(s, '/');
+    const char *s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+    return s2 && s2[1] && s2[1] != '/';
+}
+
 static int pull_have(const char *cmd) {
     const char *path = getenv("PATH");
     if (!path) return 0;
@@ -164,13 +213,18 @@ int kepler_cmd_pull(const KeplerConfig *c, int argc, char **argv,
 
     if (!strncmp(arg, "http://", 7) || !strncmp(arg, "https://", 8) ||
         !strncmp(arg, "file://", 7)) {
-        snprintf(url, sizeof url, "%s", arg);
-        if (pull_basename(arg, fname, sizeof fname)) {
+        if (pull_norm_url(arg, url, sizeof url)) {
+            fprintf(stderr, "kepler: that is a Hugging Face model page, not a file link\n"
+                    "      open the file you want and copy its link, or use: "
+                    "kepler pull hf:owner/repo/file.gguf\n");
+            return 1;
+        }
+        if (pull_basename(url, fname, sizeof fname)) {
             fprintf(stderr, "kepler: cannot get a file name from that URL\n");
             return 1;
         }
-    } else if (!strncmp(arg, "hf:", 3)) {
-        const char *p = arg + 3;
+    } else if (!strncmp(arg, "hf:", 3) || pull_looks_hf_path(arg)) {
+        const char *p = arg + ((arg[0] == 'h' && arg[1] == 'f' && arg[2] == ':') ? 3 : 0);
         const char *s1 = strchr(p, '/');
         const char *s2 = s1 ? strchr(s1 + 1, '/') : NULL;
         if (!s2 || !s2[1]) {
@@ -189,6 +243,9 @@ int kepler_cmd_pull(const KeplerConfig *c, int argc, char **argv,
             if (!strcasecmp(arg, g_pull_models[i].name)) { m = &g_pull_models[i]; break; }
         if (!m) {
             fprintf(stderr, "kepler: unknown model '%s'\n\n", arg);
+            if (strstr(arg, ".gguf"))
+                fprintf(stderr, "hint: a bare file name is not enough; use the model alias "
+                        "or a Hugging Face link (hf:owner/repo/file.gguf).\n\n");
             pull_list();
             return 1;
         }
@@ -285,8 +342,12 @@ int kepler_cmd_pull(const KeplerConfig *c, int argc, char **argv,
             return 1;
         }
         if (rc) {
-            fprintf(stderr, "kepler: download failed (exit %d); %.100s kept for resume\n",
-                    rc, part);
+            int kept = access(part, F_OK) == 0;
+            fprintf(stderr, "kepler: download failed (exit %d)%s%.150s\n",
+                    rc, kept ? "; part kept for resume: " : "", kept ? part : "");
+            if (rc == 22)
+                fprintf(stderr, "kepler: the server returned an HTTP error (401/403/404); "
+                        "check the link or use hf:owner/repo/file.gguf\n");
             return 1;
         }
         if (!pull_is_gguf(part)) {
@@ -343,8 +404,12 @@ int kepler_cmd_pull(const KeplerConfig *c, int argc, char **argv,
                 return 1;
             }
             if (rc) {
-                fprintf(stderr, "kepler: download failed (exit %d); %.100s kept for resume\n",
-                        rc, mpart);
+                int kept = access(mpart, F_OK) == 0;
+                fprintf(stderr, "kepler: download failed (exit %d)%s%.150s\n",
+                        rc, kept ? "; part kept for resume: " : "", kept ? mpart : "");
+                if (rc == 22)
+                    fprintf(stderr, "kepler: the server returned an HTTP error "
+                            "(401/403/404); check the link\n");
                 return 1;
             }
             if (!pull_is_gguf(mpart)) {
