@@ -39,7 +39,7 @@ void chatc_defaults(ChatConfig *c) {
     c->n_predict = 1024;
     c->max_steps = 0;
     c->compact = 1;
-    c->compact_pct = 90;
+    c->compact_pct = 75;
     c->mcp = 1;
     c->log = 1;
     c->snap = 1;

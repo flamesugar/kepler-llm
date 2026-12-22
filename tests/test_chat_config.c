@@ -66,7 +66,7 @@ int main(void) {
           "defaults: chat, mouse on, stats on, no step ceiling");
     check(c.top_k == 40 && c.temp > 0.6f && c.temp < 0.8f, "defaults: sampling");
     check(c.n_predict == 1024, "defaults: max new tokens");
-    check(c.compact == 1 && c.compact_pct == 90, "defaults: auto-compact at 90% ctx");
+    check(c.compact == 1 && c.compact_pct == 75, "defaults: auto-compact at 75% ctx");
     check(c.mcp == 1, "defaults: MCP master switch on (no servers by default)");
     check(!strcmp(c.lang, "en"), "defaults: interface language");
     check(c.update_check == 1, "defaults: update check on");
