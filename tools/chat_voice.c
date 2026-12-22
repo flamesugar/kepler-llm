@@ -128,13 +128,13 @@ static VadEngine *native_vad_get(int ru, int log) {
 // This trims the fixed fallback when the native model is installed and
 // changes nothing when it is not (or with KEPLER_VAD=0).
 #define VOICE_EARLY_PROBE_MS 900
-#define VOICE_WAKE_COUNTDOWN_MS 4000 // hands-free: visible 4 s silence countdown
 #define VOICE_WAKE_PROBE_MS  4000   // hands-free: allow a ~4 s thinking/breath pause
 #define VOICE_HANG_MS        1600
 #define VOICE_WAKE_HANG_MS   4400
 #define VOICE_VAD_WINDOW_MS  2000
 #define VOICE_VAD_ENDPOINT_MS 400
 #define VOICE_PREROLL_N      8000   // 500 ms before speech onset for ASR
+#define VOICE_GATE_HOLD_N    9600   // keep feeding streaming ASR for 600 ms of silence
 
 typedef struct {
     VadStream *stream;
@@ -513,11 +513,10 @@ typedef struct {
     int seen_n;
     double noise;
     int loud_run;
+    int quiet_n;               // trailing quiet samples while gate is active
+    int active_n;              // continuous loud samples before wake word
     short preroll[VOICE_PREROLL_N];
     int pre_n;
-    int ru;
-    int countdown_ms;          // trailing silence after the wake signal
-    int countdown_shown;       // last whole seconds shown in the hint (-1 = none)
 } VoiceProbeCtx;
 
 // Append a block to the pre-speech ring, dropping the oldest samples when full.
@@ -553,71 +552,84 @@ static int voice_probe_block(void *ctx, const short *pcm, int n,
     if (p->vs) {
         if (!p->gate_stream) {
             voice_stream_feed(p->vs, pcm, n);
-        } else if (p->active) {
-            voice_stream_feed(p->vs, pcm, n);
         } else {
             // Hands-free spends most of its time in silence. Running the
             // streaming neural ASR over every silent block kept both cores of
             // a small laptop busy while merely listening. Gate the expensive
             // worker on cheap energy, keeping half a second of pre-roll so the
-            // first syllable is still handed to the recogniser.
+            // first syllable is still handed to the recogniser. After speech
+            // the gate stays open for a short trailing pause, then closes again
+            // so a noisy room cannot pin ASR at full load forever.
             double rms = probe_rms(pcm, n);
-            double thr = p->noise * 2.0;
-            if (thr < 80.0) thr = 80.0;
-            if (thr > 400.0) thr = 400.0;
             int warm = p->seen_n < 4800;   // skip the HDA/PipeWire start thump
             p->seen_n += n;
-            int loud = !warm && rms > thr;
-            if (!loud) p->noise = p->noise * 0.98 + rms * 0.02;
-            probe_preroll_add(p, pcm, n);
-            if (loud) p->loud_run++;
-            else if (p->loud_run > 0) p->loud_run--;
-            if (p->loud_run >= 2) {
-                p->active = 1;
+            if (warm) {
+                // The first blocks of a fresh capture carry the start thump
+                // and a wide-band transient. Let the floor settle before
+                // trusting loudness, but sample quiet blocks into it already.
+                if (rms < 200.0) p->noise = p->noise * 0.9 + rms * 0.1;
                 p->loud_run = 0;
-                if (p->pre_n > 0)
-                    voice_stream_feed(p->vs, p->preroll, p->pre_n);
-                p->pre_n = 0;
+                if (!p->active) probe_preroll_add(p, pcm, n);
+                else voice_stream_feed(p->vs, pcm, n);
+            } else {
+                double thr = p->noise * 2.2;
+                if (thr < 120.0) thr = 120.0;
+                if (thr > 800.0) thr = 800.0;
+                int loud = rms > thr;
+                if (!loud) p->noise = p->noise * 0.90 + rms * 0.10;
+                else p->noise = p->noise * 0.998 + rms * 0.002;
+                if (p->active) {
+                    p->active_n += n;
+                    if (loud) {
+                        p->quiet_n = 0;
+                        p->loud_run++;
+                    } else {
+                        p->quiet_n += n;
+                        p->loud_run = 0;
+                    }
+                    if (!p->wake_fired && p->active_n >= 16000 * 10) {
+                        // Ten seconds without a wake word is the room (TV,
+                        // fan, street), not a request: fold the level into
+                        // the floor and close the gate instead of keeping
+                        // the streaming recogniser at full load.
+                        if (p->noise < rms) p->noise = rms;
+                        p->active = 0;
+                        p->loud_run = 0;
+                        p->quiet_n = 0;
+                        p->active_n = 0;
+                        p->pre_n = 0;
+                    } else if (loud || p->quiet_n <= VOICE_GATE_HOLD_N) {
+                        voice_stream_feed(p->vs, pcm, n);
+                    } else {
+                        p->active = 0;
+                        p->loud_run = 0;
+                        p->quiet_n = 0;
+                        p->active_n = 0;
+                        p->pre_n = 0;
+                    }
+                } else {
+                    probe_preroll_add(p, pcm, n);
+                    // Require several consecutive loud blocks (~120 ms at
+                    // 30 ms/block): isolated clicks and room ticks must not
+                    // wake a neural recogniser that would then run forever.
+                    if (loud) p->loud_run++;
+                    else p->loud_run = 0;
+                    if (p->loud_run >= 4) {
+                        p->active = 1;
+                        p->loud_run = 0;
+                        p->quiet_n = 0;
+                        p->active_n = 0;
+                        if (p->pre_n > 0)
+                            voice_stream_feed(p->vs, p->preroll, p->pre_n);
+                        p->pre_n = 0;
+                        voice_stream_feed(p->vs, pcm, n);
+                    }
+                }
             }
         }
         if (!p->wake_fired && p->on_wake && voice_stream_wake_seen(p->vs)) {
             p->wake_fired = 1;
             p->on_wake(p->wake_ctx);
-        }
-    }
-    if (p->wake_fired && p->vs) {
-        // After the short wake chime a 4 s silence countdown runs until the
-        // turn ends. Speaking restarts it; the remaining seconds are shown in
-        // the status line so the user can see when the phrase will be sent.
-        double rms = probe_rms(pcm, n);
-        double thr = p->noise * 2.0;
-        if (thr < 80.0) thr = 80.0;
-        if (thr > 400.0) thr = 400.0;
-        int voiced = (speech && silence_ms == 0) ||
-                     (p->gate_stream && p->active && rms > thr);
-        if (voiced) {
-            p->countdown_ms = 0;
-        } else {
-            p->countdown_ms += n * 1000 / 16000;
-        }
-        int remain = VOICE_WAKE_COUNTDOWN_MS - p->countdown_ms;
-        if (remain < 0) remain = 0;
-        int sec = (remain + 999) / 1000;
-        if (sec != p->countdown_shown) {
-            p->countdown_shown = sec;
-            if (sec > 0) {
-                char hint[96];
-                if (p->ru)
-                    snprintf(hint, sizeof hint,
-                             "слушаю… завершение через %d с", sec);
-                else
-                    snprintf(hint, sizeof hint,
-                             "listening… ending in %d s", sec);
-                ui_voice_hint(hint);
-            } else {
-                ui_voice_hint(NULL);
-                return 1;
-            }
         }
     }
     if (p->early && p->early->stream) {
@@ -729,9 +741,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                                 .vs = wake_gated ? &vs : NULL,
                                 .on_wake = on_wake, .wake_ctx = wake_ctx,
                                 .gate_stream = wake_gated,
-                                .noise = 20.0,
-                                .ru = ru,
-                                .countdown_shown = -1 };
+                                .noise = 20.0 };
         if (early.stream || wake_gated)
             rc = audio_record_until_silence_probe(cap, 16000, max_ms, hang,
                                                   &clip, stop_poll, ctx,
