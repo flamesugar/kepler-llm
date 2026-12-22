@@ -59,31 +59,43 @@ static pthread_mutex_t g_models_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 enum { ENG_IDLE = 0, ENG_LOADING, ENG_READY };
 
-// Backend replicas. One worker is the default; on a multi-GPU host the engine
-// can run several full `serve` children (one model copy each) and route every
-// request to the least busy one. Each worker can be pinned with KLLM_DEVICE.
+// Backend replicas. Each resident model owns `g_want_workers` full `serve`
+// children and requests for it go to the least busy replica. The scheduler
+// keeps up to `g_max_models` resident models: a new model evicts the oldest
+// idle one when the pool is full, requests queue while their model loads, and
+// a busy model is never unloaded under an active generation.
 #define ENG_MAX_WORKERS 8
+#define ENG_MAX_MODELS  4
 typedef struct {
     pid_t pid;
     int   port;
     int   active;               // proxied requests currently on this worker
 } EngWorker;
 
-static EngWorker g_workers[ENG_MAX_WORKERS];
-static int   g_nworkers;        // live worker count (workers[] valid)
-static int   g_want_workers = 1;  // configured replica count
+typedef struct {
+    int       used;
+    int       state;            // ENG_LOADING or ENG_READY
+    int       ctx;
+    EngWorker workers[ENG_MAX_WORKERS];
+    int       nworkers;
+    int       active;           // proxied requests in flight on this model
+    time_t    expire;           // 0 = never unload
+    time_t    loaded_at;
+    time_t    last_used;
+    uint64_t  load_t0;
+    long long last_load_ms;
+    char      path[1024];
+} EngModel;
+
+static EngModel g_res[ENG_MAX_MODELS];
+static int   g_want_workers = 1;  // configured replica count per model
+static int   g_max_models = 2;    // resident model slots
 static int   g_devices[ENG_MAX_WORKERS];
 static int   g_ndevices;
-static char  g_child_path[1024];
-static time_t g_child_expire;   // 0 = never unload
-static int g_idle = 300;
-static int g_state = ENG_IDLE;
-static int g_active;            // proxied requests in flight (all workers)
-static time_t g_loaded_at;
-static uint64_t g_load_t0;
-static long long g_last_load_ms;
-static char g_default_model[512];
+static int   g_idle = 300;
+static char  g_default_model[512];
 static volatile int g_cancel_load;
+static pthread_cond_t g_state_cv = PTHREAD_COND_INITIALIZER;
 
 static char g_host[64];
 static char g_reg[600];
@@ -95,35 +107,33 @@ static void run_file_of(const char *model_path, char *out, size_t cap) {
     snprintf(out, cap, "%s/%s.json", g_runs, name);
 }
 
-static void child_registry_write(void) {
-    if (!g_runs[0]) return;
-    char model[1024];
-    int child, port;
-    int count;
+static void child_registry_write(const char *model) {
+    if (!g_runs[0] || !model || !*model) return;
+    int child = 0, port = 0, count = 0;
+    time_t started = 0;
     pthread_mutex_lock(&g_state_mtx);
-    snprintf(model, sizeof model, "%s", g_child_path);
-    child = g_nworkers > 0 ? (int)g_workers[0].pid : 0;
-    port = g_nworkers > 0 ? g_workers[0].port : 0;
-    count = g_nworkers;
+    for (int i = 0; i < ENG_MAX_MODELS; i++) {
+        if (!g_res[i].used || strcmp(g_res[i].path, model)) continue;
+        child = g_res[i].nworkers > 0 ? (int)g_res[i].workers[0].pid : 0;
+        port = g_res[i].nworkers > 0 ? g_res[i].workers[0].port : 0;
+        count = g_res[i].nworkers;
+        started = g_res[i].loaded_at ? g_res[i].loaded_at : time(NULL);
+        break;
+    }
     pthread_mutex_unlock(&g_state_mtx);
-    if (!model[0] || child <= 0) return;
+    if (child <= 0) return;
     char path[1200], name[256];
     run_file_of(model, path, sizeof path);
     model_name_of_path(model, name, sizeof name);
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "name=%s\nmodel=%s\nlog=%s/engine.log\npid=%d\nport=%d\nworkers=%d\nstarted=%lld\nowner=engine\n",
-            name, model, g_runs, child, port, count, (long long)time(NULL));
+            name, model, g_runs, child, port, count, (long long)started);
     fclose(f);
 }
 
-static void child_registry_remove(void) {
-    if (!g_runs[0]) return;
-    char model[1024];
-    pthread_mutex_lock(&g_state_mtx);
-    snprintf(model, sizeof model, "%s", g_child_path);
-    pthread_mutex_unlock(&g_state_mtx);
-    if (!model[0]) return;
+static void child_registry_remove(const char *model) {
+    if (!g_runs[0] || !model || !*model) return;
     char path[1200];
     run_file_of(model, path, sizeof path);
     unlink(path);
@@ -519,40 +529,77 @@ typedef struct {
     long long last_load_ms;
     char path[1024];
     char default_model[512];
+    int resident;
 } EngSnap;
+
+typedef struct {
+    char path[1024];
+    int state;
+    int active;
+    time_t expire;
+    time_t loaded_at;
+    int nworkers;
+} ResRow;
+
+// Copy the resident model table for lock-free JSON formatting.
+static int res_snapshot(ResRow *out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&g_state_mtx);
+    for (int i = 0; i < ENG_MAX_MODELS && n < max; i++) {
+        if (!g_res[i].used) continue;
+        snprintf(out[n].path, sizeof out[n].path, "%s", g_res[i].path);
+        out[n].state = g_res[i].state;
+        out[n].active = g_res[i].active;
+        out[n].expire = g_res[i].expire;
+        out[n].loaded_at = g_res[i].loaded_at;
+        out[n].nworkers = g_res[i].nworkers;
+        n++;
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+    return n;
+}
+
+static EngModel *res_find_locked(const char *path) {
+    for (int i = 0; i < ENG_MAX_MODELS; i++)
+        if (g_res[i].used && !strcmp(g_res[i].path, path)) return &g_res[i];
+    return NULL;
+}
+
+static EngModel *res_free_locked(void) {
+    for (int i = 0; i < ENG_MAX_MODELS; i++)
+        if (!g_res[i].used) return &g_res[i];
+    return NULL;
+}
 
 static void snap_get(EngSnap *s) {
     memset(s, 0, sizeof *s);
     pthread_mutex_lock(&g_state_mtx);
-    s->state = g_state;
-    s->active = g_active;
-    s->nworkers = g_nworkers;
-    for (int i = 0; i < g_nworkers && i < ENG_MAX_WORKERS; i++) {
-        s->worker_pids[i] = (int)g_workers[i].pid;
-        s->worker_ports[i] = g_workers[i].port;
-        s->worker_active[i] = g_workers[i].active;
+    int best = -1;
+    for (int i = 0; i < ENG_MAX_MODELS; i++) {
+        if (!g_res[i].used) continue;
+        s->resident++;
+        s->active += g_res[i].active;
+        if (best < 0 || g_res[i].last_used >= g_res[best].last_used) best = i;
     }
-    s->child = s->nworkers > 0 ? s->worker_pids[0] : 0;
-    s->port = s->nworkers > 0 ? s->worker_ports[0] : 0;
-    s->expire = g_child_expire;
-    s->loaded_at = g_loaded_at;
-    s->load_t0 = g_load_t0;
-    s->last_load_ms = g_last_load_ms;
-    snprintf(s->path, sizeof s->path, "%s", g_child_path);
+    if (best >= 0) {
+        EngModel *m = &g_res[best];
+        s->state = m->state;
+        s->child = m->nworkers > 0 ? (int)m->workers[0].pid : 0;
+        s->port = m->nworkers > 0 ? m->workers[0].port : 0;
+        s->nworkers = m->nworkers;
+        for (int i = 0; i < m->nworkers && i < ENG_MAX_WORKERS; i++) {
+            s->worker_pids[i] = (int)m->workers[i].pid;
+            s->worker_ports[i] = m->workers[i].port;
+            s->worker_active[i] = m->workers[i].active;
+        }
+        s->expire = m->expire;
+        s->loaded_at = m->loaded_at;
+        s->load_t0 = m->load_t0;
+        s->last_load_ms = m->last_load_ms;
+        snprintf(s->path, sizeof s->path, "%s", m->path);
+    }
     snprintf(s->default_model, sizeof s->default_model, "%s", g_default_model);
     pthread_mutex_unlock(&g_state_mtx);
-}
-
-// Clear the live-model fields. Caller holds g_state_mtx.
-static void state_clear_locked(void) {
-    memset(g_workers, 0, sizeof g_workers);
-    g_nworkers = 0;
-    g_active = 0;
-    g_child_path[0] = 0;
-    g_child_expire = 0;
-    g_state = ENG_IDLE;
-    g_loaded_at = 0;
-    g_load_t0 = 0;
 }
 
 // Send SIGTERM to every backend at once, wait up to the shared grace period,
@@ -589,19 +636,64 @@ static void stop_pids(pid_t *pids, int n) {
     }
 }
 
-static void backend_stop(void) {
-    // Caller holds g_ctl_mtx.
-    child_registry_remove();
+static void stop_workers(const EngWorker *w, int n) {
     pid_t pids[ENG_MAX_WORKERS];
+    int np = 0;
+    for (int i = 0; i < n && i < ENG_MAX_WORKERS; i++)
+        if (w[i].pid > 0) pids[np++] = w[i].pid;
+    stop_pids(pids, np);
+}
+
+// Remove one resident slot (caller holds g_ctl_mtx) and stop its workers.
+static int res_unload_locked(EngModel *m) {
+    EngWorker w[ENG_MAX_WORKERS];
     int n = 0;
+    char path[1024] = "";
     pthread_mutex_lock(&g_state_mtx);
-    n = g_nworkers;
-    for (int i = 0; i < n && i < ENG_MAX_WORKERS; i++) pids[i] = g_workers[i].pid;
+    n = m->nworkers;
+    for (int i = 0; i < n && i < ENG_MAX_WORKERS; i++) w[i] = m->workers[i];
+    snprintf(path, sizeof path, "%s", m->path);
+    memset(m, 0, sizeof *m);
+    pthread_cond_broadcast(&g_state_cv);
     pthread_mutex_unlock(&g_state_mtx);
-    stop_pids(pids, n);
+    child_registry_remove(path);
+    stop_workers(w, n);
+    return 0;
+}
+
+// Evict the oldest idle ready model. Caller holds g_ctl_mtx.
+static int evict_oldest_idle(void) {
+    int best = -1;
+    time_t oldest = 0;
     pthread_mutex_lock(&g_state_mtx);
-    state_clear_locked();
+    for (int i = 0; i < ENG_MAX_MODELS; i++) {
+        if (!g_res[i].used || g_res[i].state != ENG_READY || g_res[i].active > 0)
+            continue;
+        if (best < 0 || g_res[i].last_used < oldest) {
+            best = i;
+            oldest = g_res[i].last_used;
+        }
+    }
+    char path[1024] = "";
+    if (best >= 0) snprintf(path, sizeof path, "%s", g_res[best].path);
     pthread_mutex_unlock(&g_state_mtx);
+    if (best < 0) return 0;
+    fprintf(stderr, "engine: evicting idle model %s\n", path);
+    pthread_mutex_lock(&g_state_mtx);
+    EngModel *m = &g_res[best];
+    if (!m->used || m->state != ENG_READY || m->active > 0) {
+        pthread_mutex_unlock(&g_state_mtx);
+        return 0;
+    }
+    EngWorker w[ENG_MAX_WORKERS];
+    int n = m->nworkers;
+    for (int i = 0; i < n && i < ENG_MAX_WORKERS; i++) w[i] = m->workers[i];
+    memset(m, 0, sizeof *m);
+    pthread_cond_broadcast(&g_state_cv);
+    pthread_mutex_unlock(&g_state_mtx);
+    child_registry_remove(path);
+    stop_workers(w, n);
+    return 1;
 }
 
 static int child_ready(int port) {
@@ -614,22 +706,30 @@ static int child_ready(int port) {
 static char g_self_dir[1024];
 
 // Pick a free port near the engine port that is not already assigned to an
-// earlier replica in this batch. `used` holds the ports picked so far.
+// earlier replica in this batch or to another resident model.
 static int pick_worker_port(const int *used, int nused) {
     int start = g_kc.port + 1;
     for (int p = start; p < start + 400; p++) {
         int clash = 0;
         for (int j = 0; j < nused; j++) if (used[j] == p) { clash = 1; break; }
+        if (!clash) {
+            pthread_mutex_lock(&g_state_mtx);
+            for (int i = 0; i < ENG_MAX_MODELS && !clash; i++) {
+                if (!g_res[i].used) continue;
+                for (int k = 0; k < g_res[i].nworkers; k++)
+                    if (g_res[i].workers[k].port == p) { clash = 1; break; }
+            }
+            pthread_mutex_unlock(&g_state_mtx);
+        }
         if (!clash && ku_port_free(p)) return p;
     }
     return -1;
 }
 
-// Starts g_want_workers tools/serve replicas for `path`; returns 0 when every
-// worker answers, -1 otherwise (already-started children are stopped).
-// Worker i is pinned to g_devices[i % g_ndevices] via KLLM_DEVICE when a pin
-// list was configured. Caller holds g_ctl_mtx.
-static int backend_start(const char *path, int ctx) {
+// Start g_want_workers tools/serve replicas for `path` in the reserved slot
+// `m`; returns 0 when every worker answers, -1 otherwise (started children
+// are stopped and the slot is released). Caller holds g_ctl_mtx.
+static int backend_start(EngModel *m, const char *path, int ctx) {
     int want = g_want_workers;
     if (want < 1) want = 1;
     if (want > ENG_MAX_WORKERS) want = ENG_MAX_WORKERS;
@@ -682,16 +782,16 @@ static int backend_start(const char *path, int ctx) {
 
     pthread_mutex_lock(&g_state_mtx);
     for (int i = 0; i < np; i++) {
-        g_workers[i].pid = pids[i];
-        g_workers[i].port = ports[i];
-        g_workers[i].active = 0;
+        m->workers[i].pid = pids[i];
+        m->workers[i].port = ports[i];
+        m->workers[i].active = 0;
     }
-    g_nworkers = np;
-    snprintf(g_child_path, sizeof g_child_path, "%s", path);
-    g_child_expire = 0;
-    g_state = ENG_LOADING;
-    g_loaded_at = 0;
-    g_load_t0 = now_ms();
+    m->nworkers = np;
+    m->state = ENG_LOADING;
+    m->load_t0 = now_ms();
+    m->loaded_at = 0;
+    m->expire = 0;
+    pthread_cond_broadcast(&g_state_cv);
     pthread_mutex_unlock(&g_state_mtx);
 
     fprintf(stderr, "engine: loading %s (%d ctx) with %d worker(s), first :%d (pid %d)\n",
@@ -718,14 +818,16 @@ static int backend_start(const char *path, int ctx) {
         if (nready == np) {
             long long ms = (long long)(now_ms() - t0);
             pthread_mutex_lock(&g_state_mtx);
-            g_state = ENG_READY;
-            g_loaded_at = time(NULL);
-            g_last_load_ms = ms;
-            g_child_expire = g_idle > 0 ? time(NULL) + g_idle : 0;
+            m->state = ENG_READY;
+            m->loaded_at = time(NULL);
+            m->last_used = m->loaded_at;
+            m->last_load_ms = ms;
+            m->expire = g_idle > 0 ? time(NULL) + g_idle : 0;
+            pthread_cond_broadcast(&g_state_cv);
             pthread_mutex_unlock(&g_state_mtx);
             fprintf(stderr, "engine: loaded %s with %d worker(s) (first :%d, pid %d, %.1fs)\n",
                     path, np, ports[0], (int)pids[0], (double)ms / 1000.0);
-            child_registry_write();
+            child_registry_write(path);
             return 0;
         }
         usleep(100 * 1000);
@@ -733,88 +835,183 @@ static int backend_start(const char *path, int ctx) {
     if (cancelled) fprintf(stderr, "engine: load cancelled for %s\n", path);
     stop_pids(pids, np);
     pthread_mutex_lock(&g_state_mtx);
-    state_clear_locked();
+    memset(m, 0, sizeof *m);
+    pthread_cond_broadcast(&g_state_cv);
     pthread_mutex_unlock(&g_state_mtx);
     return -1;
 
 fail:
     stop_pids(pids, np);
+    pthread_mutex_lock(&g_state_mtx);
+    memset(m, 0, sizeof *m);
+    pthread_cond_broadcast(&g_state_cv);
+    pthread_mutex_unlock(&g_state_mtx);
     return -1;
 }
 
-// Reserve a replica for one proxied request: least active worker wins (ties
-// pick the lowest index). Returns the backend port via *out_port.
-static int backend_acquire(const char *resolved, int *out_port,
-                           char *err, size_t errcap) {
-    int best = -1;
+// Load `path` if it is not resident yet. Other resident models are kept when
+// there is a free slot and they are evicted oldest-idle-first only when the
+// pool is full or when the new model does not fit alongside them (VRAM/RAM
+// budget is enforced by the backend, so a failed load triggers one eviction
+// retry if an idle model is available). Caller holds g_ctl_mtx.
+static int load_model_locked(const char *path, int ctx, char *err, size_t errcap) {
     pthread_mutex_lock(&g_state_mtx);
-    if (g_state != ENG_READY || g_nworkers <= 0 ||
-        strcmp(g_child_path, resolved)) {
+    EngModel *exist = res_find_locked(path);
+    if (exist && exist->state == ENG_READY) {
+        if (g_idle > 0) exist->expire = time(NULL) + g_idle;
+        exist->last_used = time(NULL);
         pthread_mutex_unlock(&g_state_mtx);
-        snprintf(err, errcap, "model is not ready");
+        return 0;
+    }
+    if (exist && exist->state == ENG_LOADING) {
+        pthread_mutex_unlock(&g_state_mtx);
+        snprintf(err, errcap, "model is already loading");
         return -1;
     }
-    for (int i = 0; i < g_nworkers; i++)
-        if (best < 0 || g_workers[i].active < g_workers[best].active) best = i;
-    if (best < 0) {
-        pthread_mutex_unlock(&g_state_mtx);
-        snprintf(err, errcap, "no backend worker is available");
-        return -1;
-    }
-    *out_port = g_workers[best].port;
-    g_workers[best].active++;
-    g_active++;
     pthread_mutex_unlock(&g_state_mtx);
-    return 0;
+
+    int retried = 0;
+    for (;;) {
+        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED) || g_done) {
+            snprintf(err, errcap, "load cancelled");
+            return -1;
+        }
+        int count = 0, has_idle = 0;
+        pthread_mutex_lock(&g_state_mtx);
+        for (int i = 0; i < ENG_MAX_MODELS; i++) {
+            if (!g_res[i].used) continue;
+            count++;
+            if (g_res[i].state == ENG_READY && g_res[i].active == 0)
+                has_idle = 1;
+        }
+        pthread_mutex_unlock(&g_state_mtx);
+        if (count >= g_max_models) {
+            if (!evict_oldest_idle()) {
+                snprintf(err, errcap,
+                         "model pool is full (%d resident, all busy)", count);
+                return -1;
+            }
+        }
+        pthread_mutex_lock(&g_state_mtx);
+        EngModel *m = res_free_locked();
+        if (!m) {
+            pthread_mutex_unlock(&g_state_mtx);
+            snprintf(err, errcap, "model pool is full");
+            return -1;
+        }
+        memset(m, 0, sizeof *m);
+        m->used = 1;
+        m->state = ENG_LOADING;
+        m->ctx = ctx;
+        m->last_used = time(NULL);
+        m->load_t0 = now_ms();
+        snprintf(m->path, sizeof m->path, "%s", path);
+        pthread_cond_broadcast(&g_state_cv);
+        pthread_mutex_unlock(&g_state_mtx);
+
+        if (backend_start(m, path, ctx) == 0)
+            return 0;
+        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED) || g_done) {
+            snprintf(err, errcap, "load cancelled");
+            return -1;
+        }
+        if (!retried && has_idle && evict_oldest_idle()) {
+            retried = 1;
+            continue;
+        }
+        snprintf(err, errcap, "failed to load %s", path);
+        return -1;
+    }
+}
+
+// Reserve a ready worker for one request on `path`; waits while the model is
+// being loaded by another connection instead of failing immediately.
+static int model_acquire(const char *path, int *out_port, char *err, size_t errcap) {
+    for (;;) {
+        pthread_mutex_lock(&g_state_mtx);
+        EngModel *m = res_find_locked(path);
+        if (m && m->state == ENG_READY && m->nworkers > 0) {
+            int best = -1;
+            for (int i = 0; i < m->nworkers; i++)
+                if (best < 0 || m->workers[i].active < m->workers[best].active)
+                    best = i;
+            if (best >= 0) {
+                m->workers[best].active++;
+                m->active++;
+                m->last_used = time(NULL);
+                *out_port = m->workers[best].port;
+                pthread_mutex_unlock(&g_state_mtx);
+                return 0;
+            }
+        }
+        if (m && m->state == ENG_LOADING) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 500 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&g_state_cv, &g_state_mtx, &ts);
+            pthread_mutex_unlock(&g_state_mtx);
+            if (g_done) {
+                snprintf(err, errcap, "engine stopping");
+                return -1;
+            }
+            continue;
+        }
+        pthread_mutex_unlock(&g_state_mtx);
+
+        pthread_mutex_lock(&g_ctl_mtx);
+        pthread_mutex_lock(&g_state_mtx);
+        m = res_find_locked(path);
+        int ready = m && m->state == ENG_READY;
+        int loading = m && m->state == ENG_LOADING;
+        int ctx = m ? m->ctx : 0;
+        pthread_mutex_unlock(&g_state_mtx);
+        if (ready || loading) {
+            pthread_mutex_unlock(&g_ctl_mtx);
+            continue;
+        }
+        if (ctx <= 1) ctx = g_kc.ctx;
+        int rc = load_model_locked(path, ctx, err, errcap);
+        pthread_mutex_unlock(&g_ctl_mtx);
+        if (rc) return -1;
+    }
 }
 
 // Release the replica identified by `port` after its proxied request ends.
 static void backend_release(int port, const char *resolved) {
     pthread_mutex_lock(&g_state_mtx);
-    for (int i = 0; i < g_nworkers; i++) {
-        if (g_workers[i].port == port) {
-            if (g_workers[i].active > 0) g_workers[i].active--;
-            break;
+    EngModel *m = res_find_locked(resolved);
+    if (m) {
+        for (int i = 0; i < m->nworkers; i++) {
+            if (m->workers[i].port == port) {
+                if (m->workers[i].active > 0) m->workers[i].active--;
+                break;
+            }
         }
-    }
-    if (g_active > 0) g_active--;
-    if (g_idle > 0 && g_state == ENG_READY && !strcmp(g_child_path, resolved))
-        g_child_expire = time(NULL) + g_idle;
-    pthread_mutex_unlock(&g_state_mtx);
-}
-
-// Caller holds g_ctl_mtx.
-static int ensure_model(const char *path, char *err, size_t errcap) {
-    pthread_mutex_lock(&g_state_mtx);
-    int ready = g_state == ENG_READY && g_nworkers > 0 &&
-                g_workers[0].pid > 0 && !strcmp(g_child_path, path);
-    if (ready) {
-        if (g_idle > 0) g_child_expire = time(NULL) + g_idle;
-        pthread_mutex_unlock(&g_state_mtx);
-        return 0;
+        if (m->active > 0) m->active--;
+        m->last_used = time(NULL);
+        if (g_idle > 0 && m->state == ENG_READY && m->active == 0)
+            m->expire = time(NULL) + g_idle;
+        pthread_cond_broadcast(&g_state_cv);
     }
     pthread_mutex_unlock(&g_state_mtx);
-    backend_stop();
-    if (backend_start(path, g_kc.ctx)) {
-        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED))
-            snprintf(err, errcap, "load cancelled");
-        else
-            snprintf(err, errcap, "failed to load %s", path);
-        return -1;
-    }
-    return 0;
 }
 
 static void set_expire_for(const char *path, int have_ka, long ka) {
     pthread_mutex_lock(&g_state_mtx);
-    if (g_state == ENG_READY && !strcmp(g_child_path, path)) {
+    EngModel *m = res_find_locked(path);
+    if (m && m->state == ENG_READY) {
         if (have_ka) {
-            if (ka < 0) g_child_expire = 0;
-            else if (ka == 0) g_child_expire = time(NULL);
-            else g_child_expire = time(NULL) + ka;
+            if (ka < 0) m->expire = 0;
+            else if (ka == 0) m->expire = time(NULL);
+            else m->expire = time(NULL) + ka;
         } else if (g_idle > 0) {
-            g_child_expire = time(NULL) + g_idle;
+            m->expire = time(NULL) + g_idle;
         }
+        pthread_cond_broadcast(&g_state_cv);
     }
     pthread_mutex_unlock(&g_state_mtx);
 }
@@ -880,28 +1077,34 @@ static void tags_json(int fd) {
 }
 
 static void ps_json(int fd) {
-    EngSnap s;
-    snap_get(&s);
-    char b[2048];
-    char name[300] = "";
-    if (s.state != ENG_IDLE && s.path[0]) model_name_of_path(s.path, name, sizeof name);
-    if (name[0]) {
-        char nm[700], exp[64] = "never";
+    ResRow rows[ENG_MAX_MODELS];
+    int nr = res_snapshot(rows, ENG_MAX_MODELS);
+    size_t cap = 512 + (size_t)ENG_MAX_MODELS * 1600, n = 0;
+    char *b = malloc(cap);
+    if (!b) { http_reply(fd, 500, "Error", "{\"error\":\"oom\"}\n"); return; }
+    bprintf(b, cap, &n, "{\"models\":[");
+    for (int i = 0; i < nr; i++) {
+        char name[300] = "";
+        model_name_of_path(rows[i].path, name, sizeof name);
+        char nm[700], pj[2200], exp[64] = "never";
         json_esc(nm, sizeof nm, name);
-        if (s.state == ENG_READY && s.expire > 0) {
+        json_esc(pj, sizeof pj, rows[i].path);
+        if (rows[i].state == ENG_READY && rows[i].expire > 0) {
             struct tm tmv;
-            gmtime_r(&s.expire, &tmv);
+            gmtime_r(&rows[i].expire, &tmv);
             strftime(exp, sizeof exp, "%Y-%m-%dT%H:%M:%SZ", &tmv);
         }
-        snprintf(b, sizeof b,
-                 "{\"models\":[{\"name\":\"%s\",\"model\":\"%s\",\"size_vram\":0,"
-                 "\"expires_at\":\"%s\",\"state\":\"%s\"}]}\n",
-                 nm, nm, s.state == ENG_READY ? exp : "loading",
-                 s.state == ENG_LOADING ? "loading" : "ready");
-    } else {
-        snprintf(b, sizeof b, "{\"models\":[]}\n");
+        const char *st = rows[i].state == ENG_LOADING ? "loading" : "ready";
+        bprintf(b, cap, &n,
+                "%s{\"name\":\"%s\",\"model\":\"%s\",\"path\":\"%s\","
+                "\"size_vram\":0,\"active_requests\":%d,\"workers\":%d,"
+                "\"expires_at\":\"%s\",\"state\":\"%s\"}",
+                i ? "," : "", nm, nm, pj, rows[i].active, rows[i].nworkers,
+                rows[i].state == ENG_READY ? exp : "loading", st);
     }
+    bprintf(b, cap, &n, "]}\n");
     http_reply(fd, 200, "OK", b);
+    free(b);
 }
 
 static void status_json(int fd) {
@@ -922,7 +1125,7 @@ static void status_json(int fd) {
     jstr(hj, sizeof hj, g_host);
     jstr(mdj, sizeof mdj, g_kc.model_dir);
 
-    size_t cap = 16384, n = 0;
+    size_t cap = 32768, n = 0;
     char *b = malloc(cap);
     if (!b) { http_reply(fd, 500, "Error", "{\"error\":\"oom\"}\n"); return; }
     long long elapsed = 0;
@@ -948,10 +1151,31 @@ static void status_json(int fd) {
         "\"load_elapsed_ms\":%lld,\"last_load_ms\":%lld,\"active_requests\":%d,"
         "\"backend_pid\":%d,\"backend_port\":%d,"
         "\"workers\":%d,\"pool_workers\":%d,"
-        "\"worker_pids\":[%s],\"worker_ports\":[%s],\"worker_active\":[%s]}\n",
+        "\"worker_pids\":[%s],\"worker_ports\":[%s],\"worker_active\":[%s],"
+        "\"resident_models\":%d,\"max_models\":%d,\"models\":[",
         (int)getpid(), g_kc.port, hj, st, mj, pj, mdj, dj, dnj,
         g_kc.ctx, g_idle, exp, loaded, elapsed, s.last_load_ms, s.active,
-        s.child, s.port, s.nworkers, g_want_workers, wpids, wports, wact);
+        s.child, s.port, s.nworkers, g_want_workers, wpids, wports, wact,
+        s.resident, g_max_models);
+    ResRow rows[ENG_MAX_MODELS];
+    int nr = res_snapshot(rows, ENG_MAX_MODELS);
+    for (int i = 0; i < nr; i++) {
+        char rname[300] = "", rnj[700], rpj[2200], rexp[32] = "null", rload[32] = "null";
+        model_name_of_path(rows[i].path, rname, sizeof rname);
+        jstr(rnj, sizeof rnj, rname);
+        jstr(rpj, sizeof rpj, rows[i].path);
+        if (rows[i].state == ENG_READY && rows[i].expire > 0)
+            snprintf(rexp, sizeof rexp, "%lld", (long long)rows[i].expire);
+        if (rows[i].state == ENG_READY && rows[i].loaded_at > 0)
+            snprintf(rload, sizeof rload, "%lld", (long long)rows[i].loaded_at);
+        bprintf(b, cap, &n,
+                "%s{\"name\":%s,\"path\":%s,\"state\":\"%s\",\"active_requests\":%d,"
+                "\"workers\":%d,\"expires_at\":%s,\"loaded_at\":%s}",
+                i ? "," : "", rnj, rpj,
+                rows[i].state == ENG_LOADING ? "loading" : "ready",
+                rows[i].active, rows[i].nworkers, rexp, rload);
+    }
+    bprintf(b, cap, &n, "]}\n");
     http_reply(fd, 200, "OK", b);
     free(b);
 }
@@ -975,33 +1199,33 @@ static void handle_kepler_load(int c, const char *body, size_t blen) {
     __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ctl_mtx);
     __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
-    if (want_ctx > 1 && want_ctx != g_kc.ctx) {
-        // The engine owns the window; a client asking for another ctx gets a
-        // fresh backend at that size (the loaded model is restarted).
-        backend_stop();
-        g_kc.ctx = want_ctx;
-    }
+    int ctx = want_ctx > 1 ? want_ctx : g_kc.ctx;
+    if (want_ctx > 1) g_kc.ctx = want_ctx;
     char err[1024] = "";
-    if (ensure_model(resolved, err, sizeof err)) {
+    if (load_model_locked(resolved, ctx, err, sizeof err)) {
         pthread_mutex_unlock(&g_ctl_mtx);
         reply_error_json(c, 500, "Error", err);
         return;
     }
-    EngSnap s;
-    snap_get(&s);
+    long long lms = 0;
+    pthread_mutex_lock(&g_state_mtx);
+    EngModel *m = res_find_locked(resolved);
+    if (m) lms = m->last_load_ms;
+    pthread_mutex_unlock(&g_state_mtx);
     pthread_mutex_unlock(&g_ctl_mtx);
     char name[300];
-    model_name_of_path(s.path, name, sizeof name);
+    model_name_of_path(resolved, name, sizeof name);
     char nj[700], pj[2200], b[4096];
     json_esc(nj, sizeof nj, name);
-    json_esc(pj, sizeof pj, s.path);
+    json_esc(pj, sizeof pj, resolved);
     snprintf(b, sizeof b,
              "{\"status\":\"loaded\",\"model\":\"%s\",\"name\":\"%s\",\"path\":\"%s\",\"load_ms\":%lld}\n",
-             nj, nj, pj, s.last_load_ms);
+             nj, nj, pj, lms);
     http_reply(c, 200, "OK", b);
 }
 
-// POST /api/kepler/unload — drop the resident model but keep the engine up.
+// POST /api/kepler/unload — drop one resident model (or all when no model is
+// named) but keep the engine up.
 static void handle_kepler_unload(int c, const char *body, size_t blen) {
     char want[512] = "", resolved[1024] = "";
     if (json_model(body, blen, want, sizeof want) &&
@@ -1015,16 +1239,24 @@ static void handle_kepler_unload(int c, const char *body, size_t blen) {
     __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ctl_mtx);
     __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
-    EngSnap s;
-    snap_get(&s);
-    if (s.state == ENG_IDLE) {
+    int resident = 0, found = 0;
+    char first_path[1024] = "";
+    pthread_mutex_lock(&g_state_mtx);
+    for (int i = 0; i < ENG_MAX_MODELS; i++) {
+        if (!g_res[i].used) continue;
+        if (!resident) snprintf(first_path, sizeof first_path, "%s", g_res[i].path);
+        resident++;
+        if (want[0] && !strcmp(g_res[i].path, resolved)) found = 1;
+    }
+    pthread_mutex_unlock(&g_state_mtx);
+    if (!resident) {
         pthread_mutex_unlock(&g_ctl_mtx);
         http_reply(c, 200, "OK", "{\"status\":\"not_loaded\",\"model\":null}\n");
         return;
     }
-    if (want[0] && strcmp(s.path, resolved)) {
+    if (want[0] && !found) {
         char loaded[300], e1[700], e2[600], b[1500];
-        model_name_of_path(s.path, loaded, sizeof loaded);
+        model_name_of_path(first_path, loaded, sizeof loaded);
         json_esc(e1, sizeof e1, want);
         json_esc(e2, sizeof e2, loaded);
         snprintf(b, sizeof b, "{\"error\":\"model '%s' is not loaded (loaded: '%s')\"}\n",
@@ -1033,13 +1265,30 @@ static void handle_kepler_unload(int c, const char *body, size_t blen) {
         http_reply(c, 409, "Conflict", b);
         return;
     }
-    char name[300], nj[700], pj[2200], b[4096];
-    model_name_of_path(s.path, name, sizeof name);
-    json_esc(nj, sizeof nj, name);
-    json_esc(pj, sizeof pj, s.path);
-    fprintf(stderr, "engine: unloading %s on request\n", s.path);
-    backend_stop();
+    char name[300] = "", path[1024] = "";
+    for (;;) {
+        EngModel *m = NULL;
+        pthread_mutex_lock(&g_state_mtx);
+        for (int i = 0; i < ENG_MAX_MODELS; i++) {
+            if (!g_res[i].used) continue;
+            if (want[0] && strcmp(g_res[i].path, resolved)) continue;
+            m = &g_res[i];
+            break;
+        }
+        if (m) {
+            snprintf(path, sizeof path, "%s", m->path);
+            model_name_of_path(m->path, name, sizeof name);
+            fprintf(stderr, "engine: unloading %s on request\n", m->path);
+        }
+        pthread_mutex_unlock(&g_state_mtx);
+        if (!m) break;
+        res_unload_locked(m);
+        if (want[0]) break;
+    }
     pthread_mutex_unlock(&g_ctl_mtx);
+    char nj[700], pj[2200], b[4096];
+    json_esc(nj, sizeof nj, name);
+    json_esc(pj, sizeof pj, path);
     snprintf(b, sizeof b, "{\"status\":\"unloaded\",\"model\":\"%s\",\"name\":\"%s\",\"path\":\"%s\"}\n",
              nj, nj, pj);
     http_reply(c, 200, "OK", b);
@@ -1104,10 +1353,24 @@ static void props_json(int fd) {
     http_reply(fd, 200, "OK", b);
 }
 
+// Stop every resident model's workers. Caller holds g_ctl_mtx or is exiting.
+static void backend_stop_all(void) {
+    for (;;) {
+        EngModel *m = NULL;
+        pthread_mutex_lock(&g_state_mtx);
+        for (int i = 0; i < ENG_MAX_MODELS; i++)
+            if (g_res[i].used) { m = &g_res[i]; break; }
+        pthread_mutex_unlock(&g_state_mtx);
+        if (!m) break;
+        res_unload_locked(m);
+    }
+}
+
 // Resolve and load the model for one proxied request, then stream the reply.
 // Caller has already parsed the request body.
 static void proxy_with_model(int c, int method, const char *target,
-                             const char *body, size_t blen, const char *want) {
+                             const char *body, size_t blen, const char *want,
+                             int update_keepalive) {
     char resolved[1024] = "";
     if (resolve_model(want, resolved, sizeof resolved)) {
         char msg[700];
@@ -1115,24 +1378,21 @@ static void proxy_with_model(int c, int method, const char *target,
         reply_error_json(c, 404, "Not Found", msg);
         return;
     }
-    int need_cancel = 0;
-    pthread_mutex_lock(&g_state_mtx);
-    if (g_state == ENG_LOADING && strcmp(g_child_path, resolved)) need_cancel = 1;
-    pthread_mutex_unlock(&g_state_mtx);
-    if (need_cancel) __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
-    pthread_mutex_lock(&g_ctl_mtx);
-    __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
     char err[1024] = "";
-    int fail = ensure_model(resolved, err, sizeof err);
     int bport = 0;
-    if (!fail && backend_acquire(resolved, &bport, err, sizeof err)) fail = 1;
-    pthread_mutex_unlock(&g_ctl_mtx);
-    if (fail) {
+    if (model_acquire(resolved, &bport, err, sizeof err)) {
         reply_error_json(c, 500, "Error", err);
         return;
     }
     proxy(c, method, target, body, blen, bport);
     backend_release(bport, resolved);
+    if (update_keepalive) {
+        long ka = 0;
+        if (json_keep_alive(body, blen, &ka))
+            set_expire_for(resolved, 1, ka);
+        else
+            set_expire_for(resolved, 0, 0);
+    }
 }
 
 // --------------------------------------------------------------- clients
@@ -1179,7 +1439,7 @@ static void *client_thread(void *arg) {
                 !strcmp(path, "/api/kepler/snapshot/load")) && method == 1) {
         char want[512] = "";
         json_model(body, blen, want, sizeof want);
-        proxy_with_model(c, method, target, body, blen, want);
+        proxy_with_model(c, method, target, body, blen, want, 0);
     } else if (!strcmp(path, "/api/show")) {
         char want[512] = "", resolved[1024] = "";
         json_model(body, blen, want, sizeof want);
@@ -1208,37 +1468,9 @@ static void *client_thread(void *arg) {
     } else if ((!strcmp(path, "/api/generate") || !strcmp(path, "/api/chat") ||
                 !strcmp(path, "/api/embed") || !strcmp(path, "/api/embeddings") ||
                 !strcmp(path, "/v1/embeddings")) && method >= 0) {
-        char want[512] = "", resolved[1024] = "";
+        char want[512] = "";
         json_model(body, blen, want, sizeof want);
-        if (resolve_model(want, resolved, sizeof resolved)) {
-            char msg[700];
-            snprintf(msg, sizeof msg, "model '%s' not found in %s", want, g_kc.model_dir);
-            reply_error_json(c, 404, "Not Found", msg);
-        } else {
-            int need_cancel = 0;
-            pthread_mutex_lock(&g_state_mtx);
-            if (g_state == ENG_LOADING && strcmp(g_child_path, resolved)) need_cancel = 1;
-            pthread_mutex_unlock(&g_state_mtx);
-            if (need_cancel) __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
-            pthread_mutex_lock(&g_ctl_mtx);
-            __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
-            char err[1024] = "";
-            int fail = ensure_model(resolved, err, sizeof err);
-            int bport = 0;
-            if (!fail && backend_acquire(resolved, &bport, err, sizeof err)) fail = 1;
-            pthread_mutex_unlock(&g_ctl_mtx);
-            if (fail) {
-                reply_error_json(c, 500, "Error", err);
-            } else {
-                proxy(c, method, target, body, blen, bport);
-                backend_release(bport, resolved);
-                long ka = 0;
-                if (json_keep_alive(body, blen, &ka))
-                    set_expire_for(resolved, 1, ka);
-                else
-                    set_expire_for(resolved, 0, 0);
-            }
-        }
+        proxy_with_model(c, method, target, body, blen, want, 1);
     } else {
         http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
     }
@@ -1263,23 +1495,30 @@ static int listen_on(const char *host, int port) {
     return s;
 }
 
+// Unload every resident model whose idle deadline passed and has no active
+// requests. Only one eviction pass at a time; trylock keeps the poll loop
+// non-blocking.
 static int try_idle_unload(void) {
-    EngSnap s;
-    snap_get(&s);
-    if (s.state != ENG_READY || s.active > 0 || !s.expire || time(NULL) < s.expire) return 0;
     if (pthread_mutex_trylock(&g_ctl_mtx)) return 0;
     int yes = 0;
-    char path[1024] = "";
-    pthread_mutex_lock(&g_state_mtx);
-    if (g_state == ENG_READY && g_active == 0 && g_child_expire &&
-        time(NULL) >= g_child_expire) {
-        yes = 1;
-        snprintf(path, sizeof path, "%s", g_child_path);
-    }
-    pthread_mutex_unlock(&g_state_mtx);
-    if (yes) {
+    for (;;) {
+        EngModel *pick = NULL;
+        time_t now = time(NULL);
+        pthread_mutex_lock(&g_state_mtx);
+        for (int i = 0; i < ENG_MAX_MODELS; i++) {
+            EngModel *m = &g_res[i];
+            if (!m->used || m->state != ENG_READY || m->active > 0) continue;
+            if (!m->expire || now < m->expire) continue;
+            pick = m;
+            break;
+        }
+        pthread_mutex_unlock(&g_state_mtx);
+        if (!pick) break;
+        char path[1024];
+        snprintf(path, sizeof path, "%s", pick->path);
         fprintf(stderr, "engine: idle, unloading %s\n", path);
-        backend_stop();
+        res_unload_locked(pick);
+        yes = 1;
     }
     pthread_mutex_unlock(&g_ctl_mtx);
     return yes;
@@ -1339,11 +1578,26 @@ int main(int argc, char **argv) {
         g_ndevices = n;
         if (!workers_set) g_want_workers = n;
     }
+    const char *emm = getenv("KEPLER_ENGINE_MAX_MODELS");
+    if (emm && *emm) {
+        char *e = NULL;
+        long v = strtol(emm, &e, 10);
+        if (e != emm && !*e && v >= 1 && v <= ENG_MAX_MODELS) g_max_models = (int)v;
+    }
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--host") && i + 1 < argc) snprintf(g_host, sizeof g_host, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) g_kc.port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) g_kc.ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_idle = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-models") && i + 1 < argc) {
+            char *e = NULL;
+            long v = strtol(argv[++i], &e, 10);
+            if (e == argv[i] || *e || v < 1 || v > ENG_MAX_MODELS) {
+                fprintf(stderr, "engine: --max-models must be 1..%d\n", ENG_MAX_MODELS);
+                return 1;
+            }
+            g_max_models = (int)v;
+        }
         else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
             char *e = NULL;
             long v = strtol(argv[++i], &e, 10);
@@ -1387,8 +1641,8 @@ int main(int argc, char **argv) {
     g_srv = listen_on(g_host, g_kc.port);
     if (g_srv < 0) { fprintf(stderr, "engine: cannot listen on %s:%d\n", g_host, g_kc.port); return 1; }
     write_registry();
-    fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds, workers %d\n",
-            g_host, g_kc.port, g_kc.model_dir, g_idle, g_want_workers);
+    fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds, workers %d, max models %d\n",
+            g_host, g_kc.port, g_kc.model_dir, g_idle, g_want_workers, g_max_models);
     if (sd_notify_send("READY=1") != 0 && getenv("NOTIFY_SOCKET"))
         fprintf(stderr, "engine: cannot notify systemd: %s\n", strerror(errno));
 
@@ -1417,8 +1671,9 @@ int main(int argc, char **argv) {
     sd_notify_send("STOPPING=1");
     if (g_reg[0]) unlink(g_reg);
     close(g_srv);
+    __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ctl_mtx);
-    backend_stop();
+    backend_stop_all();
     pthread_mutex_unlock(&g_ctl_mtx);
     fprintf(stderr, "engine: stopped\n");
     return 0;

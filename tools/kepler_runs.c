@@ -740,7 +740,7 @@ static int valid_device_list(const char *s) {
 }
 
 int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
-    int fg = 0, idle = 300, port = c->port, ctx = c->ctx, workers = 0;
+    int fg = 0, idle = 300, port = c->port, ctx = c->ctx, workers = 0, max_models = 0;
     const char *model_arg = NULL, *host = NULL, *devices = NULL;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
@@ -755,6 +755,15 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
                 return 1;
             }
             workers = (int)v;
+        }
+        else if (!strcmp(argv[i], "--max-models") && i + 1 < argc) {
+            char *e = NULL;
+            long v = strtol(argv[++i], &e, 10);
+            if (e == argv[i] || *e || v < 1 || v > 4) {
+                fprintf(stderr, "kepler: --max-models must be 1..4\n");
+                return 1;
+            }
+            max_models = (int)v;
         }
         else if (!strcmp(argv[i], "--devices") && i + 1 < argc) {
             devices = argv[++i];
@@ -788,12 +797,13 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
             return 1;
         }
 
-        char binpath[4200], port_s[16], ctx_s[16], idle_s[16], workers_s[16];
+        char binpath[4200], port_s[16], ctx_s[16], idle_s[16], workers_s[16], maxm_s[16];
         kepler_sibling_bin("engine", binpath, sizeof binpath);
         snprintf(port_s, sizeof port_s, "%d", port);
         snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
         snprintf(idle_s, sizeof idle_s, "%d", idle);
         snprintf(workers_s, sizeof workers_s, "%d", workers);
+        snprintf(maxm_s, sizeof maxm_s, "%d", max_models);
 
         runs_dir(g_dir, sizeof g_dir);
         kl_mkdir_p(g_dir);
@@ -809,6 +819,7 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
         if (host) { args[na++] = "--host"; args[na++] = (char *)host; }
         if (workers > 0) { args[na++] = "--workers"; args[na++] = workers_s; }
         if (devices) { args[na++] = "--devices"; args[na++] = (char *)devices; }
+        if (max_models > 0) { args[na++] = "--max-models"; args[na++] = maxm_s; }
         args[na] = NULL;
         if (fg) {
             execv(binpath, args);

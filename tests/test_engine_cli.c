@@ -457,7 +457,7 @@ int main(void) {
         free(out);
 
         snprintf(cmd, sizeof cmd,
-                 "%s serve start --port %d --idle 60 --workers 2 --devices 0,1",
+                 "%s serve start --port %d --idle 60 --workers 2 --devices 0,1 --max-models 2",
                  pbin, pport);
         out = run(cmd, &rc);
         ok(rc == 0 && out && strstr(out, "engine started"),
@@ -560,6 +560,23 @@ int main(void) {
            strstr(out, "\"worker_active\":[0,0]"),
            "replica active counters return to zero after requests");
         free(out);
+
+        // A second model stays resident alongside the first up to
+        // max-models; /api/ps lists every resident model.
+        hn = http_call(pport, "POST", "/api/kepler/load", "{\"model\":\"model-b\"}",
+                       resp, sizeof resp);
+        ok(hn > 0 && strstr(resp, "HTTP/1.1 200") && strstr(resp, "\"status\":\"loaded\""),
+           "engine keeps a second model resident");
+        snprintf(cmd, sizeof cmd, "%s serve status --json", pbin);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "\"resident_models\":2") &&
+           strstr(out, "\"name\":\"model-a\"") &&
+           strstr(out, "\"name\":\"model-b\""),
+           "status lists both resident models");
+        free(out);
+        hn = http_call(pport, "GET", "/api/ps", NULL, resp, sizeof resp);
+        ok(hn > 0 && strstr(resp, "model-a") && strstr(resp, "model-b"),
+           "/api/ps lists both resident models");
 
         int np = nlines;
         snprintf(cmd, sizeof cmd, "%s serve stop", pbin);

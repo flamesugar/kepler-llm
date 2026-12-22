@@ -188,7 +188,8 @@ kepler debug paths --json
 
 - `kepler serve start [model]` поднимает резидентный движок; необязательное
   имя модели сразу загружает её через control API (`--port N`, `--host H`,
-  `--ctx N`, `--idle SEC`, `--workers N`, `--devices 0,1`, `--foreground/-f`;
+  `--ctx N`, `--idle SEC`, `--workers N`, `--devices 0,1`, `--max-models N`,
+  `--foreground/-f`;
   `--foreground` модель не предзагружает и оставляет процесс в переднем плане
   для systemd). `--workers N` (1..8, env `KEPLER_ENGINE_WORKERS`) поднимает
   N HTTP-реплик `serve`, загружая модель во все параллельно; `--devices LIST`
@@ -199,8 +200,14 @@ kepler debug paths --json
   (`worker_active`), idle-таймер общий; `serve stop` мягко гасит все реплики.
   Старый `kepler start [опции]` — алиас. Движок держит порт и грузит модель
   по имени из API-запроса, а если имя не указано — выбранную `kepler use`
-  (или `[model].file` из конфига). Резидентна одна модель: новая выгружает
-  предыдущую; после `--idle` секунд простоя (300) модель выгружается сама.
+  (или `[model].file` из конфига). Планировщик держит в памяти до
+  `--max-models N` моделей (env `KEPLER_ENGINE_MAX_MODELS`, по умолчанию 2,
+  диапазон 1..4): каждая резидентная модель имеет свой набор реплик, запросы
+  к загружающейся модели ждут её готовности, а при переполнении пула
+  вытесняется самая давно не использованная простаивающая модель (занятая
+  генерацией модель не выгружается). После `--idle` секунд простоя (300)
+  каждая модель выгружается сама; `/api/ps` и `models`/`resident_models` в
+  `/api/kepler/status` перечисляют всех резидентов.
   При SIGTERM движок мягко останавливает дочерний `serve` (даёт ему
   дописать текущий запрос/загрузку и освободить GPU; по умолчанию до 30 с,
   `KLLM_ENGINE_STOP_GRACE_SEC`), отправляет systemd `STOPPING=1` и только
@@ -214,7 +221,8 @@ kepler debug paths --json
 - `kepler serve status [--json]` печатает pid/порт, состояние
   `idle|loading|ready`, загруженную модель, оставшееся время до `--idle`,
   число активных запросов и модель по умолчанию; в `--json` для пула есть
-  `workers`, `pool_workers`, `worker_pids`, `worker_ports`, `worker_active`
+  `workers`, `pool_workers`, `worker_pids`, `worker_ports`, `worker_active`,
+  `resident_models`, `max_models` и массив `models`
   (в человекочитаемом виде при `workers > 1` — строка
   `workers: N live / M configured`). `kepler serve stop`
   останавливает движок целиком (модель выгружается, процесс завершается),
