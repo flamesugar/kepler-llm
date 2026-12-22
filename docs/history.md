@@ -4,6 +4,19 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн iSTFT DFT-хвоста с векторным FFT по 4 кадрам
+
+- `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: цепочка Transpose→Cast→
+  Transpose→Cast→MatMul(cos)→MatMul(sin)→Sub→Div→Transpose→Cast
+  (10 узлов) выполняется одним вызовом `ox_exec_istft_dft`. Обе матрицы
+  распознаются `dft_ctx_init` как cos/sin ДПФ; преобразование идёт прямо
+  из f32-буфера `[1,N,F]` в 4 кадра параллельно AVX-double полосами и
+  сразу пишет итоговый f32 `[1,N,F]` (Sub/Div/Transpose/Cast слиты).
+  Порядок операций внутри каждого кадра совпадает со скалярным FFT,
+  поэтому waveform побитово идентичен. Хвост ~29→~9,3 мс. Проверки:
+  `make test-fast` 70/70, `test_onnx_exec`, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## 2026-12-22 — Балансировка задач Transpose+Cast по строкам
 
 - `src/onnx_exec_cpu_shape.c`: задачи Transpose+Cast теперь режутся и по

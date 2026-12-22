@@ -3221,6 +3221,397 @@ static void dft_matmul_rows(const double *A, int M, double *O,
     free(scratch);
 }
 
+// ---- fused iSTFT DFT tail (10 nodes) --------------------------------------
+//
+// Transpose(f32)->Cast(f64)->MatMul(DFT cos/sin)->Sub->Div->Transpose->Cast
+// is evaluated directly from the f32 [1,N,F] layouts, four frames at a time
+// in AVX double lanes. Each frame keeps the scalar FFT's operation order, so
+// the final waveform stays bit-identical.
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static inline void dft_cmul4(__m256d ar, __m256d ai, double br, double bi,
+                             __m256d *cr, __m256d *ci) {
+    __m256d vbr = _mm256_set1_pd(br), vbi = _mm256_set1_pd(bi);
+    *cr = _mm256_sub_pd(_mm256_mul_pd(ar, vbr), _mm256_mul_pd(ai, vbi));
+    *ci = _mm256_add_pd(_mm256_mul_pd(ar, vbi), _mm256_mul_pd(ai, vbr));
+}
+
+__attribute__((target("avx")))
+static void dft_fft_row4(double *re, double *im, int len, const DftCtx *c) {
+    const int RN = c->N;
+    int m = 1;
+    for (int si = c->nf - 1; si >= 0; si--) {
+        const int p = c->rad[si];
+        const int L = p * m;
+        const int step = RN / L;
+        const int pstep = RN / p;
+        if (p == 2) {
+            for (int base = 0; base < len; base += L) {
+                long long idx1 = 0;
+                for (int j = 0; j < m; j++) {
+                    int i0 = base + j, i1 = i0 + m;
+                    __m256d a1r = _mm256_loadu_pd(re + (size_t)i1 * 4);
+                    __m256d a1i = _mm256_loadu_pd(im + (size_t)i1 * 4);
+                    __m256d tr, ti;
+                    dft_cmul4(a1r, a1i, c->rc[idx1], c->rs[idx1], &tr, &ti);
+                    __m256d a0r = _mm256_loadu_pd(re + (size_t)i0 * 4);
+                    __m256d a0i = _mm256_loadu_pd(im + (size_t)i0 * 4);
+                    _mm256_storeu_pd(re + (size_t)i0 * 4, _mm256_add_pd(a0r, tr));
+                    _mm256_storeu_pd(im + (size_t)i0 * 4, _mm256_add_pd(a0i, ti));
+                    _mm256_storeu_pd(re + (size_t)i1 * 4, _mm256_sub_pd(a0r, tr));
+                    _mm256_storeu_pd(im + (size_t)i1 * 4, _mm256_sub_pd(a0i, ti));
+                    idx1 += step;
+                    if (idx1 >= RN) idx1 -= RN;
+                }
+            }
+        } else if (p == 3) {
+            double w3c = c->rc[pstep], w3s = c->rs[pstep];
+            double w3c2 = c->rc[2 * pstep], w3s2 = c->rs[2 * pstep];
+            for (int base = 0; base < len; base += L) {
+                long long idx1 = 0, idx2 = 0;
+                for (int j = 0; j < m; j++) {
+                    int i0 = base + j, i1 = i0 + m, i2 = i1 + m;
+                    __m256d t1r, t1i, t2r, t2i, u1r, u1i, u2r, u2i;
+                    dft_cmul4(_mm256_loadu_pd(re + (size_t)i1 * 4),
+                              _mm256_loadu_pd(im + (size_t)i1 * 4),
+                              c->rc[idx1], c->rs[idx1], &t1r, &t1i);
+                    dft_cmul4(_mm256_loadu_pd(re + (size_t)i2 * 4),
+                              _mm256_loadu_pd(im + (size_t)i2 * 4),
+                              c->rc[idx2], c->rs[idx2], &t2r, &t2i);
+                    __m256d a0r = _mm256_loadu_pd(re + (size_t)i0 * 4);
+                    __m256d a0i = _mm256_loadu_pd(im + (size_t)i0 * 4);
+                    _mm256_storeu_pd(re + (size_t)i0 * 4,
+                        _mm256_add_pd(_mm256_add_pd(a0r, t1r), t2r));
+                    _mm256_storeu_pd(im + (size_t)i0 * 4,
+                        _mm256_add_pd(_mm256_add_pd(a0i, t1i), t2i));
+                    dft_cmul4(t1r, t1i, w3c, w3s, &u1r, &u1i);
+                    dft_cmul4(t2r, t2i, w3c2, w3s2, &u2r, &u2i);
+                    _mm256_storeu_pd(re + (size_t)i1 * 4,
+                        _mm256_add_pd(_mm256_add_pd(a0r, u1r), u2r));
+                    _mm256_storeu_pd(im + (size_t)i1 * 4,
+                        _mm256_add_pd(_mm256_add_pd(a0i, u1i), u2i));
+                    dft_cmul4(t1r, t1i, w3c2, w3s2, &u1r, &u1i);
+                    dft_cmul4(t2r, t2i, w3c, w3s, &u2r, &u2i);
+                    _mm256_storeu_pd(re + (size_t)i2 * 4,
+                        _mm256_add_pd(_mm256_add_pd(a0r, u1r), u2r));
+                    _mm256_storeu_pd(im + (size_t)i2 * 4,
+                        _mm256_add_pd(_mm256_add_pd(a0i, u1i), u2i));
+                    idx1 += step; if (idx1 >= RN) idx1 -= RN;
+                    idx2 += 2LL * step; if (idx2 >= RN) idx2 -= RN;
+                }
+            }
+        } else if (p == 5) {
+            const double c72 = 0.30901699437494745, s72 = 0.9510565162951535;
+            const double c144 = -0.8090169943749473, s144 = 0.5877852522924732;
+            for (int base = 0; base < len; base += L) {
+                long long idxq[5] = { 0, 0, 0, 0, 0 };
+                for (int j = 0; j < m; j++) {
+                    __m256d tr[5], ti2[5];
+                    for (int q = 0; q < 5; q++) {
+                        int idx = base + j + q * m;
+                        if (q == 0) {
+                            tr[0] = _mm256_loadu_pd(re + (size_t)idx * 4);
+                            ti2[0] = _mm256_loadu_pd(im + (size_t)idx * 4);
+                        } else {
+                            dft_cmul4(_mm256_loadu_pd(re + (size_t)idx * 4),
+                                      _mm256_loadu_pd(im + (size_t)idx * 4),
+                                      c->rc[idxq[q]], c->rs[idxq[q]],
+                                      &tr[q], &ti2[q]);
+                        }
+                    }
+                    __m256d a1r = _mm256_add_pd(tr[1], tr[4]);
+                    __m256d a1i = _mm256_add_pd(ti2[1], ti2[4]);
+                    __m256d a2r = _mm256_add_pd(tr[2], tr[3]);
+                    __m256d a2i = _mm256_add_pd(ti2[2], ti2[3]);
+                    __m256d a3r = _mm256_sub_pd(tr[1], tr[4]);
+                    __m256d a3i = _mm256_sub_pd(ti2[1], ti2[4]);
+                    __m256d a4r = _mm256_sub_pd(tr[2], tr[3]);
+                    __m256d a4i = _mm256_sub_pd(ti2[2], ti2[3]);
+                    __m256d vc72 = _mm256_set1_pd(c72);
+                    __m256d vc144 = _mm256_set1_pd(c144);
+                    __m256d vs72 = _mm256_set1_pd(s72);
+                    __m256d vs144 = _mm256_set1_pd(s144);
+                    __m256d b1r = _mm256_add_pd(_mm256_add_pd(tr[0],
+                        _mm256_mul_pd(vc72, a1r)), _mm256_mul_pd(vc144, a2r));
+                    __m256d b1i = _mm256_add_pd(_mm256_add_pd(ti2[0],
+                        _mm256_mul_pd(vc72, a1i)), _mm256_mul_pd(vc144, a2i));
+                    __m256d b2r = _mm256_add_pd(_mm256_add_pd(tr[0],
+                        _mm256_mul_pd(vc144, a1r)), _mm256_mul_pd(vc72, a2r));
+                    __m256d b2i = _mm256_add_pd(_mm256_add_pd(ti2[0],
+                        _mm256_mul_pd(vc144, a1i)), _mm256_mul_pd(vc72, a2i));
+                    __m256d s1r = _mm256_add_pd(_mm256_mul_pd(vs72, a3r),
+                                                _mm256_mul_pd(vs144, a4r));
+                    __m256d s1i = _mm256_add_pd(_mm256_mul_pd(vs72, a3i),
+                                                _mm256_mul_pd(vs144, a4i));
+                    __m256d s2r = _mm256_sub_pd(_mm256_mul_pd(vs144, a3r),
+                                                _mm256_mul_pd(vs72, a4r));
+                    __m256d s2i = _mm256_sub_pd(_mm256_mul_pd(vs144, a3i),
+                                                _mm256_mul_pd(vs72, a4i));
+                    int i0 = base + j, i1 = i0 + m, i2 = i1 + m;
+                    int i3 = i2 + m, i4 = i3 + m;
+                    _mm256_storeu_pd(re + (size_t)i0 * 4,
+                        _mm256_add_pd(_mm256_add_pd(tr[0], a1r), a2r));
+                    _mm256_storeu_pd(im + (size_t)i0 * 4,
+                        _mm256_add_pd(_mm256_add_pd(ti2[0], a1i), a2i));
+                    _mm256_storeu_pd(re + (size_t)i1 * 4, _mm256_sub_pd(b1r, s1i));
+                    _mm256_storeu_pd(im + (size_t)i1 * 4, _mm256_add_pd(b1i, s1r));
+                    _mm256_storeu_pd(re + (size_t)i4 * 4, _mm256_add_pd(b1r, s1i));
+                    _mm256_storeu_pd(im + (size_t)i4 * 4, _mm256_sub_pd(b1i, s1r));
+                    _mm256_storeu_pd(re + (size_t)i2 * 4, _mm256_sub_pd(b2r, s2i));
+                    _mm256_storeu_pd(im + (size_t)i2 * 4, _mm256_add_pd(b2i, s2r));
+                    _mm256_storeu_pd(re + (size_t)i3 * 4, _mm256_add_pd(b2r, s2i));
+                    _mm256_storeu_pd(im + (size_t)i3 * 4, _mm256_sub_pd(b2i, s2r));
+                    for (int q = 1; q < 5; q++) {
+                        idxq[q] += (long long)q * step;
+                        if (idxq[q] >= RN) idxq[q] -= RN;
+                    }
+                }
+            }
+        }
+        m = L;
+    }
+}
+
+__attribute__((target("avx")))
+static void dft_real_row4(const float *src, int F, int f0, double *out,
+                          const DftCtx *c, int kind, double *re, double *im) {
+    const int M = c->M;
+    for (int r = 0; r < M; r++) {
+        int pos = c->perm[r];
+        __m128 v0 = _mm_loadu_ps(src + (size_t)(2 * r) * F + f0);
+        __m128 v1 = _mm_loadu_ps(src + (size_t)(2 * r + 1) * F + f0);
+        _mm256_storeu_pd(re + (size_t)pos * 4, _mm256_cvtps_pd(v0));
+        _mm256_storeu_pd(im + (size_t)pos * 4, _mm256_cvtps_pd(v1));
+    }
+    dft_fft_row4(re, im, M, c);
+    const __m256d half = _mm256_set1_pd(0.5);
+    const __m256d nhalf = _mm256_set1_pd(-0.5);
+    const __m256d sign = _mm256_set1_pd(-0.0);
+    for (int k = 0; k < M; k++) {
+        int k2 = k ? M - k : 0;
+        __m256d zr = _mm256_loadu_pd(re + (size_t)k * 4);
+        __m256d zi = _mm256_loadu_pd(im + (size_t)k * 4);
+        __m256d cr = _mm256_loadu_pd(re + (size_t)k2 * 4);
+        __m256d ci = _mm256_xor_pd(_mm256_loadu_pd(im + (size_t)k2 * 4), sign);
+        __m256d er = _mm256_mul_pd(half, _mm256_add_pd(zr, cr));
+        __m256d ei = _mm256_mul_pd(half, _mm256_add_pd(zi, ci));
+        __m256d dr = _mm256_sub_pd(zr, cr);
+        __m256d di = _mm256_sub_pd(zi, ci);
+        __m256d or_ = _mm256_mul_pd(half, di);
+        __m256d oi = _mm256_mul_pd(nhalf, dr);
+        __m256d wc = _mm256_set1_pd(c->rc[k]);
+        __m256d ws = _mm256_set1_pd(c->rs[k]);
+        __m256d wor = _mm256_sub_pd(_mm256_mul_pd(or_, wc),
+                                    _mm256_mul_pd(oi, ws));
+        __m256d woi = _mm256_add_pd(_mm256_mul_pd(or_, ws),
+                                    _mm256_mul_pd(oi, wc));
+        __m256d x0r = _mm256_add_pd(er, wor);
+        __m256d x0i = _mm256_add_pd(ei, woi);
+        __m256d x1r = _mm256_sub_pd(er, wor);
+        __m256d x1i = _mm256_sub_pd(ei, woi);
+        _mm256_storeu_pd(out + (size_t)k * 4, kind == 1 ? x0r : x0i);
+        _mm256_storeu_pd(out + (size_t)(k + M) * 4, kind == 1 ? x1r : x1i);
+    }
+}
+
+__attribute__((target("avx")))
+static void istft_dft_combine4(const double *cos4, const double *sin4,
+                               float *out, int F, int f0, int N, double div) {
+    const __m256d vdiv = _mm256_set1_pd(div);
+    for (int k = 0; k < N; k++) {
+        __m256d cv = _mm256_loadu_pd(cos4 + (size_t)k * 4);
+        __m256d sv = _mm256_loadu_pd(sin4 + (size_t)k * 4);
+        __m256d rv = _mm256_div_pd(_mm256_sub_pd(cv, sv), vdiv);
+        _mm_storeu_ps(out + (size_t)k * F + f0, _mm256_cvtpd_ps(rv));
+    }
+}
+#endif
+
+static void istft_dft_scalar_frame(const float *a, const float *b, int F,
+                                   int f, int N, const DftCtx *c, double div,
+                                   float *dst, double *x, double *cosout,
+                                   double *sinout, double *re, double *im) {
+    for (int k = 0; k < N; k++) x[k] = (double)a[(size_t)k * F + f];
+    dft_real_row(x, cosout, c, 1, re, im);
+    for (int k = 0; k < N; k++) x[k] = (double)b[(size_t)k * F + f];
+    dft_real_row(x, sinout, c, 2, re, im);
+    for (int k = 0; k < N; k++)
+        dst[(size_t)k * F + f] = (float)((cosout[k] - sinout[k]) / div);
+}
+
+typedef struct {
+    const float *a, *b;
+    float *out;
+    double *scratch;
+    size_t stride;
+    int F, N, M, full_groups, tasks;
+    double div;
+    const DftCtx *ctx;
+} IstftDftJob;
+
+static void istft_dft_worker(void *arg, int task) {
+    const IstftDftJob *j = arg;
+    double *s = j->scratch + (size_t)par_tid() * j->stride;
+    const int M = j->M, N = j->N;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    double *re4 = s, *im4 = re4 + (size_t)M * 4;
+    double *cos4 = im4 + (size_t)M * 4;
+    double *sin4 = cos4 + (size_t)N * 4;
+    double *x = sin4 + (size_t)N * 4;
+#else
+    double *x = s;
+#endif
+    double *cos1 = x + N;
+    double *sin1 = cos1 + N;
+    double *re1 = sin1 + N;
+    double *im1 = re1 + M;
+    if (task < j->full_groups) {
+#ifdef KLLM_HAVE_AVX_KERNELS
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            int f0 = task * 4;
+            dft_real_row4(j->a, j->F, f0, cos4, j->ctx, 1, re4, im4);
+            dft_real_row4(j->b, j->F, f0, sin4, j->ctx, 2, re4, im4);
+            istft_dft_combine4(cos4, sin4, j->out, j->F, f0, N, j->div);
+            return;
+        }
+#endif
+        for (int q = 0; q < 4; q++)
+            istft_dft_scalar_frame(j->a, j->b, j->F, task * 4 + q, N,
+                                   j->ctx, j->div, j->out, x, cos1, sin1,
+                                   re1, im1);
+    } else {
+        int f = j->full_groups * 4 + (task - j->full_groups);
+        istft_dft_scalar_frame(j->a, j->b, j->F, f, N, j->ctx, j->div,
+                               j->out, x, cos1, sin1, re1, im1);
+    }
+}
+
+int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns) {
+    static const char *const ops[10] = {
+        "Transpose", "Cast", "Transpose", "Cast", "MatMul",
+        "MatMul", "Sub", "Div", "Transpose", "Cast"
+    };
+    for (int i = 0; i < 10; i++) {
+        if (!ns[i] || !ns[i]->op_type || strcmp(ns[i]->op_type, ops[i]))
+            return 0;
+        if (ns[i]->n_outputs < 1 || !ns[i]->outputs[0]) return 0;
+    }
+    const OnnxNode *t0 = ns[0], *c0 = ns[1], *t1 = ns[2], *c1 = ns[3];
+    const OnnxNode *m0 = ns[4], *m1 = ns[5], *sub = ns[6], *div = ns[7];
+    const OnnxNode *t2 = ns[8], *c2 = ns[9];
+    if (t0->n_inputs != 1 || c0->n_inputs != 1 || t1->n_inputs != 1 ||
+        c1->n_inputs != 1 || m0->n_inputs != 2 || m1->n_inputs != 2 ||
+        sub->n_inputs != 2 || div->n_inputs != 2 || t2->n_inputs != 1 ||
+        c2->n_inputs != 1)
+        return 0;
+    if (!t0->inputs[0] || !t0->inputs[0][0] || !t1->inputs[0] ||
+        !t1->inputs[0][0] || !m0->inputs[1] || !m1->inputs[1] ||
+        !div->inputs[1])
+        return 0;
+    if (!c0->inputs[0] || strcmp(c0->inputs[0], t0->outputs[0]) ||
+        !m0->inputs[0] || strcmp(m0->inputs[0], c0->outputs[0]) ||
+        !c1->inputs[0] || strcmp(c1->inputs[0], t1->outputs[0]) ||
+        !m1->inputs[0] || strcmp(m1->inputs[0], c1->outputs[0]) ||
+        !sub->inputs[0] || strcmp(sub->inputs[0], m0->outputs[0]) ||
+        !sub->inputs[1] || strcmp(sub->inputs[1], m1->outputs[0]) ||
+        !div->inputs[0] || strcmp(div->inputs[0], sub->outputs[0]) ||
+        !t2->inputs[0] || strcmp(t2->inputs[0], div->outputs[0]) ||
+        !c2->inputs[0] || strcmp(c2->inputs[0], t2->outputs[0]))
+        return 0;
+    const OnnxNode *trs[3] = { t0, t1, t2 };
+    for (int q = 0; q < 3; q++) {
+        const OnnxAttr *pa = onnx_attr(trs[q], "perm");
+        if (!pa || pa->n_ints != 3 || pa->ints[0] != 0 ||
+            pa->ints[1] != 2 || pa->ints[2] != 1)
+            return 0;
+    }
+    int64_t to0 = 0, to1 = 0, to2 = 0;
+    if (!ox_attr_i(c0, "to", &to0) || to0 != ONNX_DOUBLE) return 0;
+    if (!ox_attr_i(c1, "to", &to1) || to1 != ONNX_DOUBLE) return 0;
+    if (!ox_attr_i(c2, "to", &to2) || to2 != ONNX_FLOAT) return 0;
+    Entry *ae = ox_map_find(x, t0->inputs[0]);
+    Entry *be = ox_map_find(x, t1->inputs[0]);
+    Entry *ce = ox_map_find(x, m0->inputs[1]);
+    Entry *se = ox_map_find(x, m1->inputs[1]);
+    Entry *de = ox_map_find(x, div->inputs[1]);
+    if (!ae || !be || !ce || !se || !de || !ae->t || !be->t || !ce->t ||
+        !se->t || !de->t || !ae->t->data || !be->t->data || !ce->t->data ||
+        !se->t->data || !de->t->data)
+        return 0;
+    const OtTensor *a = ae->t, *b = be->t, *cm = ce->t, *sm = se->t;
+    const OtTensor *dt = de->t;
+    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT ||
+        a->ndim != 3 || b->ndim != 3 || a->dim[0] != 1 || b->dim[0] != 1)
+        return 0;
+    for (int i = 0; i < 3; i++)
+        if (a->dim[i] != b->dim[i]) return 0;
+    int64_t N = a->dim[1], F = a->dim[2];
+    if (N < 32 || N > 8192 || F <= 0 || F > 0x7fffffff || N > 0x7fffffff)
+        return 0;
+    if (cm->dtype != ONNX_DOUBLE || sm->dtype != ONNX_DOUBLE ||
+        cm->ndim != 2 || sm->ndim != 2 || cm->dim[0] != N ||
+        cm->dim[1] != N || sm->dim[0] != N || sm->dim[1] != N)
+        return 0;
+    if (dt->dtype != ONNX_DOUBLE || dt->nelem != 1) return 0;
+    DftCtx c1c, c2c;
+    memset(&c1c, 0, sizeof c1c);
+    memset(&c2c, 0, sizeof c2c);
+    c1c.N = (int)N; c2c.N = (int)N;
+    if (dft_ctx_init(&c1c, (const double *)cm->data, (int)N) != 1) return 0;
+    if (dft_ctx_init(&c2c, (const double *)sm->data, (int)N) != 2) return 0;
+    return 1;
+}
+
+int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
+                      char *err, size_t cap) {
+    const OnnxNode *t0 = ns[0], *t1 = ns[2], *m0 = ns[4], *m1 = ns[5];
+    const OnnxNode *div = ns[7], *cout = ns[9];
+    const OtTensor *a = ox_map_find(x, t0->inputs[0])->t;
+    const OtTensor *b = ox_map_find(x, t1->inputs[0])->t;
+    const OtTensor *cm = ox_map_find(x, m0->inputs[1])->t;
+    const OtTensor *sm = ox_map_find(x, m1->inputs[1])->t;
+    const OtTensor *dt = ox_map_find(x, div->inputs[1])->t;
+    int N = (int)a->dim[1], F = (int)a->dim[2];
+    DftCtx c1c, c2c;
+    memset(&c1c, 0, sizeof c1c);
+    memset(&c2c, 0, sizeof c2c);
+    c1c.N = N; c2c.N = N;
+    if (dft_ctx_init(&c1c, (const double *)cm->data, N) != 1 ||
+        dft_ctx_init(&c2c, (const double *)sm->data, N) != 2)
+        return ox_fail(err, cap, "istft_dft: matrices not recognised");
+    int64_t od[3] = { 1, N, F };
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    int full_groups = F / 4;
+    int tasks = full_groups + (F % 4);
+    int M = N / 2;
+    size_t stride = (size_t)10 * (size_t)M + (size_t)11 * (size_t)N;
+    if (stride < (size_t)3 * (size_t)N + (size_t)2 * (size_t)M)
+        stride = (size_t)3 * (size_t)N + (size_t)2 * (size_t)M;
+    int nt = par_threads();
+    double *scratch = malloc((size_t)nt * stride * sizeof(double));
+    if (!scratch) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    IstftDftJob j = { .a = (const float *)a->data,
+                      .b = (const float *)b->data,
+                      .out = (float *)o->data,
+                      .scratch = scratch, .stride = stride,
+                      .F = F, .N = N, .M = M,
+                      .full_groups = full_groups, .tasks = tasks,
+                      .div = ((const double *)dt->data)[0],
+                      .ctx = &c1c };
+    par_run(tasks, istft_dft_worker, &j);
+    free(scratch);
+    if (ox_map_put(x, cout->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 static int matmul_impl(OnnxExec *x, const OnnxNode *n, const OtTensor *bias_t,
                        const char *out_name, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;

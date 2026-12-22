@@ -149,6 +149,9 @@ int ox_exec_mod(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_reduce(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
 int ox_exec_softmax(OnnxExec *x, const OnnxNode *n, int kind, char *err, size_t cap);
 int ox_exec_matmul(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_istft_dft_supported(OnnxExec *x, const OnnxNode *const *ns);
+int ox_exec_istft_dft(OnnxExec *x, const OnnxNode *const *ns,
+                      char *err, size_t cap);
 int ox_cmplxcat_supported(OnnxExec *x, const OnnxNode *const *ns);
 int ox_exec_cmplxcat(OnnxExec *x, const OnnxNode *const *ns,
                      char *err, size_t cap);

@@ -1279,6 +1279,67 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 continue;
             }
         }
+        // Fuse the iSTFT DFT tail: Transpose, Cast, Transpose, Cast,
+        // MatMul, MatMul, Sub, Div, Transpose, Cast. The two MatMuls are
+        // recognised DFT matrices; evaluate them as vectorised FFTs straight
+        // from the f32 [1,N,F] inputs and write the final transposed f32
+        // buffer, skipping all f64 intermediates.
+        if (!x->accel && !getenv("OX_DUMP") && i + 9 < x->range_last) {
+            const OnnxNode *dn[10];
+            int ok = 1;
+            for (int q = 0; q < 10; q++) dn[q] = &x->m->nodes[i + q];
+            for (int q = 0; q < 9 && ok; q++) {
+                if (dn[q]->n_outputs < 1 || !dn[q]->outputs[0] ||
+                    ox_map_find(x, dn[q]->outputs[0])) {
+                    ok = 0;
+                    break;
+                }
+                int internal = 0;
+                for (int aa = 0; aa < 10; aa++)
+                    for (int bb = 0; bb < dn[aa]->n_inputs; bb++)
+                        if (dn[aa]->inputs[bb] &&
+                            !strcmp(dn[aa]->inputs[bb], dn[q]->outputs[0]))
+                            internal++;
+                if (internal != 1 ||
+                    planned_use_count(x, dn[q]->outputs[0]) != 1)
+                    ok = 0;
+            }
+            if (ok && !ox_map_find(x, dn[9]->outputs[0]) &&
+                ox_istft_dft_supported(x, dn)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = dn[9]->name ? strdup(dn[9]->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_istft_dft(x, dn, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (IstftDft): %s",
+                                   i, msg);
+                for (int q = 0; q < 10; q++) release_inputs(x, dn[q]);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "IstftDft";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, dn[9]->name ? dn[9]->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 9;
+                continue;
+            }
+        }
         // Fuse Expand(window^2) -> Transpose -> Col2Im overlap-add: the
         // expanded tensor is just the 1-D window repeated per frame, so the
         // overlap sum is written straight from it without the 2-D buffer.
