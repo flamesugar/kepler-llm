@@ -927,6 +927,15 @@ systemctl --user enable --now kepler-daemon
 D-Bus. Статус и журнал: `systemctl --user status kepler-daemon`,
 `journalctl --user -u kepler-daemon -f`.
 
+Для постоянного голосового/чат-ассистента есть `kepler chatd`: сервис
+держит одну модель, историю и JSONL-журнал, отвечает через AF_UNIX
+control socket (`kepler chatd start|status|ask|voice|stop`, алиас
+`kepler ask`), а при `--voice`/`hands_free` слушает микрофон с wake-word
+и barge-in. Готовый юнит —
+[`contrib/kepler-chatd.service`](contrib/kepler-chatd.service)
+(`Type=notify`, `WatchdogSec=120`); установка и флаги — в
+`docs/kepler-cli.md`, раздел «Постоянный голосовой сервис».
+
 ## Модели больше VRAM
 
 Если модель влезает, весь forward идёт на GPU. Если нет — движок сам выбирает

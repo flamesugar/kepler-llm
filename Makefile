@@ -74,6 +74,7 @@ REMOTE_OBJ := src/remote.o src/remote_cloud.o
 SESSIONLOG_OBJ := src/session_log.o src/session_search.o
 # `kepler sessions` frontend over the journal; frontend-only.
 SESSIONS_OBJ := tools/sessions_cli.o
+CHATD_CLI_OBJ := tools/chatd_cli.o
 # `kepler memory` editor/exporter over agent_memory.o; frontend-only.
 MEMORY_CLI_OBJ := tools/memory_cli.o
 # `kepler schedule`/`kepler daemon` frontend over agent_schedule.o; frontend-only.
@@ -223,7 +224,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c tools/chat_engine.c tools/chat_core.c tools/chat_session.c tools/chat_resume.c tools/chat_tui.c tools/chat_panel.c tools/chat_load.c tools/chat_async.c tools/chat_tabs.c tools/chat_turn.c tools/chat_prompt.c tools/chat_cmd.c tools/chat_update.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_voice_loop.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/session_tabs.o src/audio_capture.o src/audio_output.o
+tools/chat: tools/chat.c tools/chat_engine.c tools/chat_core.c tools/chat_session.c tools/chat_resume.c tools/chat_tui.c tools/chat_panel.c tools/chat_load.c tools/chat_async.c tools/chat_tabs.c tools/chat_turn.c tools/chat_prompt.c tools/chat_cmd.c tools/chat_update.c tools/chat_daemon.c tools/oneshot.c tools/oneshot.h tools/chat_voice.c tools/chat_voice_preview.c tools/chat_voice_loop.c tools/chat_speak.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o $(REMOTE_OBJ) src/session_tabs.o src/audio_capture.o src/audio_output.o
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -277,7 +278,10 @@ tools/schedule_speak.o: tools/schedule_speak.c tools/schedule_speak.h include/au
 tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/chatd_cli.o: tools/chatd_cli.c tools/chatd_cli.h tools/chatd_proto.h src/kl_json.h include/kl_util.h include/config.h tools/kepler_internal.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h tools/chatd_cli.h tools/chatd_proto.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -698,6 +702,6 @@ clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
 	rm -rf build/tests
 	rm -f src/kepler.o src/tool_guard.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o tools/schedule_speak.o
-	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
+	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

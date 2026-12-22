@@ -48,6 +48,8 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
 ./tools/kepler daemon [--interval DURATION] [--speak]
+./tools/kepler chatd start|stop|restart|status|ping|ask|speak|voice
+./tools/kepler ask TEXT...           # то же, что `chatd ask`
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
 ./tools/kepler planner --serve [--port N] [--json]
 ./tools/kepler debug paths|config|agents [--json]
@@ -1332,6 +1334,78 @@ JSON-формы: `add` — `{"format":"kepler-queue","version":1,"action":"add",
 (только чтение, в том числе в `plan`), `queue_add` и `queue_cancel`
 (с подтверждением/политикой).
 
+### Постоянный голосовой сервис: `kepler chatd`
+
+```sh
+kepler chatd start [--foreground] [--voice] [--wake-word WORD]
+                   [--model MODEL] [--ctx N] [--mode chat|agent|plan]
+                   [--socket PATH] [--journal FILE] [--json]
+kepler chatd stop|restart|status|ping [--socket PATH] [--json]
+kepler chatd ask [--mode chat|agent|plan] [--max-steps N]
+                 [--speak|--no-speak] [--timeout SEC] TEXT... [--json]
+kepler chatd speak|say TEXT...
+kepler chatd voice on|off [--wake-word WORD]
+kepler ask TEXT...                   # алиас `kepler chatd ask`
+```
+
+`chatd` — постоянный голосовой агент поверх того же headless-чата: один
+долгоживущий процесс держит загруженную модель, прогретый контекст и
+канонический append-only JSONL-журнал, а управляется через AF_UNIX
+control socket (по строкам JSON, без TCP и без демона в отдельном
+интерпретаторе). `chatd start` без `--foreground` запускает дочерний
+`chat --daemon`, отвязанный через `setsid`, пишет stdout/stderr в
+`<socket>.log` и ждёт ответа `ping`; повторный `start` идемпотентен
+(`already_running:true`). `--foreground` делает `execv` в `tools/chat`
+(удобно для systemd). `kepler chatd restart` сначала штатно останавливает
+старый экземпляр, затем запускает новый.
+
+Сокет: `--socket`, иначе `KEPLER_CHATD_SOCKET`, иначе
+`$XDG_RUNTIME_DIR/kepler/chatd.sock`, иначе
+`/tmp/kepler-chatd-<uid>.sock`; каталоги создаются `0700`, сокет `0600`.
+Эксклюзивность обеспечивает `flock` на `<socket>.lock` (внутри pid
+процесса); занятый lock — ошибка запуска. Журнал по умолчанию —
+`chatd.jsonl` в каталоге сессий (`--journal FILE` переопределяет); при
+старте существующий журнал восстанавливается в live-историю/KV (запись
+продолжается в тот же файл, полный лог не копируется). Модель и режим
+берутся из `kepler.conf`/`chat.conf` и переопределяются `--model`, `--ctx`,
+`--mode`; `cloud://NAME` и `http(s)://` передаются как есть, локальные имена
+разрешаются каталогом моделей. `--voice` (или сохранённый `hands_free=on`)
+поднимает голосовой поток: микрофон/ASR, wake-word, barge-in и голосовые
+команды, ответы озвучиваются (`spoken_answer`, короткая версия для TTS).
+
+Протокол — один JSON-объект в строке на соединение; несколько запросов
+можно слать в одном соединении. Операции:
+
+- `ping` → `{"ok":true,"pong":true,"pid":...,"version":1}`.
+- `status` → `pid`, `model`, `ctx`, `mode`, `journal`, `ready`, `busy`,
+  `queue`, `voice`, `listening`, `hands_free`, `wake_word`, `barge_in`,
+  `speak_busy`, `uptime_ms`, `requests`, `turns`, `last_error`.
+- `ask` (`text`, опционально `mode`, `max_steps`, `speak`) → `answer`,
+  `spoken_answer`, `actions` (`name`, `summary`, `ok`, `at`), `mode`,
+  `ptok`, `gtok`, `prefill_ms`, `decode_ms`, `ttfb_ms`, `journal`; ошибка —
+  `{"ok":false,"error":"..."}`. Ходы сериализуются через одну очередь
+  (до 64 ожидающих), поэтому `ping`/`status`/`stop` отвечают сразу даже
+  во время долгого хода или генерации. `stop` прерывает текущий ход и
+  останавливает озвучку, но не завершает сервис (следующий `ask` снова
+  работает — флаг прерывания сбрасывается атомарно перед ходом).
+- `speak`/`say` (`text`) — поставить текст в TTS (ошибка `speech is busy`,
+  если озвучка занята); `voice` (`enable: bool`, опционально `wake_word`) —
+  включить/выключить голосовой поток.
+- `shutdown` — штатно завершить сервис (закрыть сокет, дождаться
+  соединений, отправить `STOPPING=1`); `kepler chatd stop` использует его и
+  при необходимости откатывается на SIGTERM, а затем ждёт удаления сокета и
+  lock-файла.
+
+Обратная совместимость ошибок: неизвестная операция, битый JSON, пустой
+текст, неверный `mode`/`max_steps`/`speak`/`enable` и слишком длинный
+`wake_word` возвращают `{"ok":false,"error":"..."}` без падения демона.
+`--json` у CLI печатает машинный JSON (включая ошибки) и возвращает
+ненулевой код при `ok:false`/сбое соединения. Для systemd есть
+`contrib/kepler-chatd.service` (`Type=notify`, `ExecStart=... kepler chatd
+start --foreground`, `WatchdogSec=120`): демон шлёт `READY=1` после bind,
+`WATCHDOG=1` с шагом половины `WATCHDOG_USEC` (в том числе во время хода)
+и `STOPPING=1` перед выходом.
+
 ### MCP-серверы
 
 В `agent` подключаются MCP-серверы (stdio или Streamable HTTP) из
@@ -1680,7 +1754,8 @@ Ollama/OpenAI-совместимый сервер (`/api/generate`, `/api/chat`,
 f16/q8/q6/q4, split-K, батчевый/плиточный prefill и CUDA-граф; оффлоад
 `n_gpu_layers`, layer split `KLLM_DEVICES`/`KLLM_SPLIT`; нативные ONNX
 TTS/ASR, preview-зрение Qwen3.5-VL/Gemma 4, эмбеддинги; `sessions`,
-одноразовый JSON, `doctor`, `models`, `debug`, `pull`.
+одноразовый JSON, `doctor`, `models`, `debug`, `pull`, постоянный
+сервис `kepler chatd` (control socket, очередь ходов, журнал, голос).
 
 Открыто: параллельный GDN scan для длинного prefill; MTP/спекулятивный
 decode на этой карте не окупается; отдельный classify endpoint; генерации

@@ -636,8 +636,35 @@
    `task_result` в родителе без полного лога, валидация id/родителя) и
    `tests/test_chat_oneshot.c` (пустой конверт в JSON-ошибках,
    `spoken_answer`/`actions` и `--session-journal` в модельном тесте).
-   Остаётся: опциональный перестраиваемый боковой индекс и постоянный
-   `chatd`/голосовой сервис.
+   Десятый срез (постоянный `chatd`/голосовой сервис) готов:
+   `tools/chat --daemon/--chatd` поднимает AF_UNIX control socket
+   (`tools/chatd_proto.h`, строки JSON: `ping`, `status`, `ask`, `stop`,
+   `shutdown`, `speak`, `voice`), `flock` на `<socket>.lock`, отвязку
+   `setsid` с логом `<socket>.log`, каталоги сокета `0700`/`0600` и
+   systemd `READY=1`/`WATCHDOG=1`/`STOPPING=1`. Ходы идут через
+   отдельный поток и сериализованную очередь (до 64) поверх того же
+   headless-чата, поэтому `ping`/`status`/`stop` отвечают во время долгого
+   хода; `stop` прерывает ход/озвучку и атомарно сбрасывает `g_intr`
+   перед следующим ходом. Журнал — один долгоживущий JSONL: при старте
+   существующий файл восстанавливается в историю/KV и дописывается
+   дальше; конверт `ask` несёт `answer`, короткий `spoken_answer`,
+   `actions`, `mode`, токены и тайминги. Голосовой поток переиспользует
+   `chat_voice_listen_wake_ex` (wake-word, barge-in, голосовые команды) и
+   `chat_speak_play` для `spoken_answer`; `--voice`/сохранённый
+   `hands_free` включает его сразу. CLI — `tools/chatd_cli.c/.h`:
+   `kepler chatd start [--foreground|--voice|--model|--ctx|--mode|--socket|
+   --journal]|stop|restart|status|ping|ask|speak|voice` и алиас
+   `kepler ask`; detached-запуск через соседний `chat --daemon`, ожидание
+   `ping`, идемпотентный `start`, `--json` с ошибками, graceful `stop`
+   через `shutdown` с откатом на SIGTERM. Юнит —
+   `contrib/kepler-chatd.service` (`Type=notify`, `WatchdogSec=120`).
+   Тест `tests/test_chatd.c` (без модели, через фейковый SSE gateway):
+   протокол/клиент/валидация флагов и ошибок, жизненный цикл
+   start/status/ask/stop/restart, восстановление журнала, сериализация
+   двух ходов, прерывание долгого хода, устойчивость очереди после
+   `stop`, systemd-нотификации. `make test-fast` 73/73, строгий
+   `-Werror -fsyntax-only` и `git diff --check` чистые.
+   Остаётся: опциональный перестраиваемый боковой индекс.
 
 Ближайшие практические срезы в этом направлении: развитие встроенной
 памяти (гибридный поиск, автоизвлечение фактов), планировщик/триггеры с

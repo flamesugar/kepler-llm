@@ -1,0 +1,20 @@
+[Unit]
+Description=kepler-llm persistent voice-agent chatd service
+After=network.target
+
+[Service]
+Type=notify
+# Runs the persistent chat/voice daemon on the default control socket
+# ($XDG_RUNTIME_DIR/kepler/chatd.sock) and journal
+# ($XDG_DATA_HOME/kepler/sessions/chatd.jsonl). The model/mode come from
+# kepler.conf/chat.conf; add --model cloud://NAME or --model PATH to override.
+# Hands-free capture follows the saved settings; add --voice to force it on.
+ExecStart=%h/.local/bin/kepler chatd start --foreground
+# The daemon sends READY=1 after binding the socket, STOPPING=1 before exiting
+# and WATCHDOG=1 heartbeats that respect WATCHDOG_USEC even during long turns.
+WatchdogSec=120
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

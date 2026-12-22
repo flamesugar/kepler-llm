@@ -763,6 +763,13 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     if (!headless && !chat_async_in_worker() && !c->parked)
         mouse_set(c->cfg.mouse);
     if (headless) {
+        if (out->ptok == 0 && out->gtok == 0) {
+            out->ptok = total_pt;
+            out->gtok = total_gt;
+        }
+        out->prefill_ms = total_pms;
+        out->decode_ms = total_gms;
+        out->ttfb_ms = ttfb;
         if (c->parked) headless_fail(out, "waiting for approval");
         else if (!out->failed && !out->answer)
             headless_fail(out, "agent turn produced no answer");

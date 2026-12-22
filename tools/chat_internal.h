@@ -171,6 +171,12 @@ int chat_hands_free_loop(Chat *c);
 void chat_hands_free_sync(Chat *c);
 void chat_hands_free_stop(Chat *c);
 
+// Persistent chatd service (tools/chat_daemon.c): AF_UNIX newline-delimited
+// JSON control socket over the loaded Chat; turns are serialized through the
+// headless agent path and appended to one journal. Returns a process exit code
+// after a clean shutdown.
+int chat_daemon_run(Chat *c, const char *socket_override, const char *journal);
+
 // Live dictation preview in the input line (tools/chat_voice_preview.c):
 // begin snapshots the current line, show() renders base+partial in the UI
 // (also usable as the on_partial callback), end() restores the base line
@@ -394,6 +400,8 @@ typedef struct {
     int nactions;
     char *error;
     int failed;
+    int ptok, gtok;              // token totals across the turn's rounds
+    double prefill_ms, decode_ms, ttfb_ms;
 } HeadlessTurn;
 int  run_turn_headless(Chat *c, const char *line, HeadlessTurn *out);
 void headless_turn_free(HeadlessTurn *out);

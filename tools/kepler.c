@@ -30,6 +30,7 @@
 #include "memory_cli.h"
 #include "schedule_cli.h"
 #include "queue_cli.h"
+#include "chatd_cli.h"
 #include "debug_cli.h"
 #include "kepler_pull.h"
 #include "kepler_voice.h"
@@ -87,6 +88,8 @@ static void help(FILE *f) {
 "  schedule list|add|cancel|run|log|next|path  local reminders\n"
 "  queue list|add|show|cancel|clear|run|path  persistent task queue\n"
 "  daemon [--interval SEC] [--speak]  serve reminders/queue in the foreground\n"
+"  chatd  start|stop|restart|status|ask|speak|voice  persistent voice daemon\n"
+"  ask    TEXT...            one prompt through the running chatd service\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
 "  planner --serve [--port N]             interactive loopback planner UI\n"
 "  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
@@ -644,6 +647,10 @@ int main(int argc, char **argv) {
         return queue_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "daemon"))
         return schedule_daemon_cmd(argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "chatd"))
+        return chatd_cli_cmd(&c, argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "ask"))
+        return kepler_ask_cmd(&c, argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "planner"))
         return planner_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "ps")) return kepler_cmd_ps();

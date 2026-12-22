@@ -89,6 +89,10 @@ static void usage(const char *a0) {
         "                       (asr_cmd or kepler-asr transcribes)\n"
         "      --hands-free     continuous voice loop: listen, answer, speak,\n"
         "                       listen again (Ctrl+C returns to the prompt)\n"
+        "      --daemon, --chatd  run the persistent chatd service: one long-\n"
+        "                       lived journal + AF_UNIX JSON control socket\n"
+        "      --socket PATH    chatd control socket (also KEPLER_CHATD_SOCKET,\n"
+        "                       $XDG_RUNTIME_DIR/kepler/chatd.sock)\n"
         "      --wake-word W    require this word at the start of a hands-free\n"
         "                       request (off/any = accept any speech)\n"
         "      --barge-in       hands-free: interrupt spoken replies when the\n"
@@ -229,7 +233,8 @@ int main(int argc, char **argv) {
     const char *attach_files[32]; int n_attach = 0;   // --file PATH (repeatable)
     const char *asr_pull = NULL, *place_arg = NULL;
     int repl_forced = 0, ctx = kc.ctx, settings_only = 0, mic_on = 0, asr_list = 0;
-    int hands_free_cli = 0;
+    int hands_free_cli = 0, daemon_mode = 0;
+    const char *socket_arg = NULL;
 
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
@@ -318,6 +323,14 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
+        else if (!strcmp(a, "--daemon") || !strcmp(a, "--chatd")) { daemon_mode = 1; }
+        else if (!strcmp(a, "--socket")) {
+            if (!*v || strlen(v) >= PATH_MAX) {
+                fprintf(stderr, "chat: --socket needs a socket path\n");
+                return 1;
+            }
+            socket_arg = v; i++;
+        }
         else if (!strcmp(a, "--session-journal")) {
             if (!v[0] || strlen(v) >= sizeof c.session_journal) {
                 fprintf(stderr, "chat: --session-journal needs a journal path\n");
@@ -389,12 +402,27 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown argument: %s\n", a); usage(argv[0]); return 1; }
     }
 
+    if (socket_arg && !daemon_mode) {
+        fprintf(stderr, "chat: --socket requires --daemon\n");
+        return 1;
+    }
+    if (daemon_mode) {
+        if (prompt || mic_on || image_path || n_attach > 0 || c.session_worker[0] ||
+            settings_only || asr_list || asr_pull || repl_forced ||
+            want_json || want_quiet) {
+            fprintf(stderr, "chat: --daemon cannot be combined with one-shot, "
+                            "REPL, settings, mic, output-format or session-worker "
+                            "flags\n");
+            return 1;
+        }
+    }
+
     // First run (no chat.conf yet): turn on the voice assistant when the
     // recogniser and voice are installed, so `kepler chat` is usable with no
     // flags. If a package is missing, offer to fetch the default ASR/TTS
     // packages once; a saved config always wins, and non-interactive runs
     // stay quiet.
-    {
+    if (!daemon_mode) {
         char cp[1024] = "";
         int have_cfg = 0;
         if (chatc_user_path(cp, sizeof cp) == 0 && access(cp, F_OK) == 0)
@@ -508,7 +536,7 @@ int main(int argc, char **argv) {
     // A saved hands_free setting must not break one-shot/piped/--mic runs:
     // only an interactive TTY enters the voice loop unless --hands-free was
     // given explicitly, in which case incompatible flags stay an error.
-    if (!hands_free_cli && c.cfg.hands_free) {
+    if (!daemon_mode && !hands_free_cli && c.cfg.hands_free) {
         int can_hf = !prompt && !mic_on && !image_path && !n_attach &&
                      !want_json && !want_quiet &&
                      !settings_only && isatty(STDIN_FILENO) &&
@@ -521,9 +549,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int interactive = session_worker ? 0
+    int interactive = daemon_mode ? 0
+                    : (session_worker ? 0
                     : (c.cfg.hands_free ? 1
-                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))))));
+                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin)))))));
     if (c.session_journal[0] && (interactive || session_worker)) {
         fprintf(stderr, "chat: --session-journal works only with a headless prompt\n");
         return 1;
@@ -548,6 +577,10 @@ int main(int argc, char **argv) {
     }
 
     char picked[1024] = "";
+    if (!model && daemon_mode) {
+        fprintf(stderr, "chat: --daemon needs a model (-m, KLLM_MODEL or config)\n");
+        return 1;
+    }
     if (!model) {
         if (async_tui) {
             // The TUI opens without a model; its picker can be closed and
@@ -655,6 +688,10 @@ int main(int argc, char **argv) {
     // calls are denied unless --allow-tools/--auto or an allow rule approves
     // them; tools were bound by mcp_sync() above.
     mcp_sync(&c);
+    if (daemon_mode) {
+        exit_code = chat_daemon_run(&c, socket_arg, c.session_journal);
+        goto done;
+    }
     if (interactive) mcp_offer(&c);
 
     // One line up front says where each modality will go. A profile is a
