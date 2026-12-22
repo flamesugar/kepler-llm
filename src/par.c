@@ -7,8 +7,10 @@
 #define PAR_MAX 8
 
 static pthread_t       g_th[PAR_MAX];
-static pthread_mutex_t g_mu;
-static pthread_cond_t  g_cv;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_run_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t  g_once = PTHREAD_ONCE_INIT;
 static int             g_nthr;
 static int             g_started;
 static int             g_stop;
@@ -66,8 +68,6 @@ static void par_init(void) {
     g_started = 1;
     g_nthr = par_want_threads();
     if (g_nthr <= 1) return;
-    pthread_mutex_init(&g_mu, NULL);
-    pthread_cond_init(&g_cv, NULL);
     for (int i = 1; i < g_nthr; i++) {
         g_seen[i] = 0;
         if (pthread_create(&g_th[i], NULL, par_worker, (void *)(long)i))
@@ -77,7 +77,7 @@ static void par_init(void) {
 }
 
 int par_threads(void) {
-    par_init();
+    pthread_once(&g_once, par_init);
     return g_nthr;
 }
 
@@ -87,10 +87,16 @@ void par_run(int n, void (*fn)(void *, int), void *arg) {
     if (n <= 0) return;
     int nthr = par_threads();
     if (nthr <= 1 || n == 1) {
+        pthread_mutex_lock(&g_run_mu);
         g_tid = 0;
         for (int i = 0; i < n; i++) fn(arg, i);
+        pthread_mutex_unlock(&g_run_mu);
         return;
     }
+    // The worker pool has one global job slot, so concurrent callers (for
+    // example VAD on the UI thread and streaming ASR on a worker thread)
+    // must run one parallel-for at a time.
+    pthread_mutex_lock(&g_run_mu);
     pthread_mutex_lock(&g_mu);
     g_n = n; g_fn = fn; g_arg = arg;
     g_done = 0;
@@ -106,4 +112,5 @@ void par_run(int n, void (*fn)(void *, int), void *arg) {
     while (g_done != nthr - 1)
         pthread_cond_wait(&g_cv, &g_mu);
     pthread_mutex_unlock(&g_mu);
+    pthread_mutex_unlock(&g_run_mu);
 }

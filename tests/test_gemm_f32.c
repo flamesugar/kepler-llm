@@ -6,6 +6,7 @@
 #include "gemm_f32.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -117,6 +118,42 @@ int main(void) {
             check(ok64, "f64 nn_fast matches the reference across k blocks");
         }
         free(A6); free(B6); free(C6);
+    }
+
+    // Two host threads may enter the shared par_run pool at the same time
+    // (for example VAD and streaming ASR in hands-free chat). The jobs must
+    // stay isolated and produce the same result as a single-threaded call.
+    {
+        enum { CM = 48, CK = 64, CN = 48, CL = 12 };
+        typedef struct { int seed; int ok; } ParJob;
+        static float PA[2][CM * CK], PB[2][CK * CN], PC[2][CM * CN], PW[2][CM * CN];
+        for (int t = 0; t < 2; t++) {
+            for (int m = 0; m < CM; m++)
+                for (int k = 0; k < CK; k++)
+                    PA[t][m * CK + k] = val(m + t * 7, k);
+            for (int k = 0; k < CK; k++)
+                for (int n = 0; n < CN; n++)
+                    PB[t][k * CN + n] = val(k + t * 5 + 3, n);
+            gemm_f32_nn(PA[t], CM, CK, PB[t], CN, PW[t], NULL);
+        }
+        ParJob jobs[2] = { {0, 1}, {1, 1} };
+        void *par_gemm(void *arg) {
+            ParJob *jb = arg;
+            for (int r = 0; r < CL; r++) {
+                gemm_f32_nn(PA[jb->seed], CM, CK, PB[jb->seed], CN,
+                            PC[jb->seed], NULL);
+                for (int i = 0; i < CM * CN; i++)
+                    if (fabs((double)PC[jb->seed][i] - (double)PW[jb->seed][i]) > 1e-6)
+                        jb->ok = 0;
+            }
+            return NULL;
+        }
+        pthread_t th[2];
+        int made = pthread_create(&th[0], NULL, par_gemm, &jobs[0]) == 0 &&
+                   pthread_create(&th[1], NULL, par_gemm, &jobs[1]) == 0;
+        if (made) { pthread_join(th[0], NULL); pthread_join(th[1], NULL); }
+        check(made && jobs[0].ok && jobs[1].ok,
+              "concurrent gemm calls stay isolated");
     }
 
     free(A); free(B); free(C); free(Bt); free(Ct); free(want); free(bias); free(bias_nt);
