@@ -168,6 +168,7 @@ int main(void) {
     snprintf(memdir, sizeof memdir, "%s/store", dir);
     snprintf(memfile, sizeof memfile, "%s/memory.jsonl", memdir);
     setenv("KEPLER_MEMORY_DIR", memdir, 1);
+    setenv("KEPLER_MEMORY_EMBED", "0", 1);
 
     char *out = NULL, *err = NULL;
     int rc = 1;

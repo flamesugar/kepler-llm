@@ -504,10 +504,10 @@ and 2 MiB. An entry is identified by `scope` (default `global`) and `key`;
 evicted on the next write). Saving the same `scope`+`key` bumps its version
 and keeps the previous value as `old` (shown by `memory_recall` with
 `history=true`); the output lists `[scope] key (vN, updated ...; tags: ...)`
-and the text. `memory_recall` searches lexically, case-insensitively (ASCII
-and Cyrillic), across key/tags/scope/content: every query term must match and
-key/tag matches rank higher; it supports `scope`, `tag` and `limit` (default
-10, max 50) filters. `memory_forget` deletes one entry by `key`+`scope`, all
+and the text. By default `memory_recall` searches lexically,
+case-insensitively (ASCII and Cyrillic), across key/tags/scope/content: every
+query term must match and key/tag matches rank higher; it supports `scope`,
+`tag` and `limit` (default 10, max 50) filters. `memory_forget` deletes one entry by `key`+`scope`, all
 entries in a scope (`all=true` + `scope`) or everything (`all=true`).
 `memory_save` and `memory_forget` need approval (policy resource
 `<scope>/<key>`, or `scope:<scope>` / `*` for `all=true`); `memory_recall`
@@ -515,8 +515,23 @@ is read-only. Memory is local and editable: plain JSONL plus
 `kepler memory list|search|set|forget|export|import|path` (import merges by
 default, `--replace --yes` replaces the store; export/import use the
 canonical `kepler-memory` v1 JSON snapshot, see `docs/kepler-cli.md`).
-Hybrid embedding search, SQLite/plugins and automatic fact extraction from a
-dialogue are not implemented yet.
+Optional hybrid recall activates automatically when an OpenAI-compatible
+`/v1/embeddings` endpoint is available (explicit `KEPLER_EMBED_URL`, or the
+local engine discovered from `KEPLER_ENGINE_PORT`/
+`~/.local/share/kepler/engine.json`): the query and uncached entries are
+embedded in batches of up to 16 inputs (at most 4 requests, 10 s total
+budget), vectors are cached in a rebuildable
+`$KEPLER_MEMORY_DIR/vectors.jsonl` (0600, base64 float32, signature over text
+and endpoint/model/prefixes), and semantic hits with cosine ≥
+`KEPLER_EMBED_MIN_SIM` (default 0.75) are appended after lexical hits and
+annotated `; sim 0.XX`; lexical hits that also match semantically are
+boosted. `KEPLER_MEMORY_EMBED=0` disables embeddings; `KEPLER_EMBED_MODEL`
+sets the model, `KEPLER_EMBED_API_KEY` supplies a bearer token (via a
+private header file, never argv) and `KEPLER_EMBED_PREFIXES=auto|1|0`
+controls `query: `/`passage: ` prefixes (auto for e5 models). Any
+curl/HTTP/parse error, timeout or corrupt cache silently falls back to
+lexical search, and save/forget/import prune stale vectors. SQLite/plugins
+and automatic fact extraction from a dialogue are not implemented yet.
 `schedule_add`/`schedule_list`/`schedule_cancel` provide local reminders: a
 JSONL store at `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (default
 `$XDG_DATA_HOME/kepler/schedule` or `~/.local/share/kepler/schedule`;
@@ -1191,6 +1206,10 @@ the split path.
 | `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
 | `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |
 | `KEPLER_MEMORY_DIR=DIR` | built-in memory directory (default `$XDG_DATA_HOME/kepler/memory` or `~/.local/share/kepler/memory`) |
+| `KEPLER_MEMORY_EMBED=0` | disable hybrid semantic memory recall (default `auto`) |
+| `KEPLER_EMBED_URL=URL` | full OpenAI-compatible `/v1/embeddings` URL (otherwise the local engine from `KEPLER_ENGINE_PORT`/`engine.json`) |
+| `KEPLER_EMBED_MODEL=NAME`, `KEPLER_EMBED_API_KEY=KEY` | embedding model and bearer token (never passed in argv) |
+| `KEPLER_EMBED_PREFIXES=auto\|1\|0`, `KEPLER_EMBED_MIN_SIM=0.75` | `query: `/`passage: ` prefixes (auto for e5) and semantic cosine threshold |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | TTS model path and backend |
 | `KEPLER_SCHEDULE_SPEAK=1` | speak fired reminders in `schedule run`/`daemon` |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | ASR model path; force the `kepler-asr` bridge |

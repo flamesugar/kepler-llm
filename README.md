@@ -501,10 +501,11 @@ FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; ес
 скрываются и вытесняются при следующей записи). Повторное сохранение того
 же `scope`+`key` поднимает версию и хранит предыдущее значение как `old`
 (`memory_recall` с `history=true` показывает его); вывод — `[scope] key
-(vN, updated ...; tags: ...)` и текст. `memory_recall` ищет лексически без
-учёта регистра (ASCII и кириллица) по key/tags/scope/content: все слова
-запроса обязательны, совпадения key/tags ранжируются выше; есть фильтры
-`scope`, `tag` и `limit` (10 по умолчанию, максимум 50). `memory_forget`
+(vN, updated ...; tags: ...)` и текст. `memory_recall` базово ищет
+лексически без учёта регистра (ASCII и кириллица) по
+key/tags/scope/content: все слова запроса обязательны, совпадения key/tags
+ранжируются выше; есть фильтры `scope`, `tag` и `limit` (10 по умолчанию,
+максимум 50). `memory_forget`
 удаляет одну запись по `key`+`scope`, все записи области (`all=true` +
 `scope`) или всю память (`all=true`). `memory_save` и `memory_forget`
 требуют подтверждения (ресурс политики — `<scope>/<key>`, для `all=true` —
@@ -512,8 +513,22 @@ FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; ес
 редактируемая: обычный JSONL и `kepler memory list|search|set|forget|export|import|path`
 (импорт по умолчанию сливает записи, `--replace --yes` заменяет хранилище;
 экспорт/импорт используют канонический JSON-снимок `kepler-memory` v1, см.
-`docs/kepler-cli.md`). Гибридный поиск по эмбеддингам, SQLite/плагины и
-автоизвлечение фактов из диалога пока не реализованы.
+`docs/kepler-cli.md`). Опциональный гибридный поиск включается
+автоматически при доступном OpenAI-совместимом `/v1/embeddings` (явный
+`KEPLER_EMBED_URL` или локальный движок из `KEPLER_ENGINE_PORT`/
+`~/.local/share/kepler/engine.json`): запрос и отсутствующие записи
+кодируются батчами до 16 входов (до 4 запросов, общий бюджет 10 с), векторы
+кешируются в перестраиваемом `$KEPLER_MEMORY_DIR/vectors.jsonl` (0600,
+base64 float32, подпись текста и endpoint/модели/префиксов), а семантические
+попадания с косинусом ≥ `KEPLER_EMBED_MIN_SIM` (по умолчанию 0.75)
+добавляются после лексических и помечаются `; sim 0.XX`; совпавшие
+лексически получают буст. `KEPLER_MEMORY_EMBED=0` отключает эмбеддинги;
+`KEPLER_EMBED_MODEL` задаёт модель, `KEPLER_EMBED_API_KEY` — bearer-токен
+(через приватный файл заголовка, не в argv), `KEPLER_EMBED_PREFIXES=auto|1|0`
+— префиксы `query: `/`passage: ` для e5. Ошибки/таймауты/повреждённый кеш
+молча откатываются к лексическому поиску, а `save`/`forget`/`import` чистят
+устаревшие векторы. SQLite/плагины и автоизвлечение фактов из диалога пока
+не реализованы.
 `schedule_add`/`schedule_list`/`schedule_cancel` дают локальные напоминания:
 JSONL-хранилище `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (по умолчанию
 `$XDG_DATA_HOME/kepler/schedule` или `~/.local/share/kepler/schedule`;
@@ -1221,6 +1236,10 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |
 | `KEPLER_MEMORY_DIR=DIR` | каталог встроенной памяти (по умолчанию `$XDG_DATA_HOME/kepler/memory` или `~/.local/share/kepler/memory`) |
+| `KEPLER_MEMORY_EMBED=0` | отключить гибридный семантический поиск памяти (по умолчанию `auto`) |
+| `KEPLER_EMBED_URL=URL` | полный URL OpenAI-совместимого `/v1/embeddings` (иначе локальный движок из `KEPLER_ENGINE_PORT`/`engine.json`) |
+| `KEPLER_EMBED_MODEL=NAME`, `KEPLER_EMBED_API_KEY=KEY` | модель эмбеддингов и bearer-токен (не попадает в argv) |
+| `KEPLER_EMBED_PREFIXES=auto\|1\|0`, `KEPLER_EMBED_MIN_SIM=0.75` | префиксы `query: `/`passage: ` (авто для e5) и порог косинуса семантических попаданий |
 | `KEPLER_TTS_ONNX=PATH`, `KEPLER_TTS_GPU=1/0` | путь к TTS-модели и её бэкенд |
 | `KEPLER_SCHEDULE_SPEAK=1` | озвучивать сработавшие напоминания в `schedule run`/`daemon` |
 | `KEPLER_ASR_ONNX=PATH`, `KEPLER_ASR_NATIVE=0` | путь к ASR-модели; мостовой `kepler-asr` |

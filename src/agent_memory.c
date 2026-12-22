@@ -15,10 +15,18 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,6 +37,14 @@
 #define MEM_MAX_ENTRIES  500
 #define MEM_MAX_FILE     (2 * 1024 * 1024)
 #define MEM_MAX_TTL      (10LL * 365 * 24 * 3600)
+#define MEM_VEC_MAX_DIM  4096
+#define MEM_VEC_MAX_FILE (16u * 1024u * 1024u)
+#define MEM_VEC_RESP_MAX (8u * 1024u * 1024u)
+#define MEM_VEC_BATCH    16
+#define MEM_VEC_BATCHES_PER_RECALL 4
+#define MEM_SEM_DEFAULT_MIN 0.75
+#define MEM_SEM_BONUS    300
+#define MEM_EMBED_TIMEOUT_MS 10000
 
 typedef struct {
     char *key;
@@ -47,6 +63,31 @@ typedef struct {
     MemEntry *v;
     int n, cap;
 } MemList;
+
+// Optional embedding cache (vectors.jsonl next to memory.jsonl). Entries are
+// keyed by scope/key and carry a signature of the exact embedded text plus
+// endpoint/model/prefix settings, so edits, imports and model changes
+// recompute lazily while unchanged entries are reused.
+typedef struct {
+    char *scope;
+    char *key;
+    char sig[17];
+    int dim;
+    float *vec;
+} MemVec;
+
+typedef struct {
+    MemVec *v;
+    int n, cap;
+} MemVecList;
+
+typedef struct {
+    char *url;
+    char *key;
+    char *model;
+    int prefixes;
+    double min_sim;
+} MemEmbedCfg;
 
 // ---- small helpers ---------------------------------------------------------
 
@@ -508,6 +549,870 @@ static int valid_ident(const char *s, size_t max, const char *kind,
     return 0;
 }
 
+// ---- optional embeddings (hybrid recall) ----------------------------------
+//
+// When a local engine (or KEPLER_EMBED_URL) can embed text, memory recall is
+// augmented with cosine similarity over cached passage/query vectors. Vectors
+// live in vectors.jsonl next to memory.jsonl as private rebuildable cache keyed
+// by scope+key and a signature of the exact embedded text/config. Any failure
+// (no endpoint, curl missing, HTTP error, malformed response) silently falls
+// back to lexical ranking; memory data itself never depends on embeddings.
+
+static int env_off(const char *v) {
+    return v && (!strcasecmp(v, "0") || !strcasecmp(v, "false") ||
+                 !strcasecmp(v, "off") || !strcasecmp(v, "no"));
+}
+
+static int env_on(const char *v) {
+    return v && (!strcasecmp(v, "1") || !strcasecmp(v, "true") ||
+                 !strcasecmp(v, "on") || !strcasecmp(v, "yes"));
+}
+
+static void embed_cfg_free(MemEmbedCfg *c) {
+    if (!c) return;
+    free(c->url);
+    free(c->key);
+    free(c->model);
+    memset(c, 0, sizeof *c);
+}
+
+static int embed_engine_port(void) {
+    const char *ep = getenv("KEPLER_ENGINE_PORT");
+    if (ep && *ep) {
+        char *end = NULL;
+        errno = 0;
+        long p = strtol(ep, &end, 10);
+        if (errno || !end || *end || p <= 0 || p > 65535) return 0;
+        return (int)p;
+    }
+    const char *home = getenv("HOME");
+    if (!home || !*home) return 0;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/.local/share/kepler/engine.json",
+                     home);
+    if (n < 0 || (size_t)n >= sizeof path) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int pid = 0, port = 0;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *v = eq + 1;
+        char *nl = strchr(v, '\n');
+        if (nl) *nl = 0;
+        if (!strcmp(line, "pid")) pid = atoi(v);
+        else if (!strcmp(line, "port")) port = atoi(v);
+    }
+    fclose(f);
+    if (pid > 0 && kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
+    if (port <= 0 || port > 65535) return 0;
+    return port;
+}
+
+// Resolve embedding settings. Returns 0 when enabled, -1 when disabled or
+// unavailable (callers fall back to lexical search).
+static int embed_cfg_load(MemEmbedCfg *c) {
+    memset(c, 0, sizeof *c);
+    c->min_sim = MEM_SEM_DEFAULT_MIN;
+    const char *enabled = getenv("KEPLER_MEMORY_EMBED");
+    if (enabled && *enabled) {
+        if (env_off(enabled)) return -1;
+        if (!env_on(enabled) && strcasecmp(enabled, "auto")) return -1;
+    }
+    const char *url = getenv("KEPLER_EMBED_URL");
+    if (url) {
+        if (!*url) return -1;
+        size_t n = strlen(url);
+        if (n > 2048) return -1;
+        if (strncasecmp(url, "http://", 7) && strncasecmp(url, "https://", 8))
+            return -1;
+        for (const unsigned char *p = (const unsigned char *)url; *p; p++)
+            if (*p <= 0x20 || *p == 0x7f) return -1;
+        c->url = strdup(url);
+    } else {
+        int port = embed_engine_port();
+        if (port <= 0) return -1;
+        c->url = kl_asprintf("http://127.0.0.1:%d/v1/embeddings", port);
+    }
+    if (!c->url) goto fail;
+    const char *model = getenv("KEPLER_EMBED_MODEL");
+    if (model && *model) {
+        size_t n = strlen(model);
+        if (n > 512 || has_control(model)) goto fail;
+        c->model = strdup(model);
+    } else {
+        c->model = strdup("");
+    }
+    if (!c->model) goto fail;
+    const char *key = getenv("KEPLER_EMBED_API_KEY");
+    if (key && *key) {
+        size_t n = strlen(key);
+        if (n > 4096 || has_control(key)) goto fail;
+        c->key = strdup(key);
+        if (!c->key) goto fail;
+    }
+    const char *pf = getenv("KEPLER_EMBED_PREFIXES");
+    if (pf && *pf && strcasecmp(pf, "auto")) {
+        if (env_on(pf)) c->prefixes = 1;
+        else if (env_off(pf)) c->prefixes = 0;
+        else c->prefixes = kl_ci_contains(c->model, "e5");
+    } else {
+        c->prefixes = kl_ci_contains(c->model, "e5");
+    }
+    const char *ms = getenv("KEPLER_EMBED_MIN_SIM");
+    if (ms && *ms) {
+        char *end = NULL;
+        errno = 0;
+        double d = strtod(ms, &end);
+        if (!errno && end && *end == 0 && isfinite(d) && d >= 0.0 && d <= 1.0)
+            c->min_sim = d;
+    }
+    return 0;
+fail:
+    embed_cfg_free(c);
+    return -1;
+}
+
+static char *embed_query_text(const MemEmbedCfg *cfg, const char *query) {
+    size_t n = strlen(query);
+    if (n > 4096) {
+        n = 4096;
+        while (n > 0 && ((unsigned char)query[n] & 0xC0) == 0x80) n--;
+    }
+    return kl_asprintf("%s%.*s", cfg->prefixes ? "query: " : "", (int)n, query);
+}
+
+static char *embed_entry_text(const MemEmbedCfg *cfg, const MemEntry *e) {
+    KlBuf b = {0};
+    if (cfg->prefixes && kl_buf_s(&b, "passage: ")) goto oom;
+    if (kl_buf_s(&b, e->key) || kl_buf_c(&b, '\n')) goto oom;
+    if (e->tags && e->tags[0]) {
+        if (kl_buf_s(&b, "tags: ") || kl_buf_s(&b, e->tags) ||
+            kl_buf_c(&b, '\n'))
+            goto oom;
+    }
+    if (kl_buf_s(&b, e->content)) goto oom;
+    if (!b.p) return strdup("");
+    return b.p;
+oom:
+    kl_buf_free(&b);
+    return NULL;
+}
+
+static void embed_sig(const MemEmbedCfg *cfg, const char *text, char out[17]) {
+    uint64_t h = 14695981039346656037ULL;
+    const char *parts[3] = { cfg->url, cfg->model, text };
+    for (int i = 0; i < 3; i++) {
+        for (const unsigned char *p = (const unsigned char *)parts[i]; *p; p++) {
+            h ^= (uint64_t)*p;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffu;
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)(cfg->prefixes ? 1 : 0);
+    h *= 1099511628211ULL;
+    snprintf(out, 17, "%016llx", (unsigned long long)h);
+}
+
+static void vec_free(MemVec *v) {
+    if (!v) return;
+    free(v->scope);
+    free(v->key);
+    free(v->vec);
+    memset(v, 0, sizeof *v);
+}
+
+static void veclist_free(MemVecList *l) {
+    if (!l) return;
+    for (int i = 0; i < l->n; i++) vec_free(&l->v[i]);
+    free(l->v);
+    memset(l, 0, sizeof *l);
+}
+
+static int veclist_find(const MemVecList *l, const char *scope,
+                        const char *key) {
+    for (int i = 0; i < l->n; i++)
+        if (!strcmp(l->v[i].scope, scope) && !strcmp(l->v[i].key, key))
+            return i;
+    return -1;
+}
+
+// Stores ownership of `vec` on success; on failure the caller still owns it.
+static int veclist_set(MemVecList *l, const char *scope, const char *key,
+                       const char sig[17], float *vec, int dim) {
+    int idx = veclist_find(l, scope, key);
+    if (idx >= 0) {
+        MemVec *v = &l->v[idx];
+        free(v->vec);
+        v->vec = vec;
+        v->dim = dim;
+        memcpy(v->sig, sig, 17);
+        return 0;
+    }
+    if (l->n >= MEM_MAX_ENTRIES) return -1;
+    if (l->n == l->cap) {
+        int nc = l->cap ? l->cap * 2 : 16;
+        MemVec *nv = realloc(l->v, sizeof *nv * (size_t)nc);
+        if (!nv) return -1;
+        l->v = nv;
+        l->cap = nc;
+    }
+    char *sc = strdup(scope), *ky = strdup(key);
+    if (!sc || !ky) {
+        free(sc);
+        free(ky);
+        return -1;
+    }
+    MemVec *v = &l->v[l->n];
+    memset(v, 0, sizeof *v);
+    v->scope = sc;
+    v->key = ky;
+    memcpy(v->sig, sig, 17);
+    v->dim = dim;
+    v->vec = vec;
+    l->n++;
+    return 0;
+}
+
+static const char VEC_B64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static char *vec_b64_encode(const unsigned char *in, size_t n, size_t *outn) {
+    size_t olen = ((n + 2) / 3) * 4;
+    char *out = malloc(olen + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)in[i] << 16;
+        if (i + 1 < n) v |= (unsigned)in[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned)in[i + 2];
+        out[o++] = VEC_B64[(v >> 18) & 63];
+        out[o++] = VEC_B64[(v >> 12) & 63];
+        out[o++] = (i + 1 < n) ? VEC_B64[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < n) ? VEC_B64[v & 63] : '=';
+    }
+    out[o] = 0;
+    if (outn) *outn = o;
+    return out;
+}
+
+static int vec_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static unsigned char *vec_b64_decode(const char *s, size_t n, size_t *outn) {
+    if (!s || n == 0 || (n & 3)) return NULL;
+    size_t cap = (n / 4) * 3;
+    unsigned char *out = malloc(cap ? cap : 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        int a = vec_b64_val((unsigned char)s[i]);
+        int b = vec_b64_val((unsigned char)s[i + 1]);
+        unsigned char c3 = (unsigned char)s[i + 2];
+        unsigned char c4 = (unsigned char)s[i + 3];
+        int last = i + 4 == n;
+        if (a < 0 || b < 0) goto bad;
+        int pad3 = c3 == '=', pad4 = c4 == '=';
+        if (pad3) {
+            if (!last || !pad4) goto bad;
+            out[o++] = (unsigned char)(((unsigned)a << 2) | ((unsigned)b >> 4));
+            break;
+        }
+        int c = vec_b64_val(c3);
+        if (c < 0) goto bad;
+        if (pad4) {
+            if (!last) goto bad;
+            unsigned v = ((unsigned)a << 12) | ((unsigned)b << 6) |
+                         (unsigned)c;
+            out[o++] = (unsigned char)(v >> 10);
+            out[o++] = (unsigned char)((v >> 2) & 0xff);
+            break;
+        }
+        int d = vec_b64_val(c4);
+        if (d < 0) goto bad;
+        unsigned v = ((unsigned)a << 18) | ((unsigned)b << 12) |
+                     ((unsigned)c << 6) | (unsigned)d;
+        out[o++] = (unsigned char)(v >> 16);
+        out[o++] = (unsigned char)((v >> 8) & 0xff);
+        out[o++] = (unsigned char)(v & 0xff);
+    }
+    if (outn) *outn = o;
+    return out;
+bad:
+    free(out);
+    return NULL;
+}
+
+static char *vec_floats_encode(const float *v, int dim) {
+    size_t n = (size_t)dim * 4;
+    unsigned char *bytes = malloc(n ? n : 1);
+    if (!bytes) return NULL;
+    for (int i = 0; i < dim; i++) {
+        uint32_t u = 0;
+        memcpy(&u, &v[i], 4);
+        bytes[(size_t)i * 4 + 0] = (unsigned char)(u & 0xff);
+        bytes[(size_t)i * 4 + 1] = (unsigned char)((u >> 8) & 0xff);
+        bytes[(size_t)i * 4 + 2] = (unsigned char)((u >> 16) & 0xff);
+        bytes[(size_t)i * 4 + 3] = (unsigned char)((u >> 24) & 0xff);
+    }
+    char *out = vec_b64_encode(bytes, n, NULL);
+    free(bytes);
+    return out;
+}
+
+static int vec_floats_decode(const char *b64, int dim, float **out) {
+    *out = NULL;
+    if (!b64 || dim <= 0 || dim > MEM_VEC_MAX_DIM) return -1;
+    size_t n = 0;
+    unsigned char *bytes = vec_b64_decode(b64, strlen(b64), &n);
+    if (!bytes) return -1;
+    if (n != (size_t)dim * 4) {
+        free(bytes);
+        return -1;
+    }
+    float *v = malloc(sizeof(float) * (size_t)dim);
+    if (!v) {
+        free(bytes);
+        return -1;
+    }
+    for (int i = 0; i < dim; i++) {
+        uint32_t u = (uint32_t)bytes[(size_t)i * 4 + 0] |
+                     ((uint32_t)bytes[(size_t)i * 4 + 1] << 8) |
+                     ((uint32_t)bytes[(size_t)i * 4 + 2] << 16) |
+                     ((uint32_t)bytes[(size_t)i * 4 + 3] << 24);
+        float x = 0;
+        memcpy(&x, &u, 4);
+        if (!isfinite(x)) {
+            free(bytes);
+            free(v);
+            return -1;
+        }
+        v[i] = x;
+    }
+    free(bytes);
+    *out = v;
+    return 0;
+}
+
+static char *vec_path(void) {
+    char *dir = mem_dir();
+    if (!dir) return NULL;
+    char *p = kl_asprintf("%s/vectors.jsonl", dir);
+    free(dir);
+    return p;
+}
+
+// Cache reads are strictly best-effort: missing, oversized or malformed files
+// are ignored and never fail the memory operation.
+static int vec_load(MemVecList *l, int *exists) {
+    memset(l, 0, sizeof *l);
+    if (exists) *exists = 0;
+    char *path = vec_path();
+    if (!path) return -1;
+    struct stat lst;
+    if (lstat(path, &lst) != 0) {
+        int e = errno;
+        free(path);
+        return e == ENOENT ? 0 : -1;
+    }
+    if (!S_ISREG(lst.st_mode) || lst.st_size < 0 ||
+        lst.st_size > MEM_VEC_MAX_FILE) {
+        free(path);
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        free(path);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        st.st_size > MEM_VEC_MAX_FILE) {
+        close(fd);
+        free(path);
+        return -1;
+    }
+    size_t size = (size_t)st.st_size;
+    char *buf = malloc(size + 1);
+    if (!buf) {
+        close(fd);
+        free(path);
+        return -1;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t r = read(fd, buf + got, size - got);
+        if (r > 0) got += (size_t)r;
+        else if (r < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    if (got != size) {
+        free(buf);
+        free(path);
+        return -1;
+    }
+    buf[size] = 0;
+    if (memchr(buf, 0, size)) {
+        free(buf);
+        free(path);
+        return -1;
+    }
+    if (exists) *exists = 1;
+    size_t pos = 0;
+    while (pos < size) {
+        size_t start = pos;
+        while (pos < size && buf[pos] != '\n') pos++;
+        size_t len = pos - start;
+        if (pos < size) pos++;
+        if (len && buf[start + len - 1] == '\r') len--;
+        if (len == 0) continue;
+        KlJsonCur obj = { buf + start, buf + start + len };
+        KlJsonCur v;
+        char *scope = NULL, *key = NULL, *sig = NULL, *b64 = NULL;
+        long long dim = 0;
+        int ok = 0;
+        if (kl_json_member(obj, "scope", &v)) scope = kl_json_str(&v);
+        if (scope && kl_json_member(obj, "key", &v)) key = kl_json_str(&v);
+        if (key && kl_json_member(obj, "sig", &v)) sig = kl_json_str(&v);
+        if (sig && kl_json_member(obj, "dim", &v) &&
+            json_nonneg_ll(v, &dim) == 0 && kl_json_member(obj, "v", &v))
+            b64 = kl_json_str(&v);
+        if (scope && *scope && key && *key && sig && strlen(sig) == 16 &&
+            dim > 0 && dim <= MEM_VEC_MAX_DIM && b64 &&
+            strlen(scope) <= MEM_MAX_SCOPE && strlen(key) <= MEM_MAX_KEY &&
+            !has_control(scope) && !has_control(key)) {
+            float *vec = NULL;
+            if (vec_floats_decode(b64, (int)dim, &vec) == 0) {
+                if (veclist_set(l, scope, key, sig, vec, (int)dim) != 0)
+                    free(vec);
+                else
+                    ok = 1;
+            }
+        }
+        (void)ok;
+        free(scope);
+        free(key);
+        free(sig);
+        free(b64);
+    }
+    free(buf);
+    free(path);
+    return 0;
+}
+
+static int vec_write(const MemVecList *l) {
+    char *path = vec_path();
+    if (!path) return -1;
+    if (l->n == 0) {
+        int rc = 0;
+        if (unlink(path) != 0 && errno != ENOENT) rc = -1;
+        free(path);
+        return rc;
+    }
+    KlBuf b = {0};
+    for (int i = 0; i < l->n; i++) {
+        const MemVec *v = &l->v[i];
+        char *b64 = vec_floats_encode(v->vec, v->dim);
+        if (!b64) goto oom;
+        int bad = kl_buf_s(&b, "{\"scope\":") || kl_json_quote(&b, v->scope) ||
+                  kl_buf_s(&b, ",\"key\":") || kl_json_quote(&b, v->key) ||
+                  kl_buf_s(&b, ",\"sig\":") || kl_json_quote(&b, v->sig) ||
+                  kl_buf_addf(&b, ",\"dim\":%d,\"v\":", v->dim) ||
+                  kl_json_quote(&b, b64) || kl_buf_s(&b, "}\n");
+        free(b64);
+        if (bad) goto oom;
+        if (b.n > MEM_VEC_MAX_FILE) goto oom;
+    }
+    char *dir = mem_dir();
+    if (!dir) goto oom;
+    if (mem_mkdir_p(dir) != 0) {
+        free(dir);
+        goto oom;
+    }
+    char *tmpl = kl_asprintf("%s/.vectors-XXXXXX", dir);
+    free(dir);
+    if (!tmpl) goto oom;
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        free(tmpl);
+        goto oom;
+    }
+    int bad = 0;
+    if (fchmod(fd, 0600) != 0) bad = 1;
+    if (!bad && b.n && kl_write_all(fd, b.p, b.n) != 0) bad = 1;
+    if (close(fd) != 0) bad = 1;
+    if (bad || rename(tmpl, path) != 0) {
+        unlink(tmpl);
+        free(tmpl);
+        free(path);
+        kl_buf_free(&b);
+        return -1;
+    }
+    free(tmpl);
+    free(path);
+    kl_buf_free(&b);
+    return 0;
+oom:
+    free(path);
+    kl_buf_free(&b);
+    return -1;
+}
+
+// Remove cached vectors that no longer correspond to a live entry, or to the
+// explicitly changed scope+key, after memory storage was rewritten.
+static int vec_sync(const MemList *keep, const char *drop_scope,
+                    const char *drop_key) {
+    MemVecList cache;
+    int exists = 0;
+    if (vec_load(&cache, &exists) != 0) {
+        veclist_free(&cache);
+        return -1;
+    }
+    int changed = 0, out = 0;
+    for (int i = 0; i < cache.n; i++) {
+        int drop = 0;
+        if (drop_key && drop_scope &&
+            !strcmp(cache.v[i].scope, drop_scope) &&
+            !strcmp(cache.v[i].key, drop_key))
+            drop = 1;
+        if (!drop && keep &&
+            mem_find(keep, cache.v[i].scope, cache.v[i].key) < 0)
+            drop = 1;
+        if (drop) {
+            vec_free(&cache.v[i]);
+            changed = 1;
+        } else {
+            if (out != i) cache.v[out] = cache.v[i];
+            out++;
+        }
+    }
+    cache.n = out;
+    int rc = 0;
+    if (changed || (exists && cache.n == 0)) rc = vec_write(&cache);
+    veclist_free(&cache);
+    return rc;
+}
+
+// Run curl with a hard deadline and bounded stdout capture (stderr and stdin
+// go to /dev/null); its process group is killed on timeout or overflow.
+static int embed_run_curl(char *const argv[], int timeout_ms, char **out,
+                          size_t *outlen) {
+    *out = NULL;
+    *outlen = 0;
+    fflush(NULL);
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        if (pfd[1] > STDOUT_FILENO) close(pfd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    close(pfd[1]);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    KlBuf b = {0};
+    int status = 0, exited = 0, timed = 0, too_big = 0;
+    int rfd = pfd[0];
+    long long deadline = kl_mono_ms() + timeout_ms;
+    while ((!exited || rfd >= 0) && !too_big) {
+        if (!exited) {
+            pid_t wr = waitpid(pid, &status, WNOHANG);
+            if (wr == pid) exited = 1;
+            else if (wr < 0 && errno != EINTR) {
+                timed = 1;
+                break;
+            }
+        }
+        long long left = deadline - kl_mono_ms();
+        if (left <= 0) {
+            timed = 1;
+            break;
+        }
+        if (rfd >= 0) {
+            struct pollfd pf = { rfd, POLLIN, 0 };
+            int pr = poll(&pf, 1, left > 50 ? 50 : (int)left);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                timed = 1;
+                break;
+            }
+            if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
+                for (;;) {
+                    char tmp[8192];
+                    ssize_t r = read(rfd, tmp, sizeof tmp);
+                    if (r > 0) {
+                        if (b.n + (size_t)r > MEM_VEC_RESP_MAX ||
+                            kl_buf_add(&b, tmp, (size_t)r) != 0) {
+                            too_big = 1;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (r == 0) {
+                        close(rfd);
+                        rfd = -1;
+                        break;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    close(rfd);
+                    rfd = -1;
+                    break;
+                }
+            }
+        } else if (!exited) {
+            usleep(2 * 1000);
+        }
+    }
+    if (timed || too_big) {
+        kill(-pid, SIGKILL);
+        if (!exited) waitpid(pid, &status, 0);
+        if (rfd >= 0) close(rfd);
+        kl_buf_free(&b);
+        return -1;
+    }
+    if (rfd >= 0) close(rfd);
+    if (!exited && waitpid(pid, &status, 0) != pid) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    if (!b.p) {
+        *out = strdup("");
+        if (!*out) return -1;
+        *outlen = 0;
+        return 0;
+    }
+    *out = b.p;
+    *outlen = b.n;
+    return 0;
+}
+
+static int embed_http_post(const char *url, const char *json, size_t json_len,
+                           const char *api_key, int timeout_ms, char **out,
+                           size_t *outlen) {
+    *out = NULL;
+    *outlen = 0;
+    char *dir = mem_dir();
+    char *body_path = NULL, *hdr_path = NULL;
+    char *bodyarg = NULL, *hdrarg = NULL;
+    int rc = -1;
+    if (!dir) return -1;
+    if (mem_mkdir_p(dir) != 0) goto done;
+    body_path = kl_asprintf("%s/.embed-XXXXXX", dir);
+    if (!body_path) goto done;
+    int bfd = mkstemp(body_path);
+    if (bfd < 0) goto done;
+    int bad = fchmod(bfd, 0600) != 0;
+    if (!bad && json_len && kl_write_all(bfd, json, json_len) != 0) bad = 1;
+    if (close(bfd) != 0) bad = 1;
+    if (bad) goto done;
+    bodyarg = kl_asprintf("@%s", body_path);
+    if (!bodyarg) goto done;
+    if (api_key && *api_key) {
+        hdr_path = kl_asprintf("%s/.embedhdr-XXXXXX", dir);
+        if (!hdr_path) goto done;
+        int hfd = mkstemp(hdr_path);
+        if (hfd < 0) goto done;
+        char *hdr = kl_asprintf("Authorization: Bearer %s\n", api_key);
+        if (!hdr) {
+            close(hfd);
+            goto done;
+        }
+        bad = fchmod(hfd, 0600) != 0 ||
+              kl_write_all(hfd, hdr, strlen(hdr)) != 0;
+        free(hdr);
+        if (close(hfd) != 0) bad = 1;
+        if (bad) goto done;
+        hdrarg = kl_asprintf("@%s", hdr_path);
+        if (!hdrarg) goto done;
+    }
+    {
+        char tbuf[16];
+        snprintf(tbuf, sizeof tbuf, "%d", (timeout_ms + 999) / 1000);
+        char *av[32];
+        int n = 0;
+        av[n++] = "curl";
+        av[n++] = "-sS";
+        av[n++] = "--proto";
+        av[n++] = "=http,https";
+        av[n++] = "--connect-timeout";
+        av[n++] = "3";
+        av[n++] = "--max-time";
+        av[n++] = tbuf;
+        av[n++] = "--max-filesize";
+        av[n++] = "8388608";
+        av[n++] = "--request";
+        av[n++] = "POST";
+        av[n++] = "--header";
+        av[n++] = "Content-Type: application/json";
+        if (hdrarg) {
+            av[n++] = "--header";
+            av[n++] = hdrarg;
+        }
+        av[n++] = "--data-binary";
+        av[n++] = bodyarg;
+        av[n++] = "--url";
+        av[n++] = (char *)url;
+        av[n] = NULL;
+        rc = embed_run_curl(av, timeout_ms, out, outlen);
+    }
+done:
+    if (bodyarg) free(bodyarg);
+    if (hdrarg) free(hdrarg);
+    if (body_path) {
+        unlink(body_path);
+        free(body_path);
+    }
+    if (hdr_path) {
+        unlink(hdr_path);
+        free(hdr_path);
+    }
+    free(dir);
+    return rc;
+}
+
+// Parse an OpenAI-compatible /v1/embeddings response into `expected` vectors
+// indexed by element `index` (or ordinal when absent).
+static int embed_parse_response(const char *body, size_t len, int expected,
+                                float ***vecs_out, int **dims_out) {
+    *vecs_out = NULL;
+    *dims_out = NULL;
+    if (!body || len == 0 || memchr(body, 0, len)) return -1;
+    const char *end = NULL;
+    if (kl_json_skip(body, body + len, &end, 0) != 0) return -1;
+    while (end < body + len && (*end == ' ' || *end == '\t' ||
+                                *end == '\n' || *end == '\r'))
+        end++;
+    if (end != body + len) return -1;
+    KlJsonCur root = { body, body + len };
+    KlJsonCur data;
+    kl_json_ws(&root);
+    if (root.p >= root.e || *root.p != '{') return -1;
+    if (!kl_json_member(root, "data", &data)) return -1;
+    kl_json_ws(&data);
+    if (data.p >= data.e || *data.p != '[') return -1;
+    float **out = calloc((size_t)expected, sizeof *out);
+    int *dims = calloc((size_t)expected, sizeof *dims);
+    if (!out || !dims) goto fail_empty;
+    KlJsonCur arr = data;
+    int count = 0, dim0 = 0;
+    for (;;) {
+        KlJsonCur elem;
+        int r = kl_json_arr_next(&arr, &elem);
+        if (r < 0) goto fail;
+        if (r == 0) break;
+        kl_json_ws(&elem);
+        if (elem.p >= elem.e || *elem.p != '{') goto fail;
+        long long idx = count;
+        KlJsonCur iv;
+        if (kl_json_member(elem, "index", &iv)) {
+            if (json_nonneg_ll(iv, &idx) != 0) goto fail;
+        }
+        if (idx < 0 || idx >= expected || out[idx]) goto fail;
+        KlJsonCur ev;
+        if (!kl_json_member(elem, "embedding", &ev)) goto fail;
+        kl_json_ws(&ev);
+        if (ev.p >= ev.e || *ev.p != '[') goto fail;
+        KlJsonCur earr = ev;
+        float *vals = malloc(sizeof(float) * MEM_VEC_MAX_DIM);
+        if (!vals) goto fail;
+        int dim = 0;
+        for (;;) {
+            KlJsonCur num;
+            int nr = kl_json_arr_next(&earr, &num);
+            if (nr < 0) {
+                free(vals);
+                goto fail;
+            }
+            if (nr == 0) break;
+            kl_json_ws(&num);
+            if (num.p >= num.e || dim >= MEM_VEC_MAX_DIM) {
+                free(vals);
+                goto fail;
+            }
+            char c0 = *num.p;
+            if (!((c0 >= '0' && c0 <= '9') || c0 == '-')) {
+                free(vals);
+                goto fail;
+            }
+            double d = kl_json_double(num);
+            if (!isfinite(d)) {
+                free(vals);
+                goto fail;
+            }
+            vals[dim++] = (float)d;
+        }
+        if (dim <= 0) {
+            free(vals);
+            goto fail;
+        }
+        if (dim0 == 0) dim0 = dim;
+        else if (dim != dim0) {
+            free(vals);
+            goto fail;
+        }
+        out[idx] = vals;
+        dims[idx] = dim;
+        count++;
+    }
+    kl_json_ws(&arr);
+    if (arr.p != arr.e || count != expected) goto fail;
+    *vecs_out = out;
+    *dims_out = dims;
+    return 0;
+fail:
+    for (int i = 0; i < expected; i++) free(out[i]);
+fail_empty:
+    free(out);
+    free(dims);
+    return -1;
+}
+
+static double vec_cosine(const float *a, const float *b, int dim) {
+    double dot = 0, na = 0, nb = 0;
+    for (int i = 0; i < dim; i++) {
+        double x = a[i], y = b[i];
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if (na <= 0 || nb <= 0) return -1;
+    double s = dot / sqrt(na * nb);
+    if (!isfinite(s)) return -1;
+    if (s > 1) s = 1;
+    if (s < -1) s = -1;
+    return s;
+}
+
 // ---- public operations -----------------------------------------------------
 
 int agent_memory_save(const char *key_in, const char *content_in,
@@ -636,6 +1541,9 @@ int agent_memory_save(const char *key_in, const char *content_in,
         list_free(&list);
         return -1;
     }
+    int chg_idx = idx >= 0 ? idx : list.n - 1;
+    if (chg_idx >= 0 && chg_idx < list.n)
+        vec_sync(&list, list.v[chg_idx].scope, list.v[chg_idx].key);
     list_free(&list);
     if (out) {
         if (version > 1)
@@ -718,11 +1626,16 @@ static int entry_matches(const MemEntry *e, const char *fq,
 typedef struct {
     MemEntry *e;
     long long score;
+    double sim;
+    int lex;
+    int sem;
 } MemHit;
 
 static int hit_cmp(const void *a, const void *b) {
     const MemHit *x = a, *y = b;
+    if (x->lex != y->lex) return x->lex > y->lex ? -1 : 1;
     if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    if (x->sim != y->sim) return x->sim > y->sim ? -1 : 1;
     if (x->e->updated != y->e->updated)
         return x->e->updated > y->e->updated ? -1 : 1;
     if (x->e->version != y->e->version)
@@ -730,6 +1643,172 @@ static int hit_cmp(const void *a, const void *b) {
     int c = strcmp(x->e->scope, y->e->scope);
     if (c) return c;
     return strcmp(x->e->key, y->e->key);
+}
+
+static int entry_filter_ok(const MemEntry *e, const char *scope_filter,
+                           const char *tag_filter) {
+    if (scope_filter && strcmp(e->scope, scope_filter) != 0) return 0;
+    if (tag_filter && !tag_matches(e->tags, tag_filter)) return 0;
+    return 1;
+}
+
+static void mem_semantic_augment(const MemList *list, const char *query,
+                                 const char *scope_filter,
+                                 const char *tag_filter, MemHit *hits,
+                                 int *nhits_io, int max_hits) {
+    MemEmbedCfg cfg;
+    if (embed_cfg_load(&cfg) != 0) return;
+    int ne = 0;
+    for (int i = 0; i < list->n; i++)
+        if (entry_filter_ok(&list->v[i], scope_filter, tag_filter)) ne++;
+    if (ne <= 0) {
+        embed_cfg_free(&cfg);
+        return;
+    }
+    char *qtext = NULL;
+    int *eidx = NULL, *emissing = NULL;
+    char **etext = NULL;
+    char (*esig)[17] = NULL;
+    MemVecList cache;
+    memset(&cache, 0, sizeof cache);
+    float *qvec = NULL;
+    int qdim = 0, cache_changed = 0;
+    qtext = embed_query_text(&cfg, query);
+    if (!qtext) goto cleanup;
+    if (vec_load(&cache, NULL) != 0) memset(&cache, 0, sizeof cache);
+    eidx = malloc(sizeof *eidx * (size_t)ne);
+    emissing = malloc(sizeof *emissing * (size_t)ne);
+    etext = calloc((size_t)ne, sizeof *etext);
+    esig = calloc((size_t)ne, sizeof *esig);
+    if (!eidx || !emissing || !etext || !esig) goto cleanup;
+    int k = 0, nmissing = 0;
+    for (int i = 0; i < list->n; i++) {
+        const MemEntry *e = &list->v[i];
+        if (!entry_filter_ok(e, scope_filter, tag_filter)) continue;
+        eidx[k] = i;
+        etext[k] = embed_entry_text(&cfg, e);
+        if (!etext[k]) goto cleanup;
+        embed_sig(&cfg, etext[k], esig[k]);
+        int ci = veclist_find(&cache, e->scope, e->key);
+        if (ci < 0 || strcmp(cache.v[ci].sig, esig[k]) != 0 ||
+            cache.v[ci].dim <= 0)
+            emissing[nmissing++] = k;
+        k++;
+    }
+    int pos = 0;
+    long long deadline = kl_mono_ms() + MEM_EMBED_TIMEOUT_MS;
+    for (int batch = 0; batch < MEM_VEC_BATCHES_PER_RECALL; batch++) {
+        if (batch > 0 && pos >= nmissing) break;
+        long long left = deadline - kl_mono_ms();
+        if (left <= 0) break;
+        const char *inputs[MEM_VEC_BATCH];
+        int slots[MEM_VEC_BATCH];
+        int ninputs = 0, nslots = 0;
+        if (batch == 0) inputs[ninputs++] = qtext;
+        int room = MEM_VEC_BATCH - (batch == 0 ? 1 : 0);
+        while (nslots < room && pos < nmissing) {
+            slots[nslots] = emissing[pos++];
+            inputs[ninputs++] = etext[slots[nslots]];
+            nslots++;
+        }
+        KlBuf body = {0};
+        int bad = kl_buf_s(&body, "{\"input\":[") != 0;
+        for (int i = 0; !bad && i < ninputs; i++) {
+            if (i && kl_buf_c(&body, ',') != 0) {
+                bad = 1;
+                break;
+            }
+            if (kl_json_quote(&body, inputs[i]) != 0) bad = 1;
+        }
+        if (!bad && kl_buf_c(&body, ']') != 0) bad = 1;
+        if (!bad && cfg.model[0]) {
+            if (kl_buf_s(&body, ",\"model\":") != 0 ||
+                kl_json_quote(&body, cfg.model) != 0)
+                bad = 1;
+        }
+        if (!bad && kl_buf_c(&body, '}') != 0) bad = 1;
+        if (bad) {
+            kl_buf_free(&body);
+            break;
+        }
+        char *resp = NULL;
+        size_t resplen = 0;
+        left = deadline - kl_mono_ms();
+        int sent = left <= 0 ? -1 :
+            embed_http_post(cfg.url, body.p, body.n, cfg.key,
+                            left > INT_MAX ? INT_MAX : (int)left,
+                            &resp, &resplen);
+        kl_buf_free(&body);
+        if (sent != 0) break;
+        float **vecs = NULL;
+        int *dims = NULL;
+        int parsed = embed_parse_response(resp, resplen, ninputs, &vecs,
+                                          &dims);
+        free(resp);
+        if (parsed != 0) break;
+        int offset = batch == 0 ? 1 : 0;
+        if (batch == 0) {
+            qvec = vecs[0];
+            qdim = dims[0];
+            vecs[0] = NULL;
+        }
+        for (int j = 0; j < nslots; j++) {
+            int vi = j + offset;
+            if (!vecs[vi] || dims[vi] <= 0) continue;
+            int slot = slots[j];
+            const MemEntry *e = &list->v[eidx[slot]];
+            if (veclist_set(&cache, e->scope, e->key, esig[slot], vecs[vi],
+                            dims[vi]) == 0) {
+                vecs[vi] = NULL;
+                cache_changed = 1;
+            }
+        }
+        for (int i = 0; i < ninputs; i++) free(vecs[i]);
+        free(vecs);
+        free(dims);
+    }
+    if (qvec && qdim > 0) {
+        for (int slot = 0; slot < ne; slot++) {
+            const MemEntry *e = &list->v[eidx[slot]];
+            int ci = veclist_find(&cache, e->scope, e->key);
+            if (ci < 0 || strcmp(cache.v[ci].sig, esig[slot]) != 0 ||
+                cache.v[ci].dim != qdim)
+                continue;
+            double sim = vec_cosine(qvec, cache.v[ci].vec, qdim);
+            if (sim < cfg.min_sim) continue;
+            int found = -1;
+            for (int h = 0; h < *nhits_io; h++)
+                if (hits[h].e == e) {
+                    found = h;
+                    break;
+                }
+            long long bonus = (long long)(MEM_SEM_BONUS * sim);
+            if (found >= 0) {
+                hits[found].score += bonus;
+                hits[found].sim = sim;
+                hits[found].sem = 1;
+            } else if (*nhits_io < max_hits) {
+                MemHit *h = &hits[(*nhits_io)++];
+                h->e = (MemEntry *)e;
+                h->score = bonus;
+                h->sim = sim;
+                h->lex = 0;
+                h->sem = 1;
+            }
+        }
+    }
+    if (cache_changed) vec_write(&cache);
+cleanup:
+    free(qvec);
+    if (etext)
+        for (int i = 0; i < ne; i++) free(etext[i]);
+    free(etext);
+    free(esig);
+    free(eidx);
+    free(emissing);
+    free(qtext);
+    veclist_free(&cache);
+    embed_cfg_free(&cfg);
 }
 
 static int buf_content(KlBuf *b, const char *s) {
@@ -740,19 +1819,24 @@ static int buf_content(KlBuf *b, const char *s) {
 }
 
 // Select matching entries in ranked order. The returned array borrows
-// pointers from `list`; the caller frees the array, not its elements.
+// pointers from `list`; the caller frees the arrays, not their elements.
+// With hybrid!=0 a non-empty query also includes semantic hits from optional
+// embeddings; out_sims, when requested, receives -1 for lexical-only hits and
+// the cosine similarity for semantic hits.
 static int mem_select(const MemList *list, const char *query_in,
-                      const char *scope_in, const char *tag_in,
-                      MemEntry ***out_v, int *out_n, int *out_had_filter,
-                      char **err) {
+                      const char *scope_in, const char *tag_in, int hybrid,
+                      MemEntry ***out_v, int *out_n, double **out_sims,
+                      int *out_had_filter, char **err) {
     if (out_v) *out_v = NULL;
     if (out_n) *out_n = 0;
+    if (out_sims) *out_sims = NULL;
     if (out_had_filter) *out_had_filter = 0;
     char *query = NULL, *scope = NULL, *tag = NULL, *tag_f = NULL, *fq = NULL;
     char *qwork = NULL;
     char **terms = NULL;
     MemHit *hits = NULL;
     MemEntry **sel = NULL;
+    double *sims = NULL;
     int nhits = 0, rc = -1;
 
     query = dup_trimmed(query_in ? query_in : "");
@@ -806,9 +1890,15 @@ static int mem_select(const MemList *list, const char *query_in,
         if (m) {
             hits[nhits].e = &list->v[i];
             hits[nhits].score = score;
+            hits[nhits].sim = -1;
+            hits[nhits].lex = 1;
+            hits[nhits].sem = 0;
             nhits++;
         }
     }
+    if (hybrid && query[0] && list->n > 0)
+        mem_semantic_augment(list, query, scope[0] ? scope : NULL,
+                             tag_f ? tag_f : NULL, hits, &nhits, list->n);
     if (nhits > 1) qsort(hits, (size_t)nhits, sizeof *hits, hit_cmp);
     if (nhits > 0) {
         sel = malloc(sizeof *sel * (size_t)nhits);
@@ -816,16 +1906,29 @@ static int mem_select(const MemList *list, const char *query_in,
             mem_err(err, "ERROR: out of memory.");
             goto done;
         }
+        if (out_sims) {
+            sims = malloc(sizeof *sims * (size_t)nhits);
+            if (!sims) {
+                mem_err(err, "ERROR: out of memory.");
+                goto done;
+            }
+            for (int i = 0; i < nhits; i++)
+                sims[i] = hits[i].sem ? hits[i].sim : -1.0;
+        }
         for (int i = 0; i < nhits; i++) sel[i] = hits[i].e;
     }
     if (out_v) *out_v = sel;
     else free(sel);
     if (out_n) *out_n = nhits;
+    if (out_sims) {
+        *out_sims = sims;
+        sims = NULL;
+    }
     sel = NULL;
     rc = 0;
 done:
     free(query); free(scope); free(tag); free(tag_f); free(fq);
-    free(qwork); free(terms); free(hits); free(sel);
+    free(qwork); free(terms); free(hits); free(sel); free(sims);
     return rc;
 }
 
@@ -845,9 +1948,10 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
         return -1;
     }
     MemEntry **sel = NULL;
+    double *sims = NULL;
     int nhits = 0, had_filter = 0;
-    if (mem_select(&list, query_display, scope_in, tag_in, &sel, &nhits,
-                   &had_filter, err) != 0) {
+    if (mem_select(&list, query_display, scope_in, tag_in, 1, &sel, &nhits,
+                   &sims, &had_filter, err) != 0) {
         free(query_display);
         list_free(&list);
         return -1;
@@ -860,6 +1964,7 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
         }
         free(query_display);
         free(sel);
+        free(sims);
         list_free(&list);
         if (!*out) return mem_err(err, "ERROR: out of memory.");
         return 0;
@@ -879,6 +1984,7 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
             fmt_time(e->expires, eb, sizeof eb);
             bad |= kl_buf_addf(&b, "; expires %s", eb);
         }
+        if (sims && sims[i] >= 0.0) bad |= kl_buf_addf(&b, "; sim %.2f", sims[i]);
         bad |= kl_buf_s(&b, ")\n");
         bad |= buf_content(&b, e->content);
         if (history && e->version > 1 && e->prev && e->prev[0]) {
@@ -893,6 +1999,7 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
                                "limit)\n", shown, nhits);
     free(query_display);
     free(sel);
+    free(sims);
     list_free(&list);
     if (bad) {
         kl_buf_free(&b);
@@ -966,6 +2073,7 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
             free(key); free(scope);
             return -1;
         }
+        if (removed > 0) vec_sync(&list, NULL, NULL);
         if (out) {
             if (scope[0])
                 *out = kl_asprintf("forgot %d %s in scope \"%s\"",
@@ -1012,6 +2120,7 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
         free(key); free(scope);
         return -1;
     }
+    vec_sync(&list, NULL, NULL);
     list_free(&list);
     free(key); free(scope);
     if (out) {
@@ -1093,7 +2202,8 @@ int agent_memory_export(const char *query_in, const char *scope_in,
     MemEntry **sel = NULL;
     int n = 0, bad = 0;
     if (query[0]) {
-        if (mem_select(&list, query, scope, tag, &sel, &n, NULL, err) != 0)
+        if (mem_select(&list, query, scope, tag, 0, &sel, &n, NULL, NULL,
+                       err) != 0)
             bad = 1;
     } else {
         char *tag_f = tag[0] ? mem_fold_dup(tag) : NULL;
@@ -1274,6 +2384,7 @@ int agent_memory_import(const char *json, size_t len, int replace,
             list_free(&imported);
             return -1;
         }
+        vec_sync(&imported, NULL, NULL);
         if (stats) {
             stats->entries = nimport;
             stats->added = nimport;
@@ -1355,6 +2466,7 @@ int agent_memory_import(const char *json, size_t len, int replace,
     }
     int rc = mem_write(&store, err);
     if (rc == 0) {
+        vec_sync(&store, NULL, NULL);
         if (stats) {
             stats->entries = nimport;
             stats->added = added;

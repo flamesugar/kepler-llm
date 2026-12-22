@@ -1,5 +1,6 @@
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
+#include "../src/agent_tools_internal.h"
 #include "calc.h"
 #include "kl_util.h"
 #include <arpa/inet.h>
@@ -71,6 +72,17 @@ static char *read_file_all(const char *path, size_t *len) {
     b[got] = 0;
     if (len) *len = got;
     return b;
+}
+
+static char *save_env(const char *name) {
+    const char *v = getenv(name);
+    return v ? strdup(v) : NULL;
+}
+
+static void restore_env(const char *name, char *v) {
+    if (v) setenv(name, v, 1);
+    else unsetenv(name);
+    free(v);
 }
 
 static uint32_t test_crc32(const unsigned char *p, size_t n) {
@@ -3349,7 +3361,10 @@ int main(void) {
         snprintf(memfile, sizeof memfile, "%s/memory.jsonl", memdir);
         char *saved_mem = getenv("KEPLER_MEMORY_DIR");
         char *saved_copy = saved_mem ? strdup(saved_mem) : NULL;
+        char *saved_embed = getenv("KEPLER_MEMORY_EMBED");
+        char *saved_embed_copy = saved_embed ? strdup(saved_embed) : NULL;
         setenv("KEPLER_MEMORY_DIR", memdir, 1);
+        setenv("KEPLER_MEMORY_EMBED", "0", 1);
         char *mres = NULL;
 
         check(agent_tool_run("memory_recall", "{}", &mres) == 0 &&
@@ -3604,7 +3619,397 @@ int main(void) {
         if (saved_copy) setenv("KEPLER_MEMORY_DIR", saved_copy, 1);
         else unsetenv("KEPLER_MEMORY_DIR");
         free(saved_copy);
+        if (saved_embed_copy) setenv("KEPLER_MEMORY_EMBED", saved_embed_copy, 1);
+        else unsetenv("KEPLER_MEMORY_EMBED");
+        free(saved_embed_copy);
         remove_tree(memdir);
+    }
+
+    // ---- memory hybrid search with optional embeddings --------------------
+    {
+        char hroot[] = "/tmp/kepler-mem-embed-XXXXXX";
+        char *hr = mkdtemp(hroot);
+        check(hr != NULL, "memory hybrid: create temporary directory");
+        if (hr) {
+            char hmem[PATH_MAX], hvec[PATH_MAX], hbin[PATH_MAX];
+            char hempty[PATH_MAX], hcurl[PATH_MAX], hlog[PATH_MAX];
+            snprintf(hmem, sizeof hmem, "%s/memory", hr);
+            snprintf(hvec, sizeof hvec, "%s/vectors.jsonl", hmem);
+            snprintf(hbin, sizeof hbin, "%s/bin", hr);
+            snprintf(hempty, sizeof hempty, "%s/empty", hr);
+            snprintf(hcurl, sizeof hcurl, "%s/curl", hbin);
+            snprintf(hlog, sizeof hlog, "%s/embed.log", hr);
+            mkdir(hbin, 0755);
+            mkdir(hempty, 0755);
+            const char *fcurl =
+                "#!/usr/bin/python3\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "def log(line):\n"
+                "    p = os.environ.get('KEPLER_EMBED_LOG')\n"
+                "    if p:\n"
+                "        with open(p, 'a', encoding='utf-8') as f:\n"
+                "            f.write(line + '\\n')\n"
+                "log('ARGS ' + ' '.join(args))\n"
+                "log('ARGV_SECRET_CHECK ' + ('1' if 'secret-token' in ' '.join(args) else '0'))\n"
+                "data = None\n"
+                "i = 0\n"
+                "while i < len(args):\n"
+                "    a = args[i]\n"
+                "    if a in ('--header', '-H') and i + 1 < len(args):\n"
+                "        h = args[i + 1]\n"
+                "        if h.startswith('@'):\n"
+                "            try:\n"
+                "                with open(h[1:], encoding='utf-8') as f:\n"
+                "                    h = f.read().strip()\n"
+                "            except OSError:\n"
+                "                h = '<missing>'\n"
+                "        log('HDR ' + h)\n"
+                "        i += 2\n"
+                "        continue\n"
+                "    if a == '--data-binary' and i + 1 < len(args):\n"
+                "        b = args[i + 1]\n"
+                "        try:\n"
+                "            if b.startswith('@'):\n"
+                "                with open(b[1:], encoding='utf-8') as f:\n"
+                "                    b = f.read()\n"
+                "            data = json.loads(b)\n"
+                "        except Exception:\n"
+                "            sys.exit(9)\n"
+                "        i += 2\n"
+                "        continue\n"
+                "    i += 1\n"
+                "if os.environ.get('KEPLER_FAKE_EMBED_FAIL'):\n"
+                "    sys.exit(22)\n"
+                "if os.environ.get('KEPLER_FAKE_EMBED_BAD'):\n"
+                "    sys.stdout.write('{\"data\":[{\"index\":0,\"embedding\":[1,0]}]}')\n"
+                "    sys.exit(0)\n"
+                "if not data or 'input' not in data:\n"
+                "    sys.exit(8)\n"
+                "if 'model' in data:\n"
+                "    log('MODEL ' + str(data['model']))\n"
+                "inp = data['input']\n"
+                "if isinstance(inp, str):\n"
+                "    inp = [inp]\n"
+                "log('INPUTS %d' % len(inp))\n"
+                "def vec(t):\n"
+                "    s = t.lower()\n"
+                "    if s.startswith('query: '):\n"
+                "        if 'место' in s or 'жительств' in s or 'живу' in s:\n"
+                "            return [1.0, 0.0, 0.0, 0.0]\n"
+                "        if 'ед' in s or 'люблю' in s:\n"
+                "            return [0.0, 1.0, 0.0, 0.0]\n"
+                "        if 'работ' in s or 'професс' in s:\n"
+                "            return [0.0, 0.0, 1.0, 0.0]\n"
+                "        if 'сочи' in s:\n"
+                "            return [0.0, 0.0, 0.0, 1.0]\n"
+                "        return [0.5, 0.5, 0.5, 0.5]\n"
+                "    if 'квартир' in s:\n"
+                "        return [0.8, 0.6, 0.0, 0.0]\n"
+                "    if 'казан' in s:\n"
+                "        return [1.0, 0.0, 0.0, 0.0]\n"
+                "    if 'сочи' in s:\n"
+                "        return [0.0, 0.0, 0.0, 1.0]\n"
+                "    if 'борщ' in s or 'пельмен' in s:\n"
+                "        return [0.0, 1.0, 0.0, 0.0]\n"
+                "    if 'инженер' in s:\n"
+                "        return [0.0, 0.0, 1.0, 0.0]\n"
+                "    return [0.5, 0.5, 0.5, 0.5]\n"
+                "out = {'object': 'list', 'data': [\n"
+                "    {'object': 'embedding', 'index': i, 'embedding': vec(t)}\n"
+                "    for i, t in enumerate(inp)]}\n"
+                "sys.stdout.write(json.dumps(out))\n";
+            FILE *hf = fopen(hcurl, "wb");
+            if (hf) {
+                fputs(fcurl, hf);
+                fclose(hf);
+                chmod(hcurl, 0755);
+            }
+            check(hf != NULL, "memory hybrid: create fake curl helper");
+
+            char *sv_path = save_env("PATH");
+            char *sv_memdir = save_env("KEPLER_MEMORY_DIR");
+            char *sv_embed = save_env("KEPLER_MEMORY_EMBED");
+            char *sv_url = save_env("KEPLER_EMBED_URL");
+            char *sv_model = save_env("KEPLER_EMBED_MODEL");
+            char *sv_prefix = save_env("KEPLER_EMBED_PREFIXES");
+            char *sv_key = save_env("KEPLER_EMBED_API_KEY");
+            char *sv_min = save_env("KEPLER_EMBED_MIN_SIM");
+            char *sv_log = save_env("KEPLER_EMBED_LOG");
+            char *sv_fail = save_env("KEPLER_FAKE_EMBED_FAIL");
+            char *sv_bad = save_env("KEPLER_FAKE_EMBED_BAD");
+            char *sv_port = save_env("KEPLER_ENGINE_PORT");
+
+            setenv("PATH", hbin, 1);
+            setenv("KEPLER_MEMORY_DIR", hmem, 1);
+            setenv("KEPLER_MEMORY_EMBED", "1", 1);
+            setenv("KEPLER_EMBED_URL", "http://127.0.0.1:9/v1/embeddings", 1);
+            setenv("KEPLER_EMBED_MODEL", "test-embed", 1);
+            setenv("KEPLER_EMBED_PREFIXES", "1", 1);
+            setenv("KEPLER_EMBED_API_KEY", "secret-token", 1);
+            setenv("KEPLER_EMBED_MIN_SIM", "0.75", 1);
+            setenv("KEPLER_EMBED_LOG", hlog, 1);
+            unsetenv("KEPLER_FAKE_EMBED_FAIL");
+            unsetenv("KEPLER_FAKE_EMBED_BAD");
+            unsetenv("KEPLER_ENGINE_PORT");
+
+            char *hres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"city\",\"content\":\"Живу в Казани\","
+                  "\"tags\":\"home\"}", &hres) == 0,
+                  "memory hybrid: save city");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"food\",\"content\":\"Люблю борщ\","
+                  "\"tags\":\"food\"}", &hres) == 0,
+                  "memory hybrid: save food");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"job\",\"content\":\"Работаю инженером\"}",
+                  &hres) == 0, "memory hybrid: save job");
+            free(hres); hres = NULL;
+            struct stat hst;
+            check(lstat(hlog, &hst) != 0,
+                  "memory hybrid: saving entries does not call embeddings");
+
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"место жительства\"}", &hres) == 0 &&
+                  has(hres, "[global] city") &&
+                  has(hres, "Живу в Казани") &&
+                  has(hres, "sim 1.00") &&
+                  !has(hres, "борщ") && !has(hres, "инженер"),
+                  "memory hybrid: semantic recall finds a non-lexical match");
+            free(hres); hres = NULL;
+            size_t hlen = 0;
+            char *hdata = read_file_all(hlog, &hlen);
+            check(hdata && has(hdata, "INPUTS 4") &&
+                  has(hdata, "MODEL test-embed") &&
+                  has(hdata, "HDR Content-Type: application/json") &&
+                  has(hdata, "HDR Authorization: Bearer secret-token") &&
+                  has(hdata, "ARGV_SECRET_CHECK 0"),
+                  "memory hybrid: request batches query+passages and hides key from argv");
+            free(hdata); hdata = NULL;
+            size_t vlen = 0;
+            char *vdata = read_file_all(hvec, &vlen);
+            int vlines = 0;
+            if (vdata)
+                for (size_t i = 0; i < vlen; i++)
+                    if (vdata[i] == '\n') vlines++;
+            check(stat(hvec, &hst) == 0 && S_ISREG(hst.st_mode) &&
+                  (hst.st_mode & 0777) == 0600 &&
+                  stat(hmem, &hst) == 0 && S_ISDIR(hst.st_mode) &&
+                  (hst.st_mode & 0777) == 0700,
+                  "memory hybrid: vector cache is 0600 in a 0700 directory");
+            check(vdata && vlines == 3 && has(vdata, "\"key\":\"city\"") &&
+                  has(vdata, "\"dim\":4"),
+                  "memory hybrid: vector cache stores one line per entry");
+            free(vdata); vdata = NULL;
+
+            unlink(hlog);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"любимая еда\"}", &hres) == 0 &&
+                  has(hres, "[global] food") && has(hres, "sim 1.00") &&
+                  !has(hres, "city") && !has(hres, "инженер"),
+                  "memory hybrid: semantic recall ranks the closest entry");
+            free(hres); hres = NULL;
+            hdata = read_file_all(hlog, &hlen);
+            check(hdata && has(hdata, "INPUTS 1") &&
+                  !has(hdata, "INPUTS 4"),
+                  "memory hybrid: cached passage vectors are reused");
+            free(hdata); hdata = NULL;
+
+            setenv("KEPLER_EMBED_MIN_SIM", "0.4", 1);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"погода\",\"limit\":2}", &hres) == 0 &&
+                  has(hres, "2 of 3 matching memories shown") &&
+                  has(hres, "sim 0.50"),
+                  "memory hybrid: configurable similarity threshold includes weaker hits");
+            free(hres); hres = NULL;
+            setenv("KEPLER_EMBED_MIN_SIM", "0.75", 1);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"погода\"}", &hres) == 0 &&
+                  has(hres, "(no matching memories)"),
+                  "memory hybrid: hits below the threshold are rejected");
+            free(hres); hres = NULL;
+
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"city\",\"content\":\"Живу в Сочи\","
+                  "\"tags\":\"home\"}", &hres) == 0,
+                  "memory hybrid: update city content");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"место жительства\"}", &hres) == 0 &&
+                  has(hres, "(no matching memories)"),
+                  "memory hybrid: changed content invalidates its cached vector");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"сочи\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && has(hres, "Сочи") &&
+                  has(hres, "sim 1.00") && !has(hres, "борщ"),
+                  "memory hybrid: updated passage gets a fresh vector");
+            free(hres); hres = NULL;
+
+            check(agent_tool_run("memory_forget",
+                  "{\"key\":\"city\"}", &hres) == 0 &&
+                  has(hres, "forgot memory \"global/city\""),
+                  "memory hybrid: forget city");
+            free(hres); hres = NULL;
+            vdata = read_file_all(hvec, &vlen);
+            vlines = 0;
+            if (vdata)
+                for (size_t i = 0; i < vlen; i++)
+                    if (vdata[i] == '\n') vlines++;
+            check(vdata && vlines == 2 && !has(vdata, "\"key\":\"city\""),
+                  "memory hybrid: forgetting an entry drops its cached vector");
+            free(vdata); vdata = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"сочи\"}", &hres) == 0 &&
+                  has(hres, "(no matching memories)"),
+                  "memory hybrid: forgotten entry is no longer semantically recalled");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_forget", "{\"all\":true}", &hres) == 0 &&
+                  has(hres, "forgot 2 memories"),
+                  "memory hybrid: forget all entries");
+            free(hres); hres = NULL;
+            check(stat(hvec, &hst) != 0 && errno == ENOENT,
+                  "memory hybrid: forgetting all removes the vector cache file");
+
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"city\",\"content\":\"Живу в Казани\"}",
+                  &hres) == 0,
+                  "memory hybrid: save city for fallback tests");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"food\",\"content\":\"Люблю борщ\"}",
+                  &hres) == 0,
+                  "memory hybrid: save food for fallback tests");
+            free(hres); hres = NULL;
+
+            setenv("KEPLER_FAKE_EMBED_FAIL", "1", 1);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"Казани\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && !has(hres, "sim "),
+                  "memory hybrid: embedding failure falls back to lexical recall");
+            free(hres); hres = NULL;
+            check(stat(hvec, &hst) != 0,
+                  "memory hybrid: failed embedding does not write cache");
+            unsetenv("KEPLER_FAKE_EMBED_FAIL");
+
+            setenv("KEPLER_FAKE_EMBED_BAD", "1", 1);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"Казани\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && !has(hres, "sim "),
+                  "memory hybrid: malformed embedding response falls back cleanly");
+            free(hres); hres = NULL;
+            unsetenv("KEPLER_FAKE_EMBED_BAD");
+
+            setenv("PATH", hempty, 1);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"Казани\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && !has(hres, "sim "),
+                  "memory hybrid: missing curl falls back to lexical recall");
+            free(hres); hres = NULL;
+            setenv("PATH", hbin, 1);
+
+            unlink(hlog);
+            setenv("KEPLER_MEMORY_EMBED", "0", 1);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"место жительства\"}", &hres) == 0 &&
+                  has(hres, "(no matching memories)"),
+                  "memory hybrid: KEPLER_MEMORY_EMBED=0 disables semantic hits");
+            free(hres); hres = NULL;
+            check(lstat(hlog, &hst) != 0,
+                  "memory hybrid: disabled embeddings make no network requests");
+            setenv("KEPLER_MEMORY_EMBED", "1", 1);
+
+            unsetenv("KEPLER_EMBED_URL");
+            unsetenv("KEPLER_EMBED_API_KEY");
+            setenv("KEPLER_ENGINE_PORT", "12345", 1);
+            unlink(hlog);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"место жительства\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && has(hres, "sim 1.00"),
+                  "memory hybrid: KEPLER_ENGINE_PORT discovers the local engine");
+            free(hres); hres = NULL;
+            hdata = read_file_all(hlog, &hlen);
+            check(hdata && has(hdata,
+                  "http://127.0.0.1:12345/v1/embeddings"),
+                  "memory hybrid: discovered engine URL is used");
+            free(hdata); hdata = NULL;
+
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"flat\",\"content\":\"Квартира\"}", &hres) == 0,
+                  "memory hybrid: save ranking entry");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"место жительства\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && has(hres, "sim 1.00") &&
+                  has(hres, "[global] flat") && has(hres, "sim 0.80") &&
+                  strstr(hres, "[global] city") < strstr(hres, "[global] flat"),
+                  "memory hybrid: semantic hits rank by cosine similarity");
+            free(hres); hres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"Живу в Казани\"}", &hres) == 0 &&
+                  strstr(hres, "[global] city") &&
+                  (!strstr(hres, "[global] flat") ||
+                   strstr(hres, "[global] city") < strstr(hres, "[global] flat")),
+                  "memory hybrid: lexical matches rank above semantic-only hits");
+            free(hres); hres = NULL;
+
+            FILE *hc = fopen(hvec, "wb");
+            check(hc && fputs("not-json\n{}\n", hc) >= 0 && fclose(hc) == 0,
+                  "memory hybrid: corrupt the vector cache");
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"место жительства\"}", &hres) == 0 &&
+                  has(hres, "[global] city") && has(hres, "sim 1.00") &&
+                  has(hres, "[global] flat") && has(hres, "sim 0.80"),
+                  "memory hybrid: corrupt cache is ignored and rebuilt");
+            free(hres); hres = NULL;
+            vdata = read_file_all(hvec, &vlen);
+            vlines = 0;
+            if (vdata)
+                for (size_t i = 0; i < vlen; i++)
+                    if (vdata[i] == '\n') vlines++;
+            check(vdata && vlines == 3 && strncmp(vdata, "{\"scope\":", 9) == 0,
+                  "memory hybrid: rebuilt cache is valid JSONL");
+            free(vdata); vdata = NULL;
+
+            const char *snap =
+                "{\"format\":\"kepler-memory\",\"version\":1,\"entries\":[{"
+                "\"key\":\"city\",\"scope\":\"global\",\"content\":\"Живу в "
+                "Казани\",\"tags\":\"home\",\"created\":1700000000,"
+                "\"updated\":1700000000,\"version\":1,\"expires\":0,"
+                "\"prev_updated\":0,\"prev\":\"\"}]}";
+            char *imported_out = NULL, *imported_err = NULL;
+            check(agent_memory_import(snap, strlen(snap), 1, NULL,
+                                      &imported_out, &imported_err) == 0,
+                  "memory hybrid: replace import keeps only city");
+            free(imported_out); imported_out = NULL;
+            free(imported_err); imported_err = NULL;
+            vdata = read_file_all(hvec, &vlen);
+            vlines = 0;
+            if (vdata)
+                for (size_t i = 0; i < vlen; i++)
+                    if (vdata[i] == '\n') vlines++;
+            check(vdata && vlines == 1 && has(vdata, "\"key\":\"city\"") &&
+                  !has(vdata, "food") && !has(vdata, "flat"),
+                  "memory hybrid: replace import prunes dropped cache entries");
+            free(vdata); vdata = NULL;
+
+            restore_env("PATH", sv_path);
+            restore_env("KEPLER_MEMORY_DIR", sv_memdir);
+            restore_env("KEPLER_MEMORY_EMBED", sv_embed);
+            restore_env("KEPLER_EMBED_URL", sv_url);
+            restore_env("KEPLER_EMBED_MODEL", sv_model);
+            restore_env("KEPLER_EMBED_PREFIXES", sv_prefix);
+            restore_env("KEPLER_EMBED_API_KEY", sv_key);
+            restore_env("KEPLER_EMBED_MIN_SIM", sv_min);
+            restore_env("KEPLER_EMBED_LOG", sv_log);
+            restore_env("KEPLER_FAKE_EMBED_FAIL", sv_fail);
+            restore_env("KEPLER_FAKE_EMBED_BAD", sv_bad);
+            restore_env("KEPLER_ENGINE_PORT", sv_port);
+            remove_tree(hr);
+        }
     }
 
 
