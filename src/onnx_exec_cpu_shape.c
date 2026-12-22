@@ -1788,6 +1788,116 @@ static void col2im_overlap_avx(const float *A, float *O, int64_t N,
 }
 #endif
 
+// Fused Expand(window^2) -> Transpose -> Col2Im overlap-add for the
+// vocoder iSTFT normalisation. The expanded+transposed tensor is just
+// pow[k] repeated for every frame; write the overlap sums directly from the
+// 1-D vector, preserving Col2Im's ascending-k accumulation order.
+int ox_col2im_win_sq_supported(OnnxExec *x, const OnnxNode *ex,
+                               const OnnxNode *tr, const OnnxNode *c2) {
+    if (!ex || !tr || !c2 || !ex->op_type || !tr->op_type || !c2->op_type)
+        return 0;
+    if (strcmp(ex->op_type, "Expand") || strcmp(tr->op_type, "Transpose") ||
+        strcmp(c2->op_type, "Col2Im"))
+        return 0;
+    if (ex->n_inputs != 2 || tr->n_inputs != 1 || c2->n_inputs != 3)
+        return 0;
+    if (!ex->inputs[0] || !ex->inputs[1] || !tr->inputs[0] ||
+        !c2->inputs[0] || !c2->inputs[1] || !c2->inputs[2] ||
+        strcmp(tr->inputs[0], ex->outputs[0]) ||
+        strcmp(c2->inputs[0], tr->outputs[0]))
+        return 0;
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    if (!pa || pa->n_ints != 3 || pa->ints[0] != 0 ||
+        pa->ints[1] != 2 || pa->ints[2] != 1)
+        return 0;
+    Entry *de = ox_map_find(x, ex->inputs[0]);
+    Entry *se = ox_map_find(x, ex->inputs[1]);
+    Entry *ie = ox_map_find(x, c2->inputs[1]);
+    Entry *be = ox_map_find(x, c2->inputs[2]);
+    if (!de || !se || !ie || !be || !de->t || !se->t || !ie->t || !be->t)
+        return 0;
+    const OtTensor *d = de->t, *sh = se->t, *img = ie->t, *blk = be->t;
+    if (!d->data || d->dtype != ONNX_FLOAT || d->ndim != 1 || d->nelem <= 0)
+        return 0;
+    if (!sh->data || sh->dtype != ONNX_INT64 || sh->nelem != 3)
+        return 0;
+    if (!img->data || !blk->data || img->nelem < 2 || blk->nelem < 2)
+        return 0;
+    int64_t H = ox_i64_at(img, 0), W = ox_i64_at(img, 1);
+    int64_t BH = ox_i64_at(blk, 0), BW = ox_i64_at(blk, 1);
+    if (H != 1 || BH != 1 || BW <= 0 || BW != (int64_t)d->nelem) return 0;
+    int64_t strides[2] = { 1, 1 }, dils[2] = { 1, 1 };
+    int64_t pads[4] = { 0, 0, 0, 0 };
+    const OnnxAttr *at = onnx_attr(c2, "strides");
+    if (at && at->n_ints >= 2) {
+        strides[0] = at->ints[0]; strides[1] = at->ints[1];
+    }
+    at = onnx_attr(c2, "dilations");
+    if (at && at->n_ints >= 2) {
+        dils[0] = at->ints[0]; dils[1] = at->ints[1];
+    }
+    at = onnx_attr(c2, "pads");
+    if (at && at->n_ints >= 4) {
+        pads[0] = at->ints[0]; pads[1] = at->ints[1];
+        pads[2] = at->ints[2]; pads[3] = at->ints[3];
+    } else if (at && at->n_ints >= 2) {
+        pads[0] = pads[1] = at->ints[0];
+        pads[2] = pads[3] = at->ints[1];
+    }
+    if (pads[0] || pads[1] || pads[2] || pads[3] || dils[0] != 1 ||
+        dils[1] != 1 || strides[0] != 1 || strides[1] <= 0 || W <= 0)
+        return 0;
+    int64_t sw = strides[1];
+    if (W < BW || (W - BW) % sw) return 0;
+    int64_t Lw = (W - BW) / sw + 1;
+    if (Lw <= 0 || (Lw - 1) * sw + BW - 1 >= W) return 0;
+    if (((const int64_t *)sh->data)[0] != 1 ||
+        ((const int64_t *)sh->data)[1] != Lw ||
+        ((const int64_t *)sh->data)[2] != 1)
+        return 0;
+    return 1;
+}
+
+
+int ox_exec_col2im_win_sq(OnnxExec *x, const OnnxNode *ex,
+                          const OnnxNode *c2, char *err, size_t cap) {
+    const OtTensor *d = ox_map_find(x, ex->inputs[0])->t;
+    const OtTensor *img = ox_map_find(x, c2->inputs[1])->t;
+    const OtTensor *blk = ox_map_find(x, c2->inputs[2])->t;
+    int64_t W = ox_i64_at(img, 1), BW = ox_i64_at(blk, 1);
+    int64_t strides[2] = { 1, 1 };
+    const OnnxAttr *at = onnx_attr(c2, "strides");
+    if (at && at->n_ints >= 2) {
+        strides[0] = at->ints[0]; strides[1] = at->ints[1];
+    }
+    (void)strides[0];
+    int64_t sw = strides[1];
+    int64_t Lw = (W - BW) / sw + 1;
+    int64_t od[4] = { 1, 1, 1, W };
+    OtTensor *o = ox_ot_new(ONNX_FLOAT, 4, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    const float *pw = (const float *)d->data;
+    float *out = (float *)o->data;
+    memset(out, 0, (size_t)W * sizeof *out);
+    // Walk frames newest-to-oldest so every output position receives its
+    // window coefficients in ascending k order, matching Col2Im.
+    for (int64_t l = Lw - 1; l >= 0; l--) {
+        float *dst = out + (size_t)l * (size_t)sw;
+        int64_t k = 0;
+#ifdef __SSE2__
+        for (; k + 4 <= BW; k += 4)
+            _mm_storeu_ps(dst + k, _mm_add_ps(_mm_loadu_ps(dst + k),
+                                              _mm_loadu_ps(pw + k)));
+#endif
+        for (; k < BW; k++) dst[k] += pw[k];
+    }
+    if (ox_map_put(x, c2->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *in = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *img = ox_map_find(x, n->inputs[1])->t;

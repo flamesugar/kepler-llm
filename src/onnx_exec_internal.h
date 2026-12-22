@@ -174,6 +174,10 @@ int ox_exec_constant_of_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t 
 int ox_exec_layer_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_scatter_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_scatter_elements(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_col2im_win_sq_supported(OnnxExec *x, const OnnxNode *ex,
+                               const OnnxNode *tr, const OnnxNode *c2);
+int ox_exec_col2im_win_sq(OnnxExec *x, const OnnxNode *ex,
+                          const OnnxNode *c2, char *err, size_t cap);
 int ox_exec_col2im(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_gather_nd(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_gather_elements(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);

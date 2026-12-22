@@ -1279,6 +1279,63 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 continue;
             }
         }
+        // Fuse Expand(window^2) -> Transpose -> Col2Im overlap-add: the
+        // expanded tensor is just the 1-D window repeated per frame, so the
+        // overlap sum is written straight from it without the 2-D buffer.
+        if (!x->accel && !getenv("OX_DUMP") && i + 2 < x->range_last) {
+            const OnnxNode *e0 = &x->m->nodes[i];
+            const OnnxNode *t0 = &x->m->nodes[i + 1];
+            const OnnxNode *c0 = &x->m->nodes[i + 2];
+            if (e0->op_type && t0->op_type && c0->op_type &&
+                e0->n_outputs >= 1 && e0->outputs[0] &&
+                t0->n_inputs >= 1 && t0->inputs[0] &&
+                t0->n_outputs >= 1 && t0->outputs[0] &&
+                c0->n_inputs >= 1 && c0->inputs[0] &&
+                c0->n_outputs >= 1 && c0->outputs[0] &&
+                !ox_map_find(x, e0->outputs[0]) &&
+                !ox_map_find(x, t0->outputs[0]) &&
+                !ox_map_find(x, c0->outputs[0]) &&
+                !strcmp(t0->inputs[0], e0->outputs[0]) &&
+                !strcmp(c0->inputs[0], t0->outputs[0]) &&
+                planned_use_count(x, e0->outputs[0]) == 1 &&
+                planned_use_count(x, t0->outputs[0]) == 1 &&
+                ox_col2im_win_sq_supported(x, e0, t0, c0)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = c0->name ? strdup(c0->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_col2im_win_sq(x, e0, c0, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (WinSqCol2Im): %s",
+                                   i, msg);
+                release_inputs(x, e0);
+                release_inputs(x, t0);
+                release_inputs(x, c0);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "WinSqCol2Im";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, c0->name ? c0->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 2;
+                continue;
+            }
+        }
         // Fuse the iSTFT complex-mirror chain: 2 Mul, 4 Slice, Neg and
         // 2 Concat into one pass writing the mirrored real/imag buffers.
         if (!x->accel && !getenv("OX_DUMP") && i + 8 < x->range_last) {

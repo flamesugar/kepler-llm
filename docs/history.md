@@ -4,6 +4,16 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн Expand→Transpose→Col2Im для нормировки окна iSTFT
+
+- `src/onnx_exec_cpu_shape.c`, `src/onnx_exec.c`: развёрнутое окно `pow[k]`
+  сразу раскладывается в overlap-add выход Col2Im по кадрам от новых к
+  старым (порядок сложения по k возрастающий, как в Col2Im); промежуточные
+  `[1,F,2400]`/`[1,2400,F]` тензоры и отдельный Col2Im не создаются.
+  Узлы Expand→Transpose→Col2Im_1: ~5,0→~0,5 мс. Waveform побитово
+  совпадает. Проверки: `make test-fast` 70/70, `test_onnx_exec`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн iSTFT-цепочки комплексного зеркала (9 узлов)
 
 - `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: цепочка Mul(clamp·cos)→
