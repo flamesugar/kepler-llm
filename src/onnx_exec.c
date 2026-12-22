@@ -1319,6 +1319,66 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 i++;
                 continue;
             }
+            // Fuse the five-element GELU chain (Div -> Erf -> Add -> Mul ->
+            // Mul) into one pass when every intermediate is single-use.
+            if (i + 4 < x->range_last) {
+                const OnnxNode *g0 = &x->m->nodes[i];
+                const OnnxNode *g1 = &x->m->nodes[i + 1];
+                const OnnxNode *g2 = &x->m->nodes[i + 2];
+                const OnnxNode *g3 = &x->m->nodes[i + 3];
+                const OnnxNode *g4 = &x->m->nodes[i + 4];
+                int fusible = g0->n_outputs >= 1 && g1->n_outputs >= 1 &&
+                              g2->n_outputs >= 1 && g3->n_outputs >= 1 &&
+                              g0->outputs[0] && g1->outputs[0] &&
+                              g2->outputs[0] && g3->outputs[0] &&
+                              !ox_map_find(x, g0->outputs[0]) &&
+                              !ox_map_find(x, g1->outputs[0]) &&
+                              !ox_map_find(x, g2->outputs[0]) &&
+                              !ox_map_find(x, g3->outputs[0]) &&
+                              planned_use_count(x, g0->outputs[0]) == 1 &&
+                              planned_use_count(x, g1->outputs[0]) == 1 &&
+                              planned_use_count(x, g2->outputs[0]) == 1 &&
+                              planned_use_count(x, g3->outputs[0]) == 1;
+                if (fusible &&
+                    ox_gelu5_supported(x, g0, g1, g2, g3, g4)) {
+                    x->last_node = i;
+                    free(x->last_op);
+                    x->last_op = g4->name ? strdup(g4->name) : NULL;
+                    char msg[256];
+                    msg[0] = 0;
+                    struct timespec a, b;
+                    if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                    if (ox_exec_gelu5(x, g0, g2, g3, g4, msg, sizeof msg))
+                        return ox_fail(err, errcap, "node %d (GELU chain): %s",
+                                       i, msg);
+                    release_inputs(x, g0);
+                    release_inputs(x, g1);
+                    release_inputs(x, g2);
+                    release_inputs(x, g3);
+                    release_inputs(x, g4);
+                    if (prof) {
+                        clock_gettime(CLOCK_MONOTONIC, &b);
+                        double dt = (double)(b.tv_sec - a.tv_sec) +
+                                    (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                        const char *op = "GeluChain";
+                        if (getenv("OX_TRACE")) {
+                            fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                    i, op, g4->name ? g4->name : "?", dt * 1e3);
+                        }
+                        int k = 0;
+                        for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                        if (k == ntab && ntab < 64) {
+                            ntab++;
+                            snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                            tab[k].sec = 0;
+                            tab[k].n = 0;
+                        }
+                        if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                    }
+                    i += 4;
+                    continue;
+                }
+            }
         }
         const OnnxNode *n = &x->m->nodes[i];
         x->last_node = i;

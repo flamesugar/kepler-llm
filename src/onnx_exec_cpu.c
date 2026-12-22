@@ -1991,6 +1991,183 @@ int ox_exec_avgpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+// ---- fused GELU chain (Div -> Erf -> Add -> Mul -> Mul) --------------------
+
+typedef struct {
+    const float *a;
+    float *o;
+    size_t n, chunk;
+    float divv, addv, mulv;
+} Gelu5Job;
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static void gelu5_range_avx(const float *va, float *vo, size_t lo, size_t hi,
+                            float divv, float addv, float mulv) {
+    size_t i = lo;
+    const __m256 vdiv = _mm256_set1_ps(divv);
+    const __m256 vadd = _mm256_set1_ps(addv);
+    const __m256 vmul = _mm256_set1_ps(mulv);
+    for (; i + 8 <= hi; i += 8) {
+        __m256 vx = _mm256_loadu_ps(va + i);
+        __m256 vd = _mm256_div_ps(vx, vdiv);
+        __m256 ve = un_erf_ps_avx(vd);
+        __m256 vt = _mm256_mul_ps(vmul, _mm256_add_ps(ve, vadd));
+        _mm256_storeu_ps(vo + i, _mm256_mul_ps(vx, vt));
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(vd, vd, _CMP_NEQ_UQ));
+        if (mask)
+            for (int k = 0; k < 8; k++)
+                if (mask & (1 << k)) {
+                    float e = erff(va[i + k] / divv);
+                    vo[i + k] = va[i + k] * (mulv * (e + addv));
+                }
+    }
+#ifdef EW_SSE2
+    const __m128 vdiv4 = _mm_set1_ps(divv);
+    const __m128 vadd4 = _mm_set1_ps(addv);
+    const __m128 vmul4 = _mm_set1_ps(mulv);
+    for (; i + 4 <= hi; i += 4) {
+        __m128 vx = _mm_loadu_ps(va + i);
+        __m128 vd = _mm_div_ps(vx, vdiv4);
+        __m128 ve = un_erf_ps(vd);
+        __m128 vt = _mm_mul_ps(vmul4, _mm_add_ps(ve, vadd4));
+        _mm_storeu_ps(vo + i, _mm_mul_ps(vx, vt));
+        int mask = _mm_movemask_ps(_mm_cmpneq_ps(vd, vd));
+        if (mask)
+            for (int k = 0; k < 4; k++)
+                if (mask & (1 << k)) {
+                    float e = erff(va[i + k] / divv);
+                    vo[i + k] = va[i + k] * (mulv * (e + addv));
+                }
+    }
+#endif
+    for (; i < hi; i++) {
+        float e = erff(va[i] / divv);
+        vo[i] = va[i] * (mulv * (e + addv));
+    }
+}
+#endif
+
+static void gelu5_worker(void *arg, int id) {
+    const Gelu5Job *j = arg;
+    size_t lo = (size_t)id * j->chunk;
+    size_t hi = lo + j->chunk;
+    if (hi > j->n) hi = j->n;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        gelu5_range_avx(j->a, j->o, lo, hi, j->divv, j->addv, j->mulv);
+        return;
+    }
+#endif
+    for (size_t i = lo; i < hi; i++) {
+        float e = erff(j->a[i] / j->divv);
+        j->o[i] = j->a[i] * (j->mulv * (e + j->addv));
+    }
+}
+
+static int scalar_const_f(const OnnxExec *x, const char *name, float *out) {
+    Entry *e = ox_map_find(x, name ? name : "");
+    if (!e || !e->t || e->t->dtype != ONNX_FLOAT || !e->t->data ||
+        e->t->nelem != 1)
+        return 0;
+    *out = ((const float *)e->t->data)[0];
+    return 1;
+}
+
+static const char *other_input(const OnnxNode *n, const char *chain_out) {
+    if (n->n_inputs != 2) return NULL;
+    if (n->inputs[0] && !strcmp(n->inputs[0], chain_out))
+        return n->inputs[1];
+    if (n->inputs[1] && !strcmp(n->inputs[1], chain_out))
+        return n->inputs[0];
+    return NULL;
+}
+
+int ox_gelu5_supported(OnnxExec *x, const OnnxNode *n0, const OnnxNode *n1,
+                       const OnnxNode *n2, const OnnxNode *n3,
+                       const OnnxNode *n4) {
+    if (!n0 || !n1 || !n2 || !n3 || !n4) return 0;
+    if (!n0->op_type || strcmp(n0->op_type, "Div") ||
+        !n1->op_type || strcmp(n1->op_type, "Erf") ||
+        !n2->op_type || strcmp(n2->op_type, "Add") ||
+        !n3->op_type || strcmp(n3->op_type, "Mul") ||
+        !n4->op_type || strcmp(n4->op_type, "Mul"))
+        return 0;
+    if (n0->n_inputs != 2 || n1->n_inputs != 1 || n2->n_inputs != 2 ||
+        n3->n_inputs != 2 || n4->n_inputs != 2)
+        return 0;
+    if (n0->n_outputs < 1 || n1->n_outputs < 1 || n2->n_outputs < 1 ||
+        n3->n_outputs < 1 || n4->n_outputs < 1)
+        return 0;
+    if (!n0->outputs[0] || !n1->outputs[0] || !n2->outputs[0] ||
+        !n3->outputs[0] || !n4->outputs[0])
+        return 0;
+    if (!n1->inputs[0] || strcmp(n1->inputs[0], n0->outputs[0])) return 0;
+    const char *a2 = other_input(n2, n1->outputs[0]);
+    const char *a3 = other_input(n3, n2->outputs[0]);
+    const char *a4 = other_input(n4, n3->outputs[0]);
+    if (!a2 || !a3 || !a4) return 0;
+    if (!n0->inputs[0] || !n0->inputs[1] || strcmp(a4, n0->inputs[0]))
+        return 0;
+    Entry *xe = ox_map_find(x, n0->inputs[0]);
+    if (!xe || !xe->t || xe->t->dtype != ONNX_FLOAT || !xe->t->data)
+        return 0;
+    const char *dconst = other_input(n0, n0->inputs[0]);
+    float tmp;
+    return dconst && scalar_const_f(x, dconst, &tmp) &&
+           scalar_const_f(x, a2, &tmp) &&
+           scalar_const_f(x, a3, &tmp);
+}
+
+int ox_exec_gelu5(OnnxExec *x, const OnnxNode *n0, const OnnxNode *n2,
+                  const OnnxNode *n3, const OnnxNode *n4,
+                  char *err, size_t cap) {
+    const OtTensor *in = ox_map_find(x, n0->inputs[0])->t;
+    /* Recover constants by position: the chain output is whichever Add/Mul
+       input is not a scalar constant. */
+    const char *c2, *c3;
+    Entry *e2 = ox_map_find(x, n2->inputs[0]);
+    Entry *e3 = ox_map_find(x, n3->inputs[0]);
+    if (e2 && e2->t && e2->t->dtype == ONNX_FLOAT && e2->t->nelem == 1)
+        c2 = n2->inputs[0];
+    else
+        c2 = n2->inputs[1];
+    if (e3 && e3->t && e3->t->dtype == ONNX_FLOAT && e3->t->nelem == 1)
+        c3 = n3->inputs[0];
+    else
+        c3 = n3->inputs[1];
+    const char *cdiv = NULL;
+    Entry *e0a = ox_map_find(x, n0->inputs[0]);
+    Entry *e0b = ox_map_find(x, n0->inputs[1]);
+    if (e0a && e0a->t && e0a->t->dtype == ONNX_FLOAT && e0a->t->nelem == 1)
+        cdiv = n0->inputs[0];
+    else if (e0b && e0b->t && e0b->t->dtype == ONNX_FLOAT && e0b->t->nelem == 1)
+        cdiv = n0->inputs[1];
+    float divv, addv, mulv;
+    if (!cdiv || !scalar_const_f(x, cdiv, &divv) ||
+        !scalar_const_f(x, c2, &addv) ||
+        !scalar_const_f(x, c3, &mulv))
+        return ox_fail(err, cap, "gelu5: bad scalar constants");
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, in->ndim, in->dim);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    const float *va = (const float *)in->data;
+    float *vo = (float *)o->data;
+    if (in->nelem >= 65536 && par_threads() > 1) {
+        int nt = par_threads();
+        size_t chunk = (in->nelem + (size_t)nt - 1) / (size_t)nt;
+        Gelu5Job j = { va, vo, in->nelem, chunk, divv, addv, mulv };
+        par_run(nt, gelu5_worker, &j);
+    } else {
+        Gelu5Job j = { va, vo, in->nelem, in->nelem, divv, addv, mulv };
+        gelu5_worker(&j, 0);
+    }
+    if (ox_map_put(x, n4->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 // ---- unary ----------------------------------------------------------------
 
 

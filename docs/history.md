@@ -4,6 +4,19 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн цепочки GELU (Div→Erf→Add→Mul→Mul)
+
+- `src/onnx_exec.c`, `src/onnx_exec_cpu.c`: пять последовательных
+  single-consumer узлов Div→Erf→Add→Mul→Mul (скалярные константы деления,
+  сдвига и множителя, вход последнего Mul совпадает с делением)
+  исполняются одним AVX-проходом `ox_exec_gelu5`: деление, векторный Erf,
+  сложение и умножения над одним регистром без четырёх промежуточных
+  тензоров; маски NaN и SSE/scalar-хвост сохранены. В вокодере 8 таких
+  цепочек: ~20+ мс суммарно → ~12,4 мс (`GeluChain`), синтез ~0,40 →
+  ~0,38–0,39 с; waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн MatMul→Add(bias) в эпилоге GEMM
 
 - `src/gemm_f32.c`, `include/gemm_f32.h`: `gemm_f32_nn_fast_bias` добавляет
