@@ -148,12 +148,15 @@ char *chat_voice_listen_wake(int max_ms, const ChatConfig *cfg,
                              int *failed, int *wake_missed);
 // Optional callback fired once when the wake word is first recognised in a
 // streaming partial (barge-in while a reply is playing). Runs on the capture
-// thread and must be quick and thread-safe.
+// thread and must be quick and thread-safe. `on_partial` (may be NULL) gets
+// live transcript updates so hands-free can show what is being heard.
 typedef void (*ChatVoiceWakeFn)(void *ctx);
 char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
                                 int (*stop_poll)(void *), void *ctx,
                                 int *failed, int *wake_missed,
-                                ChatVoiceWakeFn on_wake, void *wake_ctx);
+                                ChatVoiceWakeFn on_wake, void *wake_ctx,
+                                void (*on_partial)(void *, const char *),
+                                void *pctx);
 // Continuous voice loop (tools/chat_voice_loop.c): listen, run a turn, wait
 // for TTS, repeat. Half-duplex by default; with cfg.barge_in and a wake word
 // the microphone stays open during playback and the wake word interrupts TTS.
@@ -313,6 +316,8 @@ int  key_timeout(unsigned char *c, int ms);
 char *read_message_tty(Chat *c, const char *prompt);
 void ui_thinking_start(void);
 void ui_thinking_stop(void);
+void ui_busy_text(const char *text);
+void ui_voice_hint(const char *text);
 void ui_footer_update(long gen, double tps);
 void ui_write_out(const char *s, size_t n);
 void ui_stream(CuiStyle st, const char *s, size_t n);

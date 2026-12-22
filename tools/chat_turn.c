@@ -495,6 +495,11 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                     ui_tool_line("\xe2\x9c\x97 %s (denied)", sum ? sum : name);
                 } else {
                     if (!want_card) ui_tool_line("%s", sum ? sum : name);
+                    char busy[64];
+                    snprintf(busy, sizeof busy, "%s: %s",
+                             trc("running", "выполняю"), sum ? sum : name);
+                    busy[utf8_floor(busy, sizeof busy - 1)] = 0;
+                    ui_busy_text(busy);
                     int shell_id = 0;
                     if (is_cmd && !trivial && ui_on())
                         shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
@@ -503,6 +508,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                     else
                         ok = mcp_call(c->mcp, name, args, &res) == 0;
                     if (shell_id) cui_shell_end(g_cui, shell_id);
+                    ui_busy_text(NULL);
                     ran = 1;
                 }
             }

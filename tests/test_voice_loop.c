@@ -26,6 +26,8 @@ void run_turn(Chat *c, const char *line) {
     snprintf(run_turn_last, sizeof run_turn_last, "%s", line ? line : "");
 }
 
+void ui_voice_hint(const char *text) { (void)text; }
+
 // chat_turn.c is not part of the test library; the loop only asks it for the
 // last reply when the user says "повтори". NULL exercises "nothing to repeat".
 const char *last_answer(const Chat *c) {

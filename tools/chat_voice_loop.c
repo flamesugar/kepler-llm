@@ -52,6 +52,11 @@ static void hf_barge_wake(void *ctx) {
     hf_speak_stop_fn();
 }
 
+static void hf_voice_partial(void *ctx, const char *text) {
+    (void)ctx;
+    ui_voice_hint(text);
+}
+
 // Wait for queued speech to finish. Ctrl+C stops playback and leaves the
 // loop; returning 1 tells the caller to stop listening. With barge-in
 // enabled the microphone stays open during playback: a phrase starting with
@@ -79,7 +84,9 @@ static int hf_wait_speech(Chat *c, char **barge_heard) {
         int failed = 0, wake_missed = 0;
         char *heard = chat_voice_listen_wake_ex(20000, &c->cfg, hf_barge_stop,
                                                 &b, &failed, &wake_missed,
-                                                hf_barge_wake, &b);
+                                                hf_barge_wake, &b,
+                                                hf_voice_partial, NULL);
+        ui_voice_hint(NULL);
         if (g_intr) {
             free(heard);
             hf_speak_stop_fn();
@@ -432,8 +439,12 @@ int chat_hands_free_loop(Chat *c) {
             chat_log(ru ? "[hands-free: перебиваю]\n"
                         : "[hands-free: barge-in]\n");
         } else {
-            heard = chat_voice_listen_wake(20000, &c->cfg, hf_stop, NULL,
-                                           &failed, &wake_missed);
+            ui_voice_hint(ru ? "слушаю…" : "listening…");
+            heard = chat_voice_listen_wake_ex(20000, &c->cfg, hf_stop, NULL,
+                                              &failed, &wake_missed,
+                                              NULL, NULL,
+                                              hf_voice_partial, NULL);
+            ui_voice_hint(NULL);
         }
         if (g_intr) {
             free(heard);

@@ -79,6 +79,16 @@ int term_rows(void) {
 
 void ui_thinking_start(void) { if (ui_on()) cui_set_busy(g_cui, 1); }
 void ui_thinking_stop(void)  { if (ui_on()) cui_set_busy(g_cui, 0); }
+void ui_busy_text(const char *text) {
+    if (ui_on()) cui_set_busy_text(g_cui, text);
+}
+void ui_voice_hint(const char *text) {
+    if (!ui_on()) return;
+    if (!text || !*text) { cui_set_hint(g_cui, NULL); return; }
+    char buf[160];
+    snprintf(buf, sizeof buf, "ð¤ %s", text);
+    cui_set_hint(g_cui, buf);
+}
 void ui_footer_update(long gen, double tps) {
     if (ui_on()) cui_set_progress(g_cui, gen, tps);
 }

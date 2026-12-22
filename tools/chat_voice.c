@@ -11,6 +11,7 @@
 #include "vad.h"
 
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -127,14 +128,17 @@ static VadEngine *native_vad_get(int ru, int log) {
 // This trims the fixed fallback when the native model is installed and
 // changes nothing when it is not (or with KEPLER_VAD=0).
 #define VOICE_EARLY_PROBE_MS 900
+#define VOICE_WAKE_PROBE_MS  4200   // hands-free: allow a ~4 s thinking/breath pause
 #define VOICE_HANG_MS        1600
-#define VOICE_WAKE_HANG_MS   3000
+#define VOICE_WAKE_HANG_MS   4600
 #define VOICE_VAD_WINDOW_MS  2000
 #define VOICE_VAD_ENDPOINT_MS 400
+#define VOICE_PREROLL_N      8000   // 500 ms before speech onset for ASR
 
 typedef struct {
     VadStream *stream;
     int failed;
+    int min_silence_ms;
 } VoiceEarlyVad;
 
 static int voice_early_vad_block(void *ctx, const short *pcm, int n,
@@ -146,7 +150,8 @@ static int voice_early_vad_block(void *ctx, const short *pcm, int n,
         e->failed = 1;
         return 0;
     }
-    if (!speech || silence_ms < VOICE_EARLY_PROBE_MS) return 0;
+    int need = e->min_silence_ms > 0 ? e->min_silence_ms : VOICE_EARLY_PROBE_MS;
+    if (!speech || silence_ms < need) return 0;
     int r = vad_stream_step(e->stream, err, sizeof err);
     if (r < 0) {
         e->failed = 1;
@@ -502,13 +507,75 @@ typedef struct {
     ChatVoiceWakeFn on_wake;
     void *wake_ctx;
     int wake_fired;
+    int gate_stream;           // wake-gated: only feed ASR around speech
+    int active;
+    int seen_n;
+    double noise;
+    int loud_run;
+    short preroll[VOICE_PREROLL_N];
+    int pre_n;
 } VoiceProbeCtx;
+
+// Append a block to the pre-speech ring, dropping the oldest samples when full.
+static void probe_preroll_add(VoiceProbeCtx *p, const short *pcm, int n) {
+    if (n <= 0) return;
+    if (n > VOICE_PREROLL_N) {
+        pcm += n - VOICE_PREROLL_N;
+        n = VOICE_PREROLL_N;
+    }
+    if (p->pre_n + n > VOICE_PREROLL_N) {
+        int drop = p->pre_n + n - VOICE_PREROLL_N;
+        if (drop >= p->pre_n) p->pre_n = 0;
+        else {
+            memmove(p->preroll, p->preroll + drop,
+                    sizeof(short) * (size_t)(p->pre_n - drop));
+            p->pre_n -= drop;
+        }
+    }
+    memcpy(p->preroll + p->pre_n, pcm, sizeof(short) * (size_t)n);
+    p->pre_n += n;
+}
+
+static double probe_rms(const short *pcm, int n) {
+    if (n <= 0) return 0.0;
+    double s = 0.0;
+    for (int i = 0; i < n; i++) s += (double)pcm[i] * pcm[i];
+    return sqrt(s / n);
+}
 
 static int voice_probe_block(void *ctx, const short *pcm, int n,
                              int speech, int silence_ms) {
     VoiceProbeCtx *p = ctx;
     if (p->vs) {
-        voice_stream_feed(p->vs, pcm, n);
+        if (!p->gate_stream) {
+            voice_stream_feed(p->vs, pcm, n);
+        } else if (p->active) {
+            voice_stream_feed(p->vs, pcm, n);
+        } else {
+            // Hands-free spends most of its time in silence. Running the
+            // streaming neural ASR over every silent block kept both cores of
+            // a small laptop busy while merely listening. Gate the expensive
+            // worker on cheap energy, keeping half a second of pre-roll so the
+            // first syllable is still handed to the recogniser.
+            double rms = probe_rms(pcm, n);
+            double thr = p->noise * 2.0;
+            if (thr < 80.0) thr = 80.0;
+            if (thr > 400.0) thr = 400.0;
+            int warm = p->seen_n < 4800;   // skip the HDA/PipeWire start thump
+            p->seen_n += n;
+            int loud = !warm && rms > thr;
+            if (!loud) p->noise = p->noise * 0.98 + rms * 0.02;
+            probe_preroll_add(p, pcm, n);
+            if (loud) p->loud_run++;
+            else if (p->loud_run > 0) p->loud_run--;
+            if (p->loud_run >= 2) {
+                p->active = 1;
+                p->loud_run = 0;
+                if (p->pre_n > 0)
+                    voice_stream_feed(p->vs, p->preroll, p->pre_n);
+                p->pre_n = 0;
+            }
+        }
         if (!p->wake_fired && p->on_wake && voice_stream_wake_seen(p->vs)) {
             p->wake_fired = 1;
             p->on_wake(p->wake_ctx);
@@ -568,7 +635,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     } else if (!push_to_talk && wake_gate && *wake_gate) {
         AsrEngine *asr = native_get(cfg, ru, 1);
         if (asr && asr_streaming(asr) &&
-            voice_stream_start(&vs, asr, NULL, NULL, wake_gate) == 0)
+            voice_stream_start(&vs, asr, on_partial, pctx, wake_gate) == 0)
             wake_gated = 1;
     }
     const char *src = getenv("KEPLER_AUDIO_SRC");
@@ -610,6 +677,8 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
             vo.hop_ms = 80;      // recheck quickly while a pause holds
             vo.endpoint_ms = VOICE_VAD_ENDPOINT_MS;
             vo.vad.min_speech_ms = 150;  // match the energy VAD's minimum burst
+            early.min_silence_ms = wake_gated ? VOICE_WAKE_PROBE_MS
+                                              : VOICE_EARLY_PROBE_MS;
             char verr[256] = {0};
             early.stream = vad_stream_open(v, &vo, verr, sizeof verr);
             if (!early.stream)
@@ -618,7 +687,8 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                          verr);
         }
         VoiceProbeCtx probe = { &early, wake_gated ? &vs : NULL,
-                                on_wake, wake_ctx, 0 };
+                                on_wake, wake_ctx, 0, wake_gated, 0, 0, 20.0,
+                                0, {0}, 0 };
         if (early.stream || wake_gated)
             rc = audio_record_until_silence_probe(cap, 16000, max_ms, hang,
                                                   &clip, stop_poll, ctx,
@@ -649,7 +719,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         // a quiet phrase that never tripped the energy VAD (clip.n == 0).
         // Use its final transcript instead of discarding it on a silent
         // 20 s window; an idle window has no text and stays quiet.
-        const int had_audio = clip.n > 0 || (stream_text && *stream_text);
+        const int had_audio = stream_text && *stream_text;
         const char *vdbg = getenv("KEPLER_VOICE_DEBUG");
         if (vdbg && *vdbg && *vdbg != '0') {
             if (clip.n > 0)
@@ -731,11 +801,13 @@ char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
 char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
                                 int (*stop_poll)(void *), void *ctx,
                                 int *failed, int *wake_missed,
-                                ChatVoiceWakeFn on_wake, void *wake_ctx) {
+                                ChatVoiceWakeFn on_wake, void *wake_ctx,
+                                void (*on_partial)(void *, const char *),
+                                void *pctx) {
     const char *wake = cfg && cfg->wake_word[0] ? cfg->wake_word : NULL;
     // Hands-free listens continuously: an idle 20 s window or a brief pause
     // is normal, so do not repeat "listening / no speech" every cycle.
-    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, on_partial, pctx,
                              failed, wake, wake_missed, on_wake, wake_ctx, 1);
 }
 
@@ -743,7 +815,8 @@ char *chat_voice_listen_wake(int max_ms, const ChatConfig *cfg,
                              int (*stop_poll)(void *), void *ctx,
                              int *failed, int *wake_missed) {
     return chat_voice_listen_wake_ex(max_ms, cfg, stop_poll, ctx,
-                                     failed, wake_missed, NULL, NULL);
+                                     failed, wake_missed, NULL, NULL,
+                                     NULL, NULL);
 }
 
 char *chat_voice_record_ex(int max_ms, const ChatConfig *cfg,
