@@ -365,7 +365,7 @@ kepler chat model.gguf --ctx auto
 `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`,
 `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`,
 `write_file`, `write_doc`, `write_report`, `run_command`,
-`check_command`, при подключённом vision-проекторе
+`check_command`, `calculate`, при подключённом vision-проекторе
 ещё `view_image` и `screenshot`, а также нативные инструменты рабочего стола
 `open`, `volume`, `player`, `brightness`, `notify`, `system_info`,
 `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`,
@@ -373,7 +373,7 @@ kepler chat model.gguf --ctx auto
 `plan` — только
 чтение: `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`,
 `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`,
-`queue_list`, `check_command`, `system_info`, `list_processes`,
+`queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`,
 `list_windows`, `active_window` и `clipboard_read` (запись, команды и
 управление рабочим столом недоступны). `check_command` выполняет одну read-only проверку без
 shell: `git status/log/diff/show` (плюс списочные `branch`/`tag`/`remote`/
@@ -643,7 +643,7 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `active_window`, `list_windows`, `system_info` и
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `write_report`,
 `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`,
 `schedule_cancel`, `queue_add`, `queue_cancel`, буфер обмена, ввод, запуск

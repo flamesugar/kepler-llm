@@ -2,6 +2,7 @@
 // This is frontend code: it links into tools/chat and its test, not libkepler.
 #include "agent_tools.h"
 #include "agent_tools_internal.h"
+#include "calc.h"
 #include "clocksub.h"
 #include "kl_json.h"
 #include "kl_util.h"
@@ -255,6 +256,11 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{"
       "\"command\":{\"type\":\"string\",\"description\":\"One inspection command with args, e.g. 'git status --short' or 'git log --oneline -5'.\"}},"
       "\"required\":[\"command\"]}" },
+    { "calculate",
+      "Evaluate a mathematical expression safely (no variables or code). Supports + - * / ^, parentheses, postfix % (divide by 100), constants pi/tau/e, and functions sqrt, cbrt, abs, round, floor, ceil, trunc, ln, log, log2, log10, exp, sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, pow, mod, atan2, hypot, min, max, clamp. Angles are radians. Read-only.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"expression\":{\"type\":\"string\",\"description\":\"Arithmetic expression, e.g. '(1.2e3 * 15%) / 3 + sqrt(2)'.\"}},"
+      "\"required\":[\"expression\"]}" },
     { "screenshot",
       "Take a screenshot and look at it. Use target \"active\" for the focused "
       "window or omit target for the full desktop. With \"url\" it renders that "
@@ -368,7 +374,7 @@ static int tool_read_only(const char *name) {
     static const char *const names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "queue_list", "check_command", "system_info",
+        "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
         "clipboard_read",
     };
@@ -820,6 +826,17 @@ char *agent_tool_summary(const char *name, const char *args) {
             for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
             return kl_asprintf("check_command(%s)", cmd);
         }
+    } else if (!strcmp(name, "calculate")) {
+        char *expr = tool_arg_trimmed_dup(args, "expression");
+        if (expr && *expr) {
+            for (char *p = expr; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            char shown[100];
+            snprintf(shown, sizeof shown, "%.80s%s", expr, strlen(expr) > 80 ? "..." : "");
+            free(expr);
+            return kl_asprintf("calculate(%s)", shown);
+        }
+        free(expr);
     } else if (!strcmp(name, "clipboard_write")) {
         char *text = agent_arg_dup(args, "text");
         size_t n = text ? strlen(text) : 0;
@@ -940,6 +957,10 @@ char *agent_tool_resource(const char *name, const char *args) {
             return strdup("*");
         }
         return tool_mem_ident(args);
+    }
+    if (!strcmp(name, "calculate")) {
+        char *expr = tool_arg_trimmed_dup(args, "expression");
+        return expr ? expr : strdup("");
     }
     if (!strcmp(name, "schedule_add")) {
         char *title = tool_arg_trimmed_dup(args, "title");
@@ -2509,6 +2530,24 @@ static int tool_notify(const char *args, char **out) {
     return 0;
 }
 
+static int tool_calculate(const char *args, char **out) {
+    char *expr = tool_arg_trimmed_dup(args, "expression");
+    if (!expr || !*expr) {
+        free(expr);
+        *out = strdup("ERROR: calculate needs a non-empty \"expression\".");
+        return -1;
+    }
+    char val[128], err[160];
+    int rc = calc_eval(expr, val, sizeof val, err, sizeof err);
+    free(expr);
+    if (rc != 0) {
+        *out = kl_asprintf("ERROR: %s.", err[0] ? err : "invalid expression");
+        return -1;
+    }
+    *out = strdup(val);
+    return 0;
+}
+
 static int tool_system_info(char **out) {
     if (agent_system_info(out) != 0) {
         if (!*out) *out = strdup("ERROR: cannot read system information.");
@@ -2613,6 +2652,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "write_report")) return tool_write_report(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "check_command")) return tool_check_command(args, out);
+    if (!strcmp(name, "calculate")) return tool_calculate(args, out);
     if (!strcmp(name, "screenshot")) return agent_tool_screenshot(args, out);
     if (!strcmp(name, "open")) return tool_open(args, out);
     if (!strcmp(name, "volume")) return tool_volume(args, out);
@@ -2636,7 +2676,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, "
                        "write_file, write_doc, write_report, run_command, "
-                       "check_command, screenshot, open, "
+                       "check_command, calculate, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "

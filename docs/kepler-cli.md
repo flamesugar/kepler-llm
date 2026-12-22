@@ -415,8 +415,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
   `chat.conf`. `/model [путь]`, `/models`, `/ctx [N]` — смена модели/ctx
@@ -478,8 +478,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
   `fetch_url`, `web_search`, `memory_recall`, `schedule_list`, `queue_list`,
-  `active_window`, `list_windows`, `system_info`, `list_processes` и
-  `check_command` (только разрешённые read-only проверки) читают и
+  `active_window`, `list_windows`, `system_info`, `list_processes`,
+  `calculate` и `check_command` (только разрешённые read-only проверки) читают и
   разрешены без вопроса, как и `screenshot`. Ресурс политики для
   `fetch_url` — URL, для
   `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`, для
@@ -488,7 +488,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `scope:<scope>`/`*`; для `schedule_add` — заголовок напоминания
   (по умолчанию `Reminder`), для `schedule_list` — `schedule`, для
   `schedule_cancel` — `id:<N>`, для `queue_list`/`queue_add` — `queue`,
-  для `queue_cancel` — `id:<N>`, для `check_command` — командная строка.
+  для `queue_cancel` — `id:<N>`, для `check_command` — командная строка,
+  для `calculate` — выражение.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
   `query` без учёта регистра (ASCII и кириллица). Результат — заголовок
@@ -658,6 +659,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   обновлял индекс. Вывод ограничен 32 КиБ (пометка `[truncated]`), таймаут
   20 с, прерывание убивает группу процессов; в конце печатается
   `[exit: N]`. Ресурс политики — командная строка.
+- `calculate` (без подтверждения, доступен в `plan`) вычисляет арифметическое
+  выражение без переменных, shell и выполнения кода: `+ - * / ^`, скобки,
+  постфиксный `%` (деление на 100), константы `pi`/`tau`/`e` и функции
+  `sqrt`, `cbrt`, `abs`, `round`, `floor`, `ceil`, `trunc`, `ln`, `log`,
+  `log2`, `log10`, `exp`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+  `sinh`, `cosh`, `tanh`, `pow`, `mod`, `atan2`, `hypot`, `min`, `max`,
+  `clamp` (углы в радианах). Деление на ноль, доменные ошибки и мусор в
+  выражении возвращают конкретную ошибку. Ресурс политики — выражение.
 - `memory_save`/`memory_recall`/`memory_forget` (встроенная локальная
   долговременная память фактов и предпочтений) хранят записи в JSONL
   `$KEPLER_MEMORY_DIR/memory.jsonl` (иначе

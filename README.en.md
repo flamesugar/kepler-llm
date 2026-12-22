@@ -374,13 +374,13 @@ kepler chat model.gguf --ctx auto
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
 `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
 `memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`,
-`schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command` and `check_command`, plus `view_image` and `screenshot` when a
+`schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command` and `calculate`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
 `type_text`, `press_key` and `mouse`; `plan` is read-only: `read_file`,
 `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`,
-`web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`,
+`web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
 `system_info`, `list_processes`, `list_windows`, `active_window` and
 `clipboard_read` (no writes, commands or desktop control). `check_command`
 runs one read-only check without a shell: `git status/log/diff/show` (plus
@@ -642,7 +642,7 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
 capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`,
-`list_windows`, `system_info`, `schedule_list`, `queue_list`, `check_command` and `list_processes` are read-only, while
+`list_windows`, `system_info`, `schedule_list`, `queue_list`, `check_command`, `calculate` and `list_processes` are read-only, while
 `write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, `queue_add`, `queue_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
 actions use the existing command-line helpers (`xdg-open`/`gio`,

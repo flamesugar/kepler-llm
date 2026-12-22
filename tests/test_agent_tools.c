@@ -1,5 +1,6 @@
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
+#include "calc.h"
 #include "kl_util.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -850,11 +851,11 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 39 && plan.n == 17, "tools: agent has 39, plan has 17");
+    check(all.n == 40 && plan.n == 18, "tools: agent has 40, plan has 18");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "schedule_list", "queue_list", "check_command", "system_info",
+        "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window", "clipboard_read"
     };
     int ro_ok = plan.n == (int)(sizeof ro_names / sizeof ro_names[0]);
@@ -912,6 +913,7 @@ int main(void) {
           !agent_tool_needs_approval("memory_recall") &&
           !agent_tool_needs_approval("schedule_list") &&
           !agent_tool_needs_approval("check_command") &&
+          !agent_tool_needs_approval("calculate") &&
           !agent_tool_needs_approval("list_windows") &&
           !agent_tool_needs_approval("list_processes") &&
           !agent_tool_needs_approval("system_info") &&
@@ -923,6 +925,42 @@ int main(void) {
           !agent_tool_needs_approval("web_search") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
+
+    // calculate: pure arithmetic evaluator and its tool wrapper.
+    {
+        char val[128], err[160];
+        check(calc_eval("2 + 3 * 4", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "14"), "calculate: precedence");
+        check(calc_eval("(2 + 3) * 4", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "20"), "calculate: parentheses");
+        check(calc_eval("2^3^2", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "512"), "calculate: right-associative power");
+        check(calc_eval("-2^2", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "-4"), "calculate: unary minus below power");
+        check(calc_eval("200 * 15%", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "30"), "calculate: postfix percent");
+        check(calc_eval("sqrt(16) + pow(2, 10) + max(1, 3)", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "1031"), "calculate: functions");
+        check(calc_eval("1 / 0", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "division by zero"), "calculate: division by zero");
+        check(calc_eval("2 +", val, sizeof val, err, sizeof err) == -1 &&
+              err[0], "calculate: incomplete expression");
+        check(calc_eval("__import__('os')", val, sizeof val, err, sizeof err) == -1,
+              "calculate: rejects code-like input");
+        char *cres = NULL;
+        check(agent_tool_run("calculate", "{\"expression\":\"1.5 * 4\"}", &cres) == 0 &&
+              cres && !strcmp(cres, "6"), "calculate: tool result");
+        free(cres); cres = NULL;
+        check(agent_tool_run("calculate", "{\"expression\":\"1/0\"}", &cres) == -1 &&
+              has(cres, "division by zero"), "calculate: tool error");
+        free(cres); cres = NULL;
+        char *cs = agent_tool_summary("calculate", "{\"expression\":\"2+2\"}");
+        check(cs && !strcmp(cs, "calculate(2+2)"), "calculate: summary");
+        free(cs);
+        char *cr = agent_tool_resource("calculate", "{\"expression\":\"2+2\"}");
+        check(cr && !strcmp(cr, "2+2"), "calculate: resource");
+        free(cr);
+    }
 
     char args[1024];
     snprintf(args, sizeof args, "{\"path\":\"%s\"}", file);
