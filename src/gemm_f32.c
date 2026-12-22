@@ -249,6 +249,11 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
         for (int p = 0; p < panels; p++) {
             for (int k = kb; k < kend; k++) {
                 const float *b = j->B + (size_t)k * j->N + c0 + p * NN_FAST_NR;
+                // B rows are separated by N floats, so the hardware
+                // prefetcher cannot follow them; warm the line a few rows
+                // ahead while packing the panel into L1.
+                if (k + 16 < kend)
+                    __builtin_prefetch(b + (size_t)16 * j->N, 0, 1);
                 float *d = bp + ((size_t)p * NN_FAST_KB + (size_t)(k - kb)) * NN_FAST_NR;
                 _mm256_store_ps(d, _mm256_loadu_ps(b));
                 _mm256_store_ps(d + 8, _mm256_loadu_ps(b + 8));
@@ -352,6 +357,11 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
         for (int p = 0; p < panels; p++) {
             for (int k = kb; k < kend; k++) {
                 const float *b = j->B + (size_t)k * j->N + c0 + p * NN_FAST_NR;
+                // B rows are separated by N floats, so the hardware
+                // prefetcher cannot follow them; warm the line a few rows
+                // ahead while packing the panel into L1.
+                if (k + 16 < kend)
+                    __builtin_prefetch(b + (size_t)16 * j->N, 0, 1);
                 float *d = bp + ((size_t)p * NN_FAST_KB + (size_t)(k - kb)) * NN_FAST_NR;
                 _mm256_store_ps(d, _mm256_loadu_ps(b));
                 _mm256_store_ps(d + 8, _mm256_loadu_ps(b + 8));
