@@ -1279,6 +1279,66 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 continue;
             }
         }
+        // Fuse the iSTFT complex-mirror chain: 2 Mul, 4 Slice, Neg and
+        // 2 Concat into one pass writing the mirrored real/imag buffers.
+        if (!x->accel && !getenv("OX_DUMP") && i + 8 < x->range_last) {
+            const OnnxNode *cn[9];
+            int ok = 1;
+            for (int q = 0; q < 9; q++) cn[q] = &x->m->nodes[i + q];
+            for (int q = 0; q < 9 && ok; q++) {
+                if (!cn[q]->op_type || cn[q]->n_outputs < 1 ||
+                    !cn[q]->outputs[0] ||
+                    (q < 8 && ox_map_find(x, cn[q]->outputs[0]))) {
+                    ok = 0;
+                    break;
+                }
+                if (q == 4 || q >= 8) continue;
+                int internal = 0;
+                for (int a = 0; a < 9; a++)
+                    for (int b = 0; b < cn[a]->n_inputs; b++)
+                        if (cn[a]->inputs[b] &&
+                            !strcmp(cn[a]->inputs[b], cn[q]->outputs[0]))
+                            internal++;
+                if (internal == 0 ||
+                    planned_use_count(x, cn[q]->outputs[0]) != internal)
+                    ok = 0;
+            }
+            if (ok && !ox_map_find(x, cn[8]->outputs[0]) &&
+                ox_cmplxcat_supported(x, cn)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = cn[8]->name ? strdup(cn[8]->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_cmplxcat(x, cn, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (CmplxCat): %s",
+                                   i, msg);
+                for (int q = 0; q < 9; q++) release_inputs(x, cn[q]);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "CmplxCat";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, cn[8]->name ? cn[8]->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 8;
+                continue;
+            }
+        }
         // Fuse the nine-node RMSNorm chain (ReduceMean, Sub, Pow,
         // ReduceMean, Add, Sqrt, Div, Mul, Add) into one row-wise pass.
         if (!x->accel && !getenv("OX_DUMP") && i + 8 < x->range_last) {

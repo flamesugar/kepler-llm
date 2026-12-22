@@ -2365,6 +2365,232 @@ int ox_exec_rmsnorm9(OnnxExec *x, const OnnxNode *const *ns,
     return 0;
 }
 
+// ---- fused iSTFT complex mirror (9 nodes: 2 Mul, 4 Slice, Neg, 2 Concat) ----
+
+typedef struct {
+    const float *c, *co, *si;
+    float *re0, *im0, *re1, *im1;
+    int rows, cols, out_rows, row_chunk;
+} CmplxCatJob;
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+__attribute__((target("avx")))
+static void cmplxcat_row_avx(const CmplxCatJob *j, int r) {
+    const float *cl = j->c + (size_t)r * j->cols;
+    const float *co = j->co + (size_t)r * j->cols;
+    const float *si = j->si + (size_t)r * j->cols;
+    float *re = j->re0 + (size_t)r * j->cols;
+    float *im = j->im0 + (size_t)r * j->cols;
+    int mirror = r >= 1 && r <= j->rows - 2;
+    float *mre = mirror ? j->re1 + (size_t)(j->out_rows - r) * j->cols : NULL;
+    float *mim = mirror ? j->im1 + (size_t)(j->out_rows - r) * j->cols : NULL;
+    size_t i = 0, n = (size_t)j->cols;
+    const __m256 neg = _mm256_set1_ps(-0.0f);
+    for (; i + 8 <= n; i += 8) {
+        __m256 vc = _mm256_loadu_ps(cl + i);
+        __m256 vr = _mm256_mul_ps(vc, _mm256_loadu_ps(co + i));
+        __m256 vi = _mm256_mul_ps(vc, _mm256_loadu_ps(si + i));
+        _mm256_storeu_ps(re + i, vr);
+        _mm256_storeu_ps(im + i, vi);
+        if (mirror) {
+            _mm256_storeu_ps(mre + i, vr);
+            _mm256_storeu_ps(mim + i, _mm256_xor_ps(vi, neg));
+        }
+    }
+    for (; i < n; i++) {
+        float vc = cl[i];
+        float vr = vc * co[i];
+        float vi = vc * si[i];
+        re[i] = vr;
+        im[i] = vi;
+        if (mirror) {
+            mre[i] = vr;
+            mim[i] = -vi;
+        }
+    }
+}
+#endif
+
+static void cmplxcat_row(const CmplxCatJob *j, int r) {
+    const float *cl = j->c + (size_t)r * j->cols;
+    const float *co = j->co + (size_t)r * j->cols;
+    const float *si = j->si + (size_t)r * j->cols;
+    float *re = j->re0 + (size_t)r * j->cols;
+    float *im = j->im0 + (size_t)r * j->cols;
+    int mirror = r >= 1 && r <= j->rows - 2;
+    float *mre = mirror ? j->re1 + (size_t)(j->out_rows - r) * j->cols : NULL;
+    float *mim = mirror ? j->im1 + (size_t)(j->out_rows - r) * j->cols : NULL;
+    size_t i = 0, n = (size_t)j->cols;
+#ifdef EW_SSE2
+    const __m128 neg4 = _mm_set1_ps(-0.0f);
+    for (; i + 4 <= n; i += 4) {
+        __m128 vc = _mm_loadu_ps(cl + i);
+        __m128 vr = _mm_mul_ps(vc, _mm_loadu_ps(co + i));
+        __m128 vi = _mm_mul_ps(vc, _mm_loadu_ps(si + i));
+        _mm_storeu_ps(re + i, vr);
+        _mm_storeu_ps(im + i, vi);
+        if (mirror) {
+            _mm_storeu_ps(mre + i, vr);
+            _mm_storeu_ps(mim + i, _mm_xor_ps(vi, neg4));
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        float vc = cl[i];
+        float vr = vc * co[i];
+        float vi = vc * si[i];
+        re[i] = vr;
+        im[i] = vi;
+        if (mirror) {
+            mre[i] = vr;
+            mim[i] = -vi;
+        }
+    }
+}
+
+static void cmplxcat_worker(void *arg, int id) {
+    const CmplxCatJob *j = arg;
+    int lo = id * j->row_chunk;
+    int hi = lo + j->row_chunk;
+    if (hi > j->rows) hi = j->rows;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        for (int r = lo; r < hi; r++) cmplxcat_row_avx(j, r);
+        return;
+    }
+#endif
+    for (int r = lo; r < hi; r++) cmplxcat_row(j, r);
+}
+
+static int slice_i64(const OnnxExec *x, const OnnxNode *n, int arg,
+                     int64_t *out) {
+    if (arg >= n->n_inputs || !n->inputs[arg] || !n->inputs[arg][0])
+        return 0;
+    Entry *e = ox_map_find(x, n->inputs[arg]);
+    if (!e || !e->t || !e->t->data || e->t->nelem != 1)
+        return 0;
+    if (e->t->dtype != ONNX_INT64 && e->t->dtype != ONNX_INT32) return 0;
+    *out = ox_i64_at(e->t, 0);
+    return 1;
+}
+
+static int slice_forward1(const OnnxExec *x, const OnnxNode *n) {
+    int64_t st, en, ax, step;
+    if (n->n_inputs != 5) return 0;
+    if (!slice_i64(x, n, 1, &st) || !slice_i64(x, n, 2, &en) ||
+        !slice_i64(x, n, 3, &ax) || !slice_i64(x, n, 4, &step))
+        return 0;
+    return st == 1 && en == -1 && ax == 1 && step == 1;
+}
+
+static int slice_reverse1(const OnnxExec *x, const OnnxNode *n) {
+    int64_t st, en, ax, step;
+    if (n->n_inputs != 5) return 0;
+    if (!slice_i64(x, n, 1, &st) || !slice_i64(x, n, 2, &en) ||
+        !slice_i64(x, n, 3, &ax) || !slice_i64(x, n, 4, &step))
+        return 0;
+    return st == -1 && en == INT64_MIN && ax == 1 && step == -1;
+}
+
+int ox_cmplxcat_supported(OnnxExec *x, const OnnxNode *const *ns) {
+    static const char *const ops[9] = {
+        "Mul", "Mul", "Slice", "Slice", "Concat",
+        "Slice", "Slice", "Neg", "Concat"
+    };
+    for (int i = 0; i < 9; i++) {
+        if (!ns[i] || !ns[i]->op_type || strcmp(ns[i]->op_type, ops[i]))
+            return 0;
+        if (ns[i]->n_outputs < 1 || !ns[i]->outputs[0]) return 0;
+    }
+    const OnnxNode *m0 = ns[0], *m1 = ns[1], *s0 = ns[2], *f0 = ns[3];
+    const OnnxNode *c0 = ns[4], *s1 = ns[5], *f1 = ns[6], *ng = ns[7];
+    const OnnxNode *c1 = ns[8];
+    if (m0->n_inputs != 2 || m1->n_inputs != 2 || s0->n_inputs != 5 ||
+        f0->n_inputs != 5 || c0->n_inputs != 2 || s1->n_inputs != 5 ||
+        f1->n_inputs != 5 || ng->n_inputs != 1 || c1->n_inputs != 2)
+        return 0;
+    if (!m0->inputs[0] || !m0->inputs[1] || !m1->inputs[0] ||
+        !m1->inputs[1] || strcmp(m0->inputs[0], m1->inputs[0]))
+        return 0;
+    if (!s0->inputs[0] || strcmp(s0->inputs[0], m0->outputs[0]) ||
+        !f0->inputs[0] || strcmp(f0->inputs[0], s0->outputs[0]) ||
+        !c0->inputs[0] || strcmp(c0->inputs[0], m0->outputs[0]) ||
+        !c0->inputs[1] || strcmp(c0->inputs[1], f0->outputs[0]))
+        return 0;
+    if (!s1->inputs[0] || strcmp(s1->inputs[0], m1->outputs[0]) ||
+        !f1->inputs[0] || strcmp(f1->inputs[0], s1->outputs[0]) ||
+        !ng->inputs[0] || strcmp(ng->inputs[0], f1->outputs[0]) ||
+        !c1->inputs[0] || strcmp(c1->inputs[0], m1->outputs[0]) ||
+        !c1->inputs[1] || strcmp(c1->inputs[1], ng->outputs[0]))
+        return 0;
+    if (!slice_forward1(x, s0) || !slice_reverse1(x, f0) ||
+        !slice_forward1(x, s1) || !slice_reverse1(x, f1))
+        return 0;
+    int64_t ax0 = 0, ax1 = 0;
+    ox_attr_i(c0, "axis", &ax0);
+    ox_attr_i(c1, "axis", &ax1);
+    if (ax0 != 1 || ax1 != 1) return 0;
+    Entry *ec = ox_map_find(x, m0->inputs[0]);
+    Entry *eo = ox_map_find(x, m0->inputs[1]);
+    Entry *es = ox_map_find(x, m1->inputs[1]);
+    if (!ec || !eo || !es || !ec->t || !eo->t || !es->t ||
+        !ec->t->data || !eo->t->data || !es->t->data)
+        return 0;
+    const OtTensor *t0 = ec->t, *t1 = eo->t, *t2 = es->t;
+    if (t0->dtype != ONNX_FLOAT || t1->dtype != ONNX_FLOAT ||
+        t2->dtype != ONNX_FLOAT)
+        return 0;
+    if (t0->ndim != 3 || t0->dim[0] != 1 || t1->ndim != 3 ||
+        t2->ndim != 3)
+        return 0;
+    for (int i = 0; i < 3; i++)
+        if (t1->dim[i] != t0->dim[i] || t2->dim[i] != t0->dim[i])
+            return 0;
+    if (t0->dim[1] < 3 || t0->dim[1] > 0x7fffffff ||
+        t0->dim[2] <= 0 || t0->dim[2] > 0x7fffffff)
+        return 0;
+    return 1;
+}
+
+int ox_exec_cmplxcat(OnnxExec *x, const OnnxNode *const *ns,
+                     char *err, size_t cap) {
+    const OnnxNode *m0 = ns[0], *m1 = ns[1], *c0 = ns[4], *c1 = ns[8];
+    const OtTensor *cl = ox_map_find(x, m0->inputs[0])->t;
+    const OtTensor *co = ox_map_find(x, m0->inputs[1])->t;
+    const OtTensor *si = ox_map_find(x, m1->inputs[1])->t;
+    int rows = (int)cl->dim[1], cols = (int)cl->dim[2];
+    int out_rows = 2 * rows - 2;
+    int64_t od[3] = { 1, out_rows, cols };
+    (void)c0; (void)c1;
+    OtTensor *o0 = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    OtTensor *o1 = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    if (!o0 || !o1) {
+        if (o0) ox_ot_release(o0);
+        if (o1) ox_ot_release(o1);
+        return ox_fail(err, cap, "out of memory");
+    }
+    int nt = ((size_t)rows * (size_t)cols >= 65536 && par_threads() > 1)
+                 ? par_threads() : 1;
+    CmplxCatJob j = { .c = (const float *)cl->data,
+                      .co = (const float *)co->data,
+                      .si = (const float *)si->data,
+                      .re0 = (float *)o0->data, .im0 = (float *)o1->data,
+                      .re1 = (float *)o0->data, .im1 = (float *)o1->data,
+                      .rows = rows, .cols = cols, .out_rows = out_rows,
+                      .row_chunk = (rows + nt - 1) / nt };
+    par_run(nt, cmplxcat_worker, &j);
+    if (ox_map_put(x, c0->outputs[0], o0)) {
+        ox_ot_release(o0);
+        ox_ot_release(o1);
+        return ox_fail(err, cap, "out of memory");
+    }
+    if (ox_map_put(x, c1->outputs[0], o1)) {
+        ox_ot_release(o1);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 // ---- unary ----------------------------------------------------------------
 
 

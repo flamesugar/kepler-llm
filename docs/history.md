@@ -4,6 +4,16 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн iSTFT-цепочки комплексного зеркала (9 узлов)
+
+- `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: цепочка Mul(clamp·cos)→
+  Mul(clamp·sin)→Slice→Slice(reverse)→Concat→Slice→Slice(reverse)→Neg→
+  Concat исполняется одним AVX-проходом `ox_exec_cmplxcat`: прямо пишутся
+  два буфера `[1,2R-2,F]` (прямые и зеркальные отсчёты с инверсией знака
+  мнимой части), без шести промежуточных тензоров; узел 216: ~6,0→~1,7 мс.
+- Waveform побитово совпадает; `make test-fast` 70/70, `test_onnx_exec`,
+  строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн цепочки RMSNorm (9 узлов)
 
 - `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: ReduceMean→Sub→Pow(2)→
