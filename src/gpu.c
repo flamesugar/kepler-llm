@@ -299,7 +299,7 @@ int gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q) {
 // Per-format launch config. Measured on GT 740M (2 SM) after the unroll work:
 // every K-quant prefers 4 rows/warp; only Q8_0 gains from 8 (its 8-bit body is
 // short enough to hide behind more independent rows).
-static int g_R[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 8, [QF_F32] = 2 };
+static int g_R[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 2 };
 static int g_W[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 4 };
 // Batched kernels can need a different tile than the single-row one: Q8 uses
 // R=8, but B=4 with R=8 needs 292 registers on sm_30. The B=4 Q8 kernel is

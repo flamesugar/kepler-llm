@@ -79,6 +79,21 @@ SSC = 4 if HASMIN else 2
 # Accumulation order matches the legacy body so greedy outputs stay bit-exact.
 # Set KLLM_SWAR=0 to emit the legacy nibble unpack for A/B comparison.
 SWAR = NIBFMT and R <= 4 and os.environ.get("KLLM_SWAR", "1") == "1"
+# Pure-LOP + FP32 magic-bias zero-I2F unpack for Q8_0 / Q6_K / Q5_K / Q4_K.
+# On Kepler (sm_30), each SMX has 192 FP32 + 160 LOP units but only 32
+# shift/bfe/I2F units. Moving weight unpack off the slow pipe cuts Q8_0/Q6_K
+# from 15 slow ops/u32 to 1 (shr 16), and Q5_K/Q4_K from 11 to 1, while
+# staying 100% bit-exact for every integer weight value.
+# Set KLLM_GEMV_LOP=0 to fall back to the legacy bfe/I2F path for A/B.
+LOP_FAST = (
+    FMT in ("q8", "q6k", "q5k", "q4k")
+    and R <= 8
+    and os.environ.get("KLLM_GEMV_LOP", "1") == "1"
+)
+# Hardware cvt.f32.f16 for scale decode (matches gemm_tile/ptx.py and gen_q4_soa.py,
+# default 1: +8% on Q8_0 / +10% on Q4_K). Set KLLM_GEMV_CVTF16=0 to emit the
+# software integer decode_half fallback if targeting an older driver.
+USE_CVTF16 = os.environ.get("KLLM_GEMV_CVTF16", "1") == "1"
 # Cache hint on the weight loads. Weights are streamed once per token and never
 # re-read, so L1 is pure pollution; cg/cs let the L2 decide and keep L1 for x.
 # Q4_K benefits from .lu (+4%: 12.0 -> 12.5 GB/s) because its weight stream is
@@ -487,6 +502,345 @@ if SWAR:
         else:
             L.extend(NBODY)
         L.extend(ADV)
+    e("    bra LOOP;")
+    e("")
+# ---- Pure-LOP + FP32 magic-bias zero-I2F path (Q8/Q6K/Q5K/Q4K) ----------
+if LOP_FAST:
+    del L[MARK:]
+    e = L.append
+
+    def _dec_scale(eb, src, fdst):
+        if USE_CVTF16:
+            eb(f"    cvt.u16.u32 %h0, {src};")
+            eb(f"    cvt.f32.f16 {fdst}, %h0;")
+        else:
+            prev_e = globals().get("e")
+            globals()["e"] = eb
+            decode_half(src, fdst)
+            globals()["e"] = prev_e
+
+    if USE_CVTF16:
+        # Insert .reg .b16 %h<2>; right after .reg .pred %p<8>;
+        for idx, line in enumerate(L):
+            if ".reg .pred" in line:
+                L.insert(idx + 1, "    .reg .b16 %h<2>;")
+                break
+
+    for r in range(R):
+        e(f"    mov.f32 %f{r}, 0f00000000;")
+        if HASMIN:
+            e(f"    mov.f32 %f{72 + r}, 0f00000000;")
+
+    SLDFMT = "u32" if HASMIN else "u16"
+    GRP = min(R, 4)
+    QW = [f"%r{16 + i}" for i in range(GRP)]
+    SW = [f"%r{16 + GRP + i}" for i in range(GRP)]
+
+    NBODY = []
+    eb = NBODY.append
+    if NIBFMT:
+        eb("    ld.global.v4.f32 {%f16,%f17,%f18,%f19}, [%rd20];")
+        eb("    ld.global.v4.f32 {%f20,%f21,%f22,%f23}, [%rd20+64];")
+        eb("    add.f32 %f32, %f16, %f17;")
+        eb("    add.f32 %f33, %f18, %f19;")
+        eb("    add.f32 %f34, %f20, %f21;")
+        eb("    add.f32 %f35, %f22, %f23;")
+        eb("    add.f32 %f32, %f32, %f33;")
+        eb("    add.f32 %f34, %f34, %f35;")
+        eb("    add.f32 %f32, %f32, %f34;")
+    else:
+        eb("    ld.global.v4.f32 {%f16,%f17,%f18,%f19}, [%rd20];")
+        if HASMIN:
+            eb("    add.f32 %f32, %f16, %f17;")
+            eb("    add.f32 %f33, %f18, %f19;")
+            eb("    add.f32 %f32, %f32, %f33;")
+
+    for r0 in range(0, R, GRP):
+        cnt = min(GRP, R - r0)
+        # Hoist global weight + scale loads for MLP
+        for gi in range(cnt):
+            r = r0 + gi
+            eb(f"    ld.global{QMOD}.u32 {QW[gi]}, [%rd{64 + r}];")
+            eb(f"    ld.global.{SLDFMT} {SW[gi]}, [%rd{80 + r}];")
+        for gi in range(cnt):
+            r = r0 + gi
+            qw = QW[gi]
+            sw = SW[gi]
+            if HASMIN:
+                _dec_scale(eb, sw, "%f48")
+                eb(f"    shr.u32 %r44, {sw}, 16;")
+                _dec_scale(eb, "%r44", "%f49")
+            else:
+                _dec_scale(eb, sw, "%f48")
+
+            if FMT in ("q8", "q6k"):
+                # Signed i8 (-128..127): flip sign bit -> u8, single shr 16,
+                # pure LOP+FP32 magic bias (0 I2F, 1 slow-pipe op per 4 weights).
+                eb(f"    xor.b32 %r40, {qw}, 0x80808080;")
+                eb("    shr.u32 %r41, %r40, 16;")
+                eb("    and.b32 %r42, %r40, 0x000000ff;")
+                eb("    and.b32 %r43, %r40, 0x0000ff00;")
+                eb("    or.b32 %r42, %r42, 0x4b000000;")
+                eb("    or.b32 %r43, %r43, 0x47000000;")
+                eb("    mov.b32 %f24, %r42;")
+                eb("    mov.b32 %f25, %r43;")
+                eb("    sub.f32 %f24, %f24, 0f4b000080;")
+                eb("    sub.f32 %f25, %f25, 0f47008000;")
+                eb("    mul.f32 %f64, %f24, %f16;")
+                eb("    mul.f32 %f65, %f25, %f17;")
+                eb("    and.b32 %r42, %r41, 0x000000ff;")
+                eb("    and.b32 %r43, %r41, 0x0000ff00;")
+                eb("    or.b32 %r42, %r42, 0x4b000000;")
+                eb("    or.b32 %r43, %r43, 0x47000000;")
+                eb("    mov.b32 %f26, %r42;")
+                eb("    mov.b32 %f27, %r43;")
+                eb("    sub.f32 %f26, %f26, 0f4b000080;")
+                eb("    sub.f32 %f27, %f27, 0f47008000;")
+                eb("    fma.rn.f32 %f64, %f26, %f18, %f64;")
+                eb("    fma.rn.f32 %f65, %f27, %f19, %f65;")
+                eb("    add.f32 %f64, %f64, %f65;")
+                eb(f"    fma.rn.f32 %f{r}, %f48, %f64, %f{r};")
+            elif FMT == "q5k":
+                # Unsigned u5 (0..31): single shr 16, pure LOP+FP32 magic bias.
+                eb(f"    shr.u32 %r41, {qw}, 16;")
+                eb(f"    and.b32 %r42, {qw}, 0x000000ff;")
+                eb(f"    and.b32 %r43, {qw}, 0x0000ff00;")
+                eb("    or.b32 %r42, %r42, 0x4b000000;")
+                eb("    or.b32 %r43, %r43, 0x47000000;")
+                eb("    mov.b32 %f24, %r42;")
+                eb("    mov.b32 %f25, %r43;")
+                eb("    sub.f32 %f24, %f24, 0f4b000000;")
+                eb("    sub.f32 %f25, %f25, 0f47000000;")
+                eb("    mul.f32 %f64, %f24, %f16;")
+                eb("    mul.f32 %f65, %f25, %f17;")
+                eb("    and.b32 %r42, %r41, 0x000000ff;")
+                eb("    and.b32 %r43, %r41, 0x0000ff00;")
+                eb("    or.b32 %r42, %r42, 0x4b000000;")
+                eb("    or.b32 %r43, %r43, 0x47000000;")
+                eb("    mov.b32 %f26, %r42;")
+                eb("    mov.b32 %f27, %r43;")
+                eb("    sub.f32 %f26, %f26, 0f4b000000;")
+                eb("    sub.f32 %f27, %f27, 0f47000000;")
+                eb("    fma.rn.f32 %f64, %f26, %f18, %f64;")
+                eb("    fma.rn.f32 %f65, %f27, %f19, %f65;")
+                eb("    add.f32 %f64, %f64, %f65;")
+                eb(f"    fma.rn.f32 %f{r}, %f48, %f64, %f{r};")
+                eb(f"    fma.rn.f32 %f{72 + r}, %f49, %f32, %f{72 + r};")
+            elif FMT == "q4k":
+                # Unsigned u4 nibbles (0..15): single shr 16, pure LOP+FP32 magic bias.
+                eb(f"    shr.u32 %r41, {qw}, 16;")
+                # byte 0
+                eb(f"    and.b32 %r42, {qw}, 0x0000000f;")
+                eb(f"    and.b32 %r43, {qw}, 0x000000f0;")
+                eb("    or.b32 %r42, %r42, 0x4b000000;")
+                eb("    or.b32 %r43, %r43, 0x49000000;")
+                eb("    mov.b32 %f24, %r42; mov.b32 %f25, %r43;")
+                eb("    sub.f32 %f24, %f24, 0f4b000000;")
+                eb("    sub.f32 %f25, %f25, 0f49000000;")
+                eb("    mul.f32 %f64, %f24, %f16;")
+                eb("    mul.f32 %f65, %f25, %f20;")
+                # byte 1
+                eb(f"    and.b32 %r42, {qw}, 0x00000f00;")
+                eb(f"    and.b32 %r43, {qw}, 0x0000f000;")
+                eb("    or.b32 %r42, %r42, 0x47000000;")
+                eb("    or.b32 %r43, %r43, 0x45000000;")
+                eb("    mov.b32 %f24, %r42; mov.b32 %f25, %r43;")
+                eb("    sub.f32 %f24, %f24, 0f47000000;")
+                eb("    sub.f32 %f25, %f25, 0f45000000;")
+                eb("    fma.rn.f32 %f64, %f24, %f17, %f64;")
+                eb("    fma.rn.f32 %f65, %f25, %f21, %f65;")
+                # byte 2
+                eb("    and.b32 %r42, %r41, 0x0000000f;")
+                eb("    and.b32 %r43, %r41, 0x000000f0;")
+                eb("    or.b32 %r42, %r42, 0x4b000000;")
+                eb("    or.b32 %r43, %r43, 0x49000000;")
+                eb("    mov.b32 %f24, %r42; mov.b32 %f25, %r43;")
+                eb("    sub.f32 %f24, %f24, 0f4b000000;")
+                eb("    sub.f32 %f25, %f25, 0f49000000;")
+                eb("    fma.rn.f32 %f64, %f24, %f18, %f64;")
+                eb("    fma.rn.f32 %f65, %f25, %f22, %f65;")
+                # byte 3
+                eb("    and.b32 %r42, %r41, 0x00000f00;")
+                eb("    and.b32 %r43, %r41, 0x0000f000;")
+                eb("    or.b32 %r42, %r42, 0x47000000;")
+                eb("    or.b32 %r43, %r43, 0x45000000;")
+                eb("    mov.b32 %f24, %r42; mov.b32 %f25, %r43;")
+                eb("    sub.f32 %f24, %f24, 0f47000000;")
+                eb("    sub.f32 %f25, %f25, 0f45000000;")
+                eb("    fma.rn.f32 %f64, %f24, %f19, %f64;")
+                eb("    fma.rn.f32 %f65, %f25, %f23, %f65;")
+                eb("    add.f32 %f64, %f64, %f65;")
+                eb(f"    fma.rn.f32 %f{r}, %f48, %f64, %f{r};")
+                eb(f"    fma.rn.f32 %f{72 + r}, %f49, %f32, %f{72 + r};")
+
+    e("LOOP:")
+    e("    setp.ne.u32 %p2, %r9, 0;")
+    e("    @!%p2 bra REDUCE;")
+    for u in range(UNROLL):
+        if u:
+            e("    setp.eq.u32 %p3, %r9, 0;")
+            e("    @%p3 bra REDUCE;")
+        if u:
+            L.extend(re.sub(r"\b(LSUB|LDONE)(\d+)", rf"\g<1>\g<2>_{u}", line) for line in NBODY)
+        else:
+            L.extend(NBODY)
+        L.extend(ADV)
+    e("    bra LOOP;")
+    e("")
+# ---- Pure-LOP v2.u32 (8 B/lane) fast path for Q6_K / Q5_K ----------------
+# Each warp processes 256 values per iteration (32 lanes x 8 B = 256 B = 2 full
+# cache lines, 100% coalesced). Compared with the 4 B/lane path this halves the
+# number of scale loads, scale decodes, and loop iterations with zero repack
+# and zero extra VRAM. Requires K % 256 == 0 (guaranteed by Q6_K/Q5_K blocks).
+LOP_V2 = (
+    LOP_FAST
+    and FMT in ("q6k", "q5k")
+    and R <= 4
+    and os.environ.get("KLLM_GEMV_V2", "1") == "1"
+)
+if LOP_V2:
+    # Rebuild completely after .reg declarations
+    reg_end = next(i for i, ln in enumerate(L) if ln.startswith("    .reg .pred")) + 1
+    del L[reg_end:]
+    e = L.append
+    if USE_CVTF16:
+        e("    .reg .b16 %h<2>;")
+    e("")
+    e("    mov.u32 %r1, %ctaid.x;")
+    e("    mov.u32 %r2, %tid.x;")
+    e("    shr.u32 %r3, %r2, 5;")
+    e(f"    mad.lo.u32 %r4, %r1, {W}, %r3;")
+    e(f"    mul.lo.u32 %r4, %r4, {R};")
+    e("    ld.param.u32 %r5, [m];")
+    e("    ld.param.u32 %r7, [k];")
+    e("    setp.ge.u32 %p1, %r4, %r5;")
+    e("    @%p1 bra DONE;")
+    e("    and.b32 %r6, %r2, 31;")
+    e("    shr.u32 %r9, %r7, 8;")   # k / 256 iterations
+    if FMT == "q6k":
+        e("    shr.u32 %r11, %r6, 1;")  # grp 0..15 (16 vals/group, 2 lanes/group)
+        e("    and.b32 %r10, %r6, 1;")  # g   0..1  (8 vals/lane)
+        e("    shr.u32 %r22, %r7, 4;")  # nb16 = k / 16
+        e("    mul.wide.u32 %rd30, %r7, 1;")    # q row stride = k bytes
+        e("    mul.wide.u32 %rd31, %r22, 2;")   # s row stride = (k/16)*2 bytes
+        e("    mul.wide.u32 %rd10, %r6, 8;")    # lane * 8 bytes
+        e("    mul.wide.u32 %rd15, %r11, 2;")   # grp * 2 bytes
+        e("    mul.wide.u32 %rd21, %r6, 32;")   # lane * 8 floats = 32 bytes
+        S_STEP = 32
+    else:  # q5k
+        e("    shr.u32 %r11, %r6, 2;")  # br 0..7 (32 vals/block, 4 lanes/block)
+        e("    and.b32 %r10, %r6, 3;")  # g  0..3 (8 vals/lane)
+        e("    shr.u32 %r22, %r7, 5;")  # nb32 = k / 32
+        e("    mul.wide.u32 %rd30, %r7, 1;")    # q row stride = k bytes
+        e("    mul.wide.u32 %rd31, %r22, 4;")   # s/mn row stride = (k/32)*4 bytes
+        e("    mul.wide.u32 %rd10, %r6, 8;")    # lane * 8 bytes
+        e("    mul.wide.u32 %rd15, %r11, 4;")   # br * 4 bytes
+        e("    mul.wide.u32 %rd21, %r6, 32;")   # lane * 8 floats = 32 bytes
+        S_STEP = 32
+
+    e("    ld.param.u64 %rd8, [q_ptr];")
+    e("    cvt.u64.u32 %rd9, %r4;")
+    e("    mul.lo.s64 %rd9, %rd9, %rd30;")
+    e("    add.s64 %rd8, %rd8, %rd9;")
+    e("    add.s64 %rd8, %rd8, %rd10;")
+    e("    ld.param.u64 %rd12, [s_ptr];")
+    e("    cvt.u64.u32 %rd13, %r4;")
+    e("    mul.lo.s64 %rd13, %rd13, %rd31;")
+    e("    add.s64 %rd12, %rd12, %rd13;")
+    e("    add.s64 %rd12, %rd12, %rd15;")
+    e("    ld.param.u64 %rd20, [x_ptr];")
+    e("    add.s64 %rd20, %rd20, %rd21;")
+    for r in range(R):
+        if r == 0:
+            e("    mov.b64 %rd64, %rd8;")
+            e("    mov.b64 %rd80, %rd12;")
+        else:
+            e(f"    mul.lo.s64 %rd29, %rd30, {r};")
+            e(f"    add.s64 %rd{64 + r}, %rd8, %rd29;")
+            e(f"    mul.lo.s64 %rd29, %rd31, {r};")
+            e(f"    add.s64 %rd{80 + r}, %rd12, %rd29;")
+        e(f"    mov.f32 %f{r}, 0f00000000;")
+        if FMT == "q5k":
+            e(f"    mov.f32 %f{72 + r}, 0f00000000;")
+
+    SLDFMT = "u32" if FMT == "q5k" else "u16"
+    VBODY = []
+    eb = VBODY.append
+    eb("    ld.global.v4.f32 {%f16,%f17,%f18,%f19}, [%rd20];")
+    eb("    ld.global.v4.f32 {%f20,%f21,%f22,%f23}, [%rd20+16];")
+    if FMT == "q5k":
+        eb("    add.f32 %f32, %f16, %f17;")
+        eb("    add.f32 %f33, %f18, %f19;")
+        eb("    add.f32 %f34, %f20, %f21;")
+        eb("    add.f32 %f35, %f22, %f23;")
+        eb("    add.f32 %f32, %f32, %f33;")
+        eb("    add.f32 %f34, %f34, %f35;")
+        eb("    add.f32 %f32, %f32, %f34;")
+    # Hoist all R v2.u32 weight loads + scale loads for MLP
+    for r in range(R):
+        eb(f"    ld.global{QMOD}.v2.u32 {{%r{16 + 2 * r},%r{17 + 2 * r}}}, [%rd{64 + r}];")
+        eb(f"    ld.global.{SLDFMT} %r{24 + r}, [%rd{80 + r}];")
+    for r in range(R):
+        if FMT == "q5k":
+            _dec_scale(eb, f"%r{24 + r}", "%f48")
+            eb(f"    shr.u32 %r44, %r{24 + r}, 16;")
+            _dec_scale(eb, "%r44", "%f49")
+        else:
+            _dec_scale(eb, f"%r{24 + r}", "%f48")
+        sub0 = "0f4b000080" if FMT == "q6k" else "0f4b000000"
+        sub1 = "0f47008000" if FMT == "q6k" else "0f47000000"
+        for hi_idx, xf in ((0, (16, 17, 18, 19)), (1, (20, 21, 22, 23))):
+            qw = f"%r{16 + 2 * r + hi_idx}"
+            if FMT == "q6k":
+                eb(f"    xor.b32 %r40, {qw}, 0x80808080;")
+            else:
+                eb(f"    mov.u32 %r40, {qw};")
+            eb("    shr.u32 %r41, %r40, 16;")
+            eb("    and.b32 %r42, %r40, 0x000000ff;")
+            eb("    and.b32 %r43, %r40, 0x0000ff00;")
+            eb("    or.b32 %r42, %r42, 0x4b000000;")
+            eb("    or.b32 %r43, %r43, 0x47000000;")
+            eb("    mov.b32 %f24, %r42; mov.b32 %f25, %r43;")
+            eb(f"    sub.f32 %f24, %f24, {sub0};")
+            eb(f"    sub.f32 %f25, %f25, {sub1};")
+            if hi_idx == 0:
+                eb(f"    mul.f32 %f64, %f24, %f{xf[0]};")
+                eb(f"    mul.f32 %f65, %f25, %f{xf[1]};")
+            else:
+                eb(f"    fma.rn.f32 %f64, %f24, %f{xf[0]}, %f64;")
+                eb(f"    fma.rn.f32 %f65, %f25, %f{xf[1]}, %f65;")
+            eb("    and.b32 %r42, %r41, 0x000000ff;")
+            eb("    and.b32 %r43, %r41, 0x0000ff00;")
+            eb("    or.b32 %r42, %r42, 0x4b000000;")
+            eb("    or.b32 %r43, %r43, 0x47000000;")
+            eb("    mov.b32 %f26, %r42; mov.b32 %f27, %r43;")
+            eb(f"    sub.f32 %f26, %f26, {sub0};")
+            eb(f"    sub.f32 %f27, %f27, {sub1};")
+            eb(f"    fma.rn.f32 %f64, %f26, %f{xf[2]}, %f64;")
+            eb(f"    fma.rn.f32 %f65, %f27, %f{xf[3]}, %f65;")
+        eb("    add.f32 %f64, %f64, %f65;")
+        eb(f"    fma.rn.f32 %f{r}, %f48, %f64, %f{r};")
+        if FMT == "q5k":
+            eb(f"    fma.rn.f32 %f{72 + r}, %f49, %f32, %f{72 + r};")
+
+    VADV = []
+    for r in range(R):
+        VADV.append(f"    add.s64 %rd{64 + r}, %rd{64 + r}, 256;")
+        VADV.append(f"    add.s64 %rd{80 + r}, %rd{80 + r}, {S_STEP};")
+    VADV.append("    add.s64 %rd20, %rd20, 1024;")
+    VADV.append("    add.u32 %r9, %r9, -1;")
+
+    e("LOOP:")
+    e("    setp.ne.u32 %p2, %r9, 0;")
+    e("    @!%p2 bra REDUCE;")
+    for u in range(2):
+        if u:
+            e("    setp.eq.u32 %p3, %r9, 0;")
+            e("    @%p3 bra REDUCE;")
+            L.extend(re.sub(r"\b(LSUB|LDONE)(\d+)", rf"\g<1>\g<2>_{u}", line) for line in VBODY)
+        else:
+            L.extend(VBODY)
+        L.extend(VADV)
     e("    bra LOOP;")
     e("")
 # ---- reduce + store ------------------------------------------------------
