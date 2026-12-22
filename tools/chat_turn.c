@@ -14,7 +14,7 @@
 #include <signal.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.4.0"
+#define KEPLER_VERSION "0.4.1"
 #endif
 
 int gen_esc_poll(Chat *c) {

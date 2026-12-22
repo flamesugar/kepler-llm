@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.4.0"
+#define KEPLER_VERSION "0.4.1"
 #endif
 
 // ---- saved sessions: /sessions and /resume -------------------------------

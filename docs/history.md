@@ -4,6 +4,24 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — v0.4.1: Silero TTS и ускоренный CPU-синтез речи
+
+- Собран **v0.4.1**: основной TTS — нативный Silero v5.6 Russian (4 графа,
+  48 кГц, 5 голосов, ударения/ё/омографы, словарь n-грамм в комплекте),
+  пакет `kepler voice pull silero-v5-6-ru` с проверкой размеров и SHA-256.
+  Это продолжение v0.4.0: в релиз вошли интеграция Silero, улучшения
+  захвата микрофона/wake word/early endpoint, веб-настройки планировщика и
+  серия оптимизаций CPU-исполнителя ONNX (GEMM, Conv1d/im2col, AVX
+  elementwise/unary/transpose/Col2Im, фьюжны GELU/RMSNorm/iSTFT/DFT/
+  ScaleTrAdd).
+- Скорость на i3-3217U: фраза 3,46 с синтезируется за ~0,36–0,38 с
+  (RTF ~0,11), фраза 10,99 с — за ~1,15–1,20 с; относительно первых
+  замеров после интеграции Silero (RTF ~2,45) синтез быстрее ~22–23×,
+  вокодер ~25×, acoustic ~18×. Waveform побитово совпадает с эталоном.
+- Проверка: `make test-fast` 70/70, `make release-tarball`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`; архив и метаданные
+  показывают версию `0.4.1`.
+
 ## 2026-12-22 — Scale+Transpose+Add слиты в один проход остаточных блоков
 
 - `src/onnx_exec_cpu_shape.c`, `src/onnx_exec.c`, `src/onnx_exec_internal.h`:
