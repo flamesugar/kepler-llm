@@ -515,9 +515,10 @@ int main(int argc, char **argv) {
                     : (c.cfg.hands_free ? 1
                     : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))))));
     // The full-screen interactive chat always opens first and lets a worker
-    // thread open the model; non-TTY, one-shot, voice and hands-free paths
-    // keep the synchronous startup below.
-    int async_tui = interactive && !session_worker && !mic_on && !c.cfg.hands_free &&
+    // thread open the model; non-TTY, one-shot and voice paths keep the
+    // synchronous startup below. Hands-free uses the async TUI too, so the
+    // keyboard and settings stay live while the microphone listens.
+    int async_tui = interactive && !session_worker && !mic_on &&
                     !image_path && !want_json && !want_quiet &&
                     isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
     c.kc = kc;

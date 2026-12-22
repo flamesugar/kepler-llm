@@ -685,6 +685,7 @@ char *read_message_tty(Chat *c, const char *prompt) {
             if (hit == CUI_HIT_SETTINGS) {
                 if (ui_on()) cui_select_clear(g_cui);
                 open_settings(c);
+                if (c->async) chat_hands_free_sync(c);
             } else if (hit == CUI_HIT_UPDATE) {
                 update_command(c, 0, 1);
             } else if (hit == CUI_HIT_CARD) {
@@ -764,6 +765,18 @@ char *read_message_tty(Chat *c, const char *prompt) {
             continue;
         }
         if (r == -2) {                       // Ctrl-C while editing: drop line
+            if (c->async && c->cfg.hands_free) {
+                // In hands-free Ctrl+C leaves voice mode (stops listening,
+                // speech and a running turn) and returns to the text prompt.
+                c->cfg.hands_free = 0;
+                chat_hands_free_stop(c);
+                if (chat_async_turn_busy(c)) chat_async_cancel(c);
+                chat_speak_stop();
+                g_intr = 0;
+                chat_log("[hands-free: off]\n");
+                input_drop_line(&e, &pal, &dict_parts);
+                continue;
+            }
             if (chat_async_busy(c)) {
                 if (chat_async_turn_busy(c)) {
                     chat_async_cancel(c);

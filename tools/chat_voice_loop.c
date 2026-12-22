@@ -629,3 +629,339 @@ int chat_hands_free_loop(Chat *c) {
     c->cfg.hands_free = 0;
     return 0;
 }
+
+// ---- responsive background hands-free loop --------------------------------
+// The async TUI main thread keeps the keyboard, slash commands, /settings and
+// /model live. This background thread only captures and transcribes speech;
+// the main thread synchronizes worker/TTS state, drains the spoken-request
+// queue and submits requests to the chat worker.
+
+#define HF_BG_QUEUE 16
+static pthread_mutex_t g_hfbg_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_hfbg_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_hfbg_thread;
+static int g_hfbg_on, g_hfbg_stop, g_hfbg_failed;
+static int g_hfbg_allow_idle, g_hfbg_allow_barge, g_hfbg_skip_barge;
+static ChatConfig g_hfbg_cfg;
+static char *g_hfbg_q[HF_BG_QUEUE];
+static int g_hfbg_qn;
+
+static int hfbg_ru(const ChatConfig *cfg) {
+    return cfg && cfg->lang[0] && !strcmp(cfg->lang, "ru");
+}
+
+static int hfbg_stop_idle(void *ctx) {
+    (void)ctx;
+    pthread_mutex_lock(&g_hfbg_m);
+    int stop = g_hfbg_stop || !g_hfbg_allow_idle;
+    pthread_mutex_unlock(&g_hfbg_m);
+    return stop;
+}
+
+static int hfbg_stop_barge(void *ctx) {
+    HfBarge *b = ctx;
+    pthread_mutex_lock(&g_hfbg_m);
+    // Once the wake word fired, let the phrase finish even though TTS has
+    // stopped and the main thread has already cleared allow_barge.
+    int stop = g_hfbg_stop ||
+               (!b->woken && (!g_hfbg_allow_barge || !hf_speak_busy_fn()));
+    pthread_mutex_unlock(&g_hfbg_m);
+    return stop;
+}
+
+static void hfbg_push(const char *text) {
+    if (!text || !*text) return;
+    char *copy = strdup(text);
+    if (!copy) return;
+    pthread_mutex_lock(&g_hfbg_m);
+    if (g_hfbg_qn < HF_BG_QUEUE) g_hfbg_q[g_hfbg_qn++] = copy;
+    else free(copy);
+    pthread_cond_broadcast(&g_hfbg_cv);
+    pthread_mutex_unlock(&g_hfbg_m);
+}
+
+static char *hfbg_pop(void) {
+    char *s = NULL;
+    pthread_mutex_lock(&g_hfbg_m);
+    if (g_hfbg_qn > 0) {
+        s = g_hfbg_q[0];
+        memmove(g_hfbg_q, g_hfbg_q + 1, sizeof *g_hfbg_q * (size_t)(g_hfbg_qn - 1));
+        g_hfbg_qn--;
+    }
+    pthread_mutex_unlock(&g_hfbg_m);
+    return s;
+}
+
+static int hfbg_hard_stopped(void) {
+    pthread_mutex_lock(&g_hfbg_m);
+    int stop = g_hfbg_stop;
+    pthread_mutex_unlock(&g_hfbg_m);
+    return stop;
+}
+
+static int hfbg_idle_allowed(void) {
+    pthread_mutex_lock(&g_hfbg_m);
+    int ok = !g_hfbg_stop && g_hfbg_allow_idle;
+    pthread_mutex_unlock(&g_hfbg_m);
+    return ok;
+}
+
+static int hfbg_barge_allowed(void) {
+    pthread_mutex_lock(&g_hfbg_m);
+    int ok = !g_hfbg_stop && g_hfbg_allow_barge && !g_hfbg_skip_barge;
+    pthread_mutex_unlock(&g_hfbg_m);
+    return ok;
+}
+
+static void *hfbg_thread_fn(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_hfbg_m);
+        while (!g_hfbg_stop && g_hfbg_qn == 0) {
+            if (g_hfbg_allow_idle || !g_hfbg_allow_barge) g_hfbg_skip_barge = 0;
+            int idle = g_hfbg_allow_idle;
+            int barge = !idle && g_hfbg_allow_barge && !g_hfbg_skip_barge;
+            if (idle || barge) break;
+            pthread_cond_wait(&g_hfbg_cv, &g_hfbg_m);
+        }
+        if (g_hfbg_stop) {
+            pthread_mutex_unlock(&g_hfbg_m);
+            break;
+        }
+        int queued = g_hfbg_qn > 0;
+        int idle = !queued && g_hfbg_allow_idle;
+        int barge = !queued && !idle && g_hfbg_allow_barge && !g_hfbg_skip_barge;
+        ChatConfig cfg = g_hfbg_cfg;
+        pthread_mutex_unlock(&g_hfbg_m);
+        if (queued) {
+            // Wait for the main thread to dispatch the pending phrase so a
+            // new capture cannot overlap its turn or playback.
+            struct timespec ts = { 0, 20 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        int ru = hfbg_ru(&cfg);
+        int failed = 0, wake_missed = 0;
+        char *heard = NULL;
+        if (barge) {
+            HfBarge b = {0};
+            heard = chat_voice_listen_wake_ex(20000, &cfg, hfbg_stop_barge, &b,
+                                              &failed, &wake_missed,
+                                              hf_barge_wake, &b,
+                                              hf_voice_partial, NULL);
+            ui_voice_hint(NULL);
+            if (hfbg_hard_stopped()) { free(heard); break; }
+            // Playback ending or the main thread pausing barge-in ends the
+            // capture normally; that is not a microphone failure.
+            int still = hfbg_barge_allowed();
+            if (!b.woken && !still) { free(heard); continue; }
+            if (failed) {
+                free(heard);
+                if (b.woken || !still) continue;
+                pthread_mutex_lock(&g_hfbg_m);
+                g_hfbg_skip_barge = 1;
+                pthread_mutex_unlock(&g_hfbg_m);
+                chat_log(ru ? "[hands-free: микрофон недоступен во время озвучки; "
+                              "barge-in выключен до конца ответа]\n"
+                            : "[hands-free: microphone unavailable during playback; "
+                              "barge-in off for the rest of this reply]\n");
+                continue;
+            }
+            if (heard && speech_wake_match(heard, cfg.wake_word)) {
+                hf_speak_stop_fn();
+                char *request = speech_wake_strip(heard, cfg.wake_word);
+                if (request) hfbg_push(request);
+                free(request);
+            }
+            free(heard);
+            continue;
+        }
+        if (!idle) continue;
+
+        ui_voice_hint(ru ? "слушаю…" : "listening…");
+        HfWakeSig sig = {0};
+        heard = chat_voice_listen_wake_ex(20000, &cfg, hfbg_stop_idle, NULL,
+                                          &failed, &wake_missed,
+                                          hf_wake_signal, &sig,
+                                          hf_voice_partial, NULL);
+        ui_voice_hint(NULL);
+        if (hfbg_hard_stopped()) { free(heard); break; }
+        // A pause (turn/model/settings busy) stops capture early; discard its
+        // partial result and wait for the next idle window.
+        if (!hfbg_idle_allowed()) { free(heard); continue; }
+        if (failed) {
+            pthread_mutex_lock(&g_hfbg_m);
+            g_hfbg_failed = 1;
+            pthread_cond_broadcast(&g_hfbg_cv);
+            pthread_mutex_unlock(&g_hfbg_m);
+            free(heard);
+            break;
+        }
+        if (!heard) continue;
+        char *request = speech_wake_strip(heard, cfg.wake_word);
+        free(heard);
+        if (!request) continue;
+        if (!sig.fired) hf_wake_signal(&sig);
+        hfbg_push(request);
+        free(request);
+    }
+    return NULL;
+}
+
+static void hfbg_dispatch(Chat *c, char *request) {
+    const int ru = hf_ru(c);
+    int cmd = speech_voice_command(request);
+    if (cmd == 1) {
+        hf_speak_stop_fn();
+        chat_log(ru ? "[hands-free: остановлено; слушаю дальше]\n"
+                    : "[hands-free: stopped; still listening]\n");
+        return;
+    }
+    if (cmd == 2) {
+        chat_log(ru ? "[hands-free: голосом режим не выключаю; для выхода "
+                      "нажмите Ctrl+C в терминале или /hands-free off]\n"
+                    : "[hands-free: voice cannot leave the mode; press "
+                      "Ctrl+C in the terminal or /hands-free off]\n");
+        return;
+    }
+    if (cmd == 3) {
+        const char *answer = last_answer(c);
+        if (answer && *answer) {
+            chat_log(ru ? "[hands-free: повторяю]\n"
+                        : "[hands-free: repeating]\n");
+            hf_speak_play_fn(&c->cfg, answer);
+        } else {
+            chat_log(ru ? "[hands-free: нечего повторять]\n"
+                        : "[hands-free: nothing to repeat]\n");
+        }
+        return;
+    }
+    if (cmd == 4) {
+        c->cfg.hands_free = 1;
+        const char *msg = ru ? "Голосовой режим включён, слушаю."
+                             : "Hands-free mode is on, listening.";
+        chat_log(ru ? "[hands-free: голосовой режим включён]\n"
+                    : "[hands-free: hands-free mode on]\n");
+        if (c->cfg.speak) hf_speak_play_fn(&c->cfg, msg);
+        return;
+    }
+    if (!ui_on())
+        chat_log(ru ? "[hands-free: «%s»]\n" : "[hands-free: \"%s\"]\n", request);
+    char *sched_reply = NULL;
+    if (hf_schedule_run(c, request, &sched_reply)) {
+        if (ui_on()) ui_user_message(request);
+        if (sched_reply) {
+            chat_log("%s\n", sched_reply);
+            if (c->cfg.speak) hf_speak_play_fn(&c->cfg, sched_reply);
+            free(sched_reply);
+        }
+        return;
+    }
+    chat_async_submit(c, request);
+}
+
+void chat_hands_free_stop(Chat *c) {
+    (void)c;
+    pthread_mutex_lock(&g_hfbg_m);
+    int on = g_hfbg_on;
+    g_hfbg_stop = 1;
+    g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
+    g_hfbg_skip_barge = 0;
+    pthread_cond_broadcast(&g_hfbg_cv);
+    pthread_mutex_unlock(&g_hfbg_m);
+    if (!on) return;
+    pthread_join(g_hfbg_thread, NULL);
+    pthread_mutex_lock(&g_hfbg_m);
+    g_hfbg_on = 0;
+    g_hfbg_stop = 0;
+    g_hfbg_failed = 0;
+    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+    g_hfbg_qn = 0;
+    pthread_mutex_unlock(&g_hfbg_m);
+    ui_voice_hint(NULL);
+}
+
+void chat_hands_free_sync(Chat *c) {
+    if (!c) return;
+    if (!c->cfg.hands_free) {
+        chat_hands_free_stop(c);
+        return;
+    }
+    if (!c->async) return;   // non-TTY/synchronous fallback uses the old loop
+    if (!c->cfg.speak) c->cfg.speak = 1;
+    if (!c->cfg.speak_auto) c->cfg.speak_auto = 1;
+
+    ChatConfig snap = c->cfg;
+
+    int started = 0;
+    pthread_mutex_lock(&g_hfbg_m);
+    if (!g_hfbg_on) {
+        g_hfbg_stop = 0;
+        g_hfbg_failed = 0;
+        g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
+        g_hfbg_skip_barge = 0;
+        for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+        g_hfbg_qn = 0;
+        g_hfbg_cfg = snap;
+        if (pthread_create(&g_hfbg_thread, NULL, hfbg_thread_fn, NULL) == 0) {
+            g_hfbg_on = 1;
+            started = 1;
+        }
+    } else {
+        g_hfbg_cfg = snap;
+    }
+    int failed = g_hfbg_failed;
+    pthread_mutex_unlock(&g_hfbg_m);
+
+    if (!g_hfbg_on) return;
+    const int ru = hfbg_ru(&snap);
+    if (started) {
+        chat_log(ru ? "[hands-free: слушаю; скажите «стоп», чтобы прервать ответ; "
+                      "Ctrl+C — выйти из голосового режима]\n"
+                    : "[hands-free: listening; say \"stop\" to interrupt a reply; "
+                      "press Ctrl+C to leave voice mode]\n");
+        if (snap.wake_word[0])
+            chat_log(ru ? "[hands-free: wake word «%s»]\n"
+                        : "[hands-free: wake word \"%s\"]\n", snap.wake_word);
+        else
+            chat_log(ru ? "[hands-free: можно говорить без обращения]\n"
+                        : "[hands-free: no wake word, any speech is a request]\n");
+        if (snap.barge_in) {
+            if (!snap.wake_word[0])
+                chat_log(ru ? "[hands-free: barge-in требует слово вызова; выключен]\n"
+                            : "[hands-free: barge-in needs a wake word; disabled]\n");
+            else
+                chat_log(ru ? "[hands-free: barge-in по слову «%s»]\n"
+                            : "[hands-free: barge-in on wake word \"%s\"]\n",
+                         snap.wake_word);
+        }
+    }
+    if (failed) {
+        chat_log(ru ? "[hands-free: микрофон или распознаватель недоступен; "
+                      "режим выключен]\n"
+                    : "[hands-free: microphone or recogniser unavailable; "
+                      "mode off]\n");
+        c->cfg.hands_free = 0;
+        chat_hands_free_stop(c);
+        return;
+    }
+
+    int busy = chat_async_busy(c);
+    int speaking = chat_speak_busy();
+    if (!busy) {
+        char *request = hfbg_pop();
+        if (request) {
+            hfbg_dispatch(c, request);
+            free(request);
+            busy = chat_async_busy(c);
+            speaking = chat_speak_busy();
+        }
+    }
+    int allow_idle = !busy && !speaking;
+    int allow_barge = !busy && speaking && snap.barge_in && snap.wake_word[0];
+    pthread_mutex_lock(&g_hfbg_m);
+    g_hfbg_allow_idle = allow_idle;
+    g_hfbg_allow_barge = allow_barge;
+    pthread_cond_broadcast(&g_hfbg_cv);
+    pthread_mutex_unlock(&g_hfbg_m);
+}

@@ -723,6 +723,11 @@ void model_short_name(const char *path, char *out, size_t cap) {
 // keeps the synchronous model setup (no worker thread). Tab tracking must
 // not depend on the worker: otherwise hands-free sessions showed no tabs at
 // all and every run looked like a separate anonymous chat.
+static Chat *g_repl_idle_chat;
+static void repl_idle_hook(void) {
+    if (g_repl_idle_chat) chat_hands_free_sync(g_repl_idle_chat);
+}
+
 static int repl_tabs_ui(const Chat *c) {
     if (!c || !c->cfg.log) return 0;
     if (c->async_tui) return 1;
@@ -799,8 +804,14 @@ void repl(Chat *c) {
         chat_log("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
                chat_backend(c), chat_ctx(c), mode_name(c->mode));
     }
+    if (c->async && tty && !g_tui_idle) {
+        g_repl_idle_chat = c;
+        g_tui_idle = repl_idle_hook;
+    }
+    if (c->async && c->cfg.hands_free) chat_hands_free_sync(c);
     for (;;) {
-        if (c->cfg.hands_free) {
+        if (c->async) chat_hands_free_sync(c);
+        if (c->cfg.hands_free && !c->async) {
             int ex = chat_hands_free_loop(c);
             if (ex) break;
             if (!tty) chat_log("\n");
@@ -837,6 +848,8 @@ void repl(Chat *c) {
         g_intr = 0;
         free(line);
     }
+    chat_hands_free_stop(c);
+    if (g_tui_idle == repl_idle_hook) { g_tui_idle = NULL; g_repl_idle_chat = NULL; }
     if (c->async) chat_async_stop(c);
     // Throttled saves leave the newest turns unsnapshotted; a clean exit is
     // the best moment to write the final state. A no-op when nothing changed.

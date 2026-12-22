@@ -163,6 +163,12 @@ char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
 // Returns 1 when the user asked to leave the session by voice, 0 when
 // hands-free was switched off.
 int chat_hands_free_loop(Chat *c);
+// Responsive async-TUI hands-free: the main thread keeps owning the keyboard
+// and the chat worker while a background thread listens and queues spoken
+// requests. sync starts/stops the thread and dispatches its queue from the
+// main thread; stop joins it (for shutdown or leaving voice mode).
+void chat_hands_free_sync(Chat *c);
+void chat_hands_free_stop(Chat *c);
 
 // Live dictation preview in the input line (tools/chat_voice_preview.c):
 // begin snapshots the current line, show() renders base+partial in the UI

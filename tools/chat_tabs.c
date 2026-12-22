@@ -36,6 +36,7 @@ static void journal_path(Chat *c, char *out, size_t cap) {
 static void tabs_idle_hook(void) {
     Chat *c = g_tabs_chat;
     if (!c) return;
+    chat_hands_free_sync(c);
     session_runtime_tick();
     chat_tabs_update(c);
 }

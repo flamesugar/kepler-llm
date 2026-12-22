@@ -9,6 +9,7 @@
 #include "chat_internal.h"
 #include "audio_capture.h"
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,31 @@ void run_turn(Chat *c, const char *line) {
         g_intr = 1;   // simulate Ctrl+C after this turn
 }
 
-void ui_voice_hint(const char *text) { (void)text; }
+static pthread_mutex_t g_hint_m = PTHREAD_MUTEX_INITIALIZER;
+static char g_last_hint[160];
+void ui_voice_hint(const char *text) {
+    pthread_mutex_lock(&g_hint_m);
+    snprintf(g_last_hint, sizeof g_last_hint, "%s", text ? text : "");
+    pthread_mutex_unlock(&g_hint_m);
+}
+static int hint_contains(const char *needle) {
+    pthread_mutex_lock(&g_hint_m);
+    int ok = strstr(g_last_hint, needle) != NULL;
+    pthread_mutex_unlock(&g_hint_m);
+    return ok;
+}
+static void sleep_ms(int ms) {
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+static int wait_hint(const char *needle, int present, int ms) {
+    for (int i = 0; i < ms / 10; i++) {
+        int has = hint_contains(needle);
+        if (present ? has : !has) return 1;
+        sleep_ms(10);
+    }
+    return 0;
+}
 static int fake_ui_on;
 int ui_on(void) { return fake_ui_on; }
 void ui_user_message(const char *s) { (void)s; }
@@ -282,6 +307,73 @@ int main(void) {
     check(ex == 0 && run_turn_calls == 0 && !c.cfg.hands_free,
           "loop: capture failure disables hands-free instead of looping");
     setenv("PATH", newpath, 1);
+
+    // Responsive async TUI path: the background voice thread must pause on
+    // turn/model/settings busy and abort cleanly on stop without reporting a
+    // microphone failure (which would disable hands-free).
+    char slowbin[PATH_MAX];
+    snprintf(slowbin, sizeof slowbin, "%s/slowbin", dir);
+    mkdir(slowbin, 0755);
+    char slowarec[PATH_MAX];
+    snprintf(slowarec, sizeof slowarec, "%s/arecord", slowbin);
+    const char *slow_script =
+        "#!/bin/sh\n"
+        "while :; do /bin/dd if=/dev/zero bs=640 count=1 2>/dev/null; /bin/sleep 0.02; done\n";
+    check(write_file(slowarec, slow_script, strlen(slow_script), 1) == 0,
+          "async hands-free: slow fake capture written");
+    char slowpath[PATH_MAX + 4096];
+    snprintf(slowpath, sizeof slowpath, "%s:%s", slowbin, newpath);
+    setenv("PATH", slowpath, 1);
+    ChatConfig bgcfg = cfg;
+    bgcfg.wake_word[0] = 0;
+    snprintf(bgcfg.lang, sizeof bgcfg.lang, "en");
+    pthread_mutex_lock(&g_hfbg_m);
+    g_hfbg_stop = 0;
+    g_hfbg_failed = 0;
+    g_hfbg_allow_idle = 1;
+    g_hfbg_allow_barge = 0;
+    g_hfbg_skip_barge = 0;
+    g_hfbg_cfg = bgcfg;
+    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+    g_hfbg_qn = 0;
+    pthread_mutex_unlock(&g_hfbg_m);
+    ui_voice_hint(NULL);
+    pthread_t bgth;
+    int bgstarted = pthread_create(&bgth, NULL, hfbg_thread_fn, NULL) == 0;
+    check(bgstarted && wait_hint("listening", 1, 2000),
+          "async hands-free: background listener starts");
+    pthread_mutex_lock(&g_hfbg_m);
+    g_hfbg_allow_idle = 0;
+    pthread_cond_broadcast(&g_hfbg_cv);
+    pthread_mutex_unlock(&g_hfbg_m);
+    check(wait_hint("listening", 0, 2000),
+          "async hands-free: busy main thread pauses listening");
+    sleep_ms(120);
+    pthread_mutex_lock(&g_hfbg_m);
+    int bgpaused_q = g_hfbg_qn, bgpaused_fail = g_hfbg_failed;
+    g_hfbg_allow_idle = 1;
+    pthread_cond_broadcast(&g_hfbg_cv);
+    pthread_mutex_unlock(&g_hfbg_m);
+    check(!bgpaused_q && !bgpaused_fail &&
+          wait_hint("listening", 1, 2000),
+          "async hands-free: pause is not a failure and resumes after busy");
+    pthread_mutex_lock(&g_hfbg_m);
+    g_hfbg_stop = 1;
+    g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
+    pthread_cond_broadcast(&g_hfbg_cv);
+    pthread_mutex_unlock(&g_hfbg_m);
+    if (bgstarted) pthread_join(bgth, NULL);
+    pthread_mutex_lock(&g_hfbg_m);
+    check(!g_hfbg_failed,
+          "async hands-free: aborting listen does not disable hands-free");
+    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+    g_hfbg_qn = 0;
+    g_hfbg_stop = 0;
+    g_hfbg_failed = 0;
+    pthread_mutex_unlock(&g_hfbg_m);
+    setenv("PATH", newpath, 1);
+    unlink(slowarec);
+    rmdir(slowbin);
 
     // Spoken scheduler commands: parser execution, store updates, errors and
     // the end-to-end hands-free path.
