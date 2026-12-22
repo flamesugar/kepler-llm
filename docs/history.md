@@ -4,6 +4,18 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн цепочки RMSNorm (9 узлов)
+
+- `src/onnx_exec_cpu.c`, `src/onnx_exec.c`: ReduceMean→Sub→Pow(2)→
+  ReduceMean→Add(eps)→Sqrt→Div→Mul(weight)→Add(bias) над `[1,F,C]`
+  исполняется построчным проходом `ox_exec_rmsnorm9` с тем же порядком
+  суммирования (SSE2-пары double, как в ReduceMean) и теми же f32
+  округлениями; промежуточные тензоры (включая двойное использование
+  sub для Pow и Div) не создаются. В вокодере 10 цепочек: ~8,5→~2,1 мс;
+  в acoustic-графе цепочки также ускоряются. Waveform побитово совпадает.
+  Проверки: `make test-fast` 70/70, `test_onnx_exec`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн Transpose→Split и Sub→Div→Transpose→Cast (iSTFT-хвост)
 
 - `src/onnx_exec_cpu_shape.c`, `src/onnx_exec.c`: `Transpose` [1,F,2H] с

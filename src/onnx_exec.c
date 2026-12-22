@@ -1279,6 +1279,64 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 continue;
             }
         }
+        // Fuse the nine-node RMSNorm chain (ReduceMean, Sub, Pow,
+        // ReduceMean, Add, Sqrt, Div, Mul, Add) into one row-wise pass.
+        if (!x->accel && !getenv("OX_DUMP") && i + 8 < x->range_last) {
+            const OnnxNode *rn[9];
+            int ok = 1;
+            for (int q = 0; q < 9; q++) rn[q] = &x->m->nodes[i + q];
+            for (int q = 0; q < 8 && ok; q++) {
+                if (!rn[q]->op_type || rn[q]->n_outputs < 1 ||
+                    !rn[q]->outputs[0] ||
+                    ox_map_find(x, rn[q]->outputs[0])) {
+                    ok = 0;
+                    break;
+                }
+                int internal = 0;
+                for (int a = 0; a < 9; a++)
+                    for (int b = 0; b < rn[a]->n_inputs; b++)
+                        if (rn[a]->inputs[b] &&
+                            !strcmp(rn[a]->inputs[b], rn[q]->outputs[0]))
+                            internal++;
+                if (internal == 0 ||
+                    planned_use_count(x, rn[q]->outputs[0]) != internal)
+                    ok = 0;
+            }
+            if (ok && ox_rmsnorm9_supported(x, rn)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = rn[8]->name ? strdup(rn[8]->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_rmsnorm9(x, rn, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (RMSNorm chain): %s",
+                                   i, msg);
+                for (int q = 0; q < 9; q++) release_inputs(x, rn[q]);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "RMSNormChain";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, rn[8]->name ? rn[8]->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 8;
+                continue;
+            }
+        }
         // Fuse Transpose -> Split(axis 1, two halves) for the iSTFT
         // tail: write the two split halves straight from the source
         // without materialising the full transposed matrix.

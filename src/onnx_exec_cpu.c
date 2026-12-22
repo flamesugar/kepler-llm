@@ -2168,6 +2168,203 @@ int ox_exec_gelu5(OnnxExec *x, const OnnxNode *n0, const OnnxNode *n2,
     return 0;
 }
 
+// ---- fused RMSNorm chain (9 nodes) -----------------------------------------
+
+typedef struct {
+    const float *x, *w, *b;
+    float *o;
+    int rows, cols, row_chunk;
+    float eps;
+} Rms9Job;
+
+static double rms9_row_sum(const float *row, size_t cnt, int square,
+                           float mean) {
+    size_t i = 0;
+    double sum;
+#ifdef EW_SSE2
+    __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+    if (square) {
+        const __m128 vm = _mm_set1_ps(mean);
+        for (; i + 4 <= cnt; i += 4) {
+            __m128 v = _mm_sub_ps(_mm_loadu_ps(row + i), vm);
+            v = _mm_mul_ps(v, v);
+            s0 = _mm_add_pd(s0, _mm_cvtps_pd(v));
+            s1 = _mm_add_pd(s1, _mm_cvtps_pd(_mm_movehl_ps(v, v)));
+        }
+    } else {
+        for (; i + 4 <= cnt; i += 4) {
+            __m128 v = _mm_loadu_ps(row + i);
+            s0 = _mm_add_pd(s0, _mm_cvtps_pd(v));
+            s1 = _mm_add_pd(s1, _mm_cvtps_pd(_mm_movehl_ps(v, v)));
+        }
+    }
+    s0 = _mm_add_pd(s0, s1);
+    double lane[2];
+    _mm_storeu_pd(lane, s0);
+    sum = lane[0] + lane[1];
+#else
+    sum = 0.0;
+#endif
+    for (; i < cnt; i++) {
+        if (square) {
+            float sub = row[i] - mean;
+            sum += (double)(sub * sub);
+        } else {
+            sum += row[i];
+        }
+    }
+    return sum;
+}
+
+static void rms9_worker(void *arg, int id) {
+    const Rms9Job *j = arg;
+    int lo = id * j->row_chunk;
+    int hi = lo + j->row_chunk;
+    if (hi > j->rows) hi = j->rows;
+    size_t cnt = (size_t)j->cols;
+    double dcnt = (double)(cnt ? cnt : 1);
+    __m128 vw, vb, vden, vmean;
+    (void)vw; (void)vb; (void)vden; (void)vmean;
+    for (int r = lo; r < hi; r++) {
+        const float *row = j->x + (size_t)r * cnt;
+        float *dst = j->o + (size_t)r * cnt;
+        float mean = (float)(rms9_row_sum(row, cnt, 0, 0.0f) / dcnt);
+        float var = (float)(rms9_row_sum(row, cnt, 1, mean) / dcnt);
+        float denom = sqrtf(var + j->eps);
+        size_t i = 0;
+#ifdef EW_SSE2
+        vmean = _mm_set1_ps(mean);
+        vden = _mm_set1_ps(denom);
+        for (; i + 4 <= cnt; i += 4) {
+            __m128 v = _mm_sub_ps(_mm_loadu_ps(row + i), vmean);
+            v = _mm_div_ps(v, vden);
+            vw = _mm_loadu_ps(j->w + i);
+            vb = _mm_loadu_ps(j->b + i);
+            v = _mm_add_ps(_mm_mul_ps(v, vw), vb);
+            _mm_storeu_ps(dst + i, v);
+        }
+#endif
+        for (; i < cnt; i++) {
+            float div = (row[i] - mean) / denom;
+            dst[i] = (float)((div * j->w[i]) + j->b[i]);
+        }
+    }
+}
+
+static int rms9_axes_last(const OnnxExec *x, const OnnxNode *n, int ndim) {
+    if (n->n_inputs < 2 || !n->inputs[1]) return 0;
+    Entry *e = ox_map_find(x, n->inputs[1]);
+    if (!e || !e->t || !e->t->data || e->t->dtype != ONNX_INT64 ||
+        e->t->nelem != 1)
+        return 0;
+    int64_t ax = ((const int64_t *)e->t->data)[0];
+    if (ax < 0) ax += ndim;
+    int64_t kd = 1;
+    ox_attr_i(n, "keepdims", &kd);
+    if (!kd) return 0;
+    return ax == ndim - 1;
+}
+
+static int rms9_vec_param(const OnnxExec *x, const OnnxNode *n,
+                          int input_idx, int cols, const float **out) {
+    const char *name = n->inputs[input_idx];
+    if (!name) return 0;
+    Entry *e = ox_map_find(x, name);
+    if (!e || !e->t || !e->t->data || e->t->dtype != ONNX_FLOAT) return 0;
+    const OtTensor *t = e->t;
+    if (t->nelem != (size_t)cols) return 0;
+    if (t->ndim < 1 || t->dim[t->ndim - 1] != cols) return 0;
+    for (int i = 0; i < t->ndim - 1; i++)
+        if (t->dim[i] != 1) return 0;
+    *out = (const float *)t->data;
+    return 1;
+}
+
+int ox_rmsnorm9_supported(OnnxExec *x, const OnnxNode *const *ns) {
+    for (int i = 0; i < 9; i++) {
+        if (!ns[i] || !ns[i]->op_type) return 0;
+        if (i == 0 && strcmp(ns[i]->op_type, "ReduceMean")) return 0;
+        if (i == 1 && strcmp(ns[i]->op_type, "Sub")) return 0;
+        if (i == 2 && strcmp(ns[i]->op_type, "Pow")) return 0;
+        if (i == 3 && strcmp(ns[i]->op_type, "ReduceMean")) return 0;
+        if (i == 4 && strcmp(ns[i]->op_type, "Add")) return 0;
+        if (i == 5 && strcmp(ns[i]->op_type, "Sqrt")) return 0;
+        if (i == 6 && strcmp(ns[i]->op_type, "Div")) return 0;
+        if (i == 7 && strcmp(ns[i]->op_type, "Mul")) return 0;
+        if (i == 8 && strcmp(ns[i]->op_type, "Add")) return 0;
+        if (ns[i]->n_outputs < 1 || !ns[i]->outputs[0]) return 0;
+    }
+    const OnnxNode *n0 = ns[0], *n1 = ns[1], *n2 = ns[2], *n3 = ns[3];
+    const OnnxNode *n4 = ns[4], *n5 = ns[5], *n6 = ns[6], *n7 = ns[7];
+    const OnnxNode *n8 = ns[8];
+    if (n0->n_inputs < 1 || !n0->inputs[0] || n1->n_inputs != 2 ||
+        n2->n_inputs != 2 || n3->n_inputs < 1 || !n3->inputs[0] ||
+        n4->n_inputs != 2 || n5->n_inputs != 1 || n6->n_inputs != 2 ||
+        n7->n_inputs != 2 || n8->n_inputs != 2)
+        return 0;
+    if (!n1->inputs[0] || strcmp(n1->inputs[0], n0->inputs[0]) ||
+        !n1->inputs[1] || strcmp(n1->inputs[1], n0->outputs[0]))
+        return 0;
+    if (!n2->inputs[0] || strcmp(n2->inputs[0], n1->outputs[0]) ||
+        !n3->inputs[0] || strcmp(n3->inputs[0], n2->outputs[0]))
+        return 0;
+    if (!n4->inputs[0] || strcmp(n4->inputs[0], n3->outputs[0]) ||
+        !n5->inputs[0] || strcmp(n5->inputs[0], n4->outputs[0]) ||
+        !n6->inputs[0] || strcmp(n6->inputs[0], n1->outputs[0]) ||
+        !n6->inputs[1] || strcmp(n6->inputs[1], n5->outputs[0]) ||
+        !n7->inputs[0] || strcmp(n7->inputs[0], n6->outputs[0]) ||
+        !n8->inputs[0] || strcmp(n8->inputs[0], n7->outputs[0]))
+        return 0;
+    Entry *xe = ox_map_find(x, n0->inputs[0]);
+    if (!xe || !xe->t || !xe->t->data || xe->t->dtype != ONNX_FLOAT)
+        return 0;
+    const OtTensor *xt = xe->t;
+    if (xt->ndim != 3 || xt->dim[0] != 1 || xt->dim[1] <= 0 ||
+        xt->dim[2] <= 0 || xt->dim[1] > 0x7fffffff ||
+        xt->dim[2] > 0x7fffffff)
+        return 0;
+    int cols = (int)xt->dim[2];
+    if (!rms9_axes_last(x, n0, xt->ndim) || !rms9_axes_last(x, n3, xt->ndim))
+        return 0;
+    float powv;
+    if (!scalar_const_f(x, n2->inputs[1], &powv) || powv != 2.0f) return 0;
+    float eps;
+    if (!scalar_const_f(x, n4->inputs[1], &eps)) return 0;
+    const float *w, *b;
+    if (!rms9_vec_param(x, n7, 1, cols, &w) ||
+        !rms9_vec_param(x, n8, 1, cols, &b))
+        return 0;
+    return 1;
+}
+
+int ox_exec_rmsnorm9(OnnxExec *x, const OnnxNode *const *ns,
+                     char *err, size_t cap) {
+    const OnnxNode *n0 = ns[0], *n2 = ns[2], *n4 = ns[4], *n7 = ns[7];
+    const OnnxNode *n8 = ns[8];
+    const OtTensor *xt = ox_map_find(x, n0->inputs[0])->t;
+    int rows = (int)xt->dim[1], cols = (int)xt->dim[2];
+    float eps;
+    const float *w, *b;
+    if (!scalar_const_f(x, n4->inputs[1], &eps) ||
+        !rms9_vec_param(x, n7, 1, cols, &w) ||
+        !rms9_vec_param(x, n8, 1, cols, &b))
+        return ox_fail(err, cap, "rmsnorm9: bad parameters");
+    (void)n2;
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, xt->ndim, xt->dim);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    int nt = ((size_t)rows * (size_t)cols >= 65536 && par_threads() > 1)
+                 ? par_threads() : 1;
+    Rms9Job j = { .x = (const float *)xt->data, .w = w, .b = b,
+                  .o = (float *)o->data, .rows = rows, .cols = cols,
+                  .row_chunk = (rows + nt - 1) / nt, .eps = eps };
+    par_run(nt, rms9_worker, &j);
+    if (ox_map_put(x, n8->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 // ---- unary ----------------------------------------------------------------
 
 
