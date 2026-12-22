@@ -84,14 +84,14 @@ int agent_tool_expand_path(const char *in, char *out, size_t cap) {
 
 static const ChatTool g_agent[] = {
     { "read_file",
-      "Read a UTF-8 text file or extract selectable text from a PDF. Returns numbered lines; large files are truncated. Path may start with ~ or Desktop/.",
+      "Read a UTF-8 text file or extract selectable PDF text. Returns numbered lines; large files are truncated. Path may be ~ or Desktop/.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
+      "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to current directory.\"},"
       "\"offset\":{\"type\":\"integer\",\"description\":\"First line to return (1-based).\"},"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of lines.\"}},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max lines.\"}},"
       "\"required\":[\"path\"]}" },
     { "list_dir",
-      "List a directory. Entries are sorted; a trailing slash marks a subdirectory. Path may start with ~ or Desktop/.",
+      "List a directory (sorted; trailing slash = subdirectory). Path may be ~ or Desktop/.",
       "{\"type\":\"object\",\"properties\":{"
       "\"path\":{\"type\":\"string\",\"description\":\"Directory path (default: current directory).\"}},"
       "\"required\":[]}" },
@@ -102,123 +102,83 @@ static const ChatTool g_agent[] = {
       "\"path\":{\"type\":\"string\",\"description\":\"Image file to look at.\"}},"
       "\"required\":[\"path\"]}" },
     { "find_files",
-      "Recursively find files and directories under a path whose relative path "
-      "contains a case-insensitive substring. Read-only; skips symlinked "
-      "directories and pseudo filesystems under /.",
+      "Find files/dirs under a path whose relative path contains a case-insensitive substring. Skips symlinked dirs and / pseudo filesystems. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: current directory). May start with ~ or Desktop/.\"},"
-      "\"query\":{\"type\":\"string\",\"description\":\"Non-empty substring to match (case-insensitive, ASCII/Cyrillic).\"},"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to show (default 20, max 200).\"}},"
+      "\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: current; ~ and Desktop/ allowed).\"},"
+      "\"query\":{\"type\":\"string\",\"description\":\"Non-empty substring (case-insensitive, ASCII/Cyrillic).\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max entries (default 20, max 200).\"}},"
       "\"required\":[\"query\"]}" },
     { "search_text",
-      "Recursively search text files under a path for a case-insensitive "
-      "substring and return matching lines as path:line: text. Read-only; "
-      "skips binary files, files over 1 MiB, .git, symlinked directories and "
-      "pseudo filesystems under /.",
+      "Search text files under a path for a case-insensitive substring; returns path:line: text. Skips binary files over 1 MiB, .git, symlinked dirs and / pseudo filesystems. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: current directory). May start with ~ or Desktop/.\"},"
-      "\"query\":{\"type\":\"string\",\"description\":\"Non-empty substring to find (case-insensitive, ASCII/Cyrillic).\"},"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum matching lines to show (default 20, max 200).\"}},"
+      "\"path\":{\"type\":\"string\",\"description\":\"Directory to search (default: current; ~ and Desktop/ allowed).\"},"
+      "\"query\":{\"type\":\"string\",\"description\":\"Non-empty substring (case-insensitive, ASCII/Cyrillic).\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max matching lines (default 20, max 200).\"}},"
       "\"required\":[\"query\"]}" },
     { "fetch_url",
-      "Fetch an http:// or https:// page and return its readable text. HTML is "
-      "reduced to the title and main text; private/local addresses and "
-      "non-HTTP schemes are blocked. Successful pages are cached locally "
-      "($XDG_CACHE_HOME/kepler/web); offline=true reads only that cache. Read-only.",
+      "Fetch an http:// or https:// page as readable text (HTML reduced to title and main text). Blocks private/local addresses and non-HTTP schemes. Cached pages can be read with offline=true. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"url\":{\"type\":\"string\",\"description\":\"http:// or https:// URL to fetch.\"},"
-      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum extracted text characters to return (default 8000, max 48000).\"},"
-      "\"offline\":{\"type\":\"boolean\",\"description\":\"Read only from the local page cache, without network access (default false).\"}},"
+      "\"url\":{\"type\":\"string\",\"description\":\"http:// or https:// URL.\"},"
+      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Max extracted characters (default 8000, max 48000).\"},"
+      "\"offline\":{\"type\":\"boolean\",\"description\":\"Read only local page cache (default false).\"}},"
       "\"required\":[\"url\"]}" },
     { "web_search",
-      "Search the web and return numbered results with title, URL and snippet "
-      "for citation. Uses DuckDuckGo HTML by default; KEPLER_WEB_SEARCH_URL "
-      "selects another endpoint or a SearXNG/JSON search backend. "
-      "offline=true searches cached pages locally without network. Read-only.",
+      "Search the web; returns numbered title, URL and snippet results for citation. Uses DuckDuckGo HTML unless KEPLER_WEB_SEARCH_URL overrides; offline=true searches cached pages. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"query\":{\"type\":\"string\",\"description\":\"Search query text.\"},"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum results to return (default 5, max 10).\"},"
-      "\"offline\":{\"type\":\"boolean\",\"description\":\"Search only the local page cache, without network access (default false).\"}},"
+      "\"query\":{\"type\":\"string\",\"description\":\"Search query.\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max results (default 5, max 10).\"},"
+      "\"offline\":{\"type\":\"boolean\",\"description\":\"Search only local cache (default false).\"}},"
       "\"required\":[\"query\"]}" },
     { "read_page",
-      "Read an open page tab in a Chromium-based browser through the local "
-      "DevTools Protocol endpoint (KEPLER_CDP_URL, default "
-      "http://127.0.0.1:9222). Returns the page tab list, the selected tab's "
-      "title and URL, readable text and http(s) links. Read-only locally, but "
-      "it accesses browser contents, so it needs approval.",
+      "Read an open Chromium page tab via DevTools (KEPLER_CDP_URL, default http://127.0.0.1:9222). Returns tab list, selected title/URL, readable text and links. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"tab\":{\"type\":\"integer\",\"description\":\"1-based page tab to read (default: first tab).\"},"
-      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Maximum page text characters to return (default 8000, max 48000).\"},"
-      "\"max_links\":{\"type\":\"integer\",\"description\":\"Maximum links to list (default 20, max 100, 0 hides links).\"}},"
+      "\"tab\":{\"type\":\"integer\",\"description\":\"1-based page tab (default: first).\"},"
+      "\"max_chars\":{\"type\":\"integer\",\"description\":\"Max page characters (default 8000, max 48000).\"},"
+      "\"max_links\":{\"type\":\"integer\",\"description\":\"Max links (default 20, max 100; 0 hides links).\"}},"
       "\"required\":[]}" },
     { "memory_save",
-      "Save a durable local fact, decision or user preference to long-term "
-      "memory. The same scope+key updates the entry (a new version; the "
-      "previous value is kept as old history). Optional ttl is seconds until "
-      "expiry (0 or omitted means never). Stored only on this machine; needs "
-      "approval.",
+      "Save a durable local fact, decision or preference to long-term memory. Same scope+key updates (keeps old value as history); ttl seconds, 0/omitted = never. Stored only here; needs approval.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"key\":{\"type\":\"string\",\"description\":\"Short unique topic/key within the scope, e.g. 'city' or 'report-style'.\"},"
-      "\"content\":{\"type\":\"string\",\"description\":\"Fact or preference text to remember.\"},"
-      "\"scope\":{\"type\":\"string\",\"description\":\"Optional namespace (default 'global'; e.g. a project name).\"},"
-      "\"tags\":{\"type\":\"string\",\"description\":\"Optional comma-separated tags for filtering.\"},"
-      "\"ttl\":{\"type\":\"integer\",\"description\":\"Optional time-to-live in seconds (default 0 = never expires).\"}},"
+      "\"key\":{\"type\":\"string\",\"description\":\"Short unique key in scope (e.g. city or report-style).\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Text to remember.\"},"
+      "\"scope\":{\"type\":\"string\",\"description\":\"Optional namespace (default global; e.g. a project).\"},"
+      "\"tags\":{\"type\":\"string\",\"description\":\"Optional comma-separated tags.\"},"
+      "\"ttl\":{\"type\":\"integer\",\"description\":\"Optional TTL seconds (default 0 = never).\"}},"
       "\"required\":[\"key\",\"content\"]}" },
     { "memory_recall",
-      "Search durable local long-term memory with case-insensitive lexical "
-      "terms (ASCII/Cyrillic). Returns matching entries with scope, key, "
-      "version, updated time and tags; history=true also shows the previous "
-      "version. Omit query to list memories; use scope/tag filters and limit "
-      "(default 10, max 50). Read-only.",
+      "Search durable local memory by case-insensitive terms (ASCII/Cyrillic). Returns scope, key, version, updated time and tags; history=true shows previous value. Omit query to list. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"query\":{\"type\":\"string\",\"description\":\"Search terms; all terms must match key, tags, scope or content. Omit to list.\"},"
+      "\"query\":{\"type\":\"string\",\"description\":\"Terms; all must match key, tags, scope or content. Omit to list.\"},"
       "\"scope\":{\"type\":\"string\",\"description\":\"Only return memories in this scope.\"},"
       "\"tag\":{\"type\":\"string\",\"description\":\"Only return memories with this tag.\"},"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to show (default 10, max 50).\"},"
-      "\"history\":{\"type\":\"boolean\",\"description\":\"Show the previous (old) value for updated memories (default false).\"}},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max entries (default 10, max 50).\"},"
+      "\"history\":{\"type\":\"boolean\",\"description\":\"Show previous value for updated memories (default false).\"}},"
       "\"required\":[]}" },
     { "memory_forget",
-      "Delete a durable local memory by scope+key, or all memories in a scope "
-      "with all=true and scope, or every memory with all=true and no scope. "
-      "Needs approval.",
+      "Delete a durable memory by scope+key, or all in a scope with all=true and scope, or all memories with all=true and no scope. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"key\":{\"type\":\"string\",\"description\":\"Key of the memory to delete (default scope 'global').\"},"
-      "\"scope\":{\"type\":\"string\",\"description\":\"Scope/namespace (default 'global' for a single key; with all=true limits deletion to this scope).\"},"
-      "\"all\":{\"type\":\"boolean\",\"description\":\"Delete all memories in scope, or every memory when scope is omitted (default false).\"}},"
+      "\"key\":{\"type\":\"string\",\"description\":\"Key to delete (default scope global).\"},"
+      "\"scope\":{\"type\":\"string\",\"description\":\"Scope/namespace (default global; with all=true limits to this scope).\"},"
+      "\"all\":{\"type\":\"boolean\",\"description\":\"Delete all in scope, or all memories if scope omitted (default false).\"}},"
       "\"required\":[]}" },
     { "schedule_add",
-      "Schedule a local desktop reminder for a future time, file change or "
-      "web page change, optionally repeating. The reminder is stored in the "
-      "local schedule store and delivered through desktop notifications when "
-      "`kepler daemon` or `kepler schedule run` processes it. Give exactly one "
-      "of in (seconds from now), at (Unix timestamp), cron (5-field cron "
-      "expression \"min hour day-of-month month day-of-week\" in local time, "
-      "or @hourly/@daily/@weekly/@monthly/@yearly), watch (file or directory "
-      "path; fires when its metadata changes and re-arms), web (http/https "
-      "URL; polls the page and fires when its readable text changes, then "
-      "re-arms) or event (proc:NAME when a process starts/stops, power:ac "
-      "when AC power is plugged/unplugged or net:IFACE when a network link "
-      "goes up/down; re-arms after firing); every > 0 repeats at a fixed "
-      "interval, collapses missed repetitions into one firing and cannot be "
-      "combined with cron, watch, web or event. Needs approval.",
+      "Schedule a local desktop reminder for a future time, file/page change or system event, optionally repeating. Stored locally and delivered via desktop notifications by kepler daemon or kepler schedule run. Give exactly one trigger: in (seconds), at (Unix timestamp), cron (5-field local cron or @hourly/@daily/@weekly/@monthly/@yearly), watch (file/dir path; fires on metadata change), web (http/https URL; fires on readable-text change), or event (proc:NAME, power:ac, net:IFACE; fires on state change). Triggers re-arm after firing; every > 0 repeats at a fixed interval (collapses missed runs; cannot combine with cron/watch/web/event). Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"message\":{\"type\":\"string\",\"description\":\"Reminder text shown in the notification.\"},"
-      "\"title\":{\"type\":\"string\",\"description\":\"Optional short reminder title (default Reminder).\"},"
-      "\"in\":{\"type\":\"integer\",\"description\":\"Delay in seconds from now (non-negative).\"},"
-      "\"at\":{\"type\":\"integer\",\"description\":\"Absolute Unix timestamp in seconds.\"},"
-      "\"every\":{\"type\":\"integer\",\"description\":\"Optional repeat interval in seconds (0 or omitted means one-shot).\"},"
-      "\"cron\":{\"type\":\"string\",\"description\":\"Optional cron expression (5 fields, local time) or macro @hourly/@daily/@weekly/@monthly/@yearly; cannot be combined with in, at, every or watch.\"},"
-      "\"watch\":{\"type\":\"string\",\"description\":\"Optional file or directory path (absolute, ~/home or relative to cwd) to watch for changes; fires on stat changes and re-arms; cannot be combined with in, at, every, cron or web.\"},"
-      "\"web\":{\"type\":\"string\",\"description\":\"Optional http/https URL to poll for readable-text changes; fires when the page changes and re-arms; cannot be combined with in, at, every, cron, watch or event.\"},"
-      "\"event\":{\"type\":\"string\",\"description\":\"Optional system event trigger: proc:NAME (process running/stopped), power:ac (AC online/offline) or net:IFACE (link up/down); fires on state change and re-arms; cannot be combined with in, at, every, cron, watch or web.\"}},"
+      "\"message\":{\"type\":\"string\",\"description\":\"Reminder notification text.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Optional title (default Reminder).\"},"
+      "\"in\":{\"type\":\"integer\",\"description\":\"Delay in seconds (>= 0).\"},"
+      "\"at\":{\"type\":\"integer\",\"description\":\"Absolute Unix timestamp.\"},"
+      "\"every\":{\"type\":\"integer\",\"description\":\"Repeat interval seconds (0/omitted = one-shot).\"},"
+      "\"cron\":{\"type\":\"string\",\"description\":\"5-field local cron or @hourly/@daily/@weekly/@monthly/@yearly; not with in/at/every/watch.\"},"
+      "\"watch\":{\"type\":\"string\",\"description\":\"File/dir path (~/home or relative); fires on stat change; not with in/at/every/cron/web.\"},"
+      "\"web\":{\"type\":\"string\",\"description\":\"http/https URL to poll for text changes; not with in/at/every/cron/watch/event.\"},"
+      "\"event\":{\"type\":\"string\",\"description\":\"proc:NAME, power:ac or net:IFACE; not with in/at/every/cron/watch/web.\"}},"
       "\"required\":[\"message\"]}" },
     { "schedule_list",
-      "List scheduled local reminders sorted by due time with id, title "
-      "and repeat interval; history=true also includes fired "
-      "reminders. Read-only.",
+      "List scheduled reminders by due time with id, title and repeat; history=true includes fired. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum reminders to show (default 20, max 100).\"},"
-      "\"history\":{\"type\":\"boolean\",\"description\":\"Also show the fired-reminder history (default false).\"}},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max reminders (default 20, max 100).\"},"
+      "\"history\":{\"type\":\"boolean\",\"description\":\"Include fired reminders (default false).\"}},"
       "\"required\":[]}" },
     { "schedule_cancel",
       "Cancel one scheduled local reminder by its numeric id (see "
@@ -227,37 +187,27 @@ static const ChatTool g_agent[] = {
       "\"id\":{\"type\":\"integer\",\"description\":\"Reminder id to cancel.\"}},"
       "\"required\":[\"id\"]}" },
     { "queue_list",
-      "List persistent background tasks in the local queue: argv commands and "
-      "headless agent tasks, sorted with pending/running first. Shows id, "
-      "status, attempts, due time, timeout and the command or agent prompt, "
-      "plus the last exit code/error for finished tasks. Read-only.",
+      "List persistent background tasks (argv commands and headless agents), pending/running first: id, status, attempts, due time, timeout, command/prompt, last exit code/error. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum tasks to show (default 20, max 500).\"},"
-      "\"status\":{\"type\":\"string\",\"description\":\"Optional status filter: pending, running, done or failed.\"}},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Max tasks (default 20, max 500).\"},"
+      "\"status\":{\"type\":\"string\",\"description\":\"Filter: pending, running, done or failed.\"}},"
       "\"required\":[]}" },
     { "queue_add",
-      "Queue a background headless agent task that runs the local `chat` "
-      "frontend later (worker `kepler daemon` or `kepler queue run`). The task "
-      "answers prompt in agent or plan mode up to max_steps tool steps; "
-      "results are stored as bounded output/error in the queue. Use in "
-      "(seconds from now) or at (Unix timestamp); default due now, 3 attempts "
-      "and 300s timeout. policy is an array of \"tool pattern allow|ask|deny\" "
-      "rules; allow_tools allows read-only tools, auto approves tools "
-      "automatically. Needs approval.",
+      "Queue a background headless agent task run later by kepler daemon or kepler queue run. Answers prompt in agent or plan mode up to max_steps tool steps; output/error stored in the queue. in (seconds) or at (Unix timestamp); default due now, 3 attempts, 300s timeout. policy is an array of \"tool pattern allow|ask|deny\" rules; allow_tools allows read-only tools; auto approves tools. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt for the background agent (1..4096 bytes).\"},"
-      "\"mode\":{\"type\":\"string\",\"description\":\"Optional agent mode: agent (default) or plan (read-only).\"},"
-      "\"in\":{\"type\":\"integer\",\"description\":\"Optional delay in seconds from now (non-negative).\"},"
-      "\"at\":{\"type\":\"integer\",\"description\":\"Optional absolute Unix timestamp in seconds.\"},"
-      "\"max_steps\":{\"type\":\"integer\",\"description\":\"Maximum tool steps (default 20, max 100).\"},"
-      "\"attempts\":{\"type\":\"integer\",\"description\":\"Maximum attempts on failure (default 3, max 20).\"},"
-      "\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in seconds per attempt (default 300).\"},"
-      "\"policy\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of policy rules: \\\"tool pattern allow|ask|deny\\\".\"},"
-      "\"allow_tools\":{\"type\":\"boolean\",\"description\":\"Allow tool use in the background agent run (default false).\"},"
-      "\"auto\":{\"type\":\"boolean\",\"description\":\"Auto-approve tool calls without prompting (default false).\"},"
-      "\"model\":{\"type\":\"string\",\"description\":\"Optional explicit model path.\"},"
-      "\"ctx\":{\"type\":\"integer\",\"description\":\"Optional context size override.\"},"
-      "\"npred\":{\"type\":\"integer\",\"description\":\"Optional maximum new tokens per reply.\"}},"
+      "\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt (1..4096 bytes).\"},"
+      "\"mode\":{\"type\":\"string\",\"description\":\"agent (default) or plan (read-only).\"},"
+      "\"in\":{\"type\":\"integer\",\"description\":\"Delay in seconds (>= 0).\"},"
+      "\"at\":{\"type\":\"integer\",\"description\":\"Absolute Unix timestamp.\"},"
+      "\"max_steps\":{\"type\":\"integer\",\"description\":\"Max tool steps (default 20, max 100).\"},"
+      "\"attempts\":{\"type\":\"integer\",\"description\":\"Max attempts on failure (default 3, max 20).\"},"
+      "\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds per attempt (default 300).\"},"
+      "\"policy\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Policy rules: \\\"tool pattern allow|ask|deny\\\".\"},"
+      "\"allow_tools\":{\"type\":\"boolean\",\"description\":\"Allow tool use in background agent (default false).\"},"
+      "\"auto\":{\"type\":\"boolean\",\"description\":\"Auto-approve tools (default false).\"},"
+      "\"model\":{\"type\":\"string\",\"description\":\"Explicit model path.\"},"
+      "\"ctx\":{\"type\":\"integer\",\"description\":\"Context size override.\"},"
+      "\"npred\":{\"type\":\"integer\",\"description\":\"Max new tokens per reply.\"}},"
       "\"required\":[\"prompt\"]}" },
     { "queue_cancel",
       "Cancel (remove) one queued or finished background task by its numeric "
@@ -272,42 +222,28 @@ static const ChatTool g_agent[] = {
       "\"content\":{\"type\":\"string\",\"description\":\"Complete new file contents.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
     { "write_doc",
-      "Create a document from Markdown-like text. Formats: txt, md, csv, json "
-      "(validated), html (styled standalone page), docx (Word), xlsx (Excel; "
-      "\"content\" is CSV), pptx (PowerPoint slides; #/## headings and --- "
-      "start slides) and pdf (embedded TrueType font, selectable Unicode "
-      "and Cyrillic). The format is taken from the file extension unless "
-      "\"format\" is given. Markdown supports #/##/### headings, paragraphs, "
-      "- bullet and 1. numbered lists, and --- rules.",
+      "Create a document from Markdown-like text: txt, md, csv, json (validated), html, docx, xlsx (content is CSV), pptx (#/## headings and --- start slides) and pdf (Unicode/Cyrillic font). Format from extension or format. Markdown supports #/##/### headings, paragraphs, bullet/ordered lists and --- rules.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"path\":{\"type\":\"string\",\"description\":\"Output path; the extension selects the format. May start with ~ or Desktop/.\"},"
-      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: txt, md, csv, json, html, docx, xlsx, pptx or pdf.\"},"
-      "\"title\":{\"type\":\"string\",\"description\":\"Optional document title (HTML title, DOCX heading, PPTX/PDF title, XLSX sheet name).\"},"
-      "\"content\":{\"type\":\"string\",\"description\":\"Markdown-like body, or CSV rows for xlsx.\"}},"
+      "\"path\":{\"type\":\"string\",\"description\":\"Output path; extension selects format (~ and Desktop/ allowed).\"},"
+      "\"format\":{\"type\":\"string\",\"description\":\"txt, md, csv, json, html, docx, xlsx, pptx or pdf.\"},"
+      "\"title\":{\"type\":\"string\",\"description\":\"Optional title (HTML/DOCX/PPTX/PDF title, XLSX sheet name).\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Body text, or CSV rows for xlsx.\"}},"
       "\"required\":[\"path\",\"content\"]}" },
     { "write_report",
-      "Create a structured report document using a built-in template and "
-      "numbered sources. Templates: report (title, metadata, \"Summary\" "
-      "section, body, sources), brief (one-page extract with the summary as "
-      "a lead paragraph), memo (To/From/Date header plus body), slides "
-      "(title slide, Summary slide, one slide per #/## section, sources "
-      "slide). Sources are listed in order as a final section so citations "
-      "like [1] stay meaningful. Formats: html, docx, pdf, pptx, md, txt "
-      "(from the path extension or \"format\"); use write_doc for xlsx/csv "
-      "tables. Needs approval.",
+      "Create a structured report with numbered sources. Templates: report (title, metadata, Summary, body, sources), brief (one-page extract), memo (To/From/Date, body), slides (title, Summary, #/## slides, sources). Sources render in order as [1], [2]... Formats: html, docx, pdf, pptx, md, txt via extension or format; use write_doc for xlsx/csv. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"path\":{\"type\":\"string\",\"description\":\"Output path; the extension selects the format (html, docx, pdf, pptx, md or txt). May start with ~ or Desktop/.\"},"
-      "\"format\":{\"type\":\"string\",\"description\":\"Optional explicit format: html, docx, pdf, pptx, md or txt.\"},"
+      "\"path\":{\"type\":\"string\",\"description\":\"Output path; extension selects html, docx, pdf, pptx, md or txt (~ and Desktop/ allowed).\"},"
+      "\"format\":{\"type\":\"string\",\"description\":\"html, docx, pdf, pptx, md or txt.\"},"
       "\"template\":{\"type\":\"string\",\"description\":\"report (default), brief, memo or slides.\"},"
       "\"title\":{\"type\":\"string\",\"description\":\"Report title (required).\"},"
-      "\"subtitle\":{\"type\":\"string\",\"description\":\"Optional subtitle shown under the title.\"},"
-      "\"summary\":{\"type\":\"string\",\"description\":\"Optional executive summary / lead paragraph.\"},"
-      "\"content\":{\"type\":\"string\",\"description\":\"Main body as Markdown-like text (#/## headings, paragraphs, lists, ---). Required unless summary is given.\"},"
-      "\"sources\":{\"type\":\"array\",\"description\":\"Optional numbered sources: array of strings or {title,url,note} objects, rendered in order as [1], [2], ... in the final Sources section (up to 100).\"},"
-      "\"author\":{\"type\":\"string\",\"description\":\"Optional author name (From in a memo).\"},"
+      "\"subtitle\":{\"type\":\"string\",\"description\":\"Optional subtitle.\"},"
+      "\"summary\":{\"type\":\"string\",\"description\":\"Optional executive summary/lead paragraph.\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Main body as Markdown-like text; required unless summary given.\"},"
+      "\"sources\":{\"type\":\"array\",\"description\":\"Numbered sources: strings or {title,url,note}, up to 100.\"},"
+      "\"author\":{\"type\":\"string\",\"description\":\"Optional author (From in memo).\"},"
       "\"date\":{\"type\":\"string\",\"description\":\"Optional date text, e.g. 2026-12-20.\"},"
-      "\"to\":{\"type\":\"string\",\"description\":\"Optional recipient for template=memo.\"},"
-      "\"lang\":{\"type\":\"string\",\"description\":\"Language of template labels: ru (default) or en.\"}},"
+      "\"to\":{\"type\":\"string\",\"description\":\"Optional recipient for memo.\"},"
+      "\"lang\":{\"type\":\"string\",\"description\":\"Template labels: ru (default) or en.\"}},"
       "\"required\":[\"path\",\"title\"]}" },
     { "run_command",
       "Run a shell command with /bin/sh -c and return its output and exit code. Use write_file rather than echo/cat redirection to create files.",
@@ -315,17 +251,9 @@ static const ChatTool g_agent[] = {
       "\"command\":{\"type\":\"string\",\"description\":\"Command line to execute.\"}},"
       "\"required\":[\"command\"]}" },
     { "check_command",
-      "Run a read-only inspection command without a shell (arguments are "
-      "split on whitespace, quotes group; pipes and redirection are refused). "
-      "Allowed: git status, log, diff, show, branch/tag/remote list forms, "
-      "rev-parse, rev-list, describe, blame, grep, shortlog, ls-files, "
-      "ls-tree, cat-file, for-each-ref, name-rev, merge-base, diff-tree, "
-      "show-ref, symbolic-ref, reflog, stash list/show and worktree list; "
-      "plus ls, pwd, stat, file, wc, du, df, uname, id and readlink. Flags "
-      "that write or launch external diff/textconv programs are rejected. "
-      "Read-only.",
+      "Run a read-only inspection command without a shell (arguments split on whitespace, quotes group; pipes/redirection refused). Allowed: git status, log, diff, show, branch/tag/remote list forms, rev-parse, rev-list, describe, blame, grep, shortlog, ls-files, ls-tree, cat-file, for-each-ref, name-rev, merge-base, diff-tree, show-ref, symbolic-ref, reflog, stash list/show, worktree list; plus ls, pwd, stat, file, wc, du, df, uname, id, readlink. Flags that write or launch external programs are rejected. Read-only.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"command\":{\"type\":\"string\",\"description\":\"One inspection command with arguments, e.g. 'git status --short' or 'git log --oneline -5'.\"}},"
+      "\"command\":{\"type\":\"string\",\"description\":\"One inspection command with args, e.g. 'git status --short' or 'git log --oneline -5'.\"}},"
       "\"required\":[\"command\"]}" },
     { "screenshot",
       "Take a screenshot and look at it. Use target \"active\" for the focused "
