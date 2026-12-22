@@ -161,7 +161,7 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
                                  gate_type);
     else if (split) {
         unsigned long long dpart = 0, dml = 0;
-        int ch = 128, nch = (SMAX + ch - 1) / ch;
+        int ch = 128;
         int smax_arg = getenv("KLLM_TEST_SMAX") ? atoi(getenv("KLLM_TEST_SMAX")) : SMAX;
         int nch_arg = (smax_arg + ch - 1) / ch;
         if (gpu_ops_alloc((size_t)nch_arg * H * HD * 4, &dpart) ||
@@ -280,6 +280,87 @@ static int run_mrope_q8(const Bufs *b) {
     return !ok;
 }
 
+// Multi-row tile coverage: odd chunk width, position pair straddling a T=16
+// boundary (15,16) and a tail block with only one valid query row.  Compare
+// the tiled read-out against the batched q8 row kernel for both output gates.
+static int run_tile_rows(const Bufs *b) {
+    const int NT = 20, POS0 = 15, NQ = 5, SMAXB = 64;
+    const size_t qrow = (size_t)H * HD * 2;
+    const size_t outrow = (size_t)H * HD;
+    unsigned long long dkc = 0, dks = 0, dvc = 0, dvs = 0;
+    unsigned long long dqr = 0, dref = 0, dtil = 0, dsc = 0;
+    size_t cv = (size_t)NT * KVH * HD;
+    if (gpu_ops_alloc(cv, &dkc) || gpu_ops_alloc(cv, &dvc) ||
+        gpu_ops_alloc((size_t)NT * KVH * 4, &dks) ||
+        gpu_ops_alloc((size_t)NT * KVH * 4, &dvs) ||
+        gpu_ops_alloc((size_t)NQ * qrow * 4, &dqr) ||
+        gpu_ops_alloc((size_t)NQ * outrow * 4, &dref) ||
+        gpu_ops_alloc((size_t)NQ * outrow * 4, &dtil) ||
+        gpu_ops_alloc((size_t)NQ * H * SMAXB * 4, &dsc)) {
+        alloc_note("tile-rows alloc");
+        return 1;
+    }
+    float *kraw = malloc(cv * 4), *vraw = malloc(cv * 4);
+    float *qraw = malloc((size_t)H * HD * 2 * 4);
+    float *qprep = malloc((size_t)NQ * qrow * 4);
+    for (size_t i = 0; i < cv; i++) { kraw[i] = frand(); vraw[i] = frand(); }
+    for (int t = 0; t < NT; t++) {
+        for (size_t i = 0; i < qrow; i++) qraw[i] = frand();
+        putf(b->dq, qraw, qrow);
+        putf(b->dk, kraw + (size_t)t * KVH * HD, KVH * HD);
+        putf(b->dv, vraw + (size_t)t * KVH * HD, KVH * HD);
+        int tpos = t;
+        putf(b->dpos, (float *)&tpos, 1);
+        int rc = gpu_ops_attn_prep_q8(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
+                                      b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT,
+                                      H, KVH, 1, 1, EPS);
+        if (rc) { printf("tile-rows prep: %s\n", gpu_last_error()); return 1; }
+        if (t >= POS0) {
+            gpu_stream_sync();
+            getf(b->dq, qprep + (size_t)(t - POS0) * qrow, qrow);
+        }
+    }
+    putf(dqr, qprep, (size_t)NQ * qrow);
+    float *oref = malloc((size_t)NQ * outrow * 4);
+    float *otil = malloc((size_t)NQ * outrow * 4);
+    int fails = 0;
+    for (int gi = 0; gi < 2; gi++) {
+        int gate = gi ? QW_GATE_SWISH : QW_GATE_SIGMOID;
+        int rc = gpu_ops_attn_decode_q8_b(dqr, dkc, dks, dvc, dvs, dref, dsc,
+                                          POS0, HD, KVH, H / KVH, H, SMAXB, 1, 1,
+                                          1.0f / sqrtf((float)HD), gate, NQ,
+                                          qrow * 4, (unsigned long long)H * SMAXB * 4,
+                                          outrow * 4);
+        if (rc) { printf("tile-rows decode_b: %s\n", gpu_last_error()); return 1; }
+        rc = gpu_ops_attn_prefill_tile(dqr, dkc, dks, dvc, dvs, dtil, POS0, NQ,
+                                       qrow * 4, outrow * 4,
+                                       1.0f / sqrtf((float)HD), gate);
+        if (rc) { printf("tile-rows tile: %s\n", gpu_last_error()); return 1; }
+        gpu_stream_sync();
+        getf(dref, oref, (size_t)NQ * outrow);
+        getf(dtil, otil, (size_t)NQ * outrow);
+        double mincos = 1.0, maxabs = 0;
+        for (int j = 0; j < NQ; j++) {
+            double c = cosine(oref + (size_t)j * outrow, otil + (size_t)j * outrow,
+                              (int)outrow);
+            if (c < mincos) mincos = c;
+            for (size_t i = 0; i < outrow; i++) {
+                double d = fabs(oref[(size_t)j * outrow + i] -
+                                otil[(size_t)j * outrow + i]);
+                if (d > maxabs) maxabs = d;
+            }
+        }
+        int ok = mincos >= 0.99999 && maxabs < 5e-3;
+        printf("tile rows gate=%d nt=%d pos0=%d mincos=%.7f maxabs=%.2e  %s\n",
+               gate, NQ, POS0, mincos, maxabs, ok ? "OK" : "FAIL");
+        if (!ok) fails++;
+    }
+    free(oref); free(otil); free(kraw); free(vraw); free(qraw); free(qprep);
+    gpu_ops_free(dkc); gpu_ops_free(dvc); gpu_ops_free(dks); gpu_ops_free(dvs);
+    gpu_ops_free(dqr); gpu_ops_free(dref); gpu_ops_free(dtil); gpu_ops_free(dsc);
+    return fails;
+}
+
 int main(int argc, char **argv) {
     if (gpu_init() || gpu_ops_init()) { printf("init: %s\n", gpu_last_error()); return 1; }
     Bufs b = {0};
@@ -315,6 +396,7 @@ int main(int argc, char **argv) {
     // run_mrope_q8 reuses the shared projection buffers; restore the weights
     // the T loops' CPU reference was built from.
     putf(b.dqw, qw, HD); putf(b.dkw, kw, HD);
+    fails += run_tile_rows(&b);
     // 511/3001: lengths that are not multiples of 4 and end mid-chunk, to prove
     // the unrolled K/V loops fall back cleanly instead of reading past pos.
     int sizes[8] = {511, 1013, 2048};
@@ -445,7 +527,8 @@ int main(int argc, char **argv) {
                     float d = mx / 7.0f, mul = d > 0 ? 1.0f / d : 0;
                     for (int i = 0; i < 32; i++) {
                         int q = (int)lrintf(vref[((size_t)t * KVH + hh) * HD + b * 32 + i] * mul);
-                        if (q < -7) q = -7; if (q > 7) q = 7;
+                        if (q < -7) q = -7;
+                        if (q > 7) q = 7;
                         vq4[((size_t)t * KVH + hh) * HD + b * 32 + i] = q * d;
                     }
                 }

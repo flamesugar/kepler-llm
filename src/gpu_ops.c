@@ -379,20 +379,25 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
     return gpu_kernel_launch(OS->fn_adec8, grid, (unsigned)ntok, 1, 256, 1, 1, 0, args);
 }
 
-// FlashAttention-style read-out for prefill: one block per query token, all
-// eight head warps share a K/V tile staged for both KV heads. Trades a little
-// shared traffic for 4x fewer global KV reads. Fixed geometry (q8 KV, hd=256,
-// 8 heads / 2 KV heads) is checked by the caller.
+// FlashAttention-style read-out for prefill: one block per two query tokens,
+// with eight head warps per token sharing a K/V tile staged for both KV heads.
+// Trades a little shared traffic for 8x fewer global KV reads than the row
+// kernel. Fixed geometry (q8 KV, hd=256, 8 heads / 2 KV heads) is checked by
+// the caller; keep QROWS/thread counts in sync with kernels/attn_tile.py.
+#define ATTN_TILE_QROWS 2
+#define ATTN_TILE_THREADS 512
 int gpu_ops_attn_prefill_tile(unsigned long long q, unsigned long long kc,
                               unsigned long long ks, unsigned long long vc,
                               unsigned long long vs, unsigned long long out,
                               int pos0, int ntok, unsigned long long qstride,
                               unsigned long long ostride, float scale, int gate_type) {
-    unsigned p0 = (unsigned)pos0, qs = (unsigned)qstride, os = (unsigned)ostride;
+    unsigned p0 = (unsigned)pos0, nt = (unsigned)ntok;
+    unsigned qs = (unsigned)qstride, os = (unsigned)ostride;
     float sc = scale;
     unsigned gt = (unsigned)gate_type;
-    void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &p0, &qs, &os, &sc, &gt };
-    return gpu_kernel_launch(OS->fn_atile, 1, (unsigned)ntok, 1, 256, 1, 1, 0, args);
+    void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &p0, &nt, &qs, &os, &sc, &gt };
+    unsigned gy = (nt + ATTN_TILE_QROWS - 1) / ATTN_TILE_QROWS;
+    return gpu_kernel_launch(OS->fn_atile, 1, gy, 1, ATTN_TILE_THREADS, 1, 1, 0, args);
 }
 
 // ---------------------------------------------------------------- legacy -----

@@ -157,7 +157,7 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
                              unsigned long long scstride,
                              unsigned long long ostride);
 // Tiled prefill read-out for the q8 cache (hd=256, 8 heads / 2 KV heads):
-// one block per query token, K/V tile staged once in shared for all warps.
+// one block per two query tokens, K/V tile staged once in shared for all warps.
 int gpu_ops_attn_prefill_tile(unsigned long long q, unsigned long long kc,
                               unsigned long long ks, unsigned long long vc,
                               unsigned long long vs, unsigned long long out,

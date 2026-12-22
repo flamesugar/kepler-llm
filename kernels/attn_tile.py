@@ -1,10 +1,15 @@
 """FlashAttention-style read-out for the q8 KV cache during prefill.
 
 The row kernel (`attn_decode_q8`) gives every head its own warp, so four warps
-re-read the same K/V rows of one KV head from global memory.  This kernel keeps
-the same one-block-per-token shape but stages a tile of K and V for *both* KV
-heads in shared memory once and lets all eight head-warps read it, then folds
-the softmax into a single online pass (FlashAttention's running max/sum).
+re-read the same K/V rows of one KV head from global memory.  This kernel
+stages a tile of K and V for *both* KV heads in shared memory once and lets
+the head warps read it, then folds the softmax into a single online pass
+(FlashAttention's running max/sum).
+
+Each block serves two query tokens (QROWS): the eight head warps for each
+token share the same staged K/V tile, halving global KV traffic again versus
+one token per block.  The block loops to the last token's causal limit, so
+earlier-query warps skip the later positions but still hit the same barriers.
 
 Specialised for the geometry this model uses: head_dim 256, n_head 8,
 n_kv 2, q8 KV.  Anything else falls back to the row kernel in gpu_attn.c.
@@ -12,7 +17,9 @@ n_kv 2, q8 KV.  Anything else falls back to the row kernel in gpu_attn.c.
 
 HD = 256
 T = 16                 # positions per staged tile
-WARPS = 8
+HEAD_WARPS = 8
+QROWS = 2              # query tokens per block (one warp group each)
+WARPS = HEAD_WARPS * QROWS
 THREADS = 32 * WARPS
 SH_TILE = HD * T       # bytes per (K or V) x kvh
 SH_ALL = 4 * SH_TILE   # [K0][K1][V0][V1]
@@ -73,6 +80,7 @@ def emit():
     e("    .param .u64 vs_ptr,")
     e("    .param .u64 out_ptr,")
     e("    .param .u32 pos0,")
+    e("    .param .u32 ntok,")
     e("    .param .u32 qstride,")
     e("    .param .u32 ostride,")
     e("    .param .f32 scale,")
@@ -92,12 +100,24 @@ def emit():
 
     # --- identity ---------------------------------------------------------
     e("    ld.param.u32 %r0, [pos0];")
-    e("    mov.u32 %r1, %ctaid.y;")              # token in the chunk
-    e("    add.u32 %r4, %r0, %r1;")              # pos
+    e("    ld.param.u32 %r44, [ntok];")
+    e("    mov.u32 %r1, %ctaid.y;")              # block row
+    e(f"    mul.lo.u32 %r1, %r1, {QROWS};")      # block * QROWS
+    e(f"    add.u32 %r46, %r1, {QROWS - 1};")     # last query row in block
+    e("    sub.u32 %r45, %r44, 1;")              # ntok - 1
+    e("    min.u32 %r46, %r46, %r45;")
+    e("    add.u32 %r46, %r0, %r46;")            # block's max query pos
     e("    mov.u32 %r2, %tid.x;")
-    e("    shr.u32 %r3, %r2, 5;")                # warp == head
+    e("    shr.u32 %r45, %r2, 5;")               # warp 0..15
+    e("    and.b32 %r3, %r45, 7;")               # head = warp % 8
+    e("    shr.u32 %r45, %r45, 3;")              # qslot = warp / 8
+    e("    add.u32 %r1, %r1, %r45;")             # query row in chunk
+    e("    setp.lt.u32 %p0, %r1, %r44;")         # valid (tail block may be odd)
+    e("    sub.u32 %r45, %r44, 1;")
+    e("    min.u32 %r1, %r1, %r45;")             # clamp tail warp to last row
+    e("    add.u32 %r4, %r0, %r1;")              # own causal pos
     e("    and.b32 %r5, %r2, 31;")               # lane
-    e("    shr.u32 %r6, %r3, 2;")                # kv head (2 heads per kv)
+    e("    shr.u32 %r6, %r3, 2;")                # kv head (4 heads per kv)
     e("    mov.u32 %r32, shkv;")                 # shared base offset
 
     # --- pointers ---------------------------------------------------------
@@ -139,7 +159,7 @@ def emit():
 
     # --- tile loop --------------------------------------------------------
     e("ATC_TILE:")
-    e("    setp.gt.u32 %p1, %r12, %r4;")
+    e("    setp.gt.u32 %p1, %r12, %r46;")
     e("    @%p1 bra ATC_DONE;")
 
     # cooperative 16-byte staging, 1024 chunks / 256 threads
@@ -153,7 +173,7 @@ def emit():
     e("    and.b32 %r35, %r37, 15;")
     e("    shl.b32 %r35, %r35, 4;")               # d = (within%16)*16
     e("    add.u32 %r36, %r12, %r34;")            # row
-    e("    min.u32 %r36, %r36, %r4;")             # clamp near the tail
+    e("    min.u32 %r36, %r36, %r46;")            # clamp to block's last pos
     e("    and.b32 %r38, %r33, 1;")               # kvh of this array
     e("    shl.b32 %r38, %r38, 8;")
     e("    mul.wide.u32 %rd17, %r38, 1;")
@@ -172,20 +192,23 @@ def emit():
     e("    add.u32 %r33, %r33, %r35;")
     e("    add.u32 %r33, %r33, %r32;")
     e("    st.shared.v4.u32 [%r33], {%r40, %r41, %r42, %r43};")
-    e("    add.u32 %r13, %r13, 256;")
+    e(f"    add.u32 %r13, %r13, {THREADS};")
     e("    bra ATC_LOAD;")
     e("ATC_LOADD:")
     e("    bar.sync 0;")
 
-    # t_end = min(t0+T, pos+1)
+    # t_end = min(t0+T, pos_end+1) so every warp hits the same barriers;
+    # warps whose own query is earlier skip the extra positions below.
     e(f"    add.u32 %r14, %r12, {T};")
-    e("    add.u32 %r15, %r4, 1;")
+    e("    add.u32 %r15, %r46, 1;")
     e("    min.u32 %r14, %r14, %r15;")
     e("    mov.u32 %r16, %r12;")
 
     e("ATC_T:")
     e("    setp.ge.u32 %p4, %r16, %r14;")
     e("    @%p4 bra ATC_TD;")
+    e("    setp.gt.u32 %p6, %r16, %r4;")
+    e("    @%p6 bra ATC_TNEXT;")
     e("    sub.u32 %r17, %r16, %r12;")            # t_local
     e("    shl.b32 %r18, %r6, 12;")               # kvh*4096
     e("    shl.b32 %r19, %r17, 8;")               # t_local*256
@@ -258,6 +281,7 @@ def emit():
     for j in range(4):
         e(f"    fma.rn.f32 %f{12 + j}, %f29, %f{31 + j}, %f{12 + j};")
 
+    e("ATC_TNEXT:")
     e("    add.u32 %r16, %r16, 1;")
     e("    bra ATC_T;")
     e("ATC_TD:")
@@ -267,6 +291,7 @@ def emit():
 
     # --- finalise ---------------------------------------------------------
     e("ATC_DONE:")
+    e("    @!%p0 bra ATC_END;")
     e("    div.rn.f32 %f18, 0f3F800000, %f17;")    # 1/l
     for j in range(8):
         e(f"    mul.f32 %f{8 + j}, %f{8 + j}, %f18;")
@@ -298,6 +323,7 @@ def emit():
     e("    mul.wide.u32 %rd27, %r11, 4;")
     e("    add.s64 %rd28, %rd29, %rd27;")
     e("    st.global.v4.f32 [%rd28], {%f12, %f13, %f14, %f15};")
+    e("ATC_END:")
     e("    ret;")
     e("}")
     e("")
