@@ -4,6 +4,19 @@
 записи и задним числом не переписываются; актуальные команды и замеры — в
 `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-22 — Фьюжн Transpose→Split и Sub→Div→Transpose→Cast (iSTFT-хвост)
+
+- `src/onnx_exec_cpu_shape.c`, `src/onnx_exec.c`: `Transpose` [1,F,2H] с
+  perm [0,2,1] → `Split(axis=1, 2 выхода)` исполняется одним проходом
+  `ox_exec_transpose_split` (4×4 SSE-тайлы сразу в два выходных буфера без
+  промежуточного тензора [1,2H,F]); узел 210+211: ~6,0 → ~1,0–1,5 мс.
+- `Sub(f64) → Div(скаляр f64) → Transpose → Cast(f32)` в хвосте iSTFT
+  исполняется одним AVX-проходом `ox_exec_subdiv_trcast`: 4×4 double-тайлы
+  считают `(a-b)/d`, транспонируют и конвертируют в f32; узлы 231–234:
+  ~7,4 → ~3,7 мс.
+- Waveform побитово совпадает; `make test-fast` 70/70, `test_onnx_exec`,
+  строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-22 — Фьюжн цепочки GELU (Div→Erf→Add→Mul→Mul)
 
 - `src/onnx_exec.c`, `src/onnx_exec_cpu.c`: пять последовательных

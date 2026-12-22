@@ -504,6 +504,291 @@ int ox_transpose_cast_supported(const OtTensor *a, const OnnxNode *tr,
     return 0;
 }
 
+// ---- fused Sub -> Div -> Transpose -> Cast for the iSTFT magnitude tail ----
+
+typedef struct {
+    const double *a, *b;
+    float *o;
+    double div;
+    int rows, cols, col_tiles, nt;
+} SubDivTrJob;
+
+#ifdef TR_HAVE_AVX
+__attribute__((target("avx")))
+static void subdivtr_tile_avx(const SubDivTrJob *j, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    int rfull = rb & ~3, cfull = cb & ~3;
+    const __m256d vdiv = _mm256_set1_pd(j->div);
+    for (int r = 0; r < rfull; r += 4) {
+        const double *pa = j->a + (size_t)(i0 + r) * j->cols + j0;
+        const double *pb = j->b + (size_t)(i0 + r) * j->cols + j0;
+        for (int c = 0; c < cfull; c += 4) {
+            __m256d r0 = _mm256_div_pd(_mm256_sub_pd(
+                _mm256_loadu_pd(pa + c), _mm256_loadu_pd(pb + c)), vdiv);
+            __m256d r1 = _mm256_div_pd(_mm256_sub_pd(
+                _mm256_loadu_pd(pa + j->cols + c),
+                _mm256_loadu_pd(pb + j->cols + c)), vdiv);
+            __m256d r2 = _mm256_div_pd(_mm256_sub_pd(
+                _mm256_loadu_pd(pa + 2 * j->cols + c),
+                _mm256_loadu_pd(pb + 2 * j->cols + c)), vdiv);
+            __m256d r3 = _mm256_div_pd(_mm256_sub_pd(
+                _mm256_loadu_pd(pa + 3 * j->cols + c),
+                _mm256_loadu_pd(pb + 3 * j->cols + c)), vdiv);
+            __m256d t0 = _mm256_unpacklo_pd(r0, r1);
+            __m256d t1 = _mm256_unpackhi_pd(r0, r1);
+            __m256d t2 = _mm256_unpacklo_pd(r2, r3);
+            __m256d t3 = _mm256_unpackhi_pd(r2, r3);
+            __m128 f0 = _mm256_cvtpd_ps(_mm256_permute2f128_pd(t0, t2, 0x20));
+            __m128 f1 = _mm256_cvtpd_ps(_mm256_permute2f128_pd(t1, t3, 0x20));
+            __m128 f2 = _mm256_cvtpd_ps(_mm256_permute2f128_pd(t0, t2, 0x31));
+            __m128 f3 = _mm256_cvtpd_ps(_mm256_permute2f128_pd(t1, t3, 0x31));
+            float *dst = j->o + (size_t)(j0 + c) * j->rows + i0 + r;
+            _mm_storeu_ps(dst, f0);
+            _mm_storeu_ps(dst + j->rows, f1);
+            _mm_storeu_ps(dst + 2 * j->rows, f2);
+            _mm_storeu_ps(dst + 3 * j->rows, f3);
+        }
+    }
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            j->o[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (float)((j->a[(size_t)(i0 + r) * j->cols + j0 + c] -
+                         j->b[(size_t)(i0 + r) * j->cols + j0 + c]) / j->div);
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            j->o[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (float)((j->a[(size_t)(i0 + r) * j->cols + j0 + c] -
+                         j->b[(size_t)(i0 + r) * j->cols + j0 + c]) / j->div);
+}
+#endif
+
+static void subdivtr_tile_scalar(const SubDivTrJob *j, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    for (int r = 0; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            j->o[(size_t)(j0 + c) * j->rows + i0 + r] =
+                (float)((j->a[(size_t)(i0 + r) * j->cols + j0 + c] -
+                         j->b[(size_t)(i0 + r) * j->cols + j0 + c]) / j->div);
+}
+
+static void subdivtr_worker(void *arg, int id) {
+    const SubDivTrJob *j = arg;
+    for (int t = id; t < j->col_tiles; t += j->nt) {
+        int j0 = t * TR2_B;
+#ifdef TR_HAVE_AVX
+        if (qf_isa_at_least(QF_ISA_AVX)) {
+            for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+                subdivtr_tile_avx(j, i0, j0);
+            continue;
+        }
+#endif
+        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+            subdivtr_tile_scalar(j, i0, j0);
+    }
+}
+
+int ox_subdiv_trcast_supported(OnnxExec *x, const OnnxNode *sub,
+                               const OnnxNode *div, const OnnxNode *tr,
+                               const OnnxNode *cast) {
+    if (!sub || !div || !tr || !cast) return 0;
+    if (!sub->op_type || strcmp(sub->op_type, "Sub") ||
+        !div->op_type || strcmp(div->op_type, "Div") ||
+        !tr->op_type || strcmp(tr->op_type, "Transpose") ||
+        !cast->op_type || strcmp(cast->op_type, "Cast"))
+        return 0;
+    if (sub->n_inputs != 2 || sub->n_outputs < 1 || !sub->outputs[0] ||
+        div->n_inputs != 2 || div->n_outputs < 1 || !div->outputs[0] ||
+        tr->n_inputs < 1 || tr->n_outputs < 1 || !tr->outputs[0] ||
+        cast->n_inputs < 1 || cast->n_outputs < 1)
+        return 0;
+    if (!div->inputs[0] || strcmp(div->inputs[0], sub->outputs[0]) ||
+        !tr->inputs[0] || strcmp(tr->inputs[0], div->outputs[0]) ||
+        !cast->inputs[0] || strcmp(cast->inputs[0], tr->outputs[0]))
+        return 0;
+    if (!sub->inputs[0] || !sub->inputs[1] || !div->inputs[1]) return 0;
+    Entry *ea = ox_map_find(x, sub->inputs[0]);
+    Entry *eb = ox_map_find(x, sub->inputs[1]);
+    Entry *ed = ox_map_find(x, div->inputs[1]);
+    if (!ea || !eb || !ed || !ea->t || !eb->t || !ed->t ||
+        !ea->t->data || !eb->t->data || !ed->t->data)
+        return 0;
+    const OtTensor *a = ea->t, *b = eb->t, *d = ed->t;
+    if (a->dtype != ONNX_DOUBLE || b->dtype != ONNX_DOUBLE ||
+        d->dtype != ONNX_DOUBLE || d->nelem != 1)
+        return 0;
+    if (a->ndim != b->ndim || a->ndim < 2) return 0;
+    if (a->ndim == 3 && a->dim[0] != 1) return 0;
+    for (int i = 0; i < a->ndim; i++)
+        if (a->dim[i] != b->dim[i]) return 0;
+    int rows = (int)a->dim[a->ndim - 2];
+    int cols = (int)a->dim[a->ndim - 1];
+    if (rows <= 0 || cols <= 0 || rows > 0x7fffffff || cols > 0x7fffffff)
+        return 0;
+    int nd = a->ndim;
+    int perm[OX_MAX_DIM];
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    for (int i = 0; i < nd; i++)
+        perm[i] = pa && i < (int)pa->n_ints ? (int)pa->ints[i] : nd - 1 - i;
+    if (nd == 2) {
+        if (perm[0] != 1 || perm[1] != 0) return 0;
+    } else if (nd == 3) {
+        if (perm[0] != 0 || perm[1] != 2 || perm[2] != 1) return 0;
+    } else {
+        return 0;
+    }
+    int64_t to = 0;
+    if (!ox_attr_i(cast, "to", &to) || to != ONNX_FLOAT) return 0;
+    return 1;
+}
+
+int ox_exec_subdiv_trcast(OnnxExec *x, const OnnxNode *sub,
+                          const OnnxNode *div, const OnnxNode *tr,
+                          const OnnxNode *cast, char *err, size_t cap) {
+    const OtTensor *a = ox_map_find(x, sub->inputs[0])->t;
+    const OtTensor *b = ox_map_find(x, sub->inputs[1])->t;
+    const OtTensor *dt = ox_map_find(x, div->inputs[1])->t;
+    int nd = a->ndim;
+    int rows = (int)a->dim[nd - 2];
+    int cols = (int)a->dim[nd - 1];
+    int64_t od[OX_MAX_DIM];
+    if (nd == 2) {
+        od[0] = cols;
+        od[1] = rows;
+    } else {
+        od[0] = 1;
+        od[1] = cols;
+        od[2] = rows;
+    }
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, nd, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    int nt = (o->nelem >= 65536 && par_threads() > 1) ? par_threads() : 1;
+    SubDivTrJob j = { .a = (const double *)a->data,
+                      .b = (const double *)b->data,
+                      .o = (float *)o->data,
+                      .div = ((const double *)dt->data)[0],
+                      .rows = rows, .cols = cols,
+                      .col_tiles = (cols + TR2_B - 1) / TR2_B, .nt = nt };
+    par_run(nt, subdivtr_worker, &j);
+    if (ox_map_put(x, cast->outputs[0], o)) {
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
+// ---- fused Transpose -> Split for the iSTFT tail --------------------------
+
+typedef struct {
+    const float *a;
+    float *o0, *o1;
+    int rows, cols, in_cols, half;
+    int col_tiles, nt;
+} TrSplitJob;
+
+static void trsplit_tile(const TrSplitJob *j, int half, int i0, int j0) {
+    int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
+    int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
+    const float *ab = j->a + (size_t)half * (size_t)j->half;
+    float *ob = half ? j->o1 : j->o0;
+    int rfull = rb & ~3, cfull = cb & ~3;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (int r = 0; r < rfull; r += 4) {
+        for (int c = 0; c < cfull; c += 4) {
+            const float *src = ab + (size_t)(i0 + r) * j->in_cols + j0 + c;
+            __m128 r0 = _mm_loadu_ps(src);
+            __m128 r1 = _mm_loadu_ps(src + j->in_cols);
+            __m128 r2 = _mm_loadu_ps(src + 2 * j->in_cols);
+            __m128 r3 = _mm_loadu_ps(src + 3 * j->in_cols);
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            float *dst = ob + (size_t)(j0 + c) * j->rows + i0 + r;
+            _mm_storeu_ps(dst, r0);
+            _mm_storeu_ps(dst + j->rows, r1);
+            _mm_storeu_ps(dst + 2 * j->rows, r2);
+            _mm_storeu_ps(dst + 3 * j->rows, r3);
+        }
+    }
+#endif
+    for (int r = 0; r < rfull; r++)
+        for (int c = cfull; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->in_cols + j0 + c];
+    for (int r = rfull; r < rb; r++)
+        for (int c = 0; c < cb; c++)
+            ob[(size_t)(j0 + c) * j->rows + i0 + r] =
+                ab[(size_t)(i0 + r) * j->in_cols + j0 + c];
+}
+
+static void trsplit_worker(void *arg, int id) {
+    const TrSplitJob *j = arg;
+    int tasks = 2 * j->col_tiles;
+    for (int t = id; t < tasks; t += j->nt) {
+        int half = t / j->col_tiles;
+        int j0 = (t % j->col_tiles) * TR2_B;
+        for (int i0 = 0; i0 < j->rows; i0 += TR2_B)
+            trsplit_tile(j, half, i0, j0);
+    }
+}
+
+int ox_transpose_split_supported(const OtTensor *a, const OnnxNode *tr,
+                                 const OnnxNode *sp) {
+    if (!a || !tr || !sp || !a->data || a->dtype != ONNX_FLOAT) return 0;
+    if (a->ndim != 3 || a->dim[0] != 1) return 0;
+    if (a->dim[1] <= 0 || a->dim[2] <= 0 || a->dim[2] % 2) return 0;
+    if (a->dim[1] > 0x7fffffff || a->dim[2] > 0x7fffffff) return 0;
+    const OnnxAttr *pa = onnx_attr(tr, "perm");
+    if (!pa || pa->n_ints != 3 || pa->ints[0] != 0 || pa->ints[1] != 2 ||
+        pa->ints[2] != 1)
+        return 0;
+    if (sp->n_inputs != 1 || sp->n_outputs != 2) return 0;
+    if (!sp->inputs[0] || strcmp(sp->inputs[0], tr->outputs[0])) return 0;
+    if (!sp->outputs[0] || !sp->outputs[1]) return 0;
+    int64_t axis = 0;
+    ox_attr_i(sp, "axis", &axis);
+    if (axis != 1) return 0;
+    int64_t half = a->dim[2] / 2;
+    const OnnxAttr *sa = onnx_attr(sp, "split");
+    if (sa) {
+        if (sa->n_ints != 2 || sa->ints[0] != half || sa->ints[1] != half)
+            return 0;
+    }
+    return 1;
+}
+
+int ox_exec_transpose_split(OnnxExec *x, const OnnxNode *tr, const OnnxNode *sp,
+                            char *err, size_t cap) {
+    const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;
+    int rows = (int)a->dim[1];
+    int in_cols = (int)a->dim[2];
+    int half = in_cols / 2;
+    int64_t od[3] = { 1, half, rows };
+    OtTensor *o0 = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    OtTensor *o1 = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    if (!o0 || !o1) {
+        if (o0) ox_ot_release(o0);
+        if (o1) ox_ot_release(o1);
+        return ox_fail(err, cap, "out of memory");
+    }
+    int nt = (o0->nelem * 2 >= 65536 && par_threads() > 1) ? par_threads() : 1;
+    TrSplitJob j = { .a = (const float *)a->data,
+                     .o0 = (float *)o0->data, .o1 = (float *)o1->data,
+                     .rows = rows, .cols = half, .in_cols = in_cols,
+                     .half = half,
+                     .col_tiles = (half + TR2_B - 1) / TR2_B, .nt = nt };
+    par_run(nt, trsplit_worker, &j);
+    if (ox_map_put(x, sp->outputs[0], o0)) {
+        ox_ot_release(o0);
+        ox_ot_release(o1);
+        return ox_fail(err, cap, "out of memory");
+    }
+    if (ox_map_put(x, sp->outputs[1], o1)) {
+        ox_ot_release(o1);
+        return ox_fail(err, cap, "out of memory");
+    }
+    return 0;
+}
+
 int ox_exec_transpose_cast(OnnxExec *x, const OnnxNode *tr, const OnnxNode *cast,
                            char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, tr->inputs[0])->t;

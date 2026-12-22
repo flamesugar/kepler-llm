@@ -1224,6 +1224,117 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     struct { char op[24]; double sec; long n; } tab[64];
     int ntab = 0;
     for (int i = x->range_first; i < x->range_last; i++) {
+        // Fuse Sub -> Div(scalar) -> Transpose -> Cast(f64->f32) in the
+        // iSTFT magnitude tail: compute and transpose in one pass straight
+        // to f32 instead of three full multi-megabyte tensor passes.
+        if (!x->accel && !getenv("OX_DUMP") && i + 3 < x->range_last) {
+            const OnnxNode *s0 = &x->m->nodes[i];
+            const OnnxNode *d0 = &x->m->nodes[i + 1];
+            const OnnxNode *t0 = &x->m->nodes[i + 2];
+            const OnnxNode *c0 = &x->m->nodes[i + 3];
+            int ok = s0->n_outputs >= 1 && d0->n_outputs >= 1 &&
+                     t0->n_outputs >= 1 && s0->outputs[0] &&
+                     d0->outputs[0] && t0->outputs[0] &&
+                     !ox_map_find(x, s0->outputs[0]) &&
+                     !ox_map_find(x, d0->outputs[0]) &&
+                     !ox_map_find(x, t0->outputs[0]) &&
+                     planned_use_count(x, s0->outputs[0]) == 1 &&
+                     planned_use_count(x, d0->outputs[0]) == 1 &&
+                     planned_use_count(x, t0->outputs[0]) == 1;
+            if (ok && ox_subdiv_trcast_supported(x, s0, d0, t0, c0)) {
+                x->last_node = i;
+                free(x->last_op);
+                x->last_op = c0->name ? strdup(c0->name) : NULL;
+                char msg[256];
+                msg[0] = 0;
+                struct timespec a, b;
+                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                if (ox_exec_subdiv_trcast(x, s0, d0, t0, c0, msg, sizeof msg))
+                    return ox_fail(err, errcap, "node %d (Sub+Div+Transpose+Cast): %s",
+                                   i, msg);
+                release_inputs(x, s0);
+                release_inputs(x, d0);
+                release_inputs(x, t0);
+                release_inputs(x, c0);
+                if (prof) {
+                    clock_gettime(CLOCK_MONOTONIC, &b);
+                    double dt = (double)(b.tv_sec - a.tv_sec) +
+                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    const char *op = "SubDivTrCast";
+                    if (getenv("OX_TRACE")) {
+                        fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                i, op, c0->name ? c0->name : "?", dt * 1e3);
+                    }
+                    int k = 0;
+                    for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                    if (k == ntab && ntab < 64) {
+                        ntab++;
+                        snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                        tab[k].sec = 0;
+                        tab[k].n = 0;
+                    }
+                    if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                }
+                i += 3;
+                continue;
+            }
+        }
+        // Fuse Transpose -> Split(axis 1, two halves) for the iSTFT
+        // tail: write the two split halves straight from the source
+        // without materialising the full transposed matrix.
+        if (!x->accel && !getenv("OX_DUMP") && i + 1 < x->range_last) {
+            const OnnxNode *tr = &x->m->nodes[i];
+            const OnnxNode *c = &x->m->nodes[i + 1];
+            if (tr->op_type && c->op_type &&
+                !strcmp(tr->op_type, "Transpose") &&
+                !strcmp(c->op_type, "Split") && tr->n_outputs >= 1 &&
+                tr->outputs[0] && c->n_inputs >= 1 && c->inputs[0] &&
+                !strcmp(tr->outputs[0], c->inputs[0]) &&
+                c->n_outputs == 2 && c->outputs[0] && c->outputs[1] &&
+                !ox_map_find(x, tr->outputs[0]) &&
+                !ox_map_find(x, c->outputs[0]) &&
+                !ox_map_find(x, c->outputs[1]) &&
+                planned_use_count(x, tr->outputs[0]) == 1 &&
+                tr->n_inputs >= 1 && tr->inputs[0] &&
+                ox_map_find(x, tr->inputs[0])) {
+                const OtTensor *ta = ox_map_find(x, tr->inputs[0])->t;
+                if (ox_transpose_split_supported(ta, tr, c)) {
+                    x->last_node = i;
+                    free(x->last_op);
+                    x->last_op = c->name ? strdup(c->name) : NULL;
+                    char msg[256];
+                    msg[0] = 0;
+                    struct timespec a, b;
+                    if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                    if (ox_exec_transpose_split(x, tr, c, msg, sizeof msg))
+                        return ox_fail(err, errcap, "node %d (Transpose+Split): %s",
+                                       i, msg);
+                    release_inputs(x, tr);
+                    release_inputs(x, c);
+                    if (prof) {
+                        clock_gettime(CLOCK_MONOTONIC, &b);
+                        double dt = (double)(b.tv_sec - a.tv_sec) +
+                                    (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                        const char *op = "TransposeSplit";
+                        if (getenv("OX_TRACE")) {
+                            fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
+                                    i, op, c->name ? c->name : "?", dt * 1e3);
+                        }
+                        int k = 0;
+                        for (; k < ntab; k++) if (!strcmp(tab[k].op, op)) break;
+                        if (k == ntab && ntab < 64) {
+                            ntab++;
+                            snprintf(tab[k].op, sizeof tab[k].op, "%s", op);
+                            tab[k].sec = 0;
+                            tab[k].n = 0;
+                        }
+                        if (k < ntab) { tab[k].sec += dt; tab[k].n++; }
+                    }
+                    i++;
+                    continue;
+                }
+            }
+        }
         // Fuse Transpose -> Cast(f32<->f64) for single-consumer 2-D/3-D
         // transposes: transposing directly into the destination width avoids
         // materialising a multi-megabyte intermediate tensor.

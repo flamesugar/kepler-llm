@@ -123,6 +123,16 @@ int ox_exec_tile(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_transpose(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_transpose_cast(OnnxExec *x, const OnnxNode *tr, const OnnxNode *cast,
                           char *err, size_t cap);
+int ox_subdiv_trcast_supported(OnnxExec *x, const OnnxNode *sub,
+                               const OnnxNode *div, const OnnxNode *tr,
+                               const OnnxNode *cast);
+int ox_exec_subdiv_trcast(OnnxExec *x, const OnnxNode *sub,
+                          const OnnxNode *div, const OnnxNode *tr,
+                          const OnnxNode *cast, char *err, size_t cap);
+int ox_transpose_split_supported(const OtTensor *a, const OnnxNode *tr,
+                                 const OnnxNode *sp);
+int ox_exec_transpose_split(OnnxExec *x, const OnnxNode *tr, const OnnxNode *sp,
+                            char *err, size_t cap);
 int ox_transpose_cast_supported(const OtTensor *a, const OnnxNode *tr,
                                 const OnnxNode *cast);
 int ox_exec_concat(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
