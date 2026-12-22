@@ -6,9 +6,12 @@
 // never records its own voice. With cfg.barge_in and a wake word (opt-in,
 // --barge-in) the microphone stays open during playback: saying the wake word
 // interrupts TTS and starts the next turn; a phrase without it is ignored.
-// Ctrl+C leaves hands-free listening and returns to the ordinary prompt;
-// push-to-talk (Ctrl+G) and Ctrl+T keep working there. Spoken controls also
-// include "повтори"/"repeat" to replay the last answer.
+// Ctrl+C (or /hands-free off in the ordinary prompt) leaves hands-free
+// listening; spoken "стоп" only stops the current activity and keeps
+// listening, and spoken quit/goodbye is explained rather than closing the
+// session. Push-to-talk (Ctrl+G) and Ctrl+T keep working at the prompt.
+// Spoken controls also include "повтори"/"repeat" to replay the last answer
+// and "включи режим свободные руки" to re-confirm hands-free listening.
 #include "chat_internal.h"
 #include "audio_output.h"
 #include "speech_text.h"
@@ -34,6 +37,7 @@ static int hf_stop(void *ctx) {
 // with a fake while exercising the barge-in handshake.
 static int (*hf_speak_busy_fn)(void) = chat_speak_busy;
 static int (*hf_speak_stop_fn)(void) = chat_speak_stop;
+static int (*hf_speak_play_fn)(const ChatConfig *, const char *) = chat_speak_play;
 
 static int hf_barge_active(const Chat *c) {
     return c && c->cfg.barge_in && c->cfg.wake_word[0];
@@ -464,10 +468,11 @@ static int hf_schedule_run(Chat *c, const char *request, char **reply) {
     return 1;
 }
 
-// Run the continuous voice loop. Returns 1 when the user asked to leave the
-// session by voice, 0 when hands-free was switched off (Ctrl+C or a spoken
-// stop). cfg.hands_free is cleared on the way out so the REPL falls back to
-// the normal prompt instead of re-entering immediately.
+// Run the continuous voice loop. Returns 0 when hands-free was left (Ctrl+C
+// or a microphone/recogniser failure); spoken "стоп" only stops the current
+// activity and spoken quit/goodbye is answered without leaving the mode.
+// cfg.hands_free is cleared on the way out so the REPL falls back to the
+// normal prompt instead of re-entering immediately.
 int chat_hands_free_loop(Chat *c) {
     if (!c) return 0;
     const int ru = hf_ru(c);
@@ -476,10 +481,10 @@ int chat_hands_free_loop(Chat *c) {
     c->cfg.speak = 1;
     c->cfg.speak_auto = 1;
     g_intr = 0;
-    chat_log(ru ? "[hands-free: слушаю; скажите «стоп» или нажмите Ctrl+C, "
-                  "чтобы вернуться к строке ввода]\n"
-                : "[hands-free: listening; say \"stop\" or press Ctrl+C to "
-                  "return to the prompt]\n");
+    chat_log(ru ? "[hands-free: слушаю; скажите «стоп», чтобы прервать ответ; "
+                  "Ctrl+C — выйти из голосового режима]\n"
+                : "[hands-free: listening; say \"stop\" to interrupt a reply; "
+                  "press Ctrl+C to leave voice mode]\n");
     if (c->cfg.wake_word[0])
         chat_log(ru ? "[hands-free: wake word «%s»]\n"
                     : "[hands-free: wake word \"%s\"]\n", c->cfg.wake_word);
@@ -552,16 +557,20 @@ int chat_hands_free_loop(Chat *c) {
         int cmd = speech_voice_command(request);
         if (cmd == 1) {
             free(request);
-            chat_log(ru ? "[hands-free: выключено]\n"
-                        : "[hands-free: off]\n");
-            c->cfg.hands_free = 0;
-            return 0;
+            // Spoken "stop" stops playback/work, but never leaves hands-free:
+            // only Ctrl+C or /hands-free off in the terminal may turn it off.
+            hf_speak_stop_fn();
+            chat_log(ru ? "[hands-free: остановлено; слушаю дальше]\n"
+                        : "[hands-free: stopped; still listening]\n");
+            continue;
         }
         if (cmd == 2) {
             free(request);
-            chat_log(ru ? "[hands-free: до свидания]\n"
-                        : "[hands-free: goodbye]\n");
-            return 1;
+            chat_log(ru ? "[hands-free: голосом режим не выключаю; для выхода "
+                          "нажмите Ctrl+C в терминале или /hands-free off]\n"
+                        : "[hands-free: voice cannot leave the mode; press "
+                          "Ctrl+C in the terminal or /hands-free off]\n");
+            continue;
         }
         if (cmd == 3) {
             free(request);
@@ -569,11 +578,21 @@ int chat_hands_free_loop(Chat *c) {
             if (answer && *answer) {
                 chat_log(ru ? "[hands-free: повторяю]\n"
                             : "[hands-free: repeating]\n");
-                chat_speak_play(&c->cfg, answer);
+                hf_speak_play_fn(&c->cfg, answer);
             } else {
                 chat_log(ru ? "[hands-free: нечего повторять]\n"
                             : "[hands-free: nothing to repeat]\n");
             }
+            continue;
+        }
+        if (cmd == 4) {
+            free(request);
+            c->cfg.hands_free = 1;
+            const char *msg = ru ? "Голосовой режим включён, слушаю."
+                                 : "Hands-free mode is on, listening.";
+            chat_log(ru ? "[hands-free: голосовой режим включён]\n"
+                        : "[hands-free: hands-free mode on]\n");
+            if (c->cfg.speak) hf_speak_play_fn(&c->cfg, msg);
             continue;
         }
 
@@ -591,7 +610,7 @@ int chat_hands_free_loop(Chat *c) {
             if (ui_on()) ui_user_message(request);
             if (sched_reply) {
                 chat_log("%s\n", sched_reply);
-                if (c->cfg.speak) chat_speak_play(&c->cfg, sched_reply);
+                if (c->cfg.speak) hf_speak_play_fn(&c->cfg, sched_reply);
                 free(sched_reply);
             }
             free(request);

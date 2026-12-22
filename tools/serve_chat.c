@@ -10,8 +10,10 @@
 #include "config.h"
 #include "kl_util.h"
 #include "net_util.h"
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 
 #ifndef KEPLER_VERSION
@@ -598,6 +601,39 @@ static int encode_inferred(Runtime *rt, const char *text, int **ids_out) {
     }
 }
 
+// A client that timed out, pressed Ctrl+C or was closed sends FIN on its
+// request socket. While prefill runs no response bytes are written, so without
+// an explicit check the worker would keep computing a request nobody waits
+// for. The request was already read completely, so readable data or EOF here
+// means the client is gone (a pipelined request is not expected on this wire).
+static int fd_client_gone(int fd) {
+    if (fd < 0) return 0;
+    struct pollfd p = { fd, POLLIN, 0 };
+    int r = poll(&p, 1, 0);
+    if (r <= 0) return 0;
+    if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+    if (p.revents & POLLIN) {
+        char c;
+        ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            return 1;
+    }
+    return 0;
+}
+
+// Prefill in bounded chunks so a gone client cancels a long prompt quickly.
+// Returns 0 on success, 1 when the client/server aborted, -1 on runtime error.
+static int prefill_checked(Runtime *rt, const int *ids, int n, int fd) {
+    const int chunk = 64;
+    for (int off = 0; off < n; off += chunk) {
+        if (g_done || fd_client_gone(fd)) return 1;
+        int k = n - off < chunk ? n - off : chunk;
+        if (rt_prefill(rt, ids + off, k)) return -1;
+    }
+    return 0;
+}
+
 // An image prompt cannot use the text prefix/snapshot path: the pad positions
 // depend on the image. Reset, feed text+images in order, and leave the logits
 // on the last token so sampling can start.
@@ -729,7 +765,8 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
     if (plen > cached && plen < snap_at && ppath[0]) {
         struct stat st;
         if (stat(ppath, &st) != 0) {
-            if (rt_prefill(rt, ids + cached, plen - cached)) { free(ids); return -1; }
+            int pr = prefill_checked(rt, ids + cached, plen - cached, fd);
+            if (pr) { free(ids); return pr > 0 ? 1 : -1; }
             RtSnap *ps = rt_snapshot(rt);
             if (ps) {
                 if (rt_snapshot_save(ps, ppath))
@@ -743,7 +780,10 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
             cached = plen;
         }
     }
-    if (snap_at > cached && rt_prefill(rt, ids + cached, snap_at - cached)) { free(ids); return -1; }
+    if (snap_at > cached) {
+        int pr = prefill_checked(rt, ids + cached, snap_at - cached, fd);
+        if (pr) { free(ids); return pr > 0 ? 1 : -1; }
+    }
     // Keep the start of this prompt for the next request. Taken only under
     // the default single-worker server (rt_snapshot copies RT state).
     int snap_on = 1;
@@ -753,7 +793,10 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
         (!g_snap || rt_snapshot_len(g_snap) != snap_at ||
          rt_snapshot_match(g_snap, ids, n) != snap_at))
         snap_set(snap_on ? rt_snapshot(rt) : NULL);
-    if (n > snap_at && rt_prefill(rt, ids + snap_at, n - snap_at)) { free(ids); return -1; }
+    if (n > snap_at) {
+        int pr = prefill_checked(rt, ids + snap_at, n - snap_at, fd);
+        if (pr) { free(ids); return pr > 0 ? 1 : -1; }
+    }
     *ids_out = ids;
     gs->n = n;
     gs->cached = cached_start;
@@ -840,6 +883,7 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
                   have_calls, wire_cpl};
     while (npred < 0 || gen < npred) {
         if (g_done) { stop_reason = 0; break; }     // server stop = truncated
+        if (fd_client_gone(fd)) { stop_reason = 2; break; } // client is gone
         if (json) {
             jm_apply(&gram, rt, jm);
             tok = rt_sample_allow(rt, sp, jm->allow);

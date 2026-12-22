@@ -95,6 +95,32 @@ static int approve_stop(void *ctx) {
     return g_intr != 0;
 }
 
+// Turn technical transport errors into a short line a person can act on.
+// Falls back to the original text for less common failures.
+static void gen_error_friendly(const char *err, char *out, size_t cap, int ru) {
+    if (!out || cap == 0) return;
+    if (!err || !*err) { out[0] = 0; return; }
+    if (strstr(err, "request queue timeout") || strstr(err, "server busy")) {
+        snprintf(out, cap, "%s",
+                 ru ? "сервер занят: истекло время ожидания запроса"
+                    : "server is busy: the request queue timed out");
+    } else if (strstr(err, "engine closed the stream")) {
+        snprintf(out, cap, "%s",
+                 ru ? "сервер закрыл поток ответа"
+                    : "the server closed the answer stream");
+    } else if (strstr(err, "cannot connect")) {
+        snprintf(out, cap, "%s",
+                 ru ? "нет связи с движком Kepler"
+                    : "cannot reach the Kepler engine");
+    } else if (strstr(err, "no response") || strstr(err, "no response headers")) {
+        snprintf(out, cap, "%s",
+                 ru ? "движок не ответил вовремя"
+                    : "the engine did not answer in time");
+    } else {
+        snprintf(out, cap, "%s", err);
+    }
+}
+
 // Permission decision: policy rules (chat.conf `policy tool pattern effect`,
 // last match wins) override the built-in default (read-only allow, write/exec
 // and every MCP tool ask). deny is final even with --auto/--allow-tools; allow
@@ -161,9 +187,14 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
                      "allow %s? say \"yes\", \"no\" or \"always\"", name);
         if (ui_on()) cui_set_ask(g_cui, q);
         else { chat_log("  %s: ", q); fflush(stdout); }
+        // Let the previous reply finish, speak the question, and only then
+        // listen: otherwise the microphone opens in silence and the user has
+        // no idea that a tool needs confirmation.
+        chat_speak_wait();
+        chat_speak_play(&c->cfg, q);
         chat_speak_wait();
         int failed = 0;
-        char *heard = chat_voice_listen(6000, &c->cfg, approve_stop, NULL, &failed);
+        char *heard = chat_voice_listen(8000, &c->cfg, approve_stop, NULL, &failed);
         int decision = heard ? speech_approval(heard) : -1;
         if (g_intr) decision = -1;
         if (heard && *heard) chat_log("[%s]\n", heard);
@@ -179,9 +210,17 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
                                "recogniser failed; denied]\n",
                                "[голосовое подтверждение недоступно: микрофон или "
                                "распознаватель; отказ]\n"));
+            if (!g_intr)
+                chat_speak_play(&c->cfg,
+                    g_lang_ru ? "Голосовое подтверждение недоступно. Действие отменено."
+                              : "Voice approval is unavailable. The action was cancelled.");
         } else {
             chat_log("%s", trc("[not confirmed by voice; denied]\n",
                                "[голосом не подтверждено; отказ]\n"));
+            if (!g_intr)
+                chat_speak_play(&c->cfg,
+                    g_lang_ru ? "Подтверждение не получено. Действие отменено."
+                              : "Confirmation was not received. The action was cancelled.");
         }
     } else {
         if (g_lang_ru)
@@ -325,6 +364,11 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         }
         last_voice_round = round_voice;
         ui_thinking_start();
+        // The full-screen UI already shows a busy spinner in the footer; in
+        // a plain terminal make waiting visible too, before tool calls or a
+        // slow prompt leave the screen silent.
+        if (!ui_on() && !headless)
+            chat_log("[%s]\n", trc("thinking…", "думаю…"));
         int pt = 0, gt = 0; double pms = 0, gms = 0, tf = -1;
         char *asst = NULL;
         size_t shown = 0;
@@ -344,7 +388,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         }
         if (grc) {
             int used = chat_pos(c), cap = chat_ctx(c);
-            char emsg[512];
+            char emsg[512], why[400] = "";
             if (c->last_err[0])
                 snprintf(emsg, sizeof emsg, "generation failed: %s", c->last_err);
             else if (cap > 0 && used >= cap * 9 / 10)
@@ -352,17 +396,30 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                          "generation failed: context full (%d/%d)", used, cap);
             else
                 snprintf(emsg, sizeof emsg, "generation failed");
+            if (c->last_err[0])
+                gen_error_friendly(c->last_err, why, sizeof why, g_lang_ru);
+            else if (cap > 0 && used >= cap * 9 / 10)
+                snprintf(why, sizeof why, "%s",
+                         g_lang_ru ? "заполнен контекст модели (используйте /reset или /compact)"
+                                   : "the model context is full (use /reset or /compact)");
+            else
+                snprintf(why, sizeof why, "%s",
+                         g_lang_ru ? "не удалось получить ответ модели"
+                                   : "could not get an answer from the model");
             if (headless) {
                 headless_fail(out, emsg);
+            } else if (g_intr) {
+                chat_log("[%s]\n", trc("interrupted", "прервано"));
             } else {
-                if (c->last_err[0])
-                    chat_log("[error: %s]\n", c->last_err);
-                else if (cap > 0 && used >= cap * 9 / 10)
-                    chat_log("[error: context full (%d/%d); use /reset]\n", used, cap);
-                else if (used > 0 && cap > 0)
-                    chat_log("[error: generation failed (ctx %d/%d)]\n", used, cap);
-                else
-                    chat_log("[error: generation failed]\n");
+                chat_log("[%s: %s]\n", trc("error", "не получилось"), why);
+                chat_log("[%s]\n", trc("The request was cancelled.",
+                                        "Запрос отменён."));
+                if (c->cfg.speak && !headless) {
+                    char say[600];
+                    snprintf(say, sizeof say, "%s: %s",
+                             g_lang_ru ? "Не получилось" : "Could not complete", why);
+                    chat_speak_play(&c->cfg, say);
+                }
             }
             free(asst); free(pre);
             if (ui_on()) cui_break(g_cui);
@@ -549,7 +606,14 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         if (loop_stop) {
             for (int i = 0; i < nres; i++) free(results[i]);
             free(results); free(tmsgs);
-            chat_log("[agent stopped: repeated tool call with no progress]\n");
+            const char *stopmsg = trc(
+                "Could not complete the action: the model kept repeating the same "
+                "tool call without progress.",
+                "Не получилось выполнить действие: модель повторяет один и тот же "
+                "вызов инструмента без результата.");
+            chat_log("[%s]\n", stopmsg);
+            if (!headless && c->cfg.speak && !g_intr)
+                chat_speak_play(&c->cfg, stopmsg);
             headless_fail(out, "agent stopped: repeated tool call with no progress");
             break;
         }

@@ -1206,8 +1206,9 @@ int speech_voice_command(const char *text) {
     if (!f.p) return 0;
     int cmd = 0;
     static const char *const stop[] = {
-        "стоп", "stop", "хватит", "выключись", "замолчи", "тихо",
-        "стоп слушать", "stop listening", "спать", "sleep"
+        "стоп", "stop", "остановись", "остановить", "прекрати", "перестань",
+        "хватит", "выключись", "замолчи", "тихо", "стоп слушать",
+        "stop listening", "спать", "sleep"
     };
     static const char *const quit[] = {
         "выход", "выйти", "заверши работу", "закончить", "quit", "exit",
@@ -1218,6 +1219,14 @@ int speech_voice_command(const char *text) {
         "ещё раз", "скажи еще раз", "скажи ещё раз", "repeat", "say again",
         "again"
     };
+    static const char *const hands_free[] = {
+        "включи режим свободные руки", "включи свободные руки",
+        "включи режим свободных рук", "включи режим свободные руки пожалуйста",
+        "включи голосовой режим", "включи голосовой режим свободные руки",
+        "режим свободные руки", "свободные руки", "голосовой режим",
+        "hands free", "hands-free", "hands free on", "enable hands free",
+        "turn on hands free", "enable hands-free", "turn on hands-free"
+    };
     for (size_t i = 0; i < sizeof stop / sizeof stop[0]; i++)
         if (voice_eq(f.p, stop[i])) { cmd = 1; break; }
     if (!cmd)
@@ -1226,6 +1235,9 @@ int speech_voice_command(const char *text) {
     if (!cmd)
         for (size_t i = 0; i < sizeof again / sizeof again[0]; i++)
             if (voice_eq(f.p, again[i])) { cmd = 3; break; }
+    if (!cmd)
+        for (size_t i = 0; i < sizeof hands_free / sizeof hands_free[0]; i++)
+            if (voice_eq(f.p, hands_free[i])) { cmd = 4; break; }
     free(f.p);
     return cmd;
 }

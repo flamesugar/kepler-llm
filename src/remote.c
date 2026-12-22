@@ -26,10 +26,15 @@ void remote_set_interrupt(volatile sig_atomic_t *flag) { rm_interrupt = flag; }
 
 static int wait_fd(int fd, short ev, long long deadline) {
     for (;;) {
+        // Ctrl+C / Esc / spoken stop sets the shared interrupt flag while the
+        // HTTP read may be blocked for a long prefill. Wake up regularly and
+        // close the socket so the server can abort the request too.
+        if (rm_interrupt && *rm_interrupt) return -1;
         long long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
         struct pollfd p = { fd, ev, 0 };
-        int r = poll(&p, 1, left > 1000 ? 1000 : (int)left);
+        int step = left > 200 ? 200 : (int)left;
+        int r = poll(&p, 1, step);
         if (r < 0) { if (errno == EINTR) continue; return -1; }
         if (r == 0) continue;
         return 0;
@@ -773,8 +778,8 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     Hr h;
     int status = 0;
     long long t0 = kllm_mono_ms();
-    if (rm_http_start(host, port, "POST", "/completion", NULL, req.p, req.n, 600000,
-                   &h, &status, err, errcap)) {
+    if (rm_http_start(host, port, "POST", "/completion", NULL, req.p, req.n,
+                   120000, &h, &status, err, errcap)) {
         kl_buf_free(&req);
         rm_hist_rollback(r, old_n);
         return -1;

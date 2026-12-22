@@ -17,13 +17,17 @@
 
 // chat_speak.c/tests share the no-op logger defined in test_speak.c.
 int run_turn_calls;
+int run_turn_stop_after;
+int run_turn_hf_seen = -1;
 char run_turn_last[512];
 volatile sig_atomic_t g_intr;
 
 void run_turn(Chat *c, const char *line) {
-    (void)c;
     run_turn_calls++;
+    run_turn_hf_seen = c ? c->cfg.hands_free : -1;
     snprintf(run_turn_last, sizeof run_turn_last, "%s", line ? line : "");
+    if (run_turn_stop_after > 0 && run_turn_calls >= run_turn_stop_after)
+        g_intr = 1;   // simulate Ctrl+C after this turn
 }
 
 void ui_voice_hint(const char *text) { (void)text; }
@@ -50,6 +54,15 @@ static int fake_speak_stop(void) { fake_stop_calls++; fake_busy = 0; return 1; }
 
 static int fake_chime_calls;
 static void fake_chime(void) { fake_chime_calls++; }
+
+static int fake_play_calls;
+static char fake_play_last[256];
+static int fake_speak_play(const ChatConfig *cfg, const char *text) {
+    (void)cfg;
+    fake_play_calls++;
+    snprintf(fake_play_last, sizeof fake_play_last, "%s", text ? text : "");
+    return 0;
+}
 
 static int fails;
 static void check(int cond, const char *what) {
@@ -166,41 +179,60 @@ int main(void) {
     free(heard);
     setenv("PATH", newpath, 1);
 
-    // Loop: ignored wake word, accepted request, spoken stop returns to prompt.
+    // Loop: ignored wake word, repeat, request, spoken stop (keeps listening),
+    // spoken goodbye (does not exit), spoken enable confirmation, then Ctrl+C.
+    hf_speak_play_fn = fake_speak_play;
+    hf_speak_stop_fn = fake_speak_stop;
+    fake_play_calls = fake_stop_calls = 0;
+    fake_play_last[0] = 0;
+    fake_chime_calls = 0;
     run_turn_calls = 0;
+    run_turn_stop_after = 2;
+    run_turn_hf_seen = -1;
     run_turn_last[0] = 0;
     g_intr = 0;
     put_text(queue,
              "привет без обращения\n"
              "Кеплер, повтори\n"
              "Кеплер, открой браузер\n"
-             "Кеплер, стоп\n");
+             "Кеплер, стоп\n"
+             "Кеплер, выход\n"
+             "Кеплер, включи режим свободные руки\n"
+             "Кеплер, закрой окно\n");
     Chat c;
     memset(&c, 0, sizeof c);
     c.cfg = cfg;
     c.cfg.hands_free = 1;
+    snprintf(c.cfg.lang, sizeof c.cfg.lang, "ru");
     snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
     int ex = chat_hands_free_loop(&c);
-    check(ex == 0 && run_turn_calls == 1 && !strcmp(run_turn_last, "открой браузер"),
-          "loop: wake word, repeat control, request and 'stop'");
+    check(ex == 0 && run_turn_calls == 2 && !strcmp(run_turn_last, "закрой окно"),
+          "loop: wake word, request, stop and goodbye keep listening");
+    check(run_turn_hf_seen == 1, "loop: hands_free stays on after stop/goodbye");
+    check(fake_stop_calls >= 1 && fake_play_calls == 1 &&
+          strstr(fake_play_last, "Голосовой режим включён"),
+          "loop: stop stops playback; spoken enable confirms hands-free");
     check(!c.cfg.hands_free && c.cfg.speak && c.cfg.speak_auto,
-          "loop: stop clears hands_free and keeps spoken replies on");
-    check(fake_chime_calls == 1,
-          "loop: the wake word plays the listening chime once");
+          "loop: only Ctrl+C leaves mode and keeps spoken replies on");
+    check(fake_chime_calls == 2,
+          "loop: each accepted request plays the listening chime once");
+    hf_speak_stop_fn = chat_speak_stop;
 
-    // No wake word: built-in jarvis is optional, and spoken goodbye exits.
+    // No wake word: built-in jarvis is optional; spoken goodbye does not exit.
     run_turn_calls = 0;
+    run_turn_stop_after = 1;
     run_turn_last[0] = 0;
     g_intr = 0;
     put_text(queue,
+             "выход\n"
              "Джарвис, сделай это\n"
-             "выход\n");
+             "сделай ещё\n");
     memset(&c, 0, sizeof c);
     c.cfg = cfg;
     c.cfg.hands_free = 1;
     ex = chat_hands_free_loop(&c);
-    check(ex == 1 && run_turn_calls == 1 && !strcmp(run_turn_last, "сделай это"),
-          "loop: built-in wake word and spoken goodbye exits session");
+    check(ex == 0 && run_turn_calls == 1 && !strcmp(run_turn_last, "сделай это"),
+          "loop: built-in wake word, spoken goodbye keeps session alive");
 
     // Barge-in (opt-in, needs a wake word): while a reply is playing, a
     // phrase without the wake word is discarded and TTS keeps going; a phrase
@@ -216,6 +248,7 @@ int main(void) {
     check(!hf_barge_active(&c), "barge: requires a wake word");
     snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
     run_turn_calls = 0;
+    run_turn_stop_after = 2;
     run_turn_last[0] = 0;
     g_intr = 0;
     hf_speak_busy_fn = fake_speak_busy;
@@ -225,18 +258,21 @@ int main(void) {
     put_text(queue,
              "просто болтовня\n"
              "Кеплер, открой браузер\n"
-             "Кеплер, стоп\n");
+             "Кеплер, стоп\n"
+             "Кеплер, закрой окно\n");
     ex = chat_hands_free_loop(&c);
-    check(ex == 0 && run_turn_calls == 1 &&
-          !strcmp(run_turn_last, "открой браузер") && fake_stop_calls == 1 &&
+    check(ex == 0 && run_turn_calls == 2 &&
+          !strcmp(run_turn_last, "закрой окно") && fake_stop_calls >= 2 &&
           !fake_busy,
-          "barge: wake word interrupts TTS, other speech is ignored");
+          "barge: wake word interrupts TTS; spoken stop also stops playback");
     hf_speak_busy_fn = chat_speak_busy;
     hf_speak_stop_fn = chat_speak_stop;
+    hf_speak_play_fn = chat_speak_play;
     fake_busy = 0;
 
     // Capture unavailable inside the loop turns hands-free off cleanly.
     run_turn_calls = 0;
+    run_turn_stop_after = 0;
     g_intr = 0;
     setenv("PATH", empty, 1);
     memset(&c, 0, sizeof c);
@@ -355,14 +391,14 @@ int main(void) {
 
     // End-to-end: spoken add/list/cancel bypass run_turn, other requests do not.
     run_turn_calls = 0;
+    run_turn_stop_after = 1;
     run_turn_last[0] = 0;
     g_intr = 0;
     put_text(queue,
              "Кеплер, напомни через 10 минут выпить чай\n"
              "Кеплер, покажи напоминания\n"
              "Кеплер, отмени напоминание 1\n"
-             "Кеплер, открой браузер\n"
-             "Кеплер, стоп\n");
+             "Кеплер, открой браузер\n");
     memset(&c, 0, sizeof c);
     c.cfg = cfg;
     c.cfg.hands_free = 1;

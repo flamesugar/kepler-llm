@@ -304,6 +304,11 @@ static void test_hands_free_text(void) {
           speech_voice_command("Repeat") == 3 &&
           speech_voice_command("say again") == 3,
           "voice command: repeat replays the last answer");
+    check(speech_voice_command("включи режим свободные руки") == 4 &&
+          speech_voice_command("Включи режим свободные руки!") == 4 &&
+          speech_voice_command("включи голосовой режим") == 4 &&
+          speech_voice_command("hands free on") == 4,
+          "voice command: enable hands-free is handled locally");
     check(speech_voice_command("открой файл") == 0 &&
           speech_voice_command("повтори это") == 0 &&
           speech_voice_command("не стоп") == 0 &&
