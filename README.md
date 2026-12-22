@@ -452,8 +452,11 @@ loopback и тот же порт; недоступный/неверный энд
 объектные потоки `/ObjStm`, дерево страниц с наследуемыми ресурсами,
 `/ToUnicode` CMap (`bfchar`/`bfrange`/`codespacerange`, Type0 `Identity-H`)
 и простые шрифты WinAnsi; текст выдаётся теми же нумерованными строками с
-`offset`/`limit`. Зашифрованный, повреждённый PDF или PDF без текста (скан)
-возвращает конкретную ошибку; лимиты — 64 МиБ файла и 8 МиБ текста.
+`offset`/`limit`. Зашифрованный или повреждённый PDF возвращает конкретную
+ошибку; у скана без текстового слоя `read_file` рендерит до 4 запрошенных
+страниц опциональным `pdftoppm` (144 DPI, `KEPLER_PDFTOPPM`, отключается
+`KEPLER_PDF_RENDER=0`) в приватный кеш и отдаёт их зрению модели маркерами
+`RT_IMG`; лимиты — 64 МиБ файла и 8 МиБ текста.
 `write_doc` создаёт документ из markdown-подобного текста (заголовки `#`,
 абзацы, списки `-`/`1.`, разделитель `---`): форматы `txt`, `md`, `csv`,
 `json` (проверяется на валидность), `html` (самостоятельная страница со
@@ -1212,6 +1215,8 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_CLOUD_URL=URL` | базовый URL OpenAI-совместимого облачного шлюза (по умолчанию OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | ключ облачного шлюза (по умолчанию `forwardKey` из OFM) |
 | `KEPLER_PDF_FONT=FILE` | путь к TrueType-шрифту для `write_doc`/`write_report` в PDF (по умолчанию ищется DejaVu Sans и др.) |
+| `KEPLER_PDFTOPPM=FILE` | путь к `pdftoppm` для рендера сканов PDF в `read_file` (по умолчанию из PATH) |
+| `KEPLER_PDF_RENDER=0` | отключить рендер сканов PDF в `read_file` |
 | `KEPLER_CDP_URL=URL` | loopback-эндпоинт CDP для `read_page` (по умолчанию `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |

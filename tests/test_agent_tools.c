@@ -2895,10 +2895,95 @@ int main(void) {
             check(make_pdf_error_fixture(p_scan, 2) == 0,
                   "read_file PDF fixture: image-only page");
             snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_scan);
+            const char *old_render = getenv("KEPLER_PDF_RENDER");
+            char *saved_render = old_render ? strdup(old_render) : NULL;
+            const char *old_ptop = getenv("KEPLER_PDFTOPPM");
+            char *saved_ptop = old_ptop ? strdup(old_ptop) : NULL;
+            const char *old_xcache = getenv("XDG_CACHE_HOME");
+            char *saved_xcache = old_xcache ? strdup(old_xcache) : NULL;
+            setenv("KEPLER_PDF_RENDER", "0", 1);
             check(agent_tool_run("read_file", rargs, &rr) == -1 &&
                   has(rr, "no extractable text"),
-                  "read_file: reports PDFs without selectable text");
-            free(rr);
+                  "read_file: reports PDFs without selectable text when rendering is off");
+            free(rr); rr = NULL;
+
+            char fpdftoppm[512], pcache[512];
+            snprintf(fpdftoppm, sizeof fpdftoppm, "%s/fake-pdftoppm.sh", dir);
+            snprintf(pcache, sizeof pcache, "%s/cache", dir);
+            FILE *fp = fopen(fpdftoppm, "w");
+            if (fp) {
+                fputs("#!/bin/sh\n"
+                      "page=1\n"
+                      "while [ $# -gt 0 ]; do\n"
+                      "  case \"$1\" in\n"
+                      "    -f) page=\"$2\"; shift 2;;\n"
+                      "    -r|-l) shift 2;;\n"
+                      "    -png|-singlefile) shift;;\n"
+                      "    *) break;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "printf 'FAKEPNG page %s of %s' \"$page\" \"$1\" > \"$2.png\"\n",
+                      fp);
+                fclose(fp);
+                chmod(fpdftoppm, 0755);
+            }
+            unsetenv("KEPLER_PDF_RENDER");
+            setenv("KEPLER_PDFTOPPM", fpdftoppm, 1);
+            setenv("XDG_CACHE_HOME", pcache, 1);
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
+            int rrc = agent_tool_run("read_file", rargs, &rr);
+            int imgs = 0, img_private = 1, img_cache = 1;
+            if (rrc == 0 && rr) {
+                for (const char *q = rr; (q = strstr(q, "\x01IMG:")); q += 5) {
+                    const char *ep = strchr(q + 5, '\x01');
+                    if (!ep) break;
+                    char ip[PATH_MAX];
+                    size_t il = (size_t)(ep - (q + 5));
+                    if (il >= sizeof ip) il = sizeof ip - 1;
+                    memcpy(ip, q + 5, il);
+                    ip[il] = 0;
+                    struct stat ist;
+                    if (stat(ip, &ist) != 0 || !S_ISREG(ist.st_mode) ||
+                        ist.st_size <= 0 || (ist.st_mode & 0777) != 0600)
+                        img_private = 0;
+                    if (!strstr(ip, "/cache/kepler/pdf-pages/")) img_cache = 0;
+                    imgs++;
+                }
+            }
+            check(rrc == 0 && has(rr, "Scanned PDF has no selectable text") &&
+                  has(rr, "Page 2:") && has(rr, "Page 3:") &&
+                  has(rr, "-p2.png") && has(rr, "-p3.png") &&
+                  has(rr, "rendered 2 page(s)") && !has(rr, "Page 4:"),
+                  "read_file: scanned PDF renders requested pages as cache images");
+            check(imgs == 2 && img_private && img_cache,
+                  "read_file: scanned PDF image markers point to private cache files");
+            free(rr); rr = NULL;
+
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"limit\":9}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "Page 1:") && has(rr, "Page 4:") &&
+                  !has(rr, "Page 5:") && has(rr, "rendered 4 page(s)") &&
+                  has(rr, "max 4 per call"),
+                  "read_file: scanned PDF caps rendered pages per call");
+            free(rr); rr = NULL;
+
+            setenv("KEPLER_PDFTOPPM", "/nonexistent/kepler-pdftoppm", 1);
+            snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == -1 &&
+                  has(rr, "no extractable text"),
+                  "read_file: reports PDFs without selectable text when helper fails");
+            free(rr); rr = NULL;
+            unlink(fpdftoppm);
+            remove_tree(pcache);
+            if (saved_render) setenv("KEPLER_PDF_RENDER", saved_render, 1);
+            else unsetenv("KEPLER_PDF_RENDER");
+            if (saved_ptop) setenv("KEPLER_PDFTOPPM", saved_ptop, 1);
+            else unsetenv("KEPLER_PDFTOPPM");
+            if (saved_xcache) setenv("XDG_CACHE_HOME", saved_xcache, 1);
+            else unsetenv("XDG_CACHE_HOME");
+            free(saved_render); free(saved_ptop); free(saved_xcache);
         }
 
         char *sum = agent_tool_summary("write_doc", "{\"path\":\"out.docx\"}");

@@ -106,7 +106,7 @@ int agent_tool_expand_path(const char *in, char *out, size_t cap) {
 
 static const ChatTool g_agent[] = {
     { "read_file",
-      "Read text/PDF file lines.",
+      "Read text/PDF lines (scanned pages via vision).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}" },
     { "list_dir",
       "List directory (default cwd).",
@@ -1090,6 +1090,162 @@ static int format_extracted_lines(const char *path, const char *txt, size_t len,
     return 0;
 }
 
+// ---- scanned PDF pages -> vision images -----------------------------------
+
+#define PDF_RENDER_MAX_PAGES 4
+#define PDF_RENDER_DPI 144
+#define PDF_RENDER_TIMEOUT_MS 20000
+
+static int mkdir_p_0700(const char *path) {
+    char tmp[PATH_MAX];
+    if (!path || !*path || strlen(path) >= sizeof tmp) return -1;
+    snprintf(tmp, sizeof tmp, "%s", path);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t n) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static char *pdf_cache_dir(void) {
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg)
+        return kl_asprintf("%s/kepler/pdf-pages", xdg);
+    const char *home = getenv("HOME");
+    if (home && *home)
+        return kl_asprintf("%s/.cache/kepler/pdf-pages", home);
+    return kl_asprintf("/tmp/kepler-pdf-pages-%ld", (long)getuid());
+}
+
+static int run_pdftoppm_page(const char *helper, const char *pdf,
+                             const char *prefix, const char *png,
+                             int page) {
+    char page_s[32];
+    snprintf(page_s, sizeof page_s, "%d", page);
+    if (unlink(png) != 0 && errno != ENOENT) return -1;
+    char dpi_s[16];
+    snprintf(dpi_s, sizeof dpi_s, "%d", PDF_RENDER_DPI);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        umask(077);
+        char *const av[] = {
+            (char *)helper, "-png", "-r", dpi_s, "-f", page_s, "-l", page_s,
+            "-singlefile", (char *)pdf, (char *)prefix, NULL
+        };
+        execvp(helper, av);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    long long deadline = kllm_mono_ms() + PDF_RENDER_TIMEOUT_MS;
+    int status = 0, done = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) { done = 1; break; }
+        if (w < 0 && errno != EINTR) break;
+        volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
+        if ((flag && *flag) || kllm_mono_ms() > deadline) {
+            if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            break;
+        }
+        struct timespec ts = { 0, 20 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (!done || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        unlink(png);
+        return -1;
+    }
+    struct stat st;
+    if (stat(png, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        unlink(png);
+        return -1;
+    }
+    chmod(png, 0600);
+    return 0;
+}
+
+// Image-only/scanned PDFs cannot go through the text extractor. Render a
+// bounded page range with the optional poppler pdftoppm helper (argv, no
+// shell) into a private cache and return inline RT_IMG markers: the chat feed
+// turns them into vision embeddings so the model can read the page.
+static int pdf_render_scanned(const char *path, int first_page, int max_pages,
+                              char **out) {
+    if (out) *out = NULL;
+    if (!out || !path || !*path) return -1;
+    const char *disable = getenv("KEPLER_PDF_RENDER");
+    if (disable && !strcmp(disable, "0")) return -1;
+    const char *helper = getenv("KEPLER_PDFTOPPM");
+    if (!helper || !*helper) helper = "pdftoppm";
+    if (first_page < 1) first_page = 1;
+    if (max_pages < 1) max_pages = 1;
+    if (max_pages > PDF_RENDER_MAX_PAGES) max_pages = PDF_RENDER_MAX_PAGES;
+
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    char *dir = pdf_cache_dir();
+    if (!dir || mkdir_p_0700(dir) != 0) { free(dir); return -1; }
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_bytes(h, path, strlen(path));
+    long long mt = (long long)st.st_mtim.tv_sec;
+    long long ns = (long long)st.st_mtim.tv_nsec;
+    long long sz = (long long)st.st_size;
+    h = fnv1a_bytes(h, &mt, sizeof mt);
+    h = fnv1a_bytes(h, &ns, sizeof ns);
+    h = fnv1a_bytes(h, &sz, sizeof sz);
+
+    KlBuf b = {0};
+    int got = 0;
+    for (int i = 0; i < max_pages; i++) {
+        int page = first_page + i;
+        char *prefix = kl_asprintf("%s/%016llx-p%d", dir, (unsigned long long)h, page);
+        char *png = prefix ? kl_asprintf("%s.png", prefix) : NULL;
+        if (!prefix || !png) { free(prefix); free(png); break; }
+        int ok = run_pdftoppm_page(helper, path, prefix, png, page) == 0;
+        if (ok) {
+            if (got == 0) {
+                if (kl_buf_s(&b, "Scanned PDF has no selectable text; rendered "
+                                 "page(s) as images for vision:") != 0) ok = 0;
+            }
+            if (ok && (kl_buf_addf(&b, "\nPage %d:\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
+                                   page, png) != 0)) ok = 0;
+        }
+        if (!ok) { free(prefix); free(png); break; }
+        got++;
+        free(prefix); free(png);
+    }
+    free(dir);
+    if (got == 0) { kl_buf_free(&b); return -1; }
+    if (kl_buf_addf(&b, "\n(rendered %d page(s); use offset/limit for pages, "
+                        "max %d per call)", got, PDF_RENDER_MAX_PAGES) != 0) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    *out = b.p;
+    return 0;
+}
+
 static int tool_read_file(const char *args, char **out) {
     char path[PATH_MAX], raw[PATH_MAX];
     if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
@@ -1149,6 +1305,16 @@ static int tool_read_file(const char *args, char **out) {
                                     pdfbytes.n, &text, &perr);
         kl_buf_free(&pdfbytes);
         if (prc) {
+            if (perr && strstr(perr, "no extractable text")) {
+                char *rendered = NULL;
+                if (pdf_render_scanned(path, off, lim, &rendered) == 0) {
+                    free(perr);
+                    free(text);
+                    *out = rendered;
+                    return 0;
+                }
+                free(rendered);
+            }
             free(text);
             *out = perr ? perr : strdup("ERROR: cannot extract text from PDF.");
             return -1;

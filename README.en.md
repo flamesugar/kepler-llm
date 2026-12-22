@@ -456,8 +456,11 @@ zlib/Deflate decoder, `ASCIIHexDecode`/`ASCII85Decode`), `/ObjStm` object
 streams, the page tree with inherited resources, `/ToUnicode` CMaps
 (`bfchar`/`bfrange`/`codespacerange`, Type0 `Identity-H`) and simple WinAnsi
 fonts, then emits the text as the same numbered lines with `offset`/`limit`.
-Encrypted, malformed or text-less (scanned) PDFs return a concrete error;
-limits are 64 MiB per file and 8 MiB of extracted text.
+Encrypted or malformed PDFs return a concrete error; for text-less scans
+`read_file` renders up to 4 requested pages with the optional `pdftoppm`
+helper (144 DPI, `KEPLER_PDFTOPPM`, disabled by `KEPLER_PDF_RENDER=0`) into a
+private cache and passes them to model vision as `RT_IMG` markers; limits are
+64 MiB per file and 8 MiB of extracted text.
 `write_doc` builds a document from Markdown-like text (`#` headings,
 paragraphs, `-`/`1.` lists, `---` rules): formats `txt`, `md`, `csv`, `json`
 (validated), `html` (standalone styled page), `docx` (WordprocessingML),
@@ -1182,6 +1185,8 @@ the split path.
 | `KEPLER_CLOUD_URL=URL` | base URL of an OpenAI-compatible cloud gateway (default OFM `http://127.0.0.1:18900/v1`) |
 | `KEPLER_CLOUD_KEY=KEY` | cloud gateway key (defaults to OFM `forwardKey`) |
 | `KEPLER_PDF_FONT=FILE` | TrueType font path for `write_doc`/`write_report` PDF output (defaults to DejaVu Sans and other system fonts) |
+| `KEPLER_PDFTOPPM=FILE` | `pdftoppm` path for rendering scanned PDFs in `read_file` (default from PATH) |
+| `KEPLER_PDF_RENDER=0` | disable scanned PDF rendering in `read_file` |
 | `KEPLER_CDP_URL=URL` | loopback CDP endpoint for `read_page` (default `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | `web_search` URL template with `{query}` (default DuckDuckGo Lite HTML; SearXNG JSON with `format=json` works too) |
 | `KEPLER_WEB_CACHE=0` | disable the `$XDG_CACHE_HOME/kepler/web` page cache and offline `fetch_url`/`web_search` mode |
