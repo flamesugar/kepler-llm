@@ -302,7 +302,7 @@ void sessions_command(Chat *c, const char *arg) {
     free(v);
 }
 
-typedef struct { char *role, *text; } ResumeMsg;
+typedef struct { char *role, *text; long long ts; } ResumeMsg;
 
 static void resume_free(ResumeMsg *m, int n) {
     for (int i = 0; i < n; i++) { free(m[i].role); free(m[i].text); }
@@ -326,11 +326,13 @@ static int resume_load(SessionLog *l, int n, int max, size_t budget,
     if (full) *full = 0;
     for (int i = n - 1; i >= 0 && got < max; i--) {
         char *r = NULL, *t = NULL;
-        if (slog_read(l, i, &r, &t) != 0) { free(r); free(t); break; }
+        long long ts = 0;
+        if (slog_read_ts(l, i, &r, &t, &ts) != 0) { free(r); free(t); break; }
         size_t len = strlen(t ? t : "");
         if (got > 0 && bytes + len > budget) { free(r); free(t); break; }
         out[got].role = r;
         out[got].text = t;
+        out[got].ts = ts;
         got++;
         bytes += len;
     }
@@ -541,7 +543,8 @@ static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
             if (!piece) return -1;
             i = j;
         } else {
-            piece = make_turn_prompt(c, m[i].text ? m[i].text : "", i == 0);
+            piece = make_turn_prompt_at(c, m[i].text ? m[i].text : "", i == 0,
+                                        (time_t)m[i].ts);
             if (!piece) return -1;
             i++;
         }
@@ -588,7 +591,8 @@ static char *resume_remote_text(Chat *c, const ResumeMsg *m, int keep) {
             free(tm);
             i = j;
         } else {
-            piece = make_turn_prompt(c, m[i].text ? m[i].text : "", i == 0);
+            piece = make_turn_prompt_at(c, m[i].text ? m[i].text : "", i == 0,
+                                        (time_t)m[i].ts);
             i++;
         }
         if (!piece) { kl_buf_free(&b); return NULL; }

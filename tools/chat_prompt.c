@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 
 // ---- cross-session prefix cache -------------------------------------------
 //
@@ -325,10 +326,52 @@ static const char *speak_style(const Chat *c) {
     if (!(c->cfg.speak && c->cfg.speak_auto)) return NULL;
     return "Your answer is read aloud. Use short sentences, put the conclusion "
            "first, and avoid tables, code blocks and long lists unless the "
-           "user asks for them.";
+           "user asks for them. Write numbers, units and abbreviations in full "
+           "words so speech synthesis says them naturally (for example "
+           "\"двадцать граммов\", not \"20 гр.\"; \"пятьсот пятьдесят пять "
+           "рублей\", not \"555 р.\").";
 }
 
-char *make_turn_prompt(Chat *c, const char *user, int first) {
+// Current local date and time, injected into every non-raw user turn. It lives
+// in the user message rather than the system block so the shared system
+// prefix cache stays byte-identical between turns and sessions.
+static void turn_time_note(const Chat *c, time_t when, char *out, size_t cap) {
+    time_t now = when ? when : time(NULL);
+    struct tm tm;
+    if (now == (time_t)-1 || !localtime_r(&now, &tm)) {
+        out[0] = 0;
+        return;
+    }
+    static const char *wd_ru[] = { "воскресенье", "понедельник", "вторник",
+        "среда", "четверг", "пятница", "суббота" };
+    static const char *mo_ru[] = { "января", "февраля", "марта", "апреля",
+        "мая", "июня", "июля", "августа", "сентября", "октября",
+        "ноября", "декабря" };
+    static const char *wd_en[] = { "Sunday", "Monday", "Tuesday",
+        "Wednesday", "Thursday", "Friday", "Saturday" };
+    static const char *mo_en[] = { "January", "February", "March", "April",
+        "May", "June", "July", "August", "September", "October",
+        "November", "December" };
+    int wd = tm.tm_wday >= 0 && tm.tm_wday < 7 ? tm.tm_wday : 0;
+    int mo = tm.tm_mon >= 0 && tm.tm_mon < 12 ? tm.tm_mon : 0;
+    int ru = c && c->cfg.lang[0] && !strcmp(c->cfg.lang, "ru");
+    if (ru)
+        snprintf(out, cap,
+                 "\n\n[Текущие местные дата и время: %02d:%02d, %s, "
+                 "%d %s %d. Используй это, если спрашивают о времени или дате, "
+                 "и не говори, что не можешь посмотреть время.]",
+                 tm.tm_hour, tm.tm_min, wd_ru[wd], tm.tm_mday, mo_ru[mo],
+                 tm.tm_year + 1900);
+    else
+        snprintf(out, cap,
+                 "\n\n[Current local date and time: %02d:%02d, %s, "
+                 "%d %s %d. Use this when asked about the time or date, and "
+                 "never say you cannot check the time.]",
+                 tm.tm_hour, tm.tm_min, wd_en[wd], tm.tm_mday, mo_en[mo],
+                 tm.tm_year + 1900);
+}
+
+char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     char *rules = mode_rules_alloc(c);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
                  (rules ? strlen(rules) : 0) + 32768;
@@ -345,6 +388,14 @@ char *make_turn_prompt(Chat *c, const char *user, int first) {
         free(rules);
         return out;
     }
+    char tnote[512];
+    turn_time_note(c, when, tnote, sizeof tnote);
+    size_t ulen = strlen(user), tlen = strlen(tnote);
+    char *aug = malloc(ulen + tlen + 1);
+    if (!aug) { free(rules); free(out); return NULL; }
+    memcpy(aug, user, ulen);
+    memcpy(aug + ulen, tnote, tlen + 1);
+    const char *u = aug;
     if (first) {
         ChatMsg msgs[2]; int nm = 0;
         char *sysbuf = NULL;
@@ -366,10 +417,10 @@ char *make_turn_prompt(Chat *c, const char *user, int first) {
         if (sysbuf) msgs[nm++] = (ChatMsg){ "system", sysbuf };
         else if (c->sys) msgs[nm++] = (ChatMsg){ "system", c->sys };
         else if (rules) msgs[nm++] = (ChatMsg){ "system", rules };
-        msgs[nm++] = (ChatMsg){ "user", user };
+        msgs[nm++] = (ChatMsg){ "user", u };
         ChatMode m = c->cmode ? c->cmode : CHAT_MODE_QWEN;
         if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, c->think, out, cap) < 0) {
-            free(sysbuf); free(out); free(rules); return NULL;
+            free(sysbuf); free(out); free(rules); free(aug); return NULL;
         }
         free(sysbuf);
         c->mode_dirty = 0;
@@ -380,36 +431,41 @@ char *make_turn_prompt(Chat *c, const char *user, int first) {
         const char *rb = rules ? rules : "You are in chat mode, with no tools.";
         size_t nn = strlen(rb) + 160;
         char *note = malloc(nn);
-        if (!note) { free(rules); free(out); return NULL; }
+        if (!note) { free(rules); free(out); free(aug); return NULL; }
         snprintf(note, nn,
                  "%s The user switched to %s mode. Continue the same conversation.",
                  rb, mode_name(c->mode));
         ChatMsg msgs[2] = {
             { "system", note },
-            { "user", user },
+            { "user", u },
         };
         if (chat_prompt_mode(msgs, 2, c->tools, c->ntools,
                              c->cmode ? c->cmode : CHAT_MODE_QWEN,
                              c->think, out, cap) < 0) {
-            free(note); free(rules); free(out); return NULL;
+            free(note); free(rules); free(out); free(aug); return NULL;
         }
         free(note);
         size_t n = strlen(out);
-        if (n + 2 > cap) { free(rules); free(out); return NULL; }
+        if (n + 2 > cap) { free(rules); free(out); free(aug); return NULL; }
         memmove(out + 1, out, n + 1);
         out[0] = '\n';
         c->mode_dirty = 0;
     } else {
-        ChatMsg m = { "user", user };
+        ChatMsg m = { "user", u };
         if (chat_prompt_mode(&m, 1, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                             c->think, out, cap) < 0) { free(rules); free(out); return NULL; }
+                             c->think, out, cap) < 0) { free(rules); free(out); free(aug); return NULL; }
         size_t n = strlen(out);
-        if (n + 2 > cap) { free(rules); free(out); return NULL; }
+        if (n + 2 > cap) { free(rules); free(out); free(aug); return NULL; }
         memmove(out + 1, out, n + 1);
         out[0] = '\n';
     }
+    free(aug);
     free(rules);
     return out;
+}
+
+char *make_turn_prompt(Chat *c, const char *user, int first) {
+    return make_turn_prompt_at(c, user, first, 0);
 }
 
 // Tool results are the user turn that follows an assistant call in ChatML.

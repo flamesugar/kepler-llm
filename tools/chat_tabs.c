@@ -43,7 +43,10 @@ static void tabs_idle_hook(void) {
 void chat_tabs_update(Chat *c) {
     if (!c || !ui_on()) return;
     char bar[1024] = "";
-    if (c->tabs) session_tabs_bar(c->tabs, bar, sizeof bar);
+    if (c->tabs) {
+        session_tabs_refresh_labels(c->tabs);
+        session_tabs_bar(c->tabs, bar, sizeof bar);
+    }
     cui_set_tabs(g_cui, bar);
 }
 

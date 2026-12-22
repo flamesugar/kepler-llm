@@ -64,6 +64,9 @@ int slog_append(SessionLog *l, const char *role, const char *text);
 // Read record `i` (0-based). Both outputs are malloc'd, caller frees. Returns
 // 0 on success, -1 when out of range or the line cannot be parsed.
 int slog_read(SessionLog *l, int i, char **role, char **text);
+// Same as slog_read, also returning the record timestamp (0 for older
+// journals written before timestamps were recorded).
+int slog_read_ts(SessionLog *l, int i, char **role, char **text, long long *ts);
 
 // Walk records [from, to) in order. `to` may be -1 for "until the end".
 int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx);

@@ -21,7 +21,8 @@ struct SessionLog {
     int broken;
 };
 
-static int parse_line(const char *line, char **role, char **text);
+static int parse_line(const char *line, char **role, char **text,
+                      long long *ts);
 
 void slog_json_escape(FILE *f, const char *s) { kl_json_fput(f, s); }
 
@@ -177,7 +178,7 @@ static int index_scan(FILE *f, long **offp, int *np, off_t *complete,
         end = at + (off_t)got;
         if (n == 1 && first_text) {
             char *r = NULL, *t = NULL;
-            if (parse_line(line, &r, &t) == 0) *first_text = t;
+            if (parse_line(line, &r, &t, NULL) == 0) *first_text = t;
             free(r);
         }
     }
@@ -253,7 +254,7 @@ int slog_append(SessionLog *l, const char *role, const char *text) {
     kl_json_fput(l->fp, role ? role : "");
     fputs("\",\"content\":\"", l->fp);
     kl_json_fput(l->fp, text ? text : "");
-    fputs("\"}\n", l->fp);
+    fprintf(l->fp, "\",\"ts\":%lld}\n", (long long)time(NULL));
     if (fflush(l->fp) != 0) {
         l->broken = 1;
         fclose(l->fp);
@@ -328,8 +329,10 @@ static size_t json_unescape(const char *p, const char *end, char *out) {
 
 // Parse one line of our own format:
 //   {"role":"...","content":"..."}
-static int parse_line(const char *line, char **role, char **text) {
+static int parse_line(const char *line, char **role, char **text,
+                      long long *ts) {
     const char *p = line;
+    if (ts) *ts = 0;
     while (*p == ' ' || *p == '\t') p++;
     if (strncmp(p, "{\"role\":\"", 9) != 0) return -1;
     p += 9;
@@ -338,11 +341,28 @@ static int parse_line(const char *line, char **role, char **text) {
     if (!*re || strncmp(re, "\",\"content\":\"", 13) != 0) return -1;
     const char *ce = re + 13;
     const char *te = ce;
+    long long stamp = 0;
     for (;;) {
         if (!*te) return -1;
         if (*te == '\\' && te[1]) { te += 2; continue; }
-        if (*te == '"' && te[1] == '}') {
-            const char *q = te + 2;
+        if (*te == '"' && (te[1] == '}' || te[1] == ',')) {
+            const char *q = te + 1;
+            if (*q == ',') {
+                if (strncmp(q, ",\"ts\":", 6) != 0) return -1;
+                q += 6;
+                while (*q == ' ' || *q == '\t') q++;
+                int any = 0;
+                long long v = 0;
+                while (*q >= '0' && *q <= '9') {
+                    if (v < 1000000000000LL) v = v * 10 + (*q - '0');
+                    any = 1;
+                    q++;
+                }
+                if (!any) return -1;
+                stamp = v;
+            }
+            if (*q != '}') return -1;
+            q++;
             while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
             if (!*q) break;
         }
@@ -355,29 +375,37 @@ static int parse_line(const char *line, char **role, char **text) {
     json_unescape(ce, te, t);
     *role = r;
     *text = t;
+    if (ts) *ts = stamp;
     return 0;
 }
 
-static int read_at(FILE *f, long off, char **role, char **text) {
+static int read_at(FILE *f, long off, char **role, char **text,
+                   long long *ts) {
     char *line = NULL;
     size_t cap = 0;
     if (fseeko(f, (off_t)off, SEEK_SET) != 0) return -1;
     ssize_t got = getline(&line, &cap, f);
     if (got < 0) { free(line); return -1; }
-    int rc = parse_line(line, role, text);
+    int rc = parse_line(line, role, text, ts);
     free(line);
     return rc;
 }
 
-int slog_read(SessionLog *l, int i, char **role, char **text) {
+int slog_read_ts(SessionLog *l, int i, char **role, char **text,
+                 long long *ts) {
     if (role) *role = NULL;
     if (text) *text = NULL;
+    if (ts) *ts = 0;
     if (!l || i < 0 || i >= l->n) return -1;
     FILE *f = fopen(l->path, "r");
     if (!f) return -1;
-    int rc = read_at(f, l->off[i], role, text);
+    int rc = read_at(f, l->off[i], role, text, ts);
     fclose(f);
     return rc;
+}
+
+int slog_read(SessionLog *l, int i, char **role, char **text) {
+    return slog_read_ts(l, i, role, text, NULL);
 }
 
 int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
@@ -390,7 +418,7 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     int rc = 0;
     for (int i = from; i < to; i++) {
         char *role = NULL, *text = NULL;
-        if (read_at(f, l->off[i], &role, &text) != 0) { rc = -1; break; }
+        if (read_at(f, l->off[i], &role, &text, NULL) != 0) { rc = -1; break; }
         int stop = fn(ctx, role, text);
         free(role);
         free(text);

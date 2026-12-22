@@ -199,14 +199,114 @@ int session_tabs_load(SessionTabSet *s) {
     return 0;
 }
 
+// Fallback label when a journal has no user text yet: a readable timestamp
+// for normal chat-YYYYMMDD-HHMMSS-* names, or the old suffix for test/legacy
+// filenames.
 static void tab_label(const char *path, char *out, size_t cap) {
     const char *b = path ? strrchr(path, '/') : NULL;
     b = b ? b + 1 : (path ? path : "");
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, sc = 0;
+    if (sscanf(b, "chat-%4d%2d%2d-%2d%2d%2d-", &y, &mo, &d, &h, &mi, &sc) == 6 &&
+        y >= 2000 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 &&
+        h >= 0 && h <= 23 && mi >= 0 && mi <= 59) {
+        snprintf(out, cap, "%02d.%02d %02d:%02d", d, mo, h, mi);
+        return;
+    }
     if (!strncmp(b, "chat-", 5)) b += 5;
     size_t n = strlen(b);
     if (n > 6 && !strcmp(b + n - 6, ".jsonl")) n -= 6;
     if (n > 8) { b += n - 8; n = 8; }
     snprintf(out, cap, "%.*s", (int)n, b);
+}
+
+// Read the first record of a journal and turn a user message into a short
+// one-line tab label. Only the first line is read, never the whole journal.
+static int tab_first_user(const char *path, char *out, size_t cap) {
+    if (!path || !*path || cap == 0) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[4096];
+    if (!fgets(line, sizeof line, f)) { fclose(f); return -1; }
+    fclose(f);
+    if (!strstr(line, "\"role\":\"user\"")) return -1;
+    const char *p = strstr(line, "\"content\":\"");
+    if (!p) return -1;
+    p += strlen("\"content\":\"");
+    // Copy up to the closing JSON quote, decoding the common escapes.
+    char raw[512];
+    size_t rn = 0;
+    while (*p && *p != '"' && rn + 1 < sizeof raw) {
+        unsigned char c = (unsigned char)*p++;
+        if (c != '\\' || !*p) { raw[rn++] = (char)c; continue; }
+        char e = *p++;
+        if (e == 'n' || e == 'r' || e == 't') raw[rn++] = ' ';
+        else if (e == 'u') {
+            unsigned cp = 0;
+            int k = 0;
+            for (; k < 4 && *p; k++) {
+                unsigned char d = (unsigned char)*p;
+                if (d >= '0' && d <= '9') cp = cp * 16 + (unsigned)(d - '0');
+                else if (d >= 'a' && d <= 'f') cp = cp * 16 + (unsigned)(d - 'a' + 10);
+                else if (d >= 'A' && d <= 'F') cp = cp * 16 + (unsigned)(d - 'A' + 10);
+                else break;
+                p++;
+            }
+            if (k < 4) continue;
+            if (cp < 0x80 && rn + 1 < sizeof raw) raw[rn++] = (char)cp;
+            else if (cp < 0x800 && rn + 2 < sizeof raw) {
+                raw[rn++] = (char)(0xC0 | (cp >> 6));
+                raw[rn++] = (char)(0x80 | (cp & 0x3F));
+            } else if (rn + 3 < sizeof raw) {
+                raw[rn++] = (char)(0xE0 | (cp >> 12));
+                raw[rn++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                raw[rn++] = (char)(0x80 | (cp & 0x3F));
+            }
+        } else {
+            raw[rn++] = e;
+        }
+    }
+    raw[rn] = 0;
+    // Collapse whitespace and cap at 16 display characters with an ellipsis.
+    size_t o = 0;
+    int chars = 0, pending_space = 0;
+    for (const unsigned char *q = (const unsigned char *)raw; *q; ) {
+        unsigned char c = *q;
+        if (c <= ' ' || c == 0xC2) {   // ASCII whitespace or NBSP lead byte
+            if (c == 0xC2 && q[1] == 0xA0) q++;
+            pending_space = o > 0;
+            q++;
+            continue;
+        }
+        size_t n = (c & 0x80) == 0 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        size_t avail = 1;
+        while (avail < n && q[avail]) avail++;
+        if (chars >= 16) {
+            if (o + 3 < cap) { memcpy(out + o, "\xe2\x80\xa6", 3); o += 3; }
+            break;
+        }
+        if (pending_space) {
+            if (o + 1 < cap) out[o++] = ' ';
+            pending_space = 0;
+        }
+        if (o + avail >= cap) break;
+        memcpy(out + o, q, avail);
+        o += avail;
+        q += avail;
+        chars++;
+    }
+    while (o > 0 && out[o - 1] == ' ') o--;
+    out[o] = 0;
+    return o > 0 ? 0 : -1;
+}
+
+void session_tabs_refresh_labels(SessionTabSet *s) {
+    if (!s) return;
+    for (int i = 0; i < s->n; i++) {
+        if (s->tab[i].label[0]) continue;
+        char label[sizeof s->tab[i].label];
+        if (tab_first_user(s->tab[i].path, label, sizeof label) == 0)
+            snprintf(s->tab[i].label, sizeof s->tab[i].label, "%s", label);
+    }
 }
 
 void session_tabs_bar(const SessionTabSet *s, char *out, size_t cap) {
@@ -215,8 +315,9 @@ void session_tabs_bar(const SessionTabSet *s, char *out, size_t cap) {
     if (!s || s->n <= 0) return;
     size_t used = 0;
     for (int i = 0; i < s->n && used + 24 < cap; i++) {
-        char label[24], flags[8] = "";
-        tab_label(s->tab[i].path, label, sizeof label);
+        char fallback[24], flags[8] = "";
+        tab_label(s->tab[i].path, fallback, sizeof fallback);
+        const char *label = s->tab[i].label[0] ? s->tab[i].label : fallback;
         const char *p = s->tab[i].path;
         int f = 0;
         if (i == s->active) flags[f++] = '*';

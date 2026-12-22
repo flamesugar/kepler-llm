@@ -27,6 +27,9 @@ void run_turn(Chat *c, const char *line) {
 }
 
 void ui_voice_hint(const char *text) { (void)text; }
+static int fake_ui_on;
+int ui_on(void) { return fake_ui_on; }
+void ui_user_message(const char *s) { (void)s; }
 
 // chat_turn.c is not part of the test library; the loop only asks it for the
 // last reply when the user says "повтори". NULL exercises "nothing to repeat".
@@ -44,6 +47,9 @@ const char *last_answer(const Chat *c) {
 static int fake_busy, fake_stop_calls;
 static int fake_speak_busy(void) { return fake_busy; }
 static int fake_speak_stop(void) { fake_stop_calls++; fake_busy = 0; return 1; }
+
+static int fake_chime_calls;
+static void fake_chime(void) { fake_chime_calls++; }
 
 static int fails;
 static void check(int cond, const char *what) {
@@ -120,6 +126,8 @@ int main(void) {
     unsetenv("KEPLER_VAD_MANIFEST");
     setenv("KEPLER_VAD", "0", 1);   // deterministic energy fallback
 
+    hf_chime_fn = fake_chime;   // never touch the sound device in tests
+
     ChatConfig cfg;
     chatc_defaults(&cfg);
     snprintf(cfg.asr_cmd, sizeof cfg.asr_cmd, "%s", asr);
@@ -177,6 +185,8 @@ int main(void) {
           "loop: wake word, repeat control, request and 'stop'");
     check(!c.cfg.hands_free && c.cfg.speak && c.cfg.speak_auto,
           "loop: stop clears hands_free and keeps spoken replies on");
+    check(fake_chime_calls == 1,
+          "loop: the wake word plays the listening chime once");
 
     // No wake word: built-in jarvis is optional, and spoken goodbye exits.
     run_turn_calls = 0;

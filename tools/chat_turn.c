@@ -655,11 +655,26 @@ void model_short_name(const char *path, char *out, size_t cap) {
     }
 }
 
+// The full-screen UI is also active in a hands-free start, but that path
+// keeps the synchronous model setup (no worker thread). Tab tracking must
+// not depend on the worker: otherwise hands-free sessions showed no tabs at
+// all and every run looked like a separate anonymous chat.
+static int repl_tabs_ui(const Chat *c) {
+    if (!c || !c->cfg.log) return 0;
+    if (c->async_tui) return 1;
+    return c->cfg.hands_free && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+}
+
 void repl(Chat *c) {
     c->repl = 1;
-    if (c->async_tui) chat_tabs_prestart(c);
+    int tabs_ui = repl_tabs_ui(c);
+    if (tabs_ui) chat_tabs_prestart(c);
     history_open(c);
-    if (c->async_tui) chat_tabs_sync(c);
+    // A hands-free start already loaded the model, so restore the saved
+    // active tab synchronously instead of waiting for a background worker.
+    if (tabs_ui && !c->async_tui && c->initial_journal[0] && chat_model_ready(c))
+        resume_initial_session(c);
+    if (tabs_ui) chat_tabs_sync(c);
     int tty = term_raw();
     atexit(term_restore);
     if (tty) {
@@ -684,6 +699,10 @@ void repl(Chat *c) {
         }
     }
     if (tty) mouse_set(c->cfg.mouse);
+    if (tabs_ui) chat_tabs_update(c);
+    // Synchronous hands-free start already restored the active tab before the
+    // UI existed; draw its journal now that the full-screen UI is up.
+    if (tty && tabs_ui && !c->async_tui && ui_on()) history_render(c);
     if (c->async_tui) {
         // A restored tab shows its journal while the model opens; the
         // worker rebuilds the live history/KV once the load succeeds.
@@ -758,7 +777,7 @@ void repl(Chat *c) {
     // Throttled saves leave the newest turns unsnapshotted; a clean exit is
     // the best moment to write the final state. A no-op when nothing changed.
     if (c->log && !c->snap_off && c->turn_no != c->snap_turn) snapshot_save(c);
-    if (c->async_tui) chat_tabs_on_exit(c);
+    if (tabs_ui) chat_tabs_on_exit(c);
     update_check_stop(&c->upd);
     term_restore();
     if (g_cui) { cui_free(g_cui); g_cui = NULL; }

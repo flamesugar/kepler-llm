@@ -201,6 +201,248 @@ static void free_lines(char **v, int n) {
     free(v);
 }
 
+
+// ---- spoken abbreviations and units ----------------------------------------
+
+// Decode one UTF-8 code point and optionally fold ASCII/Cyrillic case.
+static int next_cp(const char **ps, int fold, unsigned *out) {
+    const unsigned char *p = (const unsigned char *)*ps;
+    unsigned cp;
+    if (p[0] < 0x80) {
+        cp = p[0];
+        if (fold && cp >= 'A' && cp <= 'Z') cp += 32;
+        *ps += 1;
+    } else if ((p[0] & 0xE0) == 0xC0 && p[1]) {
+        cp = ((unsigned)(p[0] & 0x1F) << 6) | (unsigned)(p[1] & 0x3F);
+        *ps += 2;
+    } else if ((p[0] & 0xF0) == 0xE0 && p[1] && p[2]) {
+        cp = ((unsigned)(p[0] & 0x0F) << 12) |
+             ((unsigned)(p[1] & 0x3F) << 6) | (unsigned)(p[2] & 0x3F);
+        *ps += 3;
+    } else {
+        cp = p[0];
+        *ps += 1;
+    }
+    if (fold) {
+        if (cp >= 0x410 && cp <= 0x42F) cp += 0x20;   // А-Я -> а-я
+        else if (cp == 0x401) cp = 0x451;             // Ё -> ё
+    }
+    *out = cp;
+    return 1;
+}
+
+static int ci_match(const char *s, const char *lit) {
+    for (;;) {
+        if (!*lit) return 1;
+        unsigned a, b;
+        next_cp(&s, 1, &a);
+        if (!a) return 0;
+        next_cp(&lit, 1, &b);
+        if (a != b) return 0;
+    }
+}
+
+static int alpha_byte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80;
+}
+
+static int token_end(const char *s) {
+    return !*s || !alpha_byte((unsigned char)*s);
+}
+
+typedef struct { const char *from, *ru, *en; } SpokenAbbrev;
+
+// Dotted abbreviations and words that TTS engines otherwise spell out.
+// Longest entries first.
+static const SpokenAbbrev k_abbrev[] = {
+    { "т.д.", "так далее", "etc." },
+    { "т.п.", "тому подобное", "and so on" },
+    { "т.е.", "то есть", "that is" },
+    { "т.к.", "потому что", "because" },
+    { "т.н.", "так называемый", "so-called" },
+    { "т.с.", "так сказать", "so to speak" },
+    { "т.о.", "таким образом", "thus" },
+    { "и др.", "и другие", "and others" },
+    { "др.", "другие", "others" },
+    { "пр.", "прочее", "etc." },
+    { "см.", "смотрите", "see" },
+    { "ср.", "сравните", "compare" },
+    { "напр.", "например", "for example" },
+    { "ок.", "около", "about" },
+    { "тыс.", "тысяч", "thousand" },
+    { "млн.", "миллионов", "million" },
+    { "млрд.", "миллиардов", "billion" },
+    { "чел.", "человек", "people" },
+    { "шт.", "штук", "pieces" },
+    { "руб.", "рублей", "rubles" },
+    { "коп.", "копеек", "kopecks" },
+    { "долл.", "долларов", "dollars" },
+    { "стр.", "страница", "page" },
+    { "рис.", "рисунок", "figure" },
+    { "им.", "имени", "named" },
+    { "ул.", "улица", "street" },
+    { "проф.", "профессор", "professor" },
+    { "акад.", "академик", "academician" },
+    { "т.д", "так далее", "etc." },
+    { "т.п", "тому подобное", "and so on" },
+    { "т.е", "то есть", "that is" },
+    { "т.к", "потому что", "because" },
+    { "т.с", "так сказать", "so to speak" },
+    { "e.g.", "например", "for example" },
+    { "i.e.", "то есть", "that is" },
+    { "etc.", "и так далее", "et cetera" },
+    { "vs.", "против", "versus" },
+    { "approx.", "примерно", "approximately" },
+};
+
+// Units and currency marks that follow a number; expanded while keeping the
+// number intact ("20 гр." -> "20 граммов", "555 р." -> "555 рублей").
+typedef struct { const char *from; const char *ru; const char *en; } SpokenUnit;
+
+static const SpokenUnit k_unit[] = {
+    { "км/ч", "километров в час", "kilometres per hour" },
+    { "м/с", "метров в секунду", "metres per second" },
+    { "руб.", "рублей", "rubles" },
+    { "коп.", "копеек", "kopecks" },
+    { "гр.", "граммов", "grams" },
+    { "кг.", "килограммов", "kilograms" },
+    { "мг.", "миллиграммов", "milligrams" },
+    { "мл.", "миллилитров", "millilitres" },
+    { "мин.", "минут", "minutes" },
+    { "сек.", "секунд", "seconds" },
+    { "тыс.", "тысяч", "thousand" },
+    { "млн.", "миллионов", "million" },
+    { "млрд.", "миллиардов", "billion" },
+    { "чел.", "человек", "people" },
+    { "шт.", "штук", "pieces" },
+    { "руб", "рублей", "rubles" },
+    { "р.", "рублей", "rubles" },
+    { "р", "рублей", "rubles" },
+    { "гр", "граммов", "grams" },
+    { "кг", "килограммов", "kilograms" },
+    { "мг", "миллиграммов", "milligrams" },
+    { "мл", "миллилитров", "millilitres" },
+    { "км", "километров", "kilometres" },
+    { "см", "сантиметров", "centimetres" },
+    { "мм", "миллиметров", "millimetres" },
+    { "мин", "минут", "minutes" },
+    { "сек", "секунд", "seconds" },
+    { "шт", "штук", "pieces" },
+    { "тыс", "тысяч", "thousand" },
+    { "млн", "миллионов", "million" },
+    { "млрд", "миллиардов", "billion" },
+    { "гб", "гигабайт", "gigabytes" },
+    { "мб", "мегабайт", "megabytes" },
+    { "gb", "гигабайт", "gigabytes" },
+    { "mb", "мегабайт", "megabytes" },
+    { "tb", "терабайт", "terabytes" },
+    { "л", "литров", "litres" },
+    { "ч", "часов", "hours" },
+    { "м", "метров", "metres" },
+    { "₽", "рублей", "rubles" },
+    { "%", "процентов", "percent" },
+    { "°", "градусов", "degrees" },
+};
+
+static const SpokenUnit *find_unit(const char *s) {
+    for (size_t i = 0; i < sizeof k_unit / sizeof k_unit[0]; i++) {
+        const SpokenUnit *u = &k_unit[i];
+        if (ci_match(s, u->from) && token_end(s + strlen(u->from)))
+            return u;
+    }
+    return NULL;
+}
+
+static const char *scan_number(const char *s) {
+    while (*s >= '0' && *s <= '9') s++;
+    if ((*s == '.' || *s == ',') && s[1] >= '0' && s[1] <= '9') {
+        s++;
+        while (*s >= '0' && *s <= '9') s++;
+    }
+    return s;
+}
+
+static int buf_word(Buf *o, const char *word, int space) {
+    if (space && o->n && o->p[o->n - 1] != ' ' && o->p[o->n - 1] != '\n')
+        if (buf_ch(o, ' ')) return -1;
+    return buf_str(o, word);
+}
+
+static int expand_speech(const char *in, int ru, Buf *o) {
+    const char *s = in;
+    while (*s) {
+        if (*s == '$' && s[1] >= '0' && s[1] <= '9') {
+            const char *n = scan_number(s + 1);
+            if (buf_add(o, s + 1, (size_t)(n - s - 1)) ||
+                buf_str(o, ru ? " долларов" : " dollars")) return -1;
+            s = n;
+            continue;
+        }
+        if (*s >= '0' && *s <= '9') {
+            const char *n = scan_number(s);
+            const char *u = n;
+            while (*u == ' ' || *u == '\t') u++;
+            const SpokenUnit *unit = u > n ? find_unit(u) : NULL;
+            if (unit) {
+                if (buf_add(o, s, (size_t)(n - s)) || buf_ch(o, ' ') ||
+                    buf_str(o, ru ? unit->ru : unit->en)) return -1;
+                s = u + strlen(unit->from);
+                continue;
+            }
+            if (buf_add(o, s, (size_t)(n - s))) return -1;
+            s = n;
+            continue;
+        }
+        if (s > in && s[-1] >= '0' && s[-1] <= '9') {
+            const SpokenUnit *unit = find_unit(s);
+            if (unit) {
+                if (buf_ch(o, ' ') || buf_str(o, ru ? unit->ru : unit->en))
+                    return -1;
+                s += strlen(unit->from);
+                continue;
+            }
+        }
+        if (s == in || !alpha_byte((unsigned char)s[-1])) {
+            int matched = 0;
+            for (size_t i = 0; i < sizeof k_abbrev / sizeof k_abbrev[0]; i++) {
+                const SpokenAbbrev *a = &k_abbrev[i];
+                size_t n = strlen(a->from);
+                if (ci_match(s, a->from) && token_end(s + n)) {
+                    if (buf_str(o, ru ? a->ru : a->en)) return -1;
+                    s += n;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (matched) continue;
+        }
+        if ((unsigned char)s[0] == 0xE2 && (unsigned char)s[1] == 0x82 &&
+            (unsigned char)s[2] == 0xBD) {   // ₽
+            if (buf_word(o, ru ? "рублей" : "rubles", 1)) return -1;
+            s += 3;
+            continue;
+        }
+        if ((unsigned char)s[0] == 0xE2 && (unsigned char)s[1] == 0x84 &&
+            (unsigned char)s[2] == 0x96) {   // №
+            if (buf_word(o, ru ? "номер" : "number", 1)) return -1;
+            s += 3;
+            continue;
+        }
+        if ((unsigned char)s[0] == 0xC2 && (unsigned char)s[1] == 0xB0) {  // °
+            if (buf_word(o, ru ? "градусов" : "degrees", 1)) return -1;
+            s += 2;
+            continue;
+        }
+        if (*s == '%') {
+            if (buf_word(o, ru ? "процентов" : "percent", 1)) return -1;
+            s++;
+            continue;
+        }
+        if (buf_ch(o, *s++)) return -1;
+    }
+    return 0;
+}
+
 // Markdown -> plain speakable text. Never fails for empty input.
 char *speech_prepare(const char *md, const char *lang) {
     int ru = lang && !strcmp(lang, "ru");
@@ -265,7 +507,20 @@ char *speech_prepare(const char *md, const char *lang) {
         if (out.p) return out.p;
         return NULL;
     }
-    return out.p;
+    {
+        Buf spoken = {0};
+        if (expand_speech(out.p, ru, &spoken)) {
+            free(out.p);
+            free(spoken.p);
+            return NULL;
+        }
+        free(out.p);
+        if (!spoken.p) {
+            spoken.p = calloc(1, 1);
+            if (!spoken.p) return NULL;
+        }
+        return spoken.p;
+    }
 oom:
     free_lines(lines, nline);
     free(out.p);

@@ -179,6 +179,31 @@ int main(void) {
           "parked tab without approval is not started in the background");
     session_queue_drop_front(j3, "blocked by park");
 
+    // Readable labels: first user message, or the journal timestamp.
+    char jl[PATH_MAX], jt[PATH_MAX];
+    snprintf(jl, sizeof jl, "%s/chat-20261222-101530-abc.jsonl", root);
+    snprintf(jt, sizeof jt, "%s/chat-20261222-111500-xyz.jsonl", root);
+    FILE *lf = fopen(jl, "w");
+    if (lf) {
+        fputs("{\"role\":\"user\",\"content\":\"Привет, мир\"}\n", lf);
+        fclose(lf);
+    }
+    lf = fopen(jt, "w");
+    if (lf) fclose(lf);
+    SessionTabSet lb;
+    memset(&lb, 0, sizeof lb);
+    lb.active = -1;
+    session_tabs_open(&lb, jl);
+    session_tabs_open(&lb, jt);
+    session_tabs_refresh_labels(&lb);
+    char lbar[512];
+    session_tabs_bar(&lb, lbar, sizeof lbar);
+    check(strstr(lbar, "1:Привет, мир") != NULL,
+          "tab label comes from the first user message");
+    check(strstr(lbar, "2:22.12 10:15") == NULL &&
+          strstr(lbar, "2:22.12 11:15*") != NULL,
+          "tab without messages falls back to a readable timestamp");
+
     // 5. Lock handoff and the background runtime launcher. A fake worker
     // binary records its argv and exits when the lock was handed over.
     char script[PATH_MAX], log[PATH_MAX], out[PATH_MAX];

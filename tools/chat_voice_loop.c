@@ -10,10 +10,13 @@
 // push-to-talk (Ctrl+G) and Ctrl+T keep working there. Spoken controls also
 // include "повтори"/"repeat" to replay the last answer.
 #include "chat_internal.h"
+#include "audio_output.h"
 #include "speech_text.h"
 #include "kl_util.h"
 #include "../src/agent_tools_internal.h"
 
+#include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -45,11 +48,74 @@ static int hf_barge_stop(void *ctx) {
     return g_intr || (!b->woken && !hf_speak_busy_fn());
 }
 
+// A short soft two-note rising chime means "the wake word was heard and the
+// assistant is listening now". It is played on a detached thread so capture
+// never pauses for audio output; listening itself starts immediately, before
+// and during the chime.
+#define HF_CHIME_RATE 22050
+static void *hf_chime_thread(void *ctx) {
+    (void)ctx;
+    AudioOutput *ao = audio_output_open(HF_CHIME_RATE, 1);
+    if (!ao) return NULL;
+    short pcm[HF_CHIME_RATE / 3];
+    int n = 0;
+    static const struct { double hz; int ms; } notes[] = {
+        { 880.00, 75 },     // A5
+        { 1318.51, 110 },   // E6
+    };
+    for (size_t k = 0; k < sizeof notes / sizeof notes[0]; k++) {
+        int frames = HF_CHIME_RATE * notes[k].ms / 1000;
+        int attack = HF_CHIME_RATE * 10 / 1000;
+        int release = HF_CHIME_RATE * 28 / 1000;
+        for (int i = 0; i < frames && n < (int)(sizeof pcm / sizeof pcm[0]); i++) {
+            double env = 1.0;
+            if (i < attack) env = (double)i / attack;
+            if (i > frames - release) env = (double)(frames - i) / release;
+            double t = (double)i / HF_CHIME_RATE;
+            double v = sin(2.0 * 3.14159265358979323846 * notes[k].hz * t) +
+                       0.22 * sin(4.0 * 3.14159265358979323846 * notes[k].hz * t);
+            pcm[n++] = (short)(v * 3400.0 * env);
+        }
+        int gap = HF_CHIME_RATE * 12 / 1000;
+        while (gap-- > 0 && n < (int)(sizeof pcm / sizeof pcm[0])) pcm[n++] = 0;
+    }
+    if (n > 0) audio_output_write(ao, pcm, n);
+    audio_output_close(ao);
+    return NULL;
+}
+
+static void hf_chime_play(void) {
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return;
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, hf_chime_thread, NULL) != 0)
+        pthread_attr_destroy(&attr);
+    else
+        pthread_attr_destroy(&attr);
+}
+
+// Test seam: the loop tests replace the audio chime with a counter.
+static void (*hf_chime_fn)(void) = hf_chime_play;
+
+typedef struct { int fired; } HfWakeSig;
+
+static void hf_wake_signal(void *ctx) {
+    HfWakeSig *sig = ctx;
+    if (sig) {
+        if (sig->fired) return;
+        sig->fired = 1;
+    }
+    if (hf_chime_fn) hf_chime_fn();
+    ui_voice_hint("слушаю…");
+}
+
 static void hf_barge_wake(void *ctx) {
     HfBarge *b = ctx;
     if (!b || b->woken) return;
     b->woken = 1;
     hf_speak_stop_fn();
+    hf_wake_signal(NULL);
 }
 
 static void hf_voice_partial(void *ctx, const char *text) {
@@ -434,6 +500,7 @@ int chat_hands_free_loop(Chat *c) {
         char *barged = NULL;
         if (hf_wait_speech(c, &barged)) break;
         int failed = 0, wake_missed = 0;
+        HfWakeSig sig = {0};
         char *heard = barged;
         if (heard) {
             chat_log(ru ? "[hands-free: перебиваю]\n"
@@ -442,7 +509,7 @@ int chat_hands_free_loop(Chat *c) {
             ui_voice_hint(ru ? "слушаю…" : "listening…");
             heard = chat_voice_listen_wake_ex(20000, &c->cfg, hf_stop, NULL,
                                               &failed, &wake_missed,
-                                              NULL, NULL,
+                                              hf_wake_signal, &sig,
                                               hf_voice_partial, NULL);
             ui_voice_hint(NULL);
         }
@@ -460,7 +527,12 @@ int chat_hands_free_loop(Chat *c) {
                 return 0;
             }
             if (wake_missed) {
-                if (c->cfg.wake_word[0])
+                // Ambient talk and noise are transcribed every once in a while
+                // and never contain the wake word. Logging that spent the
+                // whole screen on repeated "wake word not heard" lines; only
+                // show it when explicitly debugging voice input.
+                const char *dbg = getenv("KEPLER_VOICE_DEBUG");
+                if (c->cfg.wake_word[0] && dbg && *dbg && *dbg != '0')
                     chat_log(ru ? "[hands-free: не услышал wake word]\n"
                                 : "[hands-free: wake word not heard]\n");
                 continue;
@@ -471,7 +543,8 @@ int chat_hands_free_loop(Chat *c) {
         char *request = speech_wake_strip(heard, c->cfg.wake_word);
         free(heard);
         if (!request) {
-            if (c->cfg.wake_word[0])
+            const char *dbg = getenv("KEPLER_VOICE_DEBUG");
+            if (c->cfg.wake_word[0] && dbg && *dbg && *dbg != '0')
                 chat_log(ru ? "[hands-free: не услышал wake word]\n"
                             : "[hands-free: wake word not heard]\n");
             continue;
@@ -504,9 +577,18 @@ int chat_hands_free_loop(Chat *c) {
             continue;
         }
 
-        chat_log(ru ? "[hands-free: «%s»]\n" : "[hands-free: \"%s\"]\n", request);
+        // Full-pass fallback (no streaming ASR) only knows the wake word
+        // after the whole phrase is transcribed: still confirm it audibly.
+        // Control words (stop/repeat/goodbye) do not need the listening cue.
+        if (!barged && !sig.fired) hf_wake_signal(&sig);
+
+        // In the full-screen UI run_turn() prints the user message itself;
+        // logging it here as well showed every spoken request twice.
+        if (!ui_on())
+            chat_log(ru ? "[hands-free: «%s»]\n" : "[hands-free: \"%s\"]\n", request);
         char *sched_reply = NULL;
         if (hf_schedule_run(c, request, &sched_reply)) {
+            if (ui_on()) ui_user_message(request);
             if (sched_reply) {
                 chat_log("%s\n", sched_reply);
                 if (c->cfg.speak) chat_speak_play(&c->cfg, sched_reply);

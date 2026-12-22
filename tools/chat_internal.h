@@ -218,6 +218,9 @@ void   model_short_name(const char *path, char *out, size_t cap);
 // Prompt/window helpers shared with resume.
 char *mode_rules_alloc(const Chat *c);
 char *make_turn_prompt(Chat *c, const char *user, int first);
+// Same, with an explicit timestamp for the time note. Replaying a journal
+// passes the record's stored ts so the rebuilt prompt and KV snapshot match.
+char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when);
 char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n);
 void  hist_add(Chat *c, const char *role, const char *text);
 void  ctx_clear(Chat *c);

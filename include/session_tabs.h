@@ -23,6 +23,7 @@
 
 typedef struct {
     char path[PATH_MAX];         // journal file
+    char label[48];              // cached first user message (runtime only)
 } SessionTab;
 
 typedef struct {
@@ -41,6 +42,9 @@ int  session_tabs_find(const SessionTabSet *s, const char *path);
 int  session_tabs_open(SessionTabSet *s, const char *path);  // add/activate
 int  session_tabs_close(SessionTabSet *s, int idx);
 void session_tabs_set_active(SessionTabSet *s, int idx);
+// Fill empty tab labels from the journal's first user message. Cached in
+// memory; cheap enough to call whenever the TUI tab bar is refreshed.
+void session_tabs_refresh_labels(SessionTabSet *s);
 
 // Short "1:name* 2:other+" bar for the TUI title row. Caller owns `out`;
 // `*` marks the active tab, `!` a parked approval and `+` a queued message.

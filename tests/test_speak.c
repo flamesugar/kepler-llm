@@ -75,6 +75,27 @@ static void test_prepare(void) {
     check(contains(s, "3.14") && contains(s, "жирный") && !contains(s, "<b>"),
           "prepare: decimals and html tags");
     free(s);
+
+    s = prep("20 гр. сахара, 555 р., т.е. 10% и 3 км/ч, т.с. норма.", "ru");
+    check(contains(s, "20 граммов") && contains(s, "555 рублей") &&
+          contains(s, "то есть") && contains(s, "10 процентов") &&
+          contains(s, "3 километров в час") && contains(s, "так сказать") &&
+          !contains(s, "гр.") && !contains(s, "р."),
+          "prepare: russian units and abbreviations are spoken in full");
+    free(s);
+
+    s = prep("2 кг, № 5, 20 ₽, 50% — e.g. ok, etc.", "en");
+    check(contains(s, "2 kilograms") && contains(s, "number") &&
+          contains(s, "riders") == 0 && contains(s, "20 rubles") &&
+          contains(s, "50 percent") && contains(s, "for example") &&
+          contains(s, "et cetera"),
+          "prepare: english units and abbreviations are spoken in full");
+    free(s);
+
+    s = prep("Код 0x1F, версия 1.2.3 и адрес a@b.ru.", "ru");
+    check(contains(s, "0x1F") && contains(s, "1.2.3") && contains(s, "@"),
+          "prepare: identifiers and versions are not mangled");
+    free(s);
 }
 
 static void test_sentences(void) {
