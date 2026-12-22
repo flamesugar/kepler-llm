@@ -4,6 +4,7 @@
 #include "../tools/schedule_cli.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
+#include "session_log.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1320,8 +1321,11 @@ int main(void) {
 
     {   // agent queue tasks: CLI surface, headless JSON execution, failures
         char agentdir[PATH_MAX], argdump[PATH_MAX], chatbin[PATH_MAX];
+        char agentsess[PATH_MAX];
         snprintf(agentdir, sizeof agentdir, "%s/agent-cli", root);
+        snprintf(agentsess, sizeof agentsess, "%s/agent-cli-sessions", root);
         setenv("KEPLER_QUEUE_DIR", agentdir, 1);
+        setenv("KLLM_CHAT_LOG_DIR", agentsess, 1);
         snprintf(argdump, sizeof argdump, "%s/argdump.txt", root);
         snprintf(chatbin, sizeof chatbin, "%s/fake-chat.sh", root);
         char script[4096];
@@ -1494,23 +1498,35 @@ int main(void) {
            "agent run: executes due task and reports success");
         free(out); free(err); out = err = NULL;
         char *arunarg = read_file_all(argdump, NULL);
-        ok(arunarg &&
-           has(arunarg, "ARG:--mode\nARG:plan\nARG:--max-steps\nARG:7\n"
-                        "ARG:--policy\nARG:read_file * allow\n"
-                        "ARG:--policy\nARG:run_command * deny\n"
-                        "ARG:--allow-tools\nARG:--auto\n"
-                        "ARG:--model\nARG:/tmp/model.gguf\n"
-                        "ARG:--ctx\nARG:8192\nARG:-n\nARG:64\n"
-                        "ARG:--format\nARG:json\nARG:-p\n"
-                        "ARG:Inspect workspace\nand plan\n"),
-           "agent run: passes mode/steps/policy/tools/model/ctx/prompt to chat");
+        char argexp[8192];
+        snprintf(argexp, sizeof argexp,
+                 "ARG:--mode\nARG:plan\nARG:--max-steps\nARG:7\n"
+                 "ARG:--policy\nARG:read_file * allow\n"
+                 "ARG:--policy\nARG:run_command * deny\n"
+                 "ARG:--allow-tools\nARG:--auto\n"
+                 "ARG:--model\nARG:/tmp/model.gguf\n"
+                 "ARG:--ctx\nARG:8192\nARG:-n\nARG:64\n"
+                 "ARG:--session-journal\nARG:%s/task-1.jsonl\n"
+                 "ARG:--format\nARG:json\nARG:-p\n"
+                 "ARG:Inspect workspace\nand plan\n", agentsess);
+        ok(arunarg && has(arunarg, argexp),
+           "agent run: passes mode/steps/policy/tools/model/ctx/journal/prompt to chat");
         free(arunarg);
         char *arunshow[] = { "show", "1", "--json" };
         ok(RUN(arunshow, 0, rc, out, err) == 0 && rc == 0 && out &&
            has(out, "\"status\":\"done\"") && has(out, "\"exit_code\":0") &&
            has(out, "\"output\":\"ANSWER\\nline2 Я\"") &&
-           has(out, "\"error\":\"\""),
-           "agent run: stores parsed answer from headless JSON response");
+           has(out, "\"error\":\"\"") &&
+           has(out, "\"task_id\":\"task-1\"") &&
+           has(out, "\"started\":") && has(out, "\"finished\":") &&
+           has(out, "\"summary\":\"ANSWER line2 Я\"") &&
+           has(out, "\"spoken_answer\":\"ANSWER line2 Я\"") &&
+           has(out, "\"findings\":[]") &&
+           has(out, "\"sources\":[]") &&
+           has(out, "\"artifacts\":[]") &&
+           has(out, "\"open_questions\":[]") &&
+           has(out, "\"actions\":[]"),
+           "agent run: stores parsed answer and default result envelope");
         free(out); free(err); out = err = NULL;
         char *arunhuman[] = { "show", "1" };
         ok(RUN(arunhuman, 0, rc, out, err) == 0 && rc == 0 && out &&
@@ -1709,6 +1725,129 @@ int main(void) {
                has(out, "\"error\":\"\""),
                "agent retry: success overwrites error with answer");
             free(out); free(err); out = err = NULL;
+        }
+
+        // Child session lineage: deterministic child journal, structured
+        // result envelope and compact task_result in the parent journal.
+        char lqdir[PATH_MAX], lsess[PATH_MAX], lparent[PATH_MAX];
+        char lchildbin[PATH_MAX], lchildlog[PATH_MAX], laddres[PATH_MAX];
+        snprintf(lqdir, sizeof lqdir, "%s/agent-lineage", root);
+        snprintf(lsess, sizeof lsess, "%s/agent-lineage-sessions", root);
+        snprintf(lparent, sizeof lparent, "%s/parent.jsonl", lsess);
+        snprintf(lchildbin, sizeof lchildbin, "%s/chat-lineage.sh", root);
+        snprintf(lchildlog, sizeof lchildlog, "%s/task-1.jsonl", lsess);
+        mkdir(lsess, 0700);
+        ok(put_text(lparent,
+                    "{\"role\":\"user\",\"content\":\"parent question\","
+                    "\"ts\":100}\n") == 0,
+           "lineage: create parent journal");
+        const char *lineage_script =
+            "#!/bin/sh\n"
+            "j=''\n"
+            "want=0\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$want\" = 1 ]; then j=\"$a\"; want=0; continue; fi\n"
+            "  if [ \"$a\" = \"--session-journal\" ]; then want=1; fi\n"
+            "done\n"
+            "[ -n \"$j\" ] || { echo missing-session-journal >&2; exit 7; }\n"
+            "mkdir -p \"$(dirname \"$j\")\"\n"
+            "printf '{\"role\":\"user\",\"content\":\"child prompt\","
+            "\"ts\":1}\\n' >> \"$j\"\n"
+            "printf '{\"role\":\"assistant\",\"content\":\"FULL CHILD LOG\","
+            "\"ts\":2}\\n' >> \"$j\"\n"
+            "printf '{\"type\":\"response\",\"answer\":\"FULL CHILD LOG\","
+            "\"summary\":\"task summary\","
+            "\"spoken_answer\":\"short spoken\","
+            "\"findings\":[\"f1\"],\"sources\":[\"s1\"],"
+            "\"artifacts\":[\"/tmp/a\"],\"open_questions\":[\"q1\"],"
+            "\"actions\":[{\"name\":\"read_file\","
+            "\"summary\":\"read_file(x)\",\"ok\":true,\"at\":123}],"
+            "\"ptok\":1,\"gtok\":1,\"error\":null,"
+            "\"exit_code\":0}\\n'\n";
+        ok(make_script(lchildbin, lineage_script) == 0,
+           "lineage: create fake child chat with journal and envelope");
+        setenv("KEPLER_QUEUE_DIR", lqdir, 1);
+        setenv("KEPLER_CHAT_BIN", lchildbin, 1);
+        setenv("KLLM_CHAT_LOG_DIR", lsess, 1);
+        char *ladd[] = { "add", "--agent", "--task-id", "research-1",
+                         "--parent-session", "parent", "-p", "research task" };
+        ok(RUN(ladd, 0, rc, out, err) == 0 && rc == 0 && out &&
+           has(out, "queued task #1"),
+           "lineage: CLI queues child task with task id and parent session");
+        free(out); free(err); out = err = NULL;
+        memset(&st, 0, sizeof st);
+        ok(agent_queue_run((long long)time(NULL), 5, 0, &st, &out, &err) == 0 &&
+           st.ran == 1 && st.succeeded == 1,
+           "lineage: child task runs headless with its own journal");
+        free(out); free(err); out = err = NULL;
+        char lshowneed[PATH_MAX + 64];
+        snprintf(lshowneed, sizeof lshowneed,
+                 "\"journal\":\"%s/task-1.jsonl\"", lsess);
+        ok(agent_queue_show(1, 1, &out, &err) == 0 && out &&
+           has(out, "\"task_id\":\"research-1\"") &&
+           has(out, "\"parent_session\":\"parent\"") &&
+           has(out, lshowneed) &&
+           has(out, "\"summary\":\"task summary\"") &&
+           has(out, "\"spoken_answer\":\"short spoken\"") &&
+           has(out, "\"findings\":[\"f1\"]") &&
+           has(out, "\"sources\":[\"s1\"]") &&
+           has(out, "\"artifacts\":[\"/tmp/a\"]") &&
+           has(out, "\"open_questions\":[\"q1\"]") &&
+           has(out, "\"actions\":[{\"name\":\"read_file\","
+                    "\"summary\":\"read_file(x)\",\"ok\":true,\"at\":123}]") &&
+           has(out, "\"started\":") && has(out, "\"finished\":") &&
+           !has(out, "\"started\":0,\"finished\":0"),
+           "lineage: task stores lineage, timestamps and result envelope");
+        free(out); free(err); out = err = NULL;
+        ok(agent_queue_show(1, 0, &out, &err) == 0 && out &&
+           has(out, "task id: research-1\n") &&
+           has(out, "parent session: parent\n") &&
+           has(out, "journal: ") &&
+           has(out, "summary: task summary\n") &&
+           has(out, "spoken answer: short spoken\n") &&
+           has(out, "findings: [\"f1\"]\n") &&
+           has(out, "sources: [\"s1\"]\n") &&
+           has(out, "artifacts: [\"/tmp/a\"]\n") &&
+           has(out, "open questions: [\"q1\"]\n") &&
+           has(out, "actions: [{\"name\":\"read_file\""),
+           "lineage: human show prints task lineage and result envelope");
+        free(out); free(err); out = err = NULL;
+        char *lchild = read_file_all(lchildlog, NULL);
+        ok(lchild && has(lchild, "child prompt") &&
+           has(lchild, "FULL CHILD LOG"),
+           "lineage: child journal contains full turn");
+        free(lchild);
+        char *lpar = read_file_all(lparent, NULL);
+        ok(lpar && has(lpar, "parent question") &&
+           has(lpar, "\"role\":\"task_result\"") &&
+           has(lpar, "\"content\":\"{\\\"type\\\":\\\"task_result\\\"") &&
+           has(lpar, "research-1") && has(lpar, "child_session") &&
+           has(lpar, "short spoken") &&
+           has(lpar, "findings") && has(lpar, "actions") &&
+           !has(lpar, "FULL CHILD LOG"),
+           "lineage: parent journal gets compact task_result, not child log");
+        free(lpar);
+        (void)laddres;
+        {
+            AgentQueueAgentSpec badspec;
+            memset(&badspec, 0, sizeof badspec);
+            badspec.prompt = "x";
+            badspec.task_id = "bad id";
+            long long bid = 0, bnow = 1800000000LL;
+            char *berr = NULL, *bout = NULL;
+            ok(agent_queue_add_agent(&badspec, bnow, 1, 5, bnow, &bid, 0,
+                                     &bout, &berr) != 0 && berr &&
+               has(berr, "task id must be"),
+               "lineage: API rejects invalid task id");
+            free(bout); free(berr);
+            badspec.task_id = NULL;
+            badspec.parent_session = "bad\nparent";
+            berr = NULL; bout = NULL;
+            ok(agent_queue_add_agent(&badspec, bnow, 1, 5, bnow, &bid, 0,
+                                     &bout, &berr) != 0 && berr &&
+               has(berr, "parent session must be"),
+               "lineage: API rejects control characters in parent session");
+            free(bout); free(berr);
         }
 
         // Timeout per attempt

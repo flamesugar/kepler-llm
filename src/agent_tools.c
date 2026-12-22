@@ -235,7 +235,7 @@ static const ChatTool g_agent[] = {
       "\"status\":{\"type\":\"string\",\"description\":\"Filter: pending, running, done or failed.\"}},"
       "\"required\":[]}" },
     { "queue_add",
-      "Queue a background headless agent task run later by kepler daemon or kepler queue run. Answers prompt in agent or plan mode up to max_steps tool steps; output/error stored in the queue. in (seconds) or at (Unix timestamp); default due now, 3 attempts, 300s timeout. policy is an array of \"tool pattern allow|ask|deny\" rules; allow_tools allows read-only tools; auto approves tools. Needs approval.",
+      "Queue a background headless agent task (child session) run later by kepler daemon or kepler queue run. Answers prompt in agent or plan mode up to max_steps tool steps; stores answer/error plus a compact result envelope (summary, spoken_answer, findings, sources, artifacts, open_questions, actions) and its own child journal, and appends task_result to parent_session (default current chat journal). in (seconds) or at (Unix timestamp); default due now, 3 attempts, 300s timeout. policy is an array of \"tool pattern allow|ask|deny\" rules; allow_tools allows read-only tools; auto approves tools. Needs approval.",
       "{\"type\":\"object\",\"properties\":{"
       "\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt (1..4096 bytes).\"},"
       "\"mode\":{\"type\":\"string\",\"description\":\"agent (default) or plan (read-only).\"},"
@@ -249,7 +249,9 @@ static const ChatTool g_agent[] = {
       "\"auto\":{\"type\":\"boolean\",\"description\":\"Auto-approve tools (default false).\"},"
       "\"model\":{\"type\":\"string\",\"description\":\"Explicit model path.\"},"
       "\"ctx\":{\"type\":\"integer\",\"description\":\"Context size override.\"},"
-      "\"npred\":{\"type\":\"integer\",\"description\":\"Max new tokens per reply.\"}},"
+      "\"npred\":{\"type\":\"integer\",\"description\":\"Max new tokens per reply.\"},"
+      "\"task_id\":{\"type\":\"string\",\"description\":\"Stable child task id (default task-<queue id>).\"},"
+      "\"parent_session\":{\"type\":\"string\",\"description\":\"Parent journal path or session id (default current chat journal).\"}},"
       "\"required\":[\"prompt\"]}" },
     { "queue_cancel",
       "Cancel (remove) one queued or finished background task by its numeric "
@@ -2209,6 +2211,21 @@ static int tool_queue_add(const char *args, char **out) {
         free(model);
         model = NULL;
     }
+    char *task_id = tool_arg_trimmed_dup(args, "task_id");
+    if (task_id && !*task_id) {
+        free(task_id);
+        task_id = NULL;
+    }
+    char *parent_session = tool_arg_trimmed_dup(args, "parent_session");
+    if (parent_session && !*parent_session) {
+        free(parent_session);
+        parent_session = NULL;
+    }
+    if (!parent_session) parent_session = journal_path_dup();
+    if (parent_session && !*parent_session) {
+        free(parent_session);
+        parent_session = NULL;
+    }
     int allow_tools = tool_arg_bool(args, "allow_tools", 0);
     int auto_approve = tool_arg_bool(args, "auto", 0);
     char **policy = NULL;
@@ -2288,6 +2305,8 @@ static int tool_queue_add(const char *args, char **out) {
     spec.model = model;
     spec.ctx = (int)ctx;
     spec.npred = (int)npred;
+    spec.task_id = task_id;
+    spec.parent_session = parent_session;
     if (agent_queue_add_agent(&spec, due, (int)attempts, timeout, now, NULL,
                               0, out, &err) != 0) {
         if (err) {
@@ -2307,6 +2326,8 @@ done:
     free(prompt);
     free(mode);
     free(model);
+    free(task_id);
+    free(parent_session);
     for (int i = 0; i < npolicy; i++) free(policy[i]);
     free(policy);
     if (rc != 0 && !*out) *out = strdup("ERROR: queue_add failed.");

@@ -13,6 +13,7 @@
 #include "agent_tools_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
+#include "session_log.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -48,6 +49,12 @@
 #define Q_MAX_POLICY     32
 #define Q_MAX_MODEL      AGENT_QUEUE_MAX_MODEL
 #define Q_MAX_TOK_LIMIT  AGENT_QUEUE_MAX_TOKEN_LIMIT
+#define Q_MAX_PARENT     1024
+#define Q_MAX_JOURNAL    1024
+#define Q_MAX_TASK_ID    64
+#define Q_MAX_SUMMARY    4096
+#define Q_MAX_SPOKEN     1024
+#define Q_MAX_RESULT_ARRAY 65536
 #define Q_AGENT_CAPTURE  (1024 * 1024)
 #define Q_POLICY_SPEC_MAX 512
 #define Q_POLICY_TOOL_MAX 48
@@ -73,6 +80,19 @@ typedef struct {
     char *model;        // optional model path
     int ctx;            // optional context size (0 = default)
     int npred;          // optional max new tokens (0 = default)
+    char *task_id;      // stable child task id (default task-<queue id>)
+    char *parent_session; // parent journal path or session id (optional)
+    char *journal;      // deterministic child journal path (agent tasks)
+    long long started;  // start of the last attempt (0 = not started)
+    long long finished; // end of the last attempt (0 = not finished)
+    // Structured child result envelope (agent tasks; all arrays are JSON).
+    char *summary;
+    char *spoken_answer;
+    char *findings;
+    char *sources;
+    char *artifacts;
+    char *open_questions;
+    char *actions;
     long long due;
     int attempts;
     int max_attempts;
@@ -259,6 +279,79 @@ static int valid_mode(const char *s) {
 static int valid_model(const char *s) {
     size_t n = s ? strlen(s) : 0;
     return n > 0 && n <= Q_MAX_MODEL && !has_control(s);
+}
+
+static int valid_parent_session(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    return n > 0 && n <= Q_MAX_PARENT && !has_control(s);
+}
+
+static int valid_task_id(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n == 0 || n > Q_MAX_TASK_ID) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!(isalnum(*p) || *p == '-' || *p == '_' || *p == '.' ||
+              *p == ':'))
+            return 0;
+    }
+    return 1;
+}
+
+static int valid_journal_path(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n < 7 || n > Q_MAX_JOURNAL || has_control(s)) return 0;
+    return !strcmp(s + n - 6, ".jsonl");
+}
+
+static int valid_summary_text(const char *s) {
+    if (!s || strlen(s) > Q_MAX_SUMMARY) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '\n' || *p == '\t' || *p == '\r') continue;
+        if (*p < 0x20 || *p == 0x7f) return 0;
+    }
+    return 1;
+}
+
+static int valid_spoken_text(const char *s) {
+    return s && strlen(s) <= Q_MAX_SPOKEN && !has_control(s);
+}
+
+static int json_array_span(const char *s, size_t n) {
+    if (!s || n < 2) return 0;
+    while (n && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) {
+        s++; n--;
+    }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                 s[n - 1] == '\n' || s[n - 1] == '\r'))
+        n--;
+    if (n < 2 || s[0] != '[' || n > Q_MAX_RESULT_ARRAY) return 0;
+    const char *end = NULL;
+    if (kl_json_skip(s, s + n, &end, 0) != 0) return 0;
+    return end == s + n;
+}
+
+static int valid_result_json_array(const char *s) {
+    return s && json_array_span(s, strlen(s));
+}
+
+// Deterministic journal path for an agent child task under the standard
+// sessions directory, so session_search scope=all finds it like any chat.
+// Reuses task-<id>.jsonl normally; after clearing the queue and reusing ids it
+// picks a timestamped name instead of appending into an older child journal.
+static char *make_child_journal(long long id, long long now) {
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) != 0) return NULL;
+    char path[Q_MAX_JOURNAL + 1];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/task-%lld.jsonl", dir, id);
+    if (stat(path, &st) == 0) {
+        snprintf(path, sizeof path, "%s/task-%lld-%lld.jsonl", dir, id, now);
+        if (stat(path, &st) == 0)
+            snprintf(path, sizeof path, "%s/task-%lld-%lld-%ld.jsonl", dir,
+                     id, now, (long)getpid());
+    }
+    if (strlen(path) > Q_MAX_JOURNAL) return NULL;
+    return strdup(path);
 }
 
 // Mirror the syntax and limits of tool_policy_add_spec/tool_policy_add so a
@@ -612,6 +705,23 @@ static int get_string(KlJsonCur obj, const char *key, int required,
     return 0;
 }
 
+// Copy an optional raw JSON array member after checking it is exactly one
+// bounded array value. The stored text is already serialized JSON.
+static int get_json_array_raw(KlJsonCur obj, const char *key, int required,
+                              char **out) {
+    *out = NULL;
+    KlJsonCur v;
+    if (!kl_json_member(obj, key, &v)) return required ? -1 : 0;
+    size_t n = (size_t)(v.e - v.p);
+    if (!json_array_span(v.p, n)) return -1;
+    char *s = malloc(n + 1);
+    if (!s) return -1;
+    memcpy(s, v.p, n);
+    s[n] = 0;
+    *out = s;
+    return 0;
+}
+
 static int get_ll(KlJsonCur obj, const char *key, long long def,
                   long long *out) {
     KlJsonCur v;
@@ -725,10 +835,24 @@ static int parse_task_line(const char *p, size_t len, QueueTask *t) {
     char **argv = NULL, **policy = NULL;
     int argc = 0, npolicy = 0, allow_tools = 0, auto_approve = 0;
     char *prompt = NULL, *mode = NULL, *model = NULL;
+    char *task_id = NULL, *parent = NULL, *journal = NULL;
+    char *summary = NULL, *spoken = NULL, *findings = NULL, *sources = NULL;
+    char *artifacts = NULL, *open_questions = NULL, *actions = NULL;
+    long long started = 0, finished = 0;
     int bad = get_string(obj, "kind", 0, &kind) != 0 ||
               get_string(obj, "status", 1, &status) != 0 ||
               get_string(obj, "output", 0, &output) != 0 ||
               get_string(obj, "error", 0, &error) != 0 ||
+              get_string(obj, "task_id", 0, &task_id) != 0 ||
+              get_string(obj, "parent_session", 0, &parent) != 0 ||
+              get_string(obj, "journal", 0, &journal) != 0 ||
+              get_string(obj, "summary", 0, &summary) != 0 ||
+              get_string(obj, "spoken_answer", 0, &spoken) != 0 ||
+              get_json_array_raw(obj, "findings", 0, &findings) != 0 ||
+              get_json_array_raw(obj, "sources", 0, &sources) != 0 ||
+              get_json_array_raw(obj, "artifacts", 0, &artifacts) != 0 ||
+              get_json_array_raw(obj, "open_questions", 0, &open_questions) != 0 ||
+              get_json_array_raw(obj, "actions", 0, &actions) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
               get_ll(obj, "due", 0, &due) != 0 ||
               get_ll(obj, "attempts", 0, &attempts) != 0 ||
@@ -737,7 +861,9 @@ static int parse_task_line(const char *p, size_t len, QueueTask *t) {
               get_sll(obj, "exit_code", 0, &exit_code) != 0 ||
               get_ll(obj, "created", 0, &created) != 0 ||
               get_ll(obj, "updated", 0, &updated) != 0 ||
-              get_ll(obj, "last_run", 0, &last_run) != 0;
+              get_ll(obj, "last_run", 0, &last_run) != 0 ||
+              get_ll(obj, "started", 0, &started) != 0 ||
+              get_ll(obj, "finished", 0, &finished) != 0;
     int is_agent = kind && !strcmp(kind, "agent");
     if (kind && !is_agent && strcmp(kind, "argv") != 0) bad = 1;
     if (!bad && !is_agent) {
@@ -777,14 +903,29 @@ static int parse_task_line(const char *p, size_t len, QueueTask *t) {
             last_run < 0 || last_run > updated ||
             attempts < 0 || attempts > max_attempts ||
             exit_code < -255 || exit_code > 255 ||
-            !valid_output(output) || !valid_error(error))
+            !valid_output(output) || !valid_error(error) ||
+            started < 0 || finished < 0 ||
+            (finished > 0 && started > 0 && finished < started))
             bad = 1;
+        if (task_id && !valid_task_id(task_id)) bad = 1;
+        if (parent && !valid_parent_session(parent)) bad = 1;
+        if (journal && !valid_journal_path(journal)) bad = 1;
+        if (summary && !valid_summary_text(summary)) bad = 1;
+        if (spoken && !valid_spoken_text(spoken)) bad = 1;
+        if (findings && !valid_result_json_array(findings)) bad = 1;
+        if (sources && !valid_result_json_array(sources)) bad = 1;
+        if (artifacts && !valid_result_json_array(artifacts)) bad = 1;
+        if (open_questions && !valid_result_json_array(open_questions)) bad = 1;
+        if (actions && !valid_result_json_array(actions)) bad = 1;
         if (is_agent && (!prompt || !mode)) bad = 1;
         if (!is_agent && (!argv || argc < 1)) bad = 1;
     }
     if (bad || id < 1 || id > Q_MAX_ID) {
         free(status); free(output); free(error); free(kind);
         free(prompt); free(mode); free(model);
+        free(task_id); free(parent); free(journal);
+        free(summary); free(spoken); free(findings); free(sources);
+        free(artifacts); free(open_questions); free(actions);
         if (argv) {
             for (int i = 0; i < argc; i++) free(argv[i]);
             free(argv);
@@ -810,6 +951,18 @@ static int parse_task_line(const char *p, size_t len, QueueTask *t) {
     t->model = model;
     t->ctx = (int)ctx;
     t->npred = (int)npred;
+    t->task_id = task_id;
+    t->parent_session = parent;
+    t->journal = journal;
+    t->started = started;
+    t->finished = finished;
+    t->summary = summary;
+    t->spoken_answer = spoken;
+    t->findings = findings;
+    t->sources = sources;
+    t->artifacts = artifacts;
+    t->open_questions = open_questions;
+    t->actions = actions;
     t->due = due;
     t->attempts = (int)attempts;
     t->max_attempts = (int)max_attempts;
@@ -838,6 +991,16 @@ static void task_free(QueueTask *t) {
     free(t->prompt);
     free(t->mode);
     free(t->model);
+    free(t->task_id);
+    free(t->parent_session);
+    free(t->journal);
+    free(t->summary);
+    free(t->spoken_answer);
+    free(t->findings);
+    free(t->sources);
+    free(t->artifacts);
+    free(t->open_questions);
+    free(t->actions);
     free(t->status);
     free(t->output);
     free(t->error);
@@ -861,6 +1024,10 @@ static int tasks_push(TaskList *l, QueueTask *t) {
     l->v[l->n++] = *t;
     memset(t, 0, sizeof *t);
     return 0;
+}
+
+static int json_array_or_empty(KlBuf *b, const char *s) {
+    return kl_buf_s(b, s && *s ? s : "[]");
 }
 
 static int task_json(KlBuf *b, const QueueTask *t) {
@@ -907,10 +1074,125 @@ static int task_json(KlBuf *b, const QueueTask *t) {
         kl_buf_s(b, ",\"error\":") != 0 ||
         kl_json_quote(b, t->error ? t->error : "") != 0 ||
         kl_buf_addf(b, ",\"created\":%lld,\"updated\":%lld,"
-                       "\"last_run\":%lld}",
+                       "\"last_run\":%lld",
                     t->created, t->updated, t->last_run) != 0)
         return -1;
+    if (t->task_id && *t->task_id &&
+        (kl_buf_s(b, ",\"task_id\":") != 0 ||
+         kl_json_quote(b, t->task_id) != 0))
+        return -1;
+    if (t->parent_session && *t->parent_session &&
+        (kl_buf_s(b, ",\"parent_session\":") != 0 ||
+         kl_json_quote(b, t->parent_session) != 0))
+        return -1;
+    if (t->journal && *t->journal &&
+        (kl_buf_s(b, ",\"journal\":") != 0 ||
+         kl_json_quote(b, t->journal) != 0))
+        return -1;
+    if (kl_buf_addf(b, ",\"started\":%lld,\"finished\":%lld",
+                    t->started, t->finished) != 0)
+        return -1;
+    if (t->agent) {
+        if (kl_buf_s(b, ",\"summary\":") != 0 ||
+            kl_json_quote(b, t->summary ? t->summary : "") != 0 ||
+            kl_buf_s(b, ",\"spoken_answer\":") != 0 ||
+            kl_json_quote(b, t->spoken_answer ? t->spoken_answer : "") != 0 ||
+            kl_buf_s(b, ",\"findings\":") != 0 ||
+            json_array_or_empty(b, t->findings) != 0 ||
+            kl_buf_s(b, ",\"sources\":") != 0 ||
+            json_array_or_empty(b, t->sources) != 0 ||
+            kl_buf_s(b, ",\"artifacts\":") != 0 ||
+            json_array_or_empty(b, t->artifacts) != 0 ||
+            kl_buf_s(b, ",\"open_questions\":") != 0 ||
+            json_array_or_empty(b, t->open_questions) != 0 ||
+            kl_buf_s(b, ",\"actions\":") != 0 ||
+            json_array_or_empty(b, t->actions) != 0)
+            return -1;
+    }
+    if (kl_buf_c(b, '}') != 0) return -1;
     return 0;
+}
+
+// Session id of a child journal: basename without the .jsonl suffix.
+static char *journal_session_id(const char *journal, const char *task_id) {
+    if (!journal || !*journal) return strdup(task_id ? task_id : "");
+    const char *base = strrchr(journal, '/');
+    base = base ? base + 1 : journal;
+    size_t n = strlen(base);
+    if (n > 6 && !strcmp(base + n - 6, ".jsonl")) n -= 6;
+    char *id = malloc(n + 1);
+    if (!id) return NULL;
+    memcpy(id, base, n);
+    id[n] = 0;
+    return id;
+}
+
+// Resolve a parent_session value recorded on a task: an explicit journal path
+// (with '/' or ~), or a session id under the standard sessions directory.
+static char *resolve_parent_journal(const char *parent) {
+    if (!parent || !*parent) return NULL;
+    if (parent[0] == '~' && (parent[1] == '/' || parent[1] == 0)) {
+        const char *home = getenv("HOME");
+        if (!home || !*home) return NULL;
+        return kl_asprintf("%s%s", home, parent + 1);
+    }
+    if (strchr(parent, '/')) return strdup(parent);
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) != 0) return NULL;
+    char id[512];
+    snprintf(id, sizeof id, "%s", parent);
+    size_t l = strlen(id);
+    if (l > 6 && !strcmp(id + l - 6, ".jsonl")) id[l - 6] = 0;
+    if (!id[0]) return NULL;
+    return kl_asprintf("%s/%s.jsonl", dir, id);
+}
+
+// Compact structured result record appended to the parent journal as role
+// "task_result". The full child transcript stays in its own journal and only
+// the summary/envelope travels to the parent.
+static char *task_result_json(const QueueTask *t) {
+    if (!t) return NULL;
+    char *child = journal_session_id(t->journal, t->task_id);
+    if (!child) return NULL;
+    KlBuf b = {0};
+    int bad = kl_buf_s(&b, "{\"type\":\"task_result\",\"task_id\":") != 0 ||
+              kl_json_quote(&b, t->task_id ? t->task_id : "") != 0 ||
+              kl_buf_addf(&b, ",\"queue_id\":%lld,\"status\":", t->id) != 0 ||
+              kl_json_quote(&b, status_of(t)) != 0 ||
+              kl_buf_s(&b, ",\"child_session\":") != 0 ||
+              kl_json_quote(&b, child) != 0 ||
+              kl_buf_s(&b, ",\"journal\":") != 0 ||
+              kl_json_quote(&b, t->journal ? t->journal : "") != 0 ||
+              kl_buf_s(&b, ",\"parent_session\":") != 0 ||
+              kl_json_quote(&b, t->parent_session ? t->parent_session : "") != 0 ||
+              kl_buf_addf(&b, ",\"started\":%lld,\"finished\":%lld,"
+                              "\"updated\":%lld,\"attempts\":%d,"
+                              "\"max_attempts\":%d,\"exit_code\":%d,"
+                              "\"error\":",
+                          t->started, t->finished, t->updated, t->attempts,
+                          t->max_attempts, t->exit_code) != 0 ||
+              kl_json_quote(&b, t->error ? t->error : "") != 0 ||
+              kl_buf_s(&b, ",\"summary\":") != 0 ||
+              kl_json_quote(&b, t->summary ? t->summary : "") != 0 ||
+              kl_buf_s(&b, ",\"spoken_answer\":") != 0 ||
+              kl_json_quote(&b, t->spoken_answer ? t->spoken_answer : "") != 0 ||
+              kl_buf_s(&b, ",\"findings\":") != 0 ||
+              json_array_or_empty(&b, t->findings) != 0 ||
+              kl_buf_s(&b, ",\"sources\":") != 0 ||
+              json_array_or_empty(&b, t->sources) != 0 ||
+              kl_buf_s(&b, ",\"artifacts\":") != 0 ||
+              json_array_or_empty(&b, t->artifacts) != 0 ||
+              kl_buf_s(&b, ",\"open_questions\":") != 0 ||
+              json_array_or_empty(&b, t->open_questions) != 0 ||
+              kl_buf_s(&b, ",\"actions\":") != 0 ||
+              json_array_or_empty(&b, t->actions) != 0 ||
+              kl_buf_c(&b, '}') != 0;
+    free(child);
+    if (bad) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
 }
 
 static int write_tasks(const TaskList *l, const char *dir, char **err) {
@@ -1336,9 +1618,85 @@ static char *sanitize_output_text(const char *s) {
     return out;
 }
 
-// Parse the single JSON response document printed by headless chat.
+typedef struct {
+    char *summary;
+    char *spoken_answer;
+    char *findings;
+    char *sources;
+    char *artifacts;
+    char *open_questions;
+    char *actions;
+} AgentResult;
+
+static void agent_result_free(AgentResult *r) {
+    if (!r) return;
+    free(r->summary);
+    free(r->spoken_answer);
+    free(r->findings);
+    free(r->sources);
+    free(r->artifacts);
+    free(r->open_questions);
+    free(r->actions);
+    memset(r, 0, sizeof *r);
+}
+
+static int agent_result_ensure(AgentResult *r) {
+    if (!r->summary) r->summary = strdup("");
+    if (!r->spoken_answer) r->spoken_answer = strdup("");
+    if (!r->findings) r->findings = strdup("[]");
+    if (!r->sources) r->sources = strdup("[]");
+    if (!r->artifacts) r->artifacts = strdup("[]");
+    if (!r->open_questions) r->open_questions = strdup("[]");
+    if (!r->actions) r->actions = strdup("[]");
+    return r->summary && r->spoken_answer && r->findings && r->sources &&
+           r->artifacts && r->open_questions && r->actions ? 0 : -1;
+}
+
+// One-line result text for summaries/voice: control characters become single
+// spaces and the byte length is capped at a UTF-8 boundary.
+static char *sanitize_result_text(const char *s, size_t max) {
+    if (!s) s = "";
+    char *out = malloc(max + 1);
+    if (!out) return NULL;
+    size_t n = 0;
+    int sep = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) {
+            if (n > 0) sep = 1;
+            continue;
+        }
+        if (sep && n + 1 < max) out[n++] = ' ';
+        sep = 0;
+        if (n >= max) break;
+        out[n++] = (char)c;
+    }
+    while (n && out[n - 1] == ' ') n--;
+    out[n] = 0;
+    if (n == max && n > 0) {
+        size_t k = n;
+        while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80) k--;
+        if (k > 0) {
+            unsigned char lead = (unsigned char)out[k - 1];
+            size_t need = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2
+                        : (lead & 0xF0) == 0xE0 ? 3
+                        : (lead & 0xF8) == 0xF0 ? 4 : 1;
+            if (n - (k - 1) < need) {
+                out[k - 1] = 0;
+                n = k - 1;
+            }
+        }
+    }
+    return out;
+}
+
+// Parse the single JSON response document printed by headless chat. Result
+// envelope fields are optional so older chat binaries and plain responses
+// still work; malformed optional fields are ignored rather than failing the
+// task. Bounded arrays are stored as already-serialized JSON.
 static int parse_agent_response(const char *s, int *doc_exit, char **answer,
-                                char **doc_error) {
+                                char **doc_error, AgentResult *result) {
+    if (result) memset(result, 0, sizeof *result);
     *answer = NULL;
     *doc_error = NULL;
     *doc_exit = 0;
@@ -1401,6 +1759,23 @@ static int parse_agent_response(const char *s, int *doc_exit, char **answer,
         }
         *doc_exit = (int)ec;
     }
+    if (result) {
+        if (get_string(obj, "summary", 0, &result->summary) != 0)
+            result->summary = NULL;
+        if (get_string(obj, "spoken_answer", 0, &result->spoken_answer) != 0)
+            result->spoken_answer = NULL;
+        if (get_json_array_raw(obj, "findings", 0, &result->findings) != 0)
+            result->findings = NULL;
+        if (get_json_array_raw(obj, "sources", 0, &result->sources) != 0)
+            result->sources = NULL;
+        if (get_json_array_raw(obj, "artifacts", 0, &result->artifacts) != 0)
+            result->artifacts = NULL;
+        if (get_json_array_raw(obj, "open_questions", 0,
+                               &result->open_questions) != 0)
+            result->open_questions = NULL;
+        if (get_json_array_raw(obj, "actions", 0, &result->actions) != 0)
+            result->actions = NULL;
+    }
     return 0;
 }
 
@@ -1410,11 +1785,12 @@ static int parse_agent_response(const char *s, int *doc_exit, char **answer,
 // exec/timeout/parse failure.
 static int q_exec_agent(char *const *argv, long long timeout_s,
                         int *exit_code, char **output, char **error,
-                        int *interrupted) {
+                        int *interrupted, AgentResult *result) {
     *output = NULL;
     *error = NULL;
     *exit_code = 127;
     if (interrupted) *interrupted = 0;
+    if (result) memset(result, 0, sizeof *result);
     int child_exit = 127;
     char *child_err = NULL, *stdout_tail = NULL, *stderr_tail = NULL;
     int rc = q_exec_impl(argv, timeout_s, 1, Q_AGENT_CAPTURE, Q_MAX_OUTPUT,
@@ -1430,7 +1806,7 @@ static int q_exec_agent(char *const *argv, long long timeout_s,
     int doc_exit = 0;
     char *answer = NULL, *doc_err = NULL;
     int parsed = parse_agent_response(stdout_tail, &doc_exit, &answer,
-                                      &doc_err) == 0;
+                                      &doc_err, result) == 0;
     int effective = child_exit;
     if (parsed && doc_exit > 0 && effective == 0) effective = doc_exit;
     int success = parsed && child_exit == 0 && doc_exit == 0 &&
@@ -1464,6 +1840,40 @@ static int q_exec_agent(char *const *argv, long long timeout_s,
     else if (stderr_tail && *stderr_tail) dbg = stderr_tail;
     else if (answer) dbg = answer;
     char *out_txt = err_txt ? sanitize_output_text(dbg) : NULL;
+    if (result) {
+        char *sum = sanitize_result_text(result->summary, Q_MAX_SUMMARY);
+        char *spoken = sanitize_result_text(result->spoken_answer,
+                                            Q_MAX_SPOKEN);
+        free(result->summary);
+        result->summary = sum;
+        free(result->spoken_answer);
+        result->spoken_answer = spoken;
+        if (parsed) {
+            if ((!result->summary || !*result->summary)) {
+                const char *src = result->spoken_answer &&
+                                          *result->spoken_answer
+                                      ? result->spoken_answer
+                                      : (answer ? answer : "");
+                free(result->summary);
+                result->summary = sanitize_result_text(src, Q_MAX_SUMMARY);
+            }
+            if ((!result->spoken_answer || !*result->spoken_answer)) {
+                const char *src = result->summary && *result->summary
+                                      ? result->summary
+                                      : (answer ? answer : "");
+                free(result->spoken_answer);
+                result->spoken_answer = sanitize_result_text(src, 480);
+            }
+        } else {
+            if (!result->summary) result->summary = strdup("");
+            if (!result->spoken_answer) result->spoken_answer = strdup("");
+        }
+        if (!result->findings) result->findings = strdup("[]");
+        if (!result->sources) result->sources = strdup("[]");
+        if (!result->artifacts) result->artifacts = strdup("[]");
+        if (!result->open_questions) result->open_questions = strdup("[]");
+        if (!result->actions) result->actions = strdup("[]");
+    }
     free(answer);
     free(doc_err);
     free(child_err);
@@ -1552,6 +1962,11 @@ static char **build_agent_argv(const QueueTask *t, int *out_n) {
             av_add(&av, &n, &cap, kl_asprintf("%d", t->npred)) != 0)
             goto fail;
     }
+    if (t->journal && *t->journal) {
+        if (av_add(&av, &n, &cap, strdup("--session-journal")) != 0 ||
+            av_add(&av, &n, &cap, strdup(t->journal)) != 0)
+            goto fail;
+    }
     if (av_add(&av, &n, &cap, strdup("--format")) != 0 ||
         av_add(&av, &n, &cap, strdup("json")) != 0 ||
         av_add(&av, &n, &cap, strdup("-p")) != 0 ||
@@ -1635,6 +2050,18 @@ static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
         goto done_not_pushed;
     }
     t->id = maxid + 1;
+    if (t->agent && (!t->task_id || !*t->task_id)) {
+        free(t->task_id);
+        t->task_id = kl_asprintf("task-%lld", t->id);
+        if (!t->task_id) {
+            q_err(err, "ERROR: out of memory.");
+            goto done_not_pushed;
+        }
+    }
+    if (t->agent && (!t->journal || !*t->journal)) {
+        free(t->journal);
+        t->journal = make_child_journal(t->id, now);
+    }
     t->due = due;
     t->attempts = 0;
     t->max_attempts = max_attempts;
@@ -1771,11 +2198,25 @@ int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
     if (spec->npred < 0 || spec->npred > Q_MAX_TOK_LIMIT)
         return q_err(err, "ERROR: agent max new tokens must be between 0 and "
                           "%d.", Q_MAX_TOK_LIMIT);
+    const char *task_id = spec->task_id && *spec->task_id
+                              ? spec->task_id : NULL;
+    if (task_id && !valid_task_id(task_id))
+        return q_err(err, "ERROR: agent task id must be 1..%d characters "
+                          "from letters, digits, '.', '_', '-', ':'.",
+                     Q_MAX_TASK_ID);
+    const char *parent = spec->parent_session && *spec->parent_session
+                             ? spec->parent_session : NULL;
+    if (parent && !valid_parent_session(parent))
+        return q_err(err, "ERROR: agent parent session must be between 1 "
+                          "and %d bytes without control characters.",
+                     Q_MAX_PARENT);
     QueueTask t;
     memset(&t, 0, sizeof t);
     t.agent = 1;
     t.prompt = strdup(spec->prompt);
     t.mode = strdup(mode);
+    if (task_id) t.task_id = strdup(task_id);
+    if (parent) t.parent_session = strdup(parent);
     t.max_steps = steps;
     t.allow_tools = spec->allow_tools ? 1 : 0;
     t.auto_approve = spec->auto_approve ? 1 : 0;
@@ -1792,7 +2233,8 @@ int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
             }
         }
     }
-    int ok = t.prompt && t.mode && (!model || t.model);
+    int ok = t.prompt && t.mode && (!model || t.model) &&
+             (!task_id || t.task_id) && (!parent || t.parent_session);
     for (int i = 0; ok && i < t.npolicy; i++)
         if (!t.policy || !t.policy[i]) ok = 0;
     if (!ok) {
@@ -1928,6 +2370,11 @@ void agent_queue_snapshot_free(AgentQueueSnapshot *s) {
     for (int i = 0; i < s->ntasks; i++) {
         free(s->tasks[i].label);
         free(s->tasks[i].status);
+        free(s->tasks[i].task_id);
+        free(s->tasks[i].parent_session);
+        free(s->tasks[i].journal);
+        free(s->tasks[i].summary);
+        free(s->tasks[i].spoken_answer);
         free(s->tasks[i].error);
     }
     free(s->tasks);
@@ -1987,10 +2434,24 @@ int agent_queue_snapshot(long long now, const char *status_filter,
         dst->created = src->created;
         dst->updated = src->updated;
         dst->last_run = src->last_run;
+        dst->started = src->started;
+        dst->finished = src->finished;
         dst->label = task_label(src);
         dst->status = strdup(status_of(src));
+        dst->task_id = src->task_id ? strdup(src->task_id) : NULL;
+        dst->parent_session = src->parent_session
+                                  ? strdup(src->parent_session) : NULL;
+        dst->journal = src->journal ? strdup(src->journal) : NULL;
+        dst->summary = src->summary ? strdup(src->summary) : NULL;
+        dst->spoken_answer = src->spoken_answer
+                                 ? strdup(src->spoken_answer) : NULL;
         dst->error = strdup(src->error ? src->error : "");
-        if (!dst->label || !dst->status || !dst->error) {
+        if (!dst->label || !dst->status || !dst->error ||
+            (src->task_id && !dst->task_id) ||
+            (src->parent_session && !dst->parent_session) ||
+            (src->journal && !dst->journal) ||
+            (src->summary && !dst->summary) ||
+            (src->spoken_answer && !dst->spoken_answer)) {
             agent_queue_snapshot_free(&snap);
             tasks_free(&list);
             return q_err(err, "ERROR: out of memory.");
@@ -2130,6 +2591,13 @@ int agent_queue_show(long long id, int json, char **out, char **err) {
                 bad = kl_buf_addf(&b, "ctx: %d\n", t->ctx) != 0;
             if (!bad && t->npred > 0)
                 bad = kl_buf_addf(&b, "npred: %d\n", t->npred) != 0;
+            if (!bad && t->task_id && *t->task_id)
+                bad = kl_buf_addf(&b, "task id: %s\n", t->task_id) != 0;
+            if (!bad && t->parent_session && *t->parent_session)
+                bad = kl_buf_addf(&b, "parent session: %s\n",
+                                  t->parent_session) != 0;
+            if (!bad && t->journal && *t->journal)
+                bad = kl_buf_addf(&b, "journal: %s\n", t->journal) != 0;
             if (!bad)
                 bad = kl_buf_addf(&b, "due: %s\nattempts: %d/%d\n"
                                       "timeout: %llds\nexit code: %d\n"
@@ -2138,6 +2606,33 @@ int agent_queue_show(long long id, int json, char **out, char **err) {
                                   t->due ? tb : "-", t->attempts,
                                   t->max_attempts, t->timeout, t->exit_code,
                                   cb, ub, lb) != 0;
+            if (!bad && t->started > 0) {
+                char sb[40];
+                fmt_time(t->started, sb, sizeof sb);
+                bad = kl_buf_addf(&b, "started: %s\n", sb) != 0;
+            }
+            if (!bad && t->finished > 0) {
+                char fb[40];
+                fmt_time(t->finished, fb, sizeof fb);
+                bad = kl_buf_addf(&b, "finished: %s\n", fb) != 0;
+            }
+            if (!bad && t->summary && *t->summary)
+                bad = kl_buf_addf(&b, "summary: %s\n", t->summary) != 0;
+            if (!bad && t->spoken_answer && *t->spoken_answer)
+                bad = kl_buf_addf(&b, "spoken answer: %s\n",
+                                  t->spoken_answer) != 0;
+            if (!bad && t->findings && strcmp(t->findings, "[]"))
+                bad = kl_buf_addf(&b, "findings: %s\n", t->findings) != 0;
+            if (!bad && t->sources && strcmp(t->sources, "[]"))
+                bad = kl_buf_addf(&b, "sources: %s\n", t->sources) != 0;
+            if (!bad && t->artifacts && strcmp(t->artifacts, "[]"))
+                bad = kl_buf_addf(&b, "artifacts: %s\n", t->artifacts) != 0;
+            if (!bad && t->open_questions &&
+                strcmp(t->open_questions, "[]"))
+                bad = kl_buf_addf(&b, "open questions: %s\n",
+                                  t->open_questions) != 0;
+            if (!bad && t->actions && strcmp(t->actions, "[]"))
+                bad = kl_buf_addf(&b, "actions: %s\n", t->actions) != 0;
         } else {
             char *cmd = task_label(t);
             if (!cmd) {
@@ -2398,9 +2893,20 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
         set_str(&pick->output, strdup(""));
         set_str(&pick->error, strdup(""));
+        set_str(&pick->summary, strdup(""));
+        set_str(&pick->spoken_answer, strdup(""));
+        set_str(&pick->findings, strdup("[]"));
+        set_str(&pick->sources, strdup("[]"));
+        set_str(&pick->artifacts, strdup("[]"));
+        set_str(&pick->open_questions, strdup("[]"));
+        set_str(&pick->actions, strdup("[]"));
+        pick->started = now;
+        pick->finished = 0;
         pick->last_run = now;
         pick->updated = now;
-        if (!pick->output || !pick->error ||
+        if (!pick->output || !pick->error || !pick->summary ||
+            !pick->spoken_answer || !pick->findings || !pick->sources ||
+            !pick->artifacts || !pick->open_questions || !pick->actions ||
             write_tasks(&list, dir, err) != 0) {
             free(cmd);
             tasks_free(&list);
@@ -2437,15 +2943,27 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         int exit_code = 127;
         char *output = NULL, *error = NULL;
         int interrupted = 0;
+        AgentResult ares;
+        memset(&ares, 0, sizeof ares);
         int rr = is_agent
                      ? q_exec_agent(argv_run, timeout, &exit_code, &output,
-                                    &error, &interrupted)
+                                    &error, &interrupted, &ares)
                      : q_exec(argv_run, timeout, &exit_code, &output, &error,
                               &interrupted);
         if (rr != 0 || !output || !error) {
             exit_code = 127;
             if (!error) error = strdup("ERROR: out of memory.");
             if (!output) output = strdup("");
+        }
+        if (is_agent && agent_result_ensure(&ares) != 0) {
+            agent_result_free(&ares);
+            free(output);
+            free(error);
+            for (int i = 0; i < argn; i++) free(argv_run[i]);
+            free(argv_run);
+            free(cmd);
+            q_err(err, "ERROR: out of memory.");
+            goto done;
         }
         for (int i = 0; i < argn; i++) free(argv_run[i]);
         free(argv_run);
@@ -2472,10 +2990,12 @@ static int queue_run_impl(long long now, int max_tasks, int json,
 
         lock = q_lock_store(dir, err);
         if (lock < 0) {
+            agent_result_free(&ares);
             free(output); free(error); free(cmd);
             goto done;
         }
         if (load_tasks(dir, &list, err) != 0) {
+            agent_result_free(&ares);
             close(lock);
             free(output); free(error); free(cmd);
             goto done;
@@ -2490,6 +3010,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             }
             tasks_free(&list);
             close(lock);
+            agent_result_free(&ares);
             free(output);
             free(error);
             free(cmd);
@@ -2505,6 +3026,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             if (cur->attempts > 0) cur->attempts--;
             cur->exit_code = 0;
             cur->due = now;
+            cur->finished = now;
             st.retried++;
             set_str(&cur->status, strdup("pending"));
             set_str(&cur->error, strdup("interrupted before completion"));
@@ -2523,18 +3045,32 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             }
             tasks_free(&list);
             close(lock);
+            agent_result_free(&ares);
             free(cmd);
             continue;
         }
         cur->exit_code = exit_code;
         set_str(&cur->output, output);
         output = NULL;
+        set_str(&cur->summary, ares.summary); ares.summary = NULL;
+        set_str(&cur->spoken_answer, ares.spoken_answer);
+        ares.spoken_answer = NULL;
+        set_str(&cur->findings, ares.findings); ares.findings = NULL;
+        set_str(&cur->sources, ares.sources); ares.sources = NULL;
+        set_str(&cur->artifacts, ares.artifacts); ares.artifacts = NULL;
+        set_str(&cur->open_questions, ares.open_questions);
+        ares.open_questions = NULL;
+        set_str(&cur->actions, ares.actions); ares.actions = NULL;
+        agent_result_free(&ares);
+        char *parent_rec = NULL, *parent_path = NULL;
+        int terminal = 0;
         int success = exit_code == 0 && (!error || !*error);
         if (success) {
             set_str(&cur->status, strdup("done"));
             set_str(&cur->error, strdup(""));
             cur->due = 0;
             st.succeeded++;
+            terminal = 1;
             if (!cur->status || !cur->error)
                 goto run_oom;
             if (!json &&
@@ -2547,6 +3083,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
                 set_str(&cur->status, strdup("pending"));
                 cur->due = safe_add(now, delay);
                 st.retried++;
+                cur->finished = now;
                 if (!cur->status) goto run_oom;
                 set_str(&cur->error, error);
                 error = NULL;
@@ -2561,6 +3098,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
                 set_str(&cur->status, strdup("failed"));
                 cur->due = 0;
                 st.failed++;
+                terminal = 1;
                 if (!cur->status) goto run_oom;
                 set_str(&cur->error, error);
                 error = NULL;
@@ -2572,8 +3110,16 @@ static int queue_run_impl(long long now, int max_tasks, int json,
                     goto run_oom;
             }
         }
+        if (terminal) {
+            cur->finished = now;
+            parent_rec = task_result_json(cur);
+            if (parent_rec && cur->parent_session && *cur->parent_session)
+                parent_path = resolve_parent_journal(cur->parent_session);
+        }
         cur->updated = now;
         if (write_tasks(&list, dir, err) != 0) {
+            free(parent_path);
+            free(parent_rec);
             tasks_free(&list);
             close(lock);
             free(cmd);
@@ -2581,6 +3127,10 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
         tasks_free(&list);
         close(lock);
+        if (parent_rec && parent_path)
+            slog_append_path(parent_path, "task_result", parent_rec);
+        free(parent_path);
+        free(parent_rec);
         free(cmd);
         free(error);
         continue;

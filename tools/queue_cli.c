@@ -122,6 +122,7 @@ static int cmd_add(int argc, char **argv, int json) {
     char **policy = NULL;
     int npolicy = 0, allow_tools = 0, auto_approve = 0;
     char *model = NULL;
+    char *task_id = NULL, *parent_session = NULL;
     int rc = 1;
     int i = 0;
     for (; i < argc; i++) {
@@ -281,6 +282,47 @@ static int cmd_add(int argc, char **argv, int json) {
             }
             continue;
         }
+        if (!strcmp(a, "--task-id")) {
+            if (++i >= argc) {
+                cli_err("add: --task-id needs a value");
+                goto done;
+            }
+            if (task_id) {
+                cli_err("add: --task-id given twice");
+                goto done;
+            }
+            if (!*argv[i] || strlen(argv[i]) > 64) {
+                cli_err("add: --task-id must be between 1 and 64 bytes");
+                goto done;
+            }
+            task_id = strdup(argv[i]);
+            if (!task_id) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+            continue;
+        }
+        if (!strcmp(a, "--parent-session")) {
+            if (++i >= argc) {
+                cli_err("add: --parent-session needs a value");
+                goto done;
+            }
+            if (parent_session) {
+                cli_err("add: --parent-session given twice");
+                goto done;
+            }
+            if (!*argv[i] || strlen(argv[i]) > 1024) {
+                cli_err("add: --parent-session must be between 1 and 1024 "
+                        "bytes");
+                goto done;
+            }
+            parent_session = strdup(argv[i]);
+            if (!parent_session) {
+                cli_err("add: out of memory");
+                goto done;
+            }
+            continue;
+        }
         if (!strcmp(a, "--ctx")) {
             if (++i >= argc) {
                 cli_err("add: --ctx needs a value");
@@ -324,9 +366,11 @@ static int cmd_add(int argc, char **argv, int json) {
         break;
     }
     if (!mode_set && (prompt || have_steps || npolicy || allow_tools ||
-                      auto_approve || model || have_ctx || have_npred)) {
+                      auto_approve || model || have_ctx || have_npred ||
+                      task_id || parent_session)) {
         cli_err("add: --prompt/--max-steps/--policy/--allow-tools/--auto/"
-                "--model/--ctx/--n-predict require --agent or --plan");
+                "--model/--ctx/--n-predict/--task-id/--parent-session "
+                "require --agent or --plan");
         goto done;
     }
     if (have_in && have_at) {
@@ -384,6 +428,8 @@ static int cmd_add(int argc, char **argv, int json) {
         spec.model = model;
         spec.ctx = (int)ctx;
         spec.npred = (int)npred;
+        spec.task_id = task_id;
+        spec.parent_session = parent_session;
         arc_rc = agent_queue_add_agent(&spec, due, attempts, timeout, now, &id,
                                        json, &out, &err);
     } else {
@@ -403,6 +449,8 @@ static int cmd_add(int argc, char **argv, int json) {
 done:
     free(prompt);
     free(model);
+    free(task_id);
+    free(parent_session);
     free_strvec(policy, npolicy);
     return rc;
 }
@@ -607,7 +655,8 @@ static void usage(FILE *f) {
         "      [--timeout DURATION] [--json] -- COMMAND [ARG...]\n"
         "  add --agent|--plan -p PROMPT [--max-steps N] [--policy RULE]...\n"
         "      [--allow-tools] [--auto] [--model PATH] [--ctx N]\n"
-        "      [-n N] [--in DURATION | --at UNIX_TIME] [--attempts N]\n"
+        "      [-n N] [--task-id ID] [--parent-session SESSION]\n"
+        "      [--in DURATION | --at UNIX_TIME] [--attempts N]\n"
         "      [--timeout DURATION] [--json]\n"
         "  show ID [--json]                  task details and output tail\n"
         "  cancel ID [--json]                remove a task from the queue\n"
@@ -621,7 +670,12 @@ static void usage(FILE *f) {
         "Agent tasks run the headless `chat` frontend (sibling of kepler,\n"
         "KEPLER_CHAT_BIN or PATH) with --format json to answer PROMPT; the\n"
         "stored output is the final answer and failures carry the JSON error\n"
-        "or exit status. Agent tasks default to a 300s timeout and 20 steps;\n"
+        "or exit status. Each agent task runs with its own child journal under\n"
+        "the sessions directory; --task-id names it (default task-<id>) and\n"
+        "--parent-session links a parent journal (path or session id), which\n"
+        "receives a compact task_result record with summary, spoken_answer,\n"
+        "findings, sources, artifacts, open_questions and actions when the\n"
+        "task finishes. Agent tasks default to a 300s timeout and 20 steps;\n"
         "--policy rules are \"tool pattern allow|ask|deny\" (repeatable).\n"
         "Defaults: due now, 3 attempts, 60s timeout per attempt. A failed\n"
         "attempt is retried with exponential backoff (5s, 10s, ... up to 1h)\n"

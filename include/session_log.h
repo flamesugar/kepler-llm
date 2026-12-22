@@ -38,6 +38,9 @@ SessionLog *slog_open(const char *dir);
 // Returns NULL when the file cannot be read; /resume then keeps the current
 // session instead of half-switching.
 SessionLog *slog_open_path(const char *path);
+// Same as slog_open_path, but create the journal (0600) when it is missing.
+// Used by child sessions/tasks that own a deterministic journal path.
+SessionLog *slog_open_path_create(const char *path);
 void slog_close(SessionLog *l);
 
 const char *slog_path(const SessionLog *l);
@@ -60,6 +63,11 @@ int slog_meta_write(const char *journal, const char *model, int ctx,
 // Append one message. Returns 0 on success; a failed journal is closed so the
 // caller can disable paging instead of retrying forever.
 int slog_append(SessionLog *l, const char *role, const char *text);
+// Append one record to a journal path from another process (queue tasks write
+// compact task_result records into the parent journal). Creates the file and
+// parent directories when missing, writes one complete line with O_APPEND and
+// does not rebuild an in-memory index. Returns 0 on success.
+int slog_append_path(const char *path, const char *role, const char *text);
 
 // Read record `i` (0-based). Both outputs are malloc'd, caller frees. Returns
 // 0 on success, -1 when out of range or the line cannot be parsed.

@@ -250,6 +250,8 @@ typedef struct {
     const char *model;                  // optional explicit model path
     int ctx;                            // optional context size (0 = default)
     int npred;                          // optional max new tokens (0 = default)
+    const char *task_id;                // stable child task id (default task-<id>)
+    const char *parent_session;         // journal path or session id (optional)
 } AgentQueueAgentSpec;
 
 typedef struct {
@@ -293,6 +295,11 @@ typedef struct {
     int agent;
     char *label;
     char *status;
+    char *task_id;
+    char *parent_session;
+    char *journal;
+    char *summary;
+    char *spoken_answer;
     long long due;
     int attempts;
     int max_attempts;
@@ -302,6 +309,8 @@ typedef struct {
     long long created;
     long long updated;
     long long last_run;
+    long long started;
+    long long finished;
 } AgentQueueTaskInfo;
 
 typedef struct {

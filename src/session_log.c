@@ -230,6 +230,25 @@ SessionLog *slog_open_path(const char *path) {
     return l;
 }
 
+SessionLog *slog_open_path_create(const char *path) {
+    if (!path || !*path) return NULL;
+    const char *slash = strrchr(path, '/');
+    if (slash && slash != path) {
+        char dir[PATH_MAX];
+        size_t n = (size_t)(slash - path);
+        if (n >= sizeof dir) return NULL;
+        memcpy(dir, path, n);
+        dir[n] = 0;
+        if (make_dirs(dir) != 0) return NULL;
+    }
+    if (access(path, F_OK) != 0) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd < 0) return NULL;
+        close(fd);
+    }
+    return slog_open_path(path);
+}
+
 int slog_peek(const char *path, int *count, char **first_text) {
     if (count) *count = 0;
     if (first_text) *first_text = NULL;
@@ -244,6 +263,33 @@ int slog_peek(const char *path, int *count, char **first_text) {
     if (rc != 0) return -1;
     if (count) *count = n;
     return 0;
+}
+
+int slog_append_path(const char *path, const char *role, const char *text) {
+    if (!path || !*path) return -1;
+    const char *slash = strrchr(path, '/');
+    if (slash && slash != path) {
+        char dir[PATH_MAX];
+        size_t n = (size_t)(slash - path);
+        if (n >= sizeof dir) return -1;
+        memcpy(dir, path, n);
+        dir[n] = 0;
+        if (make_dirs(dir) != 0) return -1;
+    }
+    KlBuf b = {0};
+    int rc = -1;
+    if (kl_buf_s(&b, "{\"role\":") != 0 || kl_json_quote(&b, role) != 0 ||
+        kl_buf_s(&b, ",\"content\":") != 0 ||
+        kl_json_quote(&b, text) != 0 ||
+        kl_buf_addf(&b, ",\"ts\":%lld}\n", (long long)time(NULL)) != 0)
+        goto done;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) goto done;
+    if (kl_write_all(fd, b.p, b.n) == 0) rc = 0;
+    if (close(fd) != 0) rc = -1;
+done:
+    kl_buf_free(&b);
+    return rc;
 }
 
 int slog_append(SessionLog *l, const char *role, const char *text) {
