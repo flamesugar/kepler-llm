@@ -330,7 +330,7 @@ static void test_compact_agent_prompt(void) {
     char *big = malloc(32768);
     int an = big ? chat_prompt(m, 2, a.v, a.n, CHAT_MODE_QWEN, 0, big, 32768) : -1;
     check(an > 0 && an < 8000, "agent: 42 compact tool lines stay below 8 KB");
-    check(an > 0 && contains(big, "read_file(path,offset?:int,limit?:int): Read text/PDF lines (scanned pages via vision).") &&
+    check(an > 0 && contains(big, "read_file(path,offset?:int,limit?:int): Read text/PDF lines (scanned pages OCR/vision).") &&
           contains(big, "queue_add(prompt,mode?,in?:int,at?:int,max_steps?:int,attempts?:int,"
                         "timeout?:int,policy?:list,allow_tools?:bool,auto?:bool,model?,ctx?:int,"
                         "npred?:int,task_id?,parent_session?):"),

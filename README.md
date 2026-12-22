@@ -455,8 +455,12 @@ loopback и тот же порт; недоступный/неверный энд
 `offset`/`limit`. Зашифрованный или повреждённый PDF возвращает конкретную
 ошибку; у скана без текстового слоя `read_file` рендерит до 4 запрошенных
 страниц опциональным `pdftoppm` (144 DPI, `KEPLER_PDFTOPPM`, отключается
-`KEPLER_PDF_RENDER=0`) в приватный кеш и отдаёт их зрению модели маркерами
-`RT_IMG`; лимиты — 64 МиБ файла и 8 МиБ текста.
+`KEPLER_PDF_RENDER=0`) в приватный кеш, затем опциональным `tesseract`
+(`KEPLER_OCR_HELPER`, `KEPLER_OCR_LANG`, отключается `KEPLER_PDF_OCR=0`)
+распознаёт страницы и кеширует текст рядом в `.ocr` (0600, ключ
+helper+язык, повреждённый кеш перестраивается); распознанные страницы
+отдаются текстом, остальные — зрению модели маркерами `RT_IMG`; лимиты —
+64 МиБ файла и 8 МиБ текста.
 `write_doc` создаёт документ из markdown-подобного текста (заголовки `#`,
 абзацы, списки `-`/`1.`, разделитель `---`): форматы `txt`, `md`, `csv`,
 `json` (проверяется на валидность), `html` (самостоятельная страница со
@@ -1232,6 +1236,9 @@ Pascal/P102 без NVLink он не планируется. Повтор инд�
 | `KEPLER_PDF_FONT=FILE` | путь к TrueType-шрифту для `write_doc`/`write_report` в PDF (по умолчанию ищется DejaVu Sans и др.) |
 | `KEPLER_PDFTOPPM=FILE` | путь к `pdftoppm` для рендера сканов PDF в `read_file` (по умолчанию из PATH) |
 | `KEPLER_PDF_RENDER=0` | отключить рендер сканов PDF в `read_file` |
+| `KEPLER_OCR_HELPER=FILE` | путь к OCR-помощнику (`tesseract`) для сканов PDF в `read_file` (по умолчанию из PATH) |
+| `KEPLER_OCR_LANG=LANG` | язык OCR сканов, например `rus+eng` (по умолчанию язык tesseract) |
+| `KEPLER_PDF_OCR=0` | отключить OCR сканов PDF в `read_file` (страницы остаются изображениями для зрения) |
 | `KEPLER_CDP_URL=URL` | loopback-эндпоинт CDP для `read_page` (по умолчанию `http://127.0.0.1:9222`) |
 | `KEPLER_WEB_SEARCH_URL=URL` | шаблон поиска для `web_search` с `{query}` (по умолчанию DuckDuckGo Lite HTML; можно SearXNG JSON с `format=json`) |
 | `KEPLER_WEB_CACHE=0` | отключить дисковый кэш страниц `$XDG_CACHE_HOME/kepler/web` и офлайн-режим `fetch_url`/`web_search` |

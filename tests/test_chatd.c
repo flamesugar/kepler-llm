@@ -622,7 +622,7 @@ int main(void) {
         ok(body && lt && ut && lt < ut,
            "cloud agent prompt: local-time note precedes the user question");
         ok(body &&
-           strstr(body, "read_file(path,offset?:int,limit?:int): Read text/PDF lines (scanned pages via vision).") &&
+           strstr(body, "read_file(path,offset?:int,limit?:int): Read text/PDF lines (scanned pages OCR/vision).") &&
            strstr(body, "queue_add(prompt,mode?,in?:int,at?:int,max_steps?:int,attempts?:int,") &&
            !strstr(body, "You have access to the following functions") &&
            !strstr(body, "Read a UTF-8 text file"),

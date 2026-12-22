@@ -74,6 +74,17 @@ static char *read_file_all(const char *path, size_t *len) {
     return b;
 }
 
+static int count_lines(const char *path) {
+    size_t n = 0;
+    char *s = read_file_all(path, &n);
+    if (!s) return 0;
+    int c = 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] == '\n') c++;
+    free(s);
+    return c;
+}
+
 static char *save_env(const char *name) {
     const char *v = getenv(name);
     return v ? strdup(v) : NULL;
@@ -2913,6 +2924,14 @@ int main(void) {
             char *saved_ptop = old_ptop ? strdup(old_ptop) : NULL;
             const char *old_xcache = getenv("XDG_CACHE_HOME");
             char *saved_xcache = old_xcache ? strdup(old_xcache) : NULL;
+            const char *old_ocr = getenv("KEPLER_PDF_OCR");
+            char *saved_ocr = old_ocr ? strdup(old_ocr) : NULL;
+            const char *old_ocrh = getenv("KEPLER_OCR_HELPER");
+            char *saved_ocrh = old_ocrh ? strdup(old_ocrh) : NULL;
+            const char *old_ocrl = getenv("KEPLER_OCR_LANG");
+            char *saved_ocrl = old_ocrl ? strdup(old_ocrl) : NULL;
+            const char *old_ocrlog = getenv("KEPLER_OCR_LOG");
+            char *saved_ocrlog = old_ocrlog ? strdup(old_ocrlog) : NULL;
             setenv("KEPLER_PDF_RENDER", "0", 1);
             check(agent_tool_run("read_file", rargs, &rr) == -1 &&
                   has(rr, "no extractable text"),
@@ -2942,6 +2961,7 @@ int main(void) {
             unsetenv("KEPLER_PDF_RENDER");
             setenv("KEPLER_PDFTOPPM", fpdftoppm, 1);
             setenv("XDG_CACHE_HOME", pcache, 1);
+            setenv("KEPLER_PDF_OCR", "0", 1);
             snprintf(rargs, sizeof rargs,
                      "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
             int rrc = agent_tool_run("read_file", rargs, &rr);
@@ -2981,6 +3001,135 @@ int main(void) {
                   "read_file: scanned PDF caps rendered pages per call");
             free(rr); rr = NULL;
 
+            char focr[512], ocrlog[512];
+            snprintf(focr, sizeof focr, "%s/fake-tesseract.sh", dir);
+            snprintf(ocrlog, sizeof ocrlog, "%s/ocr.log", dir);
+            unlink(ocrlog);
+            FILE *fo = fopen(focr, "w");
+            if (fo) {
+                fputs("#!/bin/sh\n"
+                      "if [ -n \"$KEPLER_OCR_LOG\" ]; then "
+                      "printf '%s\\n' \"$1\" >> \"$KEPLER_OCR_LOG\"; fi\n"
+                      "png=\"$1\"; shift\n"
+                      "out=\"$1\"; shift\n"
+                      "lang=\"\"\n"
+                      "if [ \"$1\" = \"-l\" ]; then lang=\"$2\"; fi\n"
+                      "case \"$png\" in\n"
+                      "  *-p2.png) printf 'OCR page two %s\\n\\n' \"$lang\";;\n"
+                      "  *-p3.png) printf 'OCR page three %s\\n' \"$lang\";;\n"
+                      "  *) exit 1;;\n"
+                      "esac\n",
+                      fo);
+                fclose(fo);
+                chmod(focr, 0755);
+            }
+            setenv("KEPLER_PDF_OCR", "1", 1);
+            setenv("KEPLER_OCR_HELPER", focr, 1);
+            setenv("KEPLER_OCR_LANG", "rus+eng", 1);
+            setenv("KEPLER_OCR_LOG", ocrlog, 1);
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "OCR extracted text:") &&
+                  has(rr, "Page 2:\nOCR page two rus+eng") &&
+                  has(rr, "Page 3:\nOCR page three rus+eng") &&
+                  !has(rr, "\x01IMG:") &&
+                  has(rr, "OCR extracted 2 page(s)") &&
+                  has(rr, "KEPLER_PDF_OCR=0"),
+                  "read_file: scanned PDF pages use OCR text when available");
+            free(rr); rr = NULL;
+            check(count_lines(ocrlog) == 2,
+                  "read_file: OCR helper runs once per unread page");
+
+            char ocr_dir[512], ocr2_path[PATH_MAX] = "";
+            snprintf(ocr_dir, sizeof ocr_dir, "%s/kepler/pdf-pages", pcache);
+            int ocr_files = 0, ocr_private = 1, ocr_header = 1;
+            DIR *od = opendir(ocr_dir);
+            if (od) {
+                struct dirent *de;
+                while ((de = readdir(od))) {
+                    size_t dn = strlen(de->d_name);
+                    if (dn < 4 || strcmp(de->d_name + dn - 4, ".ocr")) continue;
+                    char op[PATH_MAX];
+                    snprintf(op, sizeof op, "%s/%s", ocr_dir, de->d_name);
+                    struct stat ost;
+                    if (stat(op, &ost) != 0 || !S_ISREG(ost.st_mode) ||
+                        (ost.st_mode & 0777) != 0600)
+                        ocr_private = 0;
+                    char *ob = read_file_all(op, NULL);
+                    if (!ob || strncmp(ob, "kepler-ocr-v1 ", 14) != 0)
+                        ocr_header = 0;
+                    free(ob);
+                    if (strstr(de->d_name, "-p2.ocr")) {
+                        snprintf(ocr2_path, sizeof ocr2_path, "%s", op);
+                    }
+                    ocr_files++;
+                }
+                closedir(od);
+            }
+            check(ocr_files == 2 && ocr_private && ocr_header,
+                  "read_file: OCR cache files are private and versioned");
+
+            int calls_before = count_lines(ocrlog);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "Page 2:\nOCR page two rus+eng") &&
+                  has(rr, "Page 3:\nOCR page three rus+eng") &&
+                  count_lines(ocrlog) == calls_before,
+                  "read_file: repeated OCR reads reuse cached page text");
+            free(rr); rr = NULL;
+
+            if (ocr2_path[0]) {
+                FILE *cor = fopen(ocr2_path, "w");
+                if (cor) { fputs("corrupt", cor); fclose(cor); }
+            }
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":2,\"limit\":1}", p_scan);
+            check(ocr2_path[0] &&
+                  agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "Page 2:\nOCR page two rus+eng") &&
+                  count_lines(ocrlog) == calls_before + 1,
+                  "read_file: corrupt OCR cache is ignored and rebuilt");
+            free(rr); rr = NULL;
+
+            setenv("KEPLER_OCR_LANG", "eng", 1);
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":2,\"limit\":1}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "Page 2:\nOCR page two eng") &&
+                  count_lines(ocrlog) == calls_before + 2,
+                  "read_file: OCR cache is keyed by language configuration");
+            free(rr); rr = NULL;
+            setenv("KEPLER_OCR_LANG", "rus+eng", 1);
+
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":1,\"limit\":2}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "Page 1:") && has(rr, "\x01IMG:") &&
+                  has(rr, "Page 2:\nOCR page two rus+eng") &&
+                  has(rr, "OCR extracted 1 page(s), rendered 1 page(s) as images") &&
+                  !has(rr, "Page 3:"),
+                  "read_file: partial OCR keeps images for unreadable pages");
+            free(rr); rr = NULL;
+
+            setenv("KEPLER_PDF_OCR", "0", 1);
+            calls_before = count_lines(ocrlog);
+            snprintf(rargs, sizeof rargs,
+                     "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "rendered 2 page(s)") &&
+                  has(rr, "\x01IMG:") && !has(rr, "OCR page") &&
+                  count_lines(ocrlog) == calls_before,
+                  "read_file: KEPLER_PDF_OCR=0 keeps page images for vision");
+            free(rr); rr = NULL;
+
+            setenv("KEPLER_PDF_OCR", "1", 1);
+            setenv("KEPLER_OCR_HELPER", "/nonexistent/kepler-ocr", 1);
+            check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
+                  has(rr, "rendered 2 page(s)") &&
+                  has(rr, "\x01IMG:") && !has(rr, "OCR extracted"),
+                  "read_file: failed OCR helper falls back to page images");
+            free(rr); rr = NULL;
+
             setenv("KEPLER_PDFTOPPM", "/nonexistent/kepler-pdftoppm", 1);
             snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_scan);
             check(agent_tool_run("read_file", rargs, &rr) == -1 &&
@@ -2988,6 +3137,7 @@ int main(void) {
                   "read_file: reports PDFs without selectable text when helper fails");
             free(rr); rr = NULL;
             unlink(fpdftoppm);
+            unlink(focr);
             remove_tree(pcache);
             if (saved_render) setenv("KEPLER_PDF_RENDER", saved_render, 1);
             else unsetenv("KEPLER_PDF_RENDER");
@@ -2995,7 +3145,18 @@ int main(void) {
             else unsetenv("KEPLER_PDFTOPPM");
             if (saved_xcache) setenv("XDG_CACHE_HOME", saved_xcache, 1);
             else unsetenv("XDG_CACHE_HOME");
+            if (saved_ocr) setenv("KEPLER_PDF_OCR", saved_ocr, 1);
+            else unsetenv("KEPLER_PDF_OCR");
+            if (saved_ocrh) setenv("KEPLER_OCR_HELPER", saved_ocrh, 1);
+            else unsetenv("KEPLER_OCR_HELPER");
+            if (saved_ocrl) setenv("KEPLER_OCR_LANG", saved_ocrl, 1);
+            else unsetenv("KEPLER_OCR_LANG");
+            if (saved_ocrlog) setenv("KEPLER_OCR_LOG", saved_ocrlog, 1);
+            else unsetenv("KEPLER_OCR_LOG");
+            unlink(ocrlog);
             free(saved_render); free(saved_ptop); free(saved_xcache);
+            free(saved_ocr); free(saved_ocrh); free(saved_ocrl);
+            free(saved_ocrlog);
         }
 
         char *sum = agent_tool_summary("write_doc", "{\"path\":\"out.docx\"}");

@@ -106,7 +106,7 @@ int agent_tool_expand_path(const char *in, char *out, size_t cap) {
 
 static const ChatTool g_agent[] = {
     { "read_file",
-      "Read text/PDF lines (scanned pages via vision).",
+      "Read text/PDF lines (scanned pages OCR/vision).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}" },
     { "list_dir",
       "List directory (default cwd).",
@@ -1186,10 +1186,251 @@ static int run_pdftoppm_page(const char *helper, const char *pdf,
     return 0;
 }
 
+// Run tesseract on one rendered page with argv (no shell), bounded output and
+// a hard deadline; stdout is OCR text, stderr is discarded. Returns 0 only on
+// a successful exit with non-empty text.
+#define PDF_OCR_MAX_BYTES (256 * 1024)
+#define PDF_OCR_TIMEOUT_MS 20000
+
+static int run_ocr_page(const char *helper, const char *png, const char *lang,
+                        char **out) {
+    *out = NULL;
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        if (pfd[1] > STDOUT_FILENO) close(pfd[1]);
+        char *av[8];
+        int n = 0;
+        av[n++] = (char *)helper;
+        av[n++] = (char *)png;
+        av[n++] = "stdout";
+        if (lang && *lang) {
+            av[n++] = "-l";
+            av[n++] = (char *)lang;
+        }
+        av[n] = NULL;
+        execvp(helper, av);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    close(pfd[1]);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    KlBuf b = {0};
+    int status = 0, done = 0, failed = 0;
+    int rfd = pfd[0];
+    long long deadline = kllm_mono_ms() + PDF_OCR_TIMEOUT_MS;
+    volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
+    while (!done || rfd >= 0) {
+        if (!done) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) done = 1;
+            else if (w < 0 && errno != EINTR) {
+                failed = 1;
+                break;
+            }
+        }
+        long long left = deadline - kllm_mono_ms();
+        if (left <= 0 || (flag && *flag)) {
+            failed = 1;
+            break;
+        }
+        if (rfd >= 0) {
+            struct pollfd pf = { rfd, POLLIN, 0 };
+            int pr = poll(&pf, 1, left > 50 ? 50 : (int)left);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                break;
+            }
+            if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
+                for (;;) {
+                    char tmp[4096];
+                    ssize_t r = read(rfd, tmp, sizeof tmp);
+                    if (r > 0) {
+                        if (b.n + (size_t)r > PDF_OCR_MAX_BYTES ||
+                            kl_buf_add(&b, tmp, (size_t)r) != 0) {
+                            failed = 1;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (r == 0) {
+                        close(rfd);
+                        rfd = -1;
+                        break;
+                    }
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    close(rfd);
+                    rfd = -1;
+                    break;
+                }
+            }
+        } else if (!done) {
+            struct timespec ts = { 0, 2 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        if (failed) break;
+    }
+    if (failed || !done) {
+        kill(-pid, SIGKILL);
+        if (!done)
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (rfd >= 0) close(rfd);
+        kl_buf_free(&b);
+        return -1;
+    }
+    if (rfd >= 0) close(rfd);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    if (!b.p) return -1;
+    if (memchr(b.p, 0, b.n)) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    while (b.n > 0 && (b.p[b.n - 1] == '\n' || b.p[b.n - 1] == '\r' ||
+                       b.p[b.n - 1] == '\t' || b.p[b.n - 1] == ' ' ||
+                       b.p[b.n - 1] == '\f' || b.p[b.n - 1] == '\v'))
+        b.n--;
+    b.p[b.n] = 0;
+    if (b.n == 0) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    *out = b.p;
+    return 0;
+}
+
+// OCR results are cached beside the rendered PNG, keyed by helper and language.
+// The cache is private (0600), validated strictly and silently rebuilt on
+// malformed data or configuration changes.
+static char *ocr_cache_path(const char *png) {
+    size_t n = strlen(png);
+    if (n < 4) return NULL;
+    char *p = strdup(png);
+    if (!p) return NULL;
+    memcpy(p + n - 4, ".ocr", 4);
+    return p;
+}
+
+static uint64_t ocr_cache_sig(const char *helper, const char *lang) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_bytes(h, "kepler-ocr-v1", 13);
+    h = fnv1a_bytes(h, helper, strlen(helper) + 1);
+    if (lang && *lang) h = fnv1a_bytes(h, lang, strlen(lang));
+    return h;
+}
+
+static int ocr_cache_read(const char *png, uint64_t sig, char **out) {
+    *out = NULL;
+    char *path = ocr_cache_path(png);
+    if (!path) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)PDF_OCR_MAX_BYTES + 64) {
+        close(fd);
+        return -1;
+    }
+    size_t cap = (size_t)st.st_size;
+    char *buf = malloc(cap + 1);
+    if (!buf) { close(fd); return -1; }
+    size_t n = 0;
+    while (n < cap) {
+        ssize_t r = read(fd, buf + n, cap - n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
+    buf[n] = 0;
+    if (n != cap || memchr(buf, 0, n)) { free(buf); return -1; }
+    char want[48];
+    int wl = snprintf(want, sizeof want, "kepler-ocr-v1 %016llx\n",
+                      (unsigned long long)sig);
+    if (wl <= 0 || (size_t)wl >= sizeof want || n <= (size_t)wl ||
+        memcmp(buf, want, (size_t)wl) != 0) {
+        free(buf);
+        return -1;
+    }
+    const char *txt = buf + wl;
+    size_t tn = n - (size_t)wl;
+    while (tn > 0 && (txt[tn - 1] == '\n' || txt[tn - 1] == '\r' ||
+                      txt[tn - 1] == '\t' || txt[tn - 1] == ' ' ||
+                      txt[tn - 1] == '\f' || txt[tn - 1] == '\v'))
+        tn--;
+    if (tn == 0) { free(buf); return -1; }
+    char *copy = malloc(tn + 1);
+    if (!copy) { free(buf); return -1; }
+    memcpy(copy, txt, tn);
+    copy[tn] = 0;
+    free(buf);
+    *out = copy;
+    return 0;
+}
+
+static void ocr_cache_write(const char *png, uint64_t sig, const char *text) {
+    if (!png || !text || !*text) return;
+    char *path = ocr_cache_path(png);
+    if (!path) return;
+    char header[48];
+    int hl = snprintf(header, sizeof header, "kepler-ocr-v1 %016llx\n",
+                      (unsigned long long)sig);
+    if (hl <= 0 || (size_t)hl >= sizeof header) { free(path); return; }
+    char *tmp = kl_asprintf("%s.tmp.%ld", path, (long)getpid());
+    if (!tmp) { free(path); return; }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                  0600);
+    if (fd < 0) { free(tmp); free(path); return; }
+    const char *parts[2] = { header, text };
+    size_t lens[2] = { (size_t)hl, strlen(text) };
+    int ok = 1;
+    for (int i = 0; i < 2 && ok; i++) {
+        size_t off = 0;
+        while (off < lens[i]) {
+            ssize_t w = write(fd, parts[i] + off, lens[i] - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            off += (size_t)w;
+        }
+    }
+    if (close(fd) != 0) ok = 0;
+    if (ok && rename(tmp, path) == 0) { free(tmp); free(path); return; }
+    unlink(tmp);
+    free(tmp);
+    free(path);
+}
+
 // Image-only/scanned PDFs cannot go through the text extractor. Render a
 // bounded page range with the optional poppler pdftoppm helper (argv, no
-// shell) into a private cache and return inline RT_IMG markers: the chat feed
-// turns them into vision embeddings so the model can read the page.
+// shell) into a private cache. When an optional OCR helper (tesseract) yields
+// text, return that text (cached) and keep inline RT_IMG markers for pages it
+// could not read; otherwise return all pages as images for vision.
 static int pdf_render_scanned(const char *path, int first_page, int max_pages,
                               char **out) {
     if (out) *out = NULL;
@@ -1215,35 +1456,111 @@ static int pdf_render_scanned(const char *path, int first_page, int max_pages,
     h = fnv1a_bytes(h, &ns, sizeof ns);
     h = fnv1a_bytes(h, &sz, sizeof sz);
 
+    const char *ocr_env = getenv("KEPLER_PDF_OCR");
+    int ocr_disabled = ocr_env &&
+        (!strcasecmp(ocr_env, "0") || !strcasecmp(ocr_env, "false") ||
+         !strcasecmp(ocr_env, "off") || !strcasecmp(ocr_env, "no"));
+    const char *ocr_helper = getenv("KEPLER_OCR_HELPER");
+    if (!ocr_helper || !*ocr_helper) ocr_helper = "tesseract";
+    const char *ocr_lang = getenv("KEPLER_OCR_LANG");
+    if (ocr_lang && !*ocr_lang) ocr_lang = NULL;
+
     KlBuf b = {0};
     int got = 0;
-    for (int i = 0; i < max_pages; i++) {
+    char *pngs[PDF_RENDER_MAX_PAGES] = {0};
+    char *txts[PDF_RENDER_MAX_PAGES] = {0};
+    int pages[PDF_RENDER_MAX_PAGES] = {0};
+    for (int i = 0; i < max_pages && got < PDF_RENDER_MAX_PAGES; i++) {
         int page = first_page + i;
         char *prefix = kl_asprintf("%s/%016llx-p%d", dir, (unsigned long long)h, page);
         char *png = prefix ? kl_asprintf("%s.png", prefix) : NULL;
         if (!prefix || !png) { free(prefix); free(png); break; }
         int ok = run_pdftoppm_page(helper, path, prefix, png, page) == 0;
-        if (ok) {
-            if (got == 0) {
-                if (kl_buf_s(&b, "Scanned PDF has no selectable text; rendered "
-                                 "page(s) as images for vision:") != 0) ok = 0;
-            }
-            if (ok && (kl_buf_addf(&b, "\nPage %d:\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
-                                   page, png) != 0)) ok = 0;
-        }
-        if (!ok) { free(prefix); free(png); break; }
-        got++;
-        free(prefix); free(png);
+        free(prefix);
+        if (!ok) { free(png); break; }
+        pages[got] = page;
+        pngs[got++] = png;
     }
     free(dir);
     if (got == 0) { kl_buf_free(&b); return -1; }
+
+    int have_ocr = 0;
+    if (!ocr_disabled) {
+        uint64_t sig = ocr_cache_sig(ocr_helper, ocr_lang);
+        for (int i = 0; i < got; i++) {
+            if (ocr_cache_read(pngs[i], sig, &txts[i]) != 0 ||
+                !txts[i] || !*txts[i]) {
+                free(txts[i]);
+                txts[i] = NULL;
+                if (run_ocr_page(ocr_helper, pngs[i], ocr_lang, &txts[i]) == 0 &&
+                    txts[i] && *txts[i])
+                    ocr_cache_write(pngs[i], sig, txts[i]);
+                else {
+                    free(txts[i]);
+                    txts[i] = NULL;
+                }
+            }
+            if (txts[i]) have_ocr = 1;
+            volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
+            if (flag && *flag) break;
+        }
+    }
+    if (have_ocr) {
+        if (kl_buf_s(&b, "Scanned PDF has no selectable text; "
+                         "OCR extracted text:") != 0)
+            goto fail;
+        int ocr_pages = 0, img_pages = 0;
+        for (int i = 0; i < got; i++) {
+            if (txts[i]) {
+                if (kl_buf_addf(&b, "\nPage %d:\n%s", pages[i], txts[i]) != 0)
+                    goto fail;
+                ocr_pages++;
+            } else {
+                if (kl_buf_addf(&b, "\nPage %d:\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
+                                pages[i], pngs[i]) != 0)
+                    goto fail;
+                img_pages++;
+            }
+        }
+        if (img_pages > 0) {
+            if (kl_buf_addf(&b, "\n(OCR extracted %d page(s), rendered %d page(s) "
+                                "as images for vision; use offset/limit for pages, "
+                                "max %d per call; KEPLER_PDF_OCR=0 for images)",
+                            ocr_pages, img_pages, PDF_RENDER_MAX_PAGES) != 0)
+                goto fail;
+        } else if (kl_buf_addf(&b, "\n(OCR extracted %d page(s); use offset/limit "
+                                   "for pages, max %d per call; KEPLER_PDF_OCR=0 "
+                                   "for images)", ocr_pages,
+                               PDF_RENDER_MAX_PAGES) != 0) {
+            goto fail;
+        }
+        goto ok;
+    }
+    if (kl_buf_s(&b, "Scanned PDF has no selectable text; rendered page(s) as "
+                     "images for vision:") != 0)
+        goto fail;
+    for (int i = 0; i < got; i++) {
+        if (kl_buf_addf(&b, "\nPage %d:\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
+                        pages[i], pngs[i]) != 0)
+            goto fail;
+    }
     if (kl_buf_addf(&b, "\n(rendered %d page(s); use offset/limit for pages, "
-                        "max %d per call)", got, PDF_RENDER_MAX_PAGES) != 0) {
-        kl_buf_free(&b);
-        return -1;
+                        "max %d per call)", got, PDF_RENDER_MAX_PAGES) != 0)
+        goto fail;
+ok:
+    for (int i = 0; i < got; i++) {
+        free(pngs[i]);
+        free(txts[i]);
     }
     *out = b.p;
     return 0;
+fail:
+    for (int i = 0; i < got; i++) {
+        free(pngs[i]);
+        free(txts[i]);
+    }
+    kl_buf_free(&b);
+    return -1;
 }
 
 static int tool_read_file(const char *args, char **out) {
