@@ -128,9 +128,10 @@ static VadEngine *native_vad_get(int ru, int log) {
 // This trims the fixed fallback when the native model is installed and
 // changes nothing when it is not (or with KEPLER_VAD=0).
 #define VOICE_EARLY_PROBE_MS 900
-#define VOICE_WAKE_PROBE_MS  4200   // hands-free: allow a ~4 s thinking/breath pause
+#define VOICE_WAKE_COUNTDOWN_MS 4000 // hands-free: visible 4 s silence countdown
+#define VOICE_WAKE_PROBE_MS  4000   // hands-free: allow a ~4 s thinking/breath pause
 #define VOICE_HANG_MS        1600
-#define VOICE_WAKE_HANG_MS   4600
+#define VOICE_WAKE_HANG_MS   4400
 #define VOICE_VAD_WINDOW_MS  2000
 #define VOICE_VAD_ENDPOINT_MS 400
 #define VOICE_PREROLL_N      8000   // 500 ms before speech onset for ASR
@@ -514,6 +515,9 @@ typedef struct {
     int loud_run;
     short preroll[VOICE_PREROLL_N];
     int pre_n;
+    int ru;
+    int countdown_ms;          // trailing silence after the wake signal
+    int countdown_shown;       // last whole seconds shown in the hint (-1 = none)
 } VoiceProbeCtx;
 
 // Append a block to the pre-speech ring, dropping the oldest samples when full.
@@ -579,6 +583,41 @@ static int voice_probe_block(void *ctx, const short *pcm, int n,
         if (!p->wake_fired && p->on_wake && voice_stream_wake_seen(p->vs)) {
             p->wake_fired = 1;
             p->on_wake(p->wake_ctx);
+        }
+    }
+    if (p->wake_fired && p->vs) {
+        // After the short wake chime a 4 s silence countdown runs until the
+        // turn ends. Speaking restarts it; the remaining seconds are shown in
+        // the status line so the user can see when the phrase will be sent.
+        double rms = probe_rms(pcm, n);
+        double thr = p->noise * 2.0;
+        if (thr < 80.0) thr = 80.0;
+        if (thr > 400.0) thr = 400.0;
+        int voiced = (speech && silence_ms == 0) ||
+                     (p->gate_stream && p->active && rms > thr);
+        if (voiced) {
+            p->countdown_ms = 0;
+        } else {
+            p->countdown_ms += n * 1000 / 16000;
+        }
+        int remain = VOICE_WAKE_COUNTDOWN_MS - p->countdown_ms;
+        if (remain < 0) remain = 0;
+        int sec = (remain + 999) / 1000;
+        if (sec != p->countdown_shown) {
+            p->countdown_shown = sec;
+            if (sec > 0) {
+                char hint[96];
+                if (p->ru)
+                    snprintf(hint, sizeof hint,
+                             "слушаю… завершение через %d с", sec);
+                else
+                    snprintf(hint, sizeof hint,
+                             "listening… ending in %d s", sec);
+                ui_voice_hint(hint);
+            } else {
+                ui_voice_hint(NULL);
+                return 1;
+            }
         }
     }
     if (p->early && p->early->stream) {
@@ -686,9 +725,13 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                             : "[voice: streaming VAD unavailable: %s]\n",
                          verr);
         }
-        VoiceProbeCtx probe = { &early, wake_gated ? &vs : NULL,
-                                on_wake, wake_ctx, 0, wake_gated, 0, 0, 20.0,
-                                0, {0}, 0 };
+        VoiceProbeCtx probe = { .early = &early,
+                                .vs = wake_gated ? &vs : NULL,
+                                .on_wake = on_wake, .wake_ctx = wake_ctx,
+                                .gate_stream = wake_gated,
+                                .noise = 20.0,
+                                .ru = ru,
+                                .countdown_shown = -1 };
         if (early.stream || wake_gated)
             rc = audio_record_until_silence_probe(cap, 16000, max_ms, hang,
                                                   &clip, stop_poll, ctx,
