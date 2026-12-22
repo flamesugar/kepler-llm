@@ -2,6 +2,7 @@
 // <tool_call> blocks back into JSON arguments. CPU only: no model or GPU.
 #define _GNU_SOURCE
 #include "chat.h"
+#include "agent_tools.h"
 #include "think.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,9 +154,16 @@ static void test_prompt(void) {
     int n = chat_prompt(msgs, 4, tools, 2, CHAT_MODE_QWEN, 0, buf, sizeof buf);
     check(n > 0, "prompt: renders");
     check(contains(buf, "<|im_start|>system\n# Tools\n"), "prompt: tool block first");
-    check(contains(buf, "<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"read\""), "prompt: tool spec");
-    check(contains(buf, "with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"),
-          "prompt: reminder verbatim");
+    check(contains(buf, "<tools>\nread(path): Read a file\nbash(command): Run a command\n</tools>"),
+          "prompt: compact tool signatures");
+    check(!contains(buf, "\"type\":\"function\""), "prompt: no JSON schemas in the Qwen prompt");
+    check(contains(buf, "</tools>\nCall tools only in this exact format, with all required "
+                        "parameters and nothing after the call:\n"
+                        "<tool_call>\n<function=NAME>\n<parameter=KEY>\nvalue\n"
+                        "</parameter>\n</function>\n</tool_call>\n"
+                        "If no tool is needed, answer normally without mentioning tools."),
+          "prompt: compact call format reminder");
+    check(!contains(buf, "</IMPORTANT>"), "prompt: old long reminder is gone");
     check(contains(buf, "\n\nYou fix code.<|im_end|>\n"), "prompt: system merged after tools");
     check(count_of(buf, "<|im_start|>system") == 1, "prompt: one system turn");
     check(contains(buf, "<|im_start|>assistant\n" THINK_OPEN "\n\n" THINK_CLOSE "\n\nI read it.\n"
@@ -296,11 +304,51 @@ static void test_prompt(void) {
     check(chat_prompt(one, 1, NULL, 0, CHAT_MODE_QWEN, 0, buf, 8) == -1, "prompt: overflow returns -1");
 }
 
+static void test_compact_agent_prompt(void) {
+    // Optional parameter types, nested schema objects and empty specs all
+    // collapse to one readable line per tool.
+    ChatTool one = {
+        "demo", "Demo tool.",
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"x\"},"
+        "\"n\":{\"type\":\"integer\"},\"ok\":{\"type\":\"boolean\"},"
+        "\"xs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"name\"]}"
+    };
+    ChatTool bare = { "bare", "No args.", "" };
+    ChatMsg m[2] = {{"system", "S"}, {"user", "hi"}};
+    char buf[8192];
+    int n = chat_prompt(m, 2, &one, 1, CHAT_MODE_QWEN, 0, buf, sizeof buf);
+    check(n > 0 && contains(buf, "<tools>\ndemo(name,n?:int,ok?:bool,xs?:list): Demo tool.\n</tools>"),
+          "compact: optional types and nested arrays");
+    n = chat_prompt(m, 2, &bare, 1, CHAT_MODE_QWEN, 0, buf, sizeof buf);
+    check(n > 0 && contains(buf, "<tools>\nbare(): No args.\n</tools>"),
+          "compact: missing schema renders empty signature");
+
+    // The whole agent mode prompt is English and stays well under the ~4k
+    // context budget, leaving room for history and the answer.
+    AgentToolSet a = agent_tools(0);
+    AgentToolSet p = agent_tools(1);
+    char *big = malloc(32768);
+    int an = big ? chat_prompt(m, 2, a.v, a.n, CHAT_MODE_QWEN, 0, big, 32768) : -1;
+    check(an > 0 && an < 8000, "agent: 42 compact tool lines stay below 8 KB");
+    check(an > 0 && contains(big, "read_file(path,offset?:int,limit?:int): Read text/PDF file lines.") &&
+          contains(big, "queue_add(prompt,mode?,in?:int,at?:int,max_steps?:int,attempts?:int,"
+                        "timeout?:int,policy?:list,allow_tools?:bool,auto?:bool,model?,ctx?:int,"
+                        "npred?:int,task_id?,parent_session?):"),
+          "agent: compact signatures keep all parameters");
+    check(an > 0 && !contains(big, "\"description\":") &&
+          !contains(big, "\"type\":\"function\""),
+          "agent: no verbose JSON schema repetition");
+    int pn = big ? chat_prompt(m, 2, p.v, p.n, CHAT_MODE_QWEN, 0, big, 32768) : -1;
+    check(pn > 0 && pn < an, "plan: read-only subset is shorter than agent");
+    free(big);
+}
+
 int main(void) {
     test_read_message();
     test_params();
     test_parse();
     test_prompt();
+    test_compact_agent_prompt();
     printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "all chat checks passed",
            failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

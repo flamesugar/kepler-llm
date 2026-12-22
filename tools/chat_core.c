@@ -138,8 +138,8 @@ const char *mode_prompt(int m) {
 }
 
 // Bind the tool list to the mode. Call after loading the model and on /mode.
-// Chat mode has no tools, so it must not pay for the schemas in every prompt
-// (~500 tokens for the local set). Agent mode adds the configured MCP tools;
+// Chat mode has no tools, so it must not pay for the tool block in every
+// prompt (~1000 tokens for the compact local set). Agent mode adds MCP tools;
 // plan mode stays on the local read-only subset.
 int local_tool(const char *name) {
     AgentToolSet all = agent_tools(0);

@@ -82,6 +82,13 @@ static int count_lines(const char *text) {
     return n;
 }
 
+static int count_substr(const char *text, const char *needle) {
+    if (!text || !needle || !*needle) return 0;
+    int n = 0;
+    for (const char *p = text; (p = strstr(p, needle)); p += strlen(needle)) n++;
+    return n;
+}
+
 static char *run_capture(int *rc, int merge_err, const char *fmt, ...) {
     char cmd[16384];
     va_list ap;
@@ -163,6 +170,7 @@ static int process_gone(long long pid) {
 static const char *GW_SCRIPT =
     "import http.server, json, sys, time, threading\n"
     "portfile = sys.argv[1]\n"
+    "logfile = sys.argv[2] if len(sys.argv) > 2 else ''\n"
     "class H(http.server.BaseHTTPRequestHandler):\n"
     "    protocol_version = 'HTTP/1.1'\n"
     "    def do_GET(self):\n"
@@ -180,6 +188,11 @@ static const char *GW_SCRIPT =
     "    def do_POST(self):\n"
     "        n = int(self.headers.get('Content-Length', '0') or 0)\n"
     "        body = self.rfile.read(n) if n else b''\n"
+    "        if logfile:\n"
+    "            try:\n"
+    "                open(logfile, 'wb').write(body)\n"
+    "            except Exception:\n"
+    "                pass\n"
     "        try:\n"
     "            req = json.loads(body or b'{}')\n"
     "        except Exception:\n"
@@ -217,15 +230,17 @@ static const char *GW_SCRIPT =
 
 static pid_t start_gateway(const char *root, int *port_out) {
     char script[PATH_MAX], portfile[PATH_MAX], pidfile[PATH_MAX], gwlog[PATH_MAX];
+    char reqlog[PATH_MAX];
     snprintf(script, sizeof script, "%s/gw.py", root);
     snprintf(portfile, sizeof portfile, "%s/port", root);
     snprintf(pidfile, sizeof pidfile, "%s/gw.pid", root);
     snprintf(gwlog, sizeof gwlog, "%s/gw.log", root);
+    snprintf(reqlog, sizeof reqlog, "%s/gw.req", root);
     if (write_file(script, GW_SCRIPT) != 0) return -1;
-    char cmd[PATH_MAX * 5];
+    char cmd[PATH_MAX * 6];
     snprintf(cmd, sizeof cmd,
-             "python3 %s %s >%s 2>&1 & echo $! > %s",
-             script, portfile, gwlog, pidfile);
+             "python3 %s %s %s >%s 2>&1 & echo $! > %s",
+             script, portfile, reqlog, gwlog, pidfile);
     if (system(cmd) != 0) return -1;
     int port = 0;
     for (int i = 0; i < 100 && !port; i++) {
@@ -585,6 +600,41 @@ int main(void) {
     char cloud_url[256];
     snprintf(cloud_url, sizeof cloud_url, "http://127.0.0.1:%d/v1", port);
     setenv("KEPLER_CLOUD_URL", cloud_url, 1);
+
+    // One headless cloud agent turn: the fake gateway records the request so
+    // we can check the compact Qwen prompt, current-time placement and that
+    // every agent tool is still declared to the OpenAI-compatible endpoint.
+    {
+        int rc = 0;
+        char *agent_out = run_capture(&rc, 0,
+            "KLLM_CHAT_CONFIG=%s KLLM_CHAT_SYS_CONFIG=%s %s -m cloud://test-a "
+            "--mode agent -p 'agent compact prompt check' -n 1 --no-stats --format json",
+            chatconf, sysconf, chat);
+        ok(rc == 0 && agent_out && strstr(agent_out, "\"exit_code\":0") &&
+           strstr(agent_out, "\"answer\":\"Reply: hello\""),
+           "cloud agent prompt: headless turn succeeds against fake gateway");
+        free(agent_out);
+        char reqlog[PATH_MAX];
+        snprintf(reqlog, sizeof reqlog, "%s/gw.req", root);
+        char *body = slurp(reqlog);
+        const char *lt = body ? strstr(body, "[Local time:") : NULL;
+        const char *ut = body ? strstr(body, "agent compact prompt check") : NULL;
+        ok(body && lt && ut && lt < ut,
+           "cloud agent prompt: local-time note precedes the user question");
+        ok(body &&
+           strstr(body, "read_file(path,offset?:int,limit?:int): Read text/PDF file lines.") &&
+           strstr(body, "queue_add(prompt,mode?,in?:int,at?:int,max_steps?:int,attempts?:int,") &&
+           !strstr(body, "You have access to the following functions") &&
+           !strstr(body, "Read a UTF-8 text file"),
+           "cloud agent prompt: compact English tool signatures, no verbose schemas");
+        ok(body &&
+           count_substr(body, "{\"type\":\"function\",\"function\":{\"name\":\"") == 44 &&
+           strstr(body, "\"name\":\"read_file\"") &&
+           strstr(body, "\"name\":\"queue_add\"") &&
+           strstr(body, "\"name\":\"mouse\""),
+           "cloud agent prompt: gateway declares read/shell plus all 42 compact tools");
+        free(body);
+    }
 
     char sock[PATH_MAX], journal[PATH_MAX], logpath[PATH_MAX];
     snprintf(sock, sizeof sock, "%s/run/nested/chatd.sock", root);

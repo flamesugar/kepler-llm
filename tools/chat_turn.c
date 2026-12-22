@@ -1180,7 +1180,9 @@ int generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
         out_finish(&o, &out_n);           // keep whatever already streamed
         free(o.as);
         ui_thinking_stop();
-        if (err[0]) chat_log("[engine: %s]\n", err);
+        snprintf(c->last_err, sizeof c->last_err, "%s",
+                 err[0] ? err : "engine request failed");
+        chat_log("[engine: %s]\n", c->last_err);
         return -1;
     }
     // The server reports prompt/predicted timings in ms. Fall back to wall

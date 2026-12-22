@@ -420,6 +420,17 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
+- Промпт режимов `agent`/`plan` короткий и на английском: инструменты
+  перечисляются компактными строками `name(param,opt?:type): описание`
+  вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
+  `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
+  всех 42 инструментов агента занимает ~1.1k токенов и помещается в ctx
+  4k вместе с историей и ответом. В начало каждого не-raw пользовательского
+  хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
+  модель отвечала на вопросы о времени/дате без вызова инструментов.
+  Ожидание заголовков `/completion` при холодном префилле — 180 с, а
+  ошибка удалённой генерации сохраняется в `last_error` (`spoken_answer`
+  остаётся пустым и TTS не читает сырой текст ошибки).
 - Без модели открывается полноэкранный выбор; выбор сохраняется в
   `chat.conf`. `/model [путь]`, `/models`, `/ctx [N]` — смена модели/ctx
   внутри процесса с сохранением истории (при ошибке модель откатывается).
@@ -805,9 +816,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   журнала не читается и не обрезается.
 - Общий кэш системного блока для новых сессий —
   `$XDG_CACHE_HOME/kepler/prefix/pfx-<hash>.kv`: ключ — модель, ctx и текст
-  system+tools; на 0.8B первый запуск 20.1 с до первого токена, повторный —
-  0.78 с. `KLLM_CHAT_PREFIX=0`, `KLLM_CHAT_PREFIX_KEEP=16`,
-  `KLLM_DBG_PREFIX=1`.
+  system+tools (компактный системный блок агента — ~1.1k токенов); на 0.8B
+  первый запуск ~9 с до первого токена, повторный — ~0.8 с.
+  `KLLM_CHAT_PREFIX=0`, `KLLM_CHAT_PREFIX_KEEP=16`, `KLLM_DBG_PREFIX=1`.
 
 ### One-shot из CLI
 

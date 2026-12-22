@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "think.h"
 #include "kl_util.h"
+#include "kl_json.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,33 +119,98 @@ int chat_render_tool_call(char **out, const char *name, const char *args) {
     return 0;
 }
 
+static int json_arr_has(KlJsonCur arr, const char *key) {
+    KlJsonCur c = arr;
+    kl_json_ws(&c);
+    if (c.p >= c.e || *c.p != '[') return 0;
+    c.p++;
+    for (;;) {
+        kl_json_ws(&c);
+        if (c.p >= c.e || *c.p == ']') return 0;
+        char *s = kl_json_str(&c);
+        if (!s) return 0;
+        int hit = !strcmp(s, key);
+        free(s);
+        if (hit) return 1;
+        kl_json_ws(&c);
+        if (c.p < c.e && *c.p == ',') { c.p++; continue; }
+        return 0;
+    }
+}
+
+// One compact tool line for the Qwen system block:
+//   read_file(path,offset?,limit?): Read file lines/PDF.
+// The exact JSON schema stays in ChatTool for Gemma and the API; spelling it
+// out token-by-token in every chat costs thousands of prompt tokens.
+static int qwen_tool_line(SB *b, const ChatTool *t) {
+    if (kl_buf_s(b, t->name ? t->name : "") || kl_buf_c(b, '(')) return -1;
+    KlJsonCur root = { NULL, NULL }, props = { NULL, NULL }, req = { NULL, NULL };
+    int has_props = 0, has_req = 0;
+    if (t->spec && *t->spec) {
+        root.p = t->spec;
+        root.e = t->spec + strlen(t->spec);
+        kl_json_ws(&root);
+        if (root.p < root.e && *root.p == '{') {
+            has_props = kl_json_member(root, "properties", &props) &&
+                        props.p < props.e && *props.p == '{';
+            has_req = kl_json_member(root, "required", &req);
+        }
+    }
+    if (has_props) {
+        KlJsonCur c = props;
+        c.p++;   // '{'
+        int first = 1;
+        for (;;) {
+            kl_json_ws(&c);
+            if (c.p >= c.e || *c.p == '}') break;
+            char *key = kl_json_str(&c);
+            if (!key) return -1;
+            kl_json_ws(&c);
+            if (c.p >= c.e || *c.p != ':') { free(key); return -1; }
+            c.p++;
+            KlJsonCur val = c;
+            const char *end = NULL;
+            if (kl_json_skip(val.p, val.e, &end, 0)) { free(key); return -1; }
+            val.e = end;
+            c.p = end;
+            KlJsonCur tv;
+            char *ty = NULL;
+            if (kl_json_member(val, "type", &tv)) ty = kl_json_str(&tv);
+            int optional = !has_req || !json_arr_has(req, key);
+            if ((!first && kl_buf_c(b, ',')) || kl_buf_s(b, key) ||
+                (optional && kl_buf_c(b, '?'))) { free(key); free(ty); return -1; }
+            first = 0;
+            if (ty) {
+                const char *st = !strcmp(ty, "integer") ? "int" :
+                                 !strcmp(ty, "boolean") ? "bool" :
+                                 !strcmp(ty, "array") ? "list" : NULL;
+                if (st && (kl_buf_c(b, ':') || kl_buf_s(b, st))) { free(key); free(ty); return -1; }
+            }
+            free(key); free(ty);
+            kl_json_ws(&c);
+            if (c.p < c.e && *c.p == ',') c.p++;
+            else if (c.p < c.e && *c.p == '}') break;
+            else return -1;
+        }
+    }
+    if (kl_buf_c(b, ')')) return -1;
+    if (t->description && *t->description)
+        if (kl_buf_s(b, ": ") || kl_buf_s(b, t->description)) return -1;
+    return kl_buf_c(b, '\n');
+}
+
 static int render_qwen(SB *b, const ChatMsg *msgs, int n, const ChatTool *tools,
                        int ntools, int think) {
     int has_sys = n > 0 && msgs[0].role && !strcmp(msgs[0].role, "system");
     if (ntools > 0) {
-        if (kl_buf_s(b, "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>")) return -1;
-        for (int i = 0; i < ntools; i++) {
-            if (kl_buf_s(b, "\n{\"type\":\"function\",\"function\":{") ||
-                kl_buf_s(b, "\"name\":\"") || kl_buf_s(b, tools[i].name ? tools[i].name : "")) return -1;
-            if (tools[i].description) {
-                if (kl_buf_s(b, "\",\"description\":\"") || kl_buf_s(b, tools[i].description)) return -1;
-            }
-            if (kl_buf_s(b, "\",\"parameters\":")) return -1;
-            if (tools[i].spec) { if (kl_buf_s(b, tools[i].spec)) return -1; }
-            else if (kl_buf_s(b, "{\"type\":\"object\",\"properties\":{}}")) return -1;
-            if (kl_buf_s(b, "}}")) return -1;
-        }
-        if (kl_buf_s(b, "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-                     "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\n"
-                     "value_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\n"
-                     "that can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n"
-                     "<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...>"
-                     "</function> block must be nested within <tool_call></tool_call> XML tags\n"
-                     "- Required parameters MUST be specified\n"
-                     "- You may provide optional reasoning for your function call in natural language BEFORE the "
-                     "function call, but NOT after\n"
-                     "- If there is no function call available, answer the question like normal with your current "
-                     "knowledge and do not tell the user about function calls\n</IMPORTANT>")) return -1;
+        if (kl_buf_s(b, "<|im_start|>system\n# Tools\n<tools>\n")) return -1;
+        for (int i = 0; i < ntools; i++)
+            if (qwen_tool_line(b, &tools[i])) return -1;
+        if (kl_buf_s(b, "</tools>\nCall tools only in this exact format, with all required "
+                        "parameters and nothing after the call:\n"
+                        "<tool_call>\n<function=NAME>\n<parameter=KEY>\nvalue\n"
+                        "</parameter>\n</function>\n</tool_call>\n"
+                        "If no tool is needed, answer normally without mentioning tools.")) return -1;
         if (has_sys && msgs[0].content && *msgs[0].content) {
             if (kl_buf_s(b, "\n\n") || kl_buf_s(b, msgs[0].content)) return -1;
         }

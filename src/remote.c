@@ -779,7 +779,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     int status = 0;
     long long t0 = kllm_mono_ms();
     if (rm_http_start(host, port, "POST", "/completion", NULL, req.p, req.n,
-                   120000, &h, &status, err, errcap)) {
+                   180000, &h, &status, err, errcap)) {
         kl_buf_free(&req);
         rm_hist_rollback(r, old_n);
         return -1;

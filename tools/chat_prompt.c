@@ -269,50 +269,23 @@ int feed_text(Chat *c, const char *text, int *ntok, double *ms) {
 char *mode_rules_alloc(const Chat *c) {
     const char *base = NULL;
     if (c->mode == MODE_PLAN)
-        base = "You are in plan mode. Only read-only tools are available: "
-               "read_file, list_dir, find_files, search_text, check_command "
-               "(git status/log/diff/show and similar inspections), "
-               "fetch_url, web_search, read_page, memory_recall, "
-               "session_search, session_read, "
-               "schedule_list, queue_list, system_info, list_processes, "
-               "list_windows, "
-               "active_window and clipboard_read (plus view_image with a "
-               "vision model). Inspect what you need, then propose a concrete "
-               "step-by-step plan. Do not claim to have changed anything; ask "
-               "the user to switch to agent mode to carry it out.";
+        base = "Plan mode: read-only tools only. Inspect, then propose concrete "
+               "steps; do not claim changes. Ask to switch to agent mode to act.";
     else if (c->mode == MODE_AGENT)
-        base = "You are in agent mode. Use read_file and list_dir to understand "
-               "the workspace, and write_file or run_command to complete the task. "
-               "Use session_search/session_read to recall details from past "
-               "chat sessions without loading their full histories. "
-               "For the screen use screenshot with target=\"active\" (or "
-               "active_window to identify the focused window). clipboard_read, "
-               "clipboard_write, type_text, press_key and mouse can read or "
-               "control the desktop when the user asks. Check the result, then "
-               "give a short summary.";
+        base = "Agent mode: inspect with tools, complete the task, verify, then "
+               "summarize. Use session_search/session_read for past chat details.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, ".");
     const char *h = getenv("HOME");
     if (h && *h) snprintf(home, sizeof home, "%s", h);
     if (agent_desktop_dir(desk, sizeof desk) != 0) desk[0] = 0;
-    const char *extra = c->mode == MODE_PLAN ?
-        " Environment: current directory is %s. Home directory is %s. "
-        "Desktop directory is %s. Plan mode cannot create or edit files or "
-        "run commands; describe the changes a later agent turn should make. "
-        "If a tool call is denied by the user or the permission policy, do "
-        "not retry it with another spelling or tool: explain the limitation "
-        "in your answer." :
-        " Environment: current directory is %s. Home directory is %s. "
-        "Desktop directory is %s. Create or edit files with write_file and an "
-        "absolute path; do not use run_command with echo/cat redirection for "
-        "file creation. For 'desktop' or 'рабочий стол' use the Desktop "
-        "directory above. Never overwrite an existing screenshot or image "
-        "unless the user explicitly asks. Do not use desktop input tools unless "
-        "the user asks to type, click, press a key or change the clipboard; "
-        "if an approval prompt appears, wait for the user. If a tool call is "
-        "denied by the user or the permission policy, do not retry it with "
-        "another spelling or tool: explain the limitation in your answer.";
+    const char *extra = c->mode == MODE_PLAN
+        ? " CWD: %s. Home: %s. Desktop: %s."
+        : " CWD: %s. Home: %s. Desktop: %s. Create files with write_file and an "
+          "absolute path (no echo/cat redirection); never overwrite an image "
+          "unless asked; do not use desktop input tools unless asked. If a "
+          "tool is denied, explain instead of retrying.";
     size_t cap = strlen(base) + strlen(extra) + strlen(cwd) + strlen(home) +
                  strlen(desk) + 32;
     char *out = malloc(cap);
@@ -327,12 +300,8 @@ char *mode_rules_alloc(const Chat *c) {
 // the system prompt, so it never shows up in the history or the journal.
 static const char *speak_style(const Chat *c) {
     if (!(c->cfg.speak && c->cfg.speak_auto)) return NULL;
-    return "Your answer is read aloud. Use short sentences, put the conclusion "
-           "first, and avoid tables, code blocks and long lists unless the "
-           "user asks for them. Write numbers, units and abbreviations in full "
-           "words so speech synthesis says them naturally (for example "
-           "\"двадцать граммов\", not \"20 гр.\"; \"пятьсот пятьдесят пять "
-           "рублей\", not \"555 р.\").";
+    return "Answer is spoken aloud: short sentences, conclusion first, no "
+           "tables/code/long lists; write numbers and units in words.";
 }
 
 // Current local date and time, injected into every non-raw user turn. It lives
@@ -345,33 +314,15 @@ static void turn_time_note(const Chat *c, time_t when, char *out, size_t cap) {
         out[0] = 0;
         return;
     }
-    static const char *wd_ru[] = { "воскресенье", "понедельник", "вторник",
-        "среда", "четверг", "пятница", "суббота" };
-    static const char *mo_ru[] = { "января", "февраля", "марта", "апреля",
-        "мая", "июня", "июля", "августа", "сентября", "октября",
-        "ноября", "декабря" };
-    static const char *wd_en[] = { "Sunday", "Monday", "Tuesday",
-        "Wednesday", "Thursday", "Friday", "Saturday" };
-    static const char *mo_en[] = { "January", "February", "March", "April",
-        "May", "June", "July", "August", "September", "October",
-        "November", "December" };
-    int wd = tm.tm_wday >= 0 && tm.tm_wday < 7 ? tm.tm_wday : 0;
-    int mo = tm.tm_mon >= 0 && tm.tm_mon < 12 ? tm.tm_mon : 0;
-    int ru = c && c->cfg.lang[0] && !strcmp(c->cfg.lang, "ru");
-    if (ru)
-        snprintf(out, cap,
-                 "\n\n[Текущие местные дата и время: %02d:%02d, %s, "
-                 "%d %s %d. Используй это, если спрашивают о времени или дате, "
-                 "и не говори, что не можешь посмотреть время.]",
-                 tm.tm_hour, tm.tm_min, wd_ru[wd], tm.tm_mday, mo_ru[mo],
-                 tm.tm_year + 1900);
-    else
-        snprintf(out, cap,
-                 "\n\n[Current local date and time: %02d:%02d, %s, "
-                 "%d %s %d. Use this when asked about the time or date, and "
-                 "never say you cannot check the time.]",
-                 tm.tm_hour, tm.tm_min, wd_en[wd], tm.tm_mday, mo_en[mo],
-                 tm.tm_year + 1900);
+    static const char *wd[] = { "Sunday", "Monday", "Tuesday", "Wednesday",
+        "Thursday", "Friday", "Saturday" };
+    int wd_i = tm.tm_wday >= 0 && tm.tm_wday < 7 ? tm.tm_wday : 0;
+    (void)c;
+    snprintf(out, cap,
+             "[Local time: %02d:%02d, %s, %04d-%02d-%02d. Use this for time/date "
+             "questions; never say you cannot check the time.]\n",
+             tm.tm_hour, tm.tm_min, wd[wd_i],
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
 }
 
 char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
@@ -396,8 +347,8 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     size_t ulen = strlen(user), tlen = strlen(tnote);
     char *aug = malloc(ulen + tlen + 1);
     if (!aug) { free(rules); free(out); return NULL; }
-    memcpy(aug, user, ulen);
-    memcpy(aug + ulen, tnote, tlen + 1);
+    memcpy(aug, tnote, tlen);
+    memcpy(aug + tlen, user, ulen + 1);
     const char *u = aug;
     if (first) {
         ChatMsg msgs[2]; int nm = 0;

@@ -64,7 +64,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kepler-prefix-") as td:
         conf = os.path.join(td, "chat.conf")
         with open(conf, "w", encoding="utf-8") as f:
-            # The agent system block with every tool schema is ~5.9k tokens.
+            # The compact agent tool block is ~1k tokens.
             f.write("ctx 8192\n"
                     "n_predict 2\n"
                     "temp 0\n"

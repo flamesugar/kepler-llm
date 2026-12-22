@@ -434,7 +434,8 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
         return -1;
     }
     /* Declare tool names for OpenAI-compatible gateways (OFM admits calls
-       only for declared tools). The full schema already lives in the prompt. */
+       only for declared tools). The compact signatures already live in the
+       prompt; newer histories use `name(...)` lines, older ones JSON objects. */
     {
         const char *ts = r->hist ? strstr(r->hist, "<tools>\n") : NULL;
         const char *te = ts ? strstr(ts, "\n</tools>") : NULL;
@@ -450,18 +451,30 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
                 const char *nl = memchr(p, '\n', (size_t)(te - p));
                 size_t ln = nl ? (size_t)(nl - p) : (size_t)(te - p);
                 const char *nm = NULL;
-                if (ln > 10 && p[0] == '{') {
+                size_t nmlen = 0;
+                if (ln > 2 && p[0] != '{') {
+                    const char *lp = memchr(p, '(', ln);
+                    if (lp && lp > p) { nm = p; nmlen = (size_t)(lp - p); }
+                } else if (ln > 10 && p[0] == '{') {
                     const char *k = memmem(p, ln, "\"name\":\"", 8);
                     if (k) {
-                        nm = k + 8;
-                        const char *qe = memchr(nm, '\"', (size_t)((p + ln) - nm));
-                        if (qe && qe > nm) {
-                            if (nt++) kl_buf_add(&req, ",", 1);
-                            kl_buf_add(&req, "{\"type\":\"function\",\"function\":{\"name\":\"", 39);
-                            kl_buf_add(&req, nm, (size_t)(qe - nm));
-                            kl_buf_add(&req, "\"}}", 3);
-                        }
+                        const char *q = k + 8;
+                        const char *qe = memchr(q, '\"', (size_t)((p + ln) - q));
+                        if (qe && qe > q) { nm = q; nmlen = (size_t)(qe - q); }
                     }
+                }
+                int valid = nm && nmlen > 0 && nmlen <= 127;
+                for (size_t i = 0; valid && i < nmlen; i++) {
+                    char c = nm[i];
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+                        valid = 0;
+                }
+                if (valid) {
+                    if (nt++) kl_buf_add(&req, ",", 1);
+                    kl_buf_add(&req, "{\"type\":\"function\",\"function\":{\"name\":\"", 39);
+                    kl_buf_add(&req, nm, nmlen);
+                    kl_buf_add(&req, "\"}}", 3);
                 }
                 if (!nl) break;
                 p = nl + 1;
