@@ -3456,10 +3456,9 @@ static inline void istft_prep_store8(float *oa, float *ob,
 }
 
 __attribute__((target("avx")))
-static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
-                                        int r, int f, size_t idx) {
-    const int F = j->F, K = j->K, H = j->H, out_rows = j->out_rows;
-    float x0[8], x1[8];
+static inline void istft_prep_gather8(const IstftPrepJob *j, int r, int f,
+                                      float *x0, float *x1) {
+    const int F = j->F, K = j->K, H = j->H;
     int rr = r, ff = f;
     for (int q = 0; q < 8; q++) {
         while (ff >= F) { ff -= F; rr++; }
@@ -3468,9 +3467,97 @@ static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
         x1[q] = row[H + rr];
         ff++;
     }
-    __m256 vr, vi;
-    istft_prep_group(_mm256_loadu_ps(x0), _mm256_loadu_ps(x1), j->himax,
-                     &vr, &vi);
+}
+
+__attribute__((target("avx")))
+static inline void istft_prep_group2(__m256 vx0a, __m256 vx1a,
+                                     __m256 vx0b, __m256 vx1b,
+                                     float himax,
+                                     __m256 *rea, __m256 *ima,
+                                     __m256 *reb, __m256 *imb) {
+    const __m256 vhi = _mm256_set1_ps(himax);
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+    const __m256 hi87 = _mm256_set1_ps(87.0f);
+    const __m256 lim = _mm256_set1_ps(100000.0f);
+    int m0a = _mm256_movemask_ps(_mm256_cmp_ps(
+                  _mm256_andnot_ps(signmask, vx0a), hi87, _CMP_GE_OQ)) |
+              _mm256_movemask_ps(_mm256_cmp_ps(vx0a, vx0a, _CMP_NEQ_UQ));
+    int m0b = _mm256_movemask_ps(_mm256_cmp_ps(
+                  _mm256_andnot_ps(signmask, vx0b), hi87, _CMP_GE_OQ)) |
+              _mm256_movemask_ps(_mm256_cmp_ps(vx0b, vx0b, _CMP_NEQ_UQ));
+    __m256 vea, veb;
+    if (!(m0a | m0b)) {
+        vea = un_exp_ps_avx(vx0a);
+        veb = un_exp_ps_avx(vx0b);
+    } else {
+        if (!m0a) {
+            vea = un_exp_ps_avx(vx0a);
+        } else {
+            float x[8], e[8];
+            _mm256_storeu_ps(x, vx0a);
+            for (int q = 0; q < 8; q++) e[q] = expf(x[q]);
+            vea = _mm256_loadu_ps(e);
+        }
+        if (!m0b) {
+            veb = un_exp_ps_avx(vx0b);
+        } else {
+            float x[8], e[8];
+            _mm256_storeu_ps(x, vx0b);
+            for (int q = 0; q < 8; q++) e[q] = expf(x[q]);
+            veb = _mm256_loadu_ps(e);
+        }
+    }
+    vea = _mm256_blendv_ps(vea, vhi,
+                           _mm256_cmp_ps(vea, vhi, _CMP_GT_OQ));
+    veb = _mm256_blendv_ps(veb, vhi,
+                           _mm256_cmp_ps(veb, vhi, _CMP_GT_OQ));
+    int m1a = _mm256_movemask_ps(_mm256_cmp_ps(
+                  _mm256_andnot_ps(signmask, vx1a), lim, _CMP_GT_OQ)) |
+              _mm256_movemask_ps(_mm256_cmp_ps(vx1a, vx1a, _CMP_NEQ_UQ));
+    int m1b = _mm256_movemask_ps(_mm256_cmp_ps(
+                  _mm256_andnot_ps(signmask, vx1b), lim, _CMP_GT_OQ)) |
+              _mm256_movemask_ps(_mm256_cmp_ps(vx1b, vx1b, _CMP_NEQ_UQ));
+    __m256 vcoa, vsia, vcob, vsib;
+    if (!(m1a | m1b)) {
+        un_sincos2_ps_avx(vx1a, &vcoa, &vsia);
+        un_sincos2_ps_avx(vx1b, &vcob, &vsib);
+    } else {
+        if (!m1a) {
+            un_sincos2_ps_avx(vx1a, &vcoa, &vsia);
+        } else {
+            float x[8], c[8], sn[8];
+            _mm256_storeu_ps(x, vx1a);
+            for (int q = 0; q < 8; q++) {
+                c[q] = cosf(x[q]);
+                sn[q] = sinf(x[q]);
+            }
+            vcoa = _mm256_loadu_ps(c);
+            vsia = _mm256_loadu_ps(sn);
+        }
+        if (!m1b) {
+            un_sincos2_ps_avx(vx1b, &vcob, &vsib);
+        } else {
+            float x[8], c[8], sn[8];
+            _mm256_storeu_ps(x, vx1b);
+            for (int q = 0; q < 8; q++) {
+                c[q] = cosf(x[q]);
+                sn[q] = sinf(x[q]);
+            }
+            vcob = _mm256_loadu_ps(c);
+            vsib = _mm256_loadu_ps(sn);
+        }
+    }
+    *rea = _mm256_mul_ps(vea, vcoa);
+    *ima = _mm256_mul_ps(vea, vsia);
+    *reb = _mm256_mul_ps(veb, vcob);
+    *imb = _mm256_mul_ps(veb, vsib);
+}
+
+__attribute__((target("avx")))
+static inline void istft_prep_store_chunk(const IstftPrepJob *j, int r,
+                                          int f, size_t idx,
+                                          __m256 vr, __m256 vi) {
+    const int F = j->F, H = j->H, out_rows = j->out_rows;
     if (f + 8 <= F) {
         size_t pos = (size_t)r * F + (size_t)f;
         _mm256_storeu_ps(j->oa + pos, vr);
@@ -3485,9 +3572,35 @@ static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
         istft_prep_store8(j->oa, j->ob, F, H, out_rows, idx, vr, vi);
     }
 }
+
+__attribute__((target("avx")))
+static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
+                                        int r, int f, size_t idx) {
+    float x0[8], x1[8];
+    istft_prep_gather8(j, r, f, x0, x1);
+    __m256 vr, vi;
+    istft_prep_group(_mm256_loadu_ps(x0), _mm256_loadu_ps(x1), j->himax,
+                     &vr, &vi);
+    istft_prep_store_chunk(j, r, f, idx, vr, vi);
+}
+
+__attribute__((target("avx")))
+static inline void istft_prep_chunk2_avx(const IstftPrepJob *j,
+                                         int r, int f, size_t idx) {
+    const int F = j->F;
+    int r2 = r, f2 = f + 8;
+    while (f2 >= F) { f2 -= F; r2++; }
+    float x0a[8], x1a[8], x0b[8], x1b[8];
+    istft_prep_gather8(j, r, f, x0a, x1a);
+    istft_prep_gather8(j, r2, f2, x0b, x1b);
+    __m256 rea, ima, reb, imb;
+    istft_prep_group2(_mm256_loadu_ps(x0a), _mm256_loadu_ps(x1a),
+                      _mm256_loadu_ps(x0b), _mm256_loadu_ps(x1b),
+                      j->himax, &rea, &ima, &reb, &imb);
+    istft_prep_store_chunk(j, r, f, idx, rea, ima);
+    istft_prep_store_chunk(j, r2, f2, idx + 8, reb, imb);
+}
 #endif
-
-
 
 static void istft_prep_worker(void *arg, int task) {
     const IstftPrepJob *j = arg;
@@ -3500,6 +3613,11 @@ static void istft_prep_worker(void *arg, int task) {
         int r = (int)(lo / (size_t)F);
         int f = (int)(lo % (size_t)F);
         size_t idx = lo;
+        for (; idx + 16 <= hi; idx += 16) {
+            istft_prep_chunk2_avx(j, r, f, idx);
+            f += 16;
+            while (f >= F) { f -= F; r++; }
+        }
         for (; idx + 8 <= hi; idx += 8) {
             istft_prep_chunk_avx(j, r, f, idx);
             f += 8;
