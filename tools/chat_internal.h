@@ -113,6 +113,7 @@ typedef struct {
     char park_tool[SESSION_PARK_TOOL]; // one-shot tool approved by /approve
     char park_message[SESSION_PARK_MSG]; // user message of the parked turn
     char session_worker[PATH_MAX]; // --session-worker JOURNAL: drain queue
+    char session_journal[PATH_MAX]; // --session-journal FILE: child/side journal
 } Chat;
 
 
@@ -279,6 +280,8 @@ int  session_worker_run(Chat *c);
 
 // Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
 void history_open(Chat *c);
+// Open/create one explicit journal for a headless child session (no REPL).
+void history_open_journal(Chat *c, const char *path);
 void history_close(Chat *c);
 void history_render(Chat *c);
 // Swap the model/runtime underneath a live REPL: the frontend, transcript
@@ -374,13 +377,28 @@ void run_turn(Chat *c, const char *line);
 // One-shot agent/plan turn without the REPL/TUI. Runs the same tool loop
 // (policy, --allow-tools/--auto, --max-steps); on success out->answer is the
 // final visible reply, on failure out->failed is 1 and out->error says why.
-// Caller frees out->answer and out->error. Returns out->failed.
+// out->actions records every tool call of the turn (timestamped) and
+// out->spoken_answer is a concise flattened summary for TTS. Release all
+// fields with headless_turn_free().
+typedef struct {
+    char *name;
+    char *summary;
+    int ok;
+    long long at;
+} HeadlessAction;
+
 typedef struct {
     char *answer;
+    char *spoken_answer;
+    HeadlessAction *actions;
+    int nactions;
     char *error;
     int failed;
 } HeadlessTurn;
 int  run_turn_headless(Chat *c, const char *line, HeadlessTurn *out);
+void headless_turn_free(HeadlessTurn *out);
+// Flatten markdown into a short speakable summary for TTS envelopes.
+char *chat_spoken_summary(const char *answer);
 void repl(Chat *c);
 
 // Prompt/compaction/vision helpers (tools/chat_prompt.c).

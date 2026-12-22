@@ -116,7 +116,20 @@ void oneshot_emit_json(FILE *out, const OneshotResult *r) {
         oneshot_json_escape(out, r->error);
         fputc('"', out);
     } else fputs("null", out);
-    fputs("}\n", out);
+    fputs(",\"spoken_answer\":\"", out);
+    oneshot_json_escape(out, r->spoken_answer ? r->spoken_answer : "");
+    fputs("\",\"actions\":[", out);
+    for (int i = 0; i < r->nactions; i++) {
+        const OneshotAction *a = &r->actions[i];
+        if (i) fputc(',', out);
+        fputs("{\"name\":\"", out);
+        oneshot_json_escape(out, a->name ? a->name : "");
+        fputs("\",\"summary\":\"", out);
+        oneshot_json_escape(out, a->summary ? a->summary : "");
+        fprintf(out, "\",\"ok\":%s,\"at\":%lld}",
+                a->ok ? "true" : "false", a->at);
+    }
+    fputs("]}\n", out);
     fflush(out);
 }
 
@@ -127,6 +140,9 @@ static size_t g_json_answer_len, g_json_answer_cap;
 static int g_json_ptok, g_json_gtok;
 static double g_json_pms, g_json_gms, g_json_ttfb = -1;
 static char *g_json_err;
+static char *g_json_spoken;
+static OneshotAction *g_json_actions;
+static int g_json_nactions, g_json_cap_actions;
 static char *g_quiet_buf;
 static size_t g_quiet_len, g_quiet_cap;
 
@@ -151,6 +167,13 @@ void oneshot_reset(void) {
     g_json_ptok = g_json_gtok = 0;
     g_json_pms = g_json_gms = 0; g_json_ttfb = -1;
     free(g_json_err); g_json_err = NULL;
+    free(g_json_spoken); g_json_spoken = NULL;
+    for (int i = 0; i < g_json_nactions; i++) {
+        free((char *)g_json_actions[i].name);
+        free((char *)g_json_actions[i].summary);
+    }
+    free(g_json_actions); g_json_actions = NULL;
+    g_json_nactions = g_json_cap_actions = 0;
     free(g_quiet_buf); g_quiet_buf = NULL;
     g_quiet_len = g_quiet_cap = 0;
     g_json_failed = 0;
@@ -180,6 +203,40 @@ void oneshot_answer_set(const char *s) {
     // The completed answer already reached stdout (or the JSON capture), so
     // stop the streaming capture from appending a second copy.
     g_stream_done = 1;
+}
+
+void oneshot_set_spoken_answer(const char *s) {
+    if (!g_json) return;
+    char *copy = s ? strdup(s) : NULL;
+    if (s && !copy) return;
+    free(g_json_spoken);
+    g_json_spoken = copy;
+}
+
+void oneshot_clear_actions(void) {
+    for (int i = 0; i < g_json_nactions; i++) {
+        free((char *)g_json_actions[i].name);
+        free((char *)g_json_actions[i].summary);
+    }
+    g_json_nactions = 0;
+}
+
+void oneshot_add_action(const char *name, const char *summary, int ok,
+                        long long at) {
+    if (!g_json) return;
+    if (g_json_nactions == g_json_cap_actions) {
+        int nc = g_json_cap_actions ? g_json_cap_actions * 2 : 8;
+        OneshotAction *nv = realloc(g_json_actions,
+                                    sizeof *nv * (size_t)nc);
+        if (!nv) return;
+        g_json_actions = nv;
+        g_json_cap_actions = nc;
+    }
+    char *n = strdup(name ? name : "");
+    char *sm = strdup(summary ? summary : "");
+    if (!n || !sm) { free(n); free(sm); return; }
+    g_json_actions[g_json_nactions++] =
+        (OneshotAction){ n, sm, ok ? 1 : 0, at };
 }
 
 void oneshot_note(const char *s, size_t n) {
@@ -245,6 +302,9 @@ int oneshot_emit(int exit_code) {
     OneshotResult r;
     memset(&r, 0, sizeof r);
     r.answer = g_json_answer ? g_json_answer : "";
+    r.spoken_answer = g_json_spoken;
+    r.actions = g_json_actions;
+    r.nactions = g_json_nactions;
     r.ptok = g_json_ptok; r.gtok = g_json_gtok;
     r.prefill_ms = g_json_pms; r.decode_ms = g_json_gms;
     r.ttfb_ms = g_json_ttfb;

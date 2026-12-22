@@ -66,7 +66,9 @@ int main(void) {
     snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --mic --format json", chat);
     char *out = run(cmd, &rc);
     ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
-       strstr(out, "\"error\":\"--format json works only"), "bad flags still emit a JSON error");
+       strstr(out, "\"error\":\"--format json works only") &&
+       strstr(out, "\"spoken_answer\":\"\"") && strstr(out, "\"actions\":[]"),
+       "bad flags still emit a JSON error with empty result envelope");
     free(out);
 
     snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --format bogus", chat);
@@ -83,7 +85,9 @@ int main(void) {
     snprintf(cmd, sizeof cmd, "%s -m /nonexistent.gguf -p hi --format json", chat);
     out = run(cmd, &rc);
     ok(out && strstr(out, "\"type\":\"response\"") && strstr(out, "\"exit_code\":1") &&
-       strstr(out, "\"error\":"), "a model-load failure is reported inside the JSON document");
+       strstr(out, "\"error\":") && strstr(out, "\"spoken_answer\":\"\"") &&
+       strstr(out, "\"actions\":[]"),
+       "a model-load failure is reported inside the JSON document");
     free(out);
 
     snprintf(cmd, sizeof cmd,
@@ -233,9 +237,11 @@ int main(void) {
     if (hfd >= 0) close(hfd);
     const char *hsys = "/tmp/kllm-headless-no-sys.conf";
     snprintf(cmd, sizeof cmd,
-             "rm -f /tmp/kllm-headless-ok && KLLM_CHAT_CONFIG=%s "
+             "rm -f /tmp/kllm-headless-ok /tmp/kllm-headless-agent.jsonl && "
+             "KLLM_CHAT_CONFIG=%s "
              "KLLM_CHAT_SYS_CONFIG=%s %s -m %s --ctx 8192 --mode agent "
              "--allow-tools --greedy --seed 1 -n 128 --no-stats "
+             "--session-journal /tmp/kllm-headless-agent.jsonl "
              "-p 'Call the tool run_command with "
              "{\"command\":\"touch /tmp/kllm-headless-ok\"}. Then reply done.' "
              "--format json", hconf, hsys, chat, model);
@@ -244,12 +250,24 @@ int main(void) {
         size_t n = out ? strlen(out) : 0;
         int one = out && out[0] == '{' && strstr(out, "\"type\":\"response\"") &&
                   strstr(out, "\"exit_code\":0") && strstr(out, "\"error\":null") &&
+                  strstr(out, "\"spoken_answer\":") &&
+                  strstr(out, "\"actions\":[{\"name\":\"run_command\"") &&
                   n > 1 && out[n - 1] == '\n' && strchr(out, '\n') == out + n - 1;
         ok(rc == 0 && one && access("/tmp/kllm-headless-ok", F_OK) == 0,
            "headless agent runs a tool and prints only JSON on stdout");
+        char jbuf[16384] = "";
+        FILE *jf = fopen("/tmp/kllm-headless-agent.jsonl", "rb");
+        size_t jn = jf ? fread(jbuf, 1, sizeof jbuf - 1, jf) : 0;
+        if (jf) fclose(jf);
+        jbuf[jn] = 0;
+        ok(jn > 0 && strstr(jbuf, "\"role\":\"user\"") &&
+           strstr(jbuf, "\"role\":\"tool\"") &&
+           strstr(jbuf, "\"role\":\"assistant\""),
+           "--session-journal records the full headless child turn");
     }
     free(out);
     unlink("/tmp/kllm-headless-ok");
+    unlink("/tmp/kllm-headless-agent.jsonl");
 
     snprintf(cmd, sizeof cmd,
              "rm -f /tmp/kllm-headless-deny && KLLM_CHAT_CONFIG=%s "

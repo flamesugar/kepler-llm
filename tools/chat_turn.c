@@ -5,6 +5,7 @@
 #include "agent_tools.h"
 #include "oneshot.h"
 #include "session_log.h"
+#include "speech_text.h"
 #include "think.h"
 #include "clocksub.h"
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <signal.h>
+#include <time.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.4.1"
@@ -301,10 +303,91 @@ static void headless_fail(HeadlessTurn *out, const char *msg) {
     out->error = strdup(msg ? msg : "agent turn failed");
 }
 
+void headless_turn_free(HeadlessTurn *out) {
+    if (!out) return;
+    free(out->answer);
+    free(out->spoken_answer);
+    for (int i = 0; i < out->nactions; i++) {
+        free(out->actions[i].name);
+        free(out->actions[i].summary);
+    }
+    free(out->actions);
+    free(out->error);
+    memset(out, 0, sizeof *out);
+}
+
+static void headless_add_action(HeadlessTurn *out, const char *name,
+                                const char *summary, int ok, long long at) {
+    if (!out || out->nactions >= 256) return;
+    HeadlessAction *nv = realloc(out->actions,
+                                 sizeof *nv * (size_t)(out->nactions + 1));
+    if (!nv) return;
+    out->actions = nv;
+    HeadlessAction *a = &out->actions[out->nactions];
+    a->name = strdup(name ? name : "");
+    a->summary = strdup(summary ? summary : "");
+    if (!a->name || !a->summary) {
+        free(a->name);
+        free(a->summary);
+        return;
+    }
+    a->ok = ok ? 1 : 0;
+    a->at = at;
+    out->nactions++;
+}
+
+// Flatten markdown into a short spoken summary for TTS: no tool markup, no
+// code/table bodies, and short enough for a voice reply. Caller frees.
+char *chat_spoken_summary(const char *answer) {
+    if (!answer || !*answer) return NULL;
+    char *plain = speech_prepare(answer, g_lang_ru ? "ru" : "en");
+    if (!plain) return NULL;
+    size_t pn = strlen(plain);
+    char *clean = malloc(pn + 2);
+    if (!clean) { free(plain); return NULL; }
+    size_t n = 0, i = 0;
+    while (i < pn) {
+        unsigned char c = (unsigned char)plain[i++];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (n && clean[n - 1] != ' ') clean[n++] = ' ';
+        } else {
+            clean[n++] = (char)c;
+        }
+    }
+    while (n && clean[n - 1] == ' ') n--;
+    clean[n] = 0;
+    free(plain);
+    const size_t limit = 480;
+    if (n <= limit) return clean;
+    size_t cut = utf8_floor(clean, limit);
+    size_t sentence = 0;
+    for (size_t k = cut; k > 80; k--) {
+        char c = clean[k - 1];
+        if ((c == '.' || c == '!' || c == '?') &&
+            (k == n || clean[k] == ' ' || clean[k] == '\n')) {
+            sentence = k;
+            break;
+        }
+    }
+    if (sentence >= 80) cut = sentence;
+    else {
+        while (cut > 80 && clean[cut - 1] != ' ') cut--;
+        cut = utf8_floor(clean, cut);
+    }
+    while (cut && clean[cut - 1] == ' ') cut--;
+    if (cut == 0) cut = utf8_floor(clean, limit);
+    clean[cut] = 0;
+    char *out = malloc(cut + 5);
+    if (!out) { free(clean); return NULL; }
+    snprintf(out, cut + 5, "%s …", clean);
+    free(clean);
+    return out;
+}
+
 static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     int headless = out != NULL;
     c->parked = 0;
-    if (out) { out->answer = NULL; out->error = NULL; out->failed = 0; }
+    if (out) memset(out, 0, sizeof *out);
     int old_headless = g_headless;
     if (headless) g_headless = 1;
     // A new question interrupts the previous answer's voice: the card is
@@ -463,6 +546,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             }
             if (headless && !out->failed && !g_intr) {
                 out->answer = clean;
+                out->spoken_answer = chat_spoken_summary(clean);
                 clean = NULL;
             }
             free(clean);
@@ -593,6 +677,9 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                     ui_tool_line("\xe2\x9c\x97 %s", one[0] ? one : "failed");
                 }
             }
+            if (headless)
+                headless_add_action(out, name, sum ? sum : name, ok,
+                                    (long long)time(NULL));
             free(cmdarg);
             free(sum);
             results[nres++] = res;

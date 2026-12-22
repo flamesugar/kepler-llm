@@ -79,6 +79,8 @@ static void usage(const char *a0) {
         "                       KEPLER_PLACE)\n"
         "      --lang en|ru     interface language (also stored in chat.conf)\n"
         "      --repl           force the interactive loop even without a TTY\n"
+        "      --session-journal FILE  append this headless turn to FILE\n"
+        "                       (deterministic journal for a child session/task)\n"
         "      --image FILE     attach an image to the prompt (needs --mmproj,\n"
         "                       KEPLER_VISION_MMPROJ, a mmproj*.gguf next to the\n"
         "                       model or an installed vision model)\n"
@@ -316,6 +318,14 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
+        else if (!strcmp(a, "--session-journal")) {
+            if (!v[0] || strlen(v) >= sizeof c.session_journal) {
+                fprintf(stderr, "chat: --session-journal needs a journal path\n");
+                return 1;
+            }
+            snprintf(c.session_journal, sizeof c.session_journal, "%s", v);
+            i++;
+        }
         else if (!strcmp(a, "--session-worker")) {
             if (!v[0] || strlen(v) >= sizeof c.session_worker) {
                 fprintf(stderr, "chat: --session-worker needs a journal path\n");
@@ -514,6 +524,10 @@ int main(int argc, char **argv) {
     int interactive = session_worker ? 0
                     : (c.cfg.hands_free ? 1
                     : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin))))));
+    if (c.session_journal[0] && (interactive || session_worker)) {
+        fprintf(stderr, "chat: --session-journal works only with a headless prompt\n");
+        return 1;
+    }
     // The full-screen interactive chat always opens first and lets a worker
     // thread open the model; non-TTY, one-shot and voice paths keep the
     // synchronous startup below. Hands-free uses the async TUI too, so the
@@ -706,10 +720,19 @@ int main(int argc, char **argv) {
             free(text);
             text = marked;
         }
+        if (c.session_journal[0])
+            history_open_journal(&c, c.session_journal);
         if (c.mode != MODE_CHAT) {
             HeadlessTurn ht;
             int failed = run_turn_headless(&c, text, &ht);
             free(text);
+            if (oneshot_json_on()) {
+                oneshot_clear_actions();
+                for (int i = 0; i < ht.nactions; i++)
+                    oneshot_add_action(ht.actions[i].name, ht.actions[i].summary,
+                                       ht.actions[i].ok, ht.actions[i].at);
+                oneshot_set_spoken_answer(ht.spoken_answer);
+            }
             if (failed) {
                 const char *emsg = ht.error && *ht.error ? ht.error
                                                           : "agent turn failed";
@@ -718,6 +741,7 @@ int main(int argc, char **argv) {
                 exit_code = 1;
             } else {
                 const char *ans = ht.answer ? ht.answer : "";
+                const char *spoken = ht.spoken_answer ? ht.spoken_answer : "";
                 if (oneshot_json_on()) {
                     oneshot_answer_set(ans);
                 } else {
@@ -726,16 +750,18 @@ int main(int argc, char **argv) {
                     fputs(ans, stdout);
                     if (!*ans || ans[strlen(ans) - 1] != '\n') fputc('\n', stdout);
                     fflush(stdout);
-                    if (!oneshot_quiet_on() && c.cfg.speak && c.cfg.speak_auto && *ans) {
-                        chat_speak_play(&c.cfg, ans);
+                    if (!oneshot_quiet_on() && c.cfg.speak && c.cfg.speak_auto && *spoken) {
+                        chat_speak_play(&c.cfg, spoken);
                         chat_speak_wait();
                     }
                 }
             }
-            free(ht.answer); free(ht.error);
+            headless_turn_free(&ht);
             if (oneshot_json_on()) exit_code = oneshot_emit(exit_code);
             goto done;
         }
+        int journal_chat = c.log != NULL;
+        if (journal_chat) hist_push(&c, "user", text);
         char *pre = make_turn_prompt(&c, text, 1);
         if (!pre) {
             if (oneshot_json_on()) { oneshot_error_set("prompt too long"); exit_code = oneshot_emit(1); free(text); goto done; }
@@ -750,7 +776,12 @@ int main(int argc, char **argv) {
                               &pt, &pms, &gt, &gms, &ttfb)
             : generate(&c, pre, !want_media, !want_media, 0, &asst, &shown,
                        &pt, &pms, &gt, &gms, &ttfb);
-        if (oneshot_json_on() && !grc) oneshot_answer_set(asst ? asst : "");
+        char *spoken = !grc ? chat_spoken_summary(asst ? asst : "") : NULL;
+        if (oneshot_json_on() && !grc) {
+            oneshot_answer_set(asst ? asst : "");
+            oneshot_set_spoken_answer(spoken ? spoken : "");
+        }
+        if (!grc && journal_chat) hist_push(&c, "assistant", asst ? asst : "");
         if (grc) {
             int used = chat_pos(&c), cap = chat_ctx(&c);
             char emsg[256];
@@ -767,8 +798,9 @@ int main(int argc, char **argv) {
         } else {
             chat_log("\n");
             print_stats(&c, pt, pms, gt, gms, ttfb);
-            if (c.cfg.speak && c.cfg.speak_auto && asst && *asst) {
-                chat_speak_play(&c.cfg, asst);
+            if (c.cfg.speak && c.cfg.speak_auto &&
+                ((spoken && *spoken) || (asst && *asst))) {
+                chat_speak_play(&c.cfg, spoken && *spoken ? spoken : asst);
                 chat_speak_wait();   // one shot: the audio must outlive main
             }
         }
@@ -779,7 +811,7 @@ int main(int argc, char **argv) {
             if (!exit_code && asst && *asst) { fputs(asst, stdout); fputc('\n', stdout); }
             fflush(stdout);
         }
-        free(asst); free(pre); free(text);
+        free(spoken); free(asst); free(pre); free(text);
     } else {
         oneshot_reset();          // the REPL has its own UI and never JSON-captures
         repl(&c);

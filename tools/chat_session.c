@@ -114,6 +114,21 @@ void history_open(Chat *c) {
     chat_unlock();
 }
 
+// Child sessions/tasks run headless with a deterministic journal path: open
+// it for append (creating it when missing) without touching the REPL state.
+void history_open_journal(Chat *c, const char *path) {
+    if (!c || c->log || !path || !*path) return;
+    chat_lock();
+    int is_new = access(path, F_OK) != 0;
+    c->log = slog_open_path_create(path);
+    if (c->log) {
+        c->paged = 0;
+        c->view_end = slog_count(c->log);
+    }
+    chat_unlock();
+    if (c->log && is_new) journal_meta_write(c);
+}
+
 void history_close(Chat *c) {
     chat_lock();
     if (c->log) slog_close(c->log);

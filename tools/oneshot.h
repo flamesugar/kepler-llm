@@ -12,7 +12,17 @@
 #include <stdio.h>
 
 typedef struct {
+    const char *name;
+    const char *summary;
+    int         ok;
+    long long   at;
+} OneshotAction;
+
+typedef struct {
     const char *answer;
+    const char *spoken_answer;                    // NULL/"" => empty string
+    const OneshotAction *actions;                 // NULL when none
+    int         nactions;
     int         ptok, gtok;
     double      prefill_ms, decode_ms, ttfb_ms;   // ttfb < 0 => null
     int         exit_code;
@@ -51,6 +61,12 @@ void oneshot_answer_add(const char *s, size_t n);
 // Replace the captured answer with the complete final text and stop further
 // streaming capture.
 void oneshot_answer_set(const char *s);
+// Headless child result metadata folded into the JSON document: a concise
+// voice summary and the timestamped tool actions of the turn.
+void oneshot_set_spoken_answer(const char *s);
+void oneshot_clear_actions(void);
+void oneshot_add_action(const char *name, const char *summary, int ok,
+                        long long at);
 // Notes/thoughts captured in quiet mode: kept for the stderr replay of -q and
 // folded into the JSON error field (no formatting helpers in chat.c).
 void oneshot_note(const char *s, size_t n);
