@@ -14,6 +14,8 @@ void gpu_ops_free(unsigned long long p);
 // device-resident kernels (no host transfers, no implicit sync)
 int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long long out,
                     int n, float eps);
+int gpu_ops_rmsnorm_n(unsigned long long x, unsigned long long w, unsigned long long out,
+                      int n, float eps, int ntok);
 // x += a, then out = rmsnorm(x) * w in one launch (bit-identical to add + rmsnorm)
 int gpu_ops_add_rmsnorm(unsigned long long x, unsigned long long a, unsigned long long w,
                         unsigned long long out, int n, float eps);
@@ -42,6 +44,11 @@ int gpu_ops_conv_silu_n(unsigned long long out, unsigned long long xin,
                         int ntok, unsigned long long xstride,
                         unsigned long long ostride);
 int gpu_ops_gdn_prep_n(unsigned long long wa, unsigned long long wb, unsigned long long x,
+                       unsigned long long dt, unsigned long long sa,
+                       unsigned long long decay, unsigned long long bt, int m, int k,
+                       int ntok, unsigned long long xstride,
+                       unsigned long long dstride);
+int gpu_ops_gdn_prep_b(unsigned long long wa, unsigned long long wb, unsigned long long x,
                        unsigned long long dt, unsigned long long sa,
                        unsigned long long decay, unsigned long long bt, int m, int k,
                        int ntok, unsigned long long xstride,

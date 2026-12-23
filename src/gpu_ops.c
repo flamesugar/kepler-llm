@@ -19,7 +19,7 @@ typedef struct {
     void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
     void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
     void *fn_atile, *fn_apaged, *fn_apaged8, *fn_aprepp, *fn_aprepp8;
-    void *fn_apartmx, *fn_amrgmx, *fn_addrms, *fn_convprep;
+    void *fn_apartmx, *fn_amrgmx, *fn_addrms, *fn_convprep, *fn_gdn_r8, *fn_prep_b;
     unsigned long long argpart;   // per-CTA (val, idx) partials for split argmax
     int inited;
     unsigned long long d_qkv, d_out, d_decay, d_beta;
@@ -39,13 +39,14 @@ int gpu_ops_init(void) {
         "attn_paged_f32", "attn_paged_q8",
         "attn_prep_paged_f32", "attn_prep_paged_q8",
         "argmax_part_f32", "argmax_merge_f32", "add_rmsnorm", "gdn_conv_prep",
+        "gdn_r8", "gdn_prep_b",
     };
     void *fns[] = {
         &OS->fn_gdn, &OS->fn_l2, &OS->fn_rms, &OS->fn_conv, &OS->fn_prep, &OS->fn_grms, &OS->fn_smul,
         &OS->fn_add, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
         &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged, &OS->fn_apaged8,
         &OS->fn_aprepp, &OS->fn_aprepp8, &OS->fn_apartmx, &OS->fn_amrgmx, &OS->fn_addrms,
-        &OS->fn_convprep,
+        &OS->fn_convprep, &OS->fn_gdn_r8, &OS->fn_prep_b,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
@@ -59,10 +60,15 @@ int gpu_ops_init(void) {
 int gpu_ops_alloc(size_t bytes, unsigned long long *out) { return gpu_mem_alloc(bytes, out); }
 void gpu_ops_free(unsigned long long p) { gpu_mem_free(p); }
 
+int gpu_ops_rmsnorm_n(unsigned long long x, unsigned long long w, unsigned long long out,
+                      int n, float eps, int ntok) {
+    void *args[] = { &x, &w, &out, &n, &eps };
+    return gpu_kernel_launch(OS->fn_rms, 1, (unsigned)ntok, 1, 256, 1, 1, 0, args);
+}
+
 int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long long out,
                     int n, float eps) {
-    void *args[] = { &x, &w, &out, &n, &eps };
-    return gpu_kernel_launch(OS->fn_rms, 1, 1, 1, 256, 1, 1, 0, args);
+    return gpu_ops_rmsnorm_n(x, w, out, n, eps, 1);
 }
 
 int gpu_ops_add_rmsnorm(unsigned long long x, unsigned long long a, unsigned long long w,
@@ -123,11 +129,34 @@ int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps) {
     return gpu_ops_l2norm_n(x, kdim, nheads, eps, 1, 0);
 }
 
+int gpu_ops_gdn_prep_b(unsigned long long wa, unsigned long long wb, unsigned long long x,
+                       unsigned long long dt, unsigned long long sa,
+                       unsigned long long decay, unsigned long long bt, int m, int k,
+                       int ntok, unsigned long long xstride,
+                       unsigned long long dstride) {
+    if (!OS->fn_prep_b || (k & 3) || ntok <= 1)
+        return gpu_ops_gdn_prep_n(wa, wb, x, dt, sa, decay, bt, m, k, ntok, xstride, dstride);
+    void *args[] = { &wa, &wb, &x, &dt, &sa, &decay, &bt, &m, &k,
+                     &ntok, &xstride, &dstride };
+    unsigned gy = (unsigned)((ntok + 7) / 8);
+    return gpu_kernel_launch(OS->fn_prep_b, (unsigned)m, gy, 1, 32, 1, 1, 0, args);
+}
+
 int gpu_ops_gdn_dev_n(unsigned long long state, unsigned long long q, unsigned long long k,
                       unsigned long long v, unsigned long long decay, unsigned long long bt,
                       int kdim, int nheads, int nkgroup, unsigned long long out,
                       int ntok, unsigned long long qstride,
                       unsigned long long dstride, unsigned long long ostride) {
+    if (ntok > 1 && kdim == 128 && OS->fn_gdn_r8 &&
+        ((qstride | ostride) & 15) == 0) {
+        int wpb = 2, bph = kdim / (wpb * 8);
+        float oscale = 1.0f / sqrtf((float)kdim);
+        void *args[] = { &state, &q, &k, &v, &decay, &bt, &out,
+                         &kdim, &nheads, &nkgroup, &wpb, &bph, &oscale,
+                         &ntok, &qstride, &dstride, &ostride };
+        return gpu_kernel_launch(OS->fn_gdn_r8, (unsigned)(nheads * bph), 1, 1,
+                                 (unsigned)(wpb * 32), 1, 1, 0, args);
+    }
     int wpb = 4, bph = kdim / wpb;
     float oscale = 1.0f / sqrtf((float)kdim);
     void *args[] = { &state, &q, &k, &v, &decay, &bt, &out,

@@ -10,7 +10,7 @@
 // formats without one still use the shared-memory GEMV, whose sweet spot on the
 // 63-register Kepler cap is 7. The chunking loop below keeps both correct: it
 // just slices at BB_CAP.
-#define BB_CAP 64
+#define BB_CAP 256
 // One scratch set per device slot: two slots may run stages in different
 // host threads (pipelined split), and each needs its own batch buffers.
 static BatchBuf gpu_bb_slots[GPU_MAX_SLOTS];
@@ -141,7 +141,9 @@ int gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, i
             }
             return 0;
         }
-        return gpu_gemv_b_dev(t, x, y, BB_CAP);
+        int tiled_b = ((nb + 63) / 64) * 64;
+        if (tiled_b > BB_CAP) tiled_b = BB_CAP;
+        return gpu_gemv_b_dev(t, x, y, tiled_b);
     }
     const int cap = 7;   // BB_CAP=7 was the old shared-memory optimum
     for (int done = 0; done < nb; done += cap) {
@@ -170,9 +172,7 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
         QwGpuLayer *GL = &G->layers[il];
         qw_gpu_stream_layer_begin(G, il);
 
-        for (int j = 0; j < nb; j++)
-            gpu_ops_rmsnorm(B->x + (size_t)j * B->dx * 4, GL->d_attn_norm,
-                            B->xn + (size_t)j * B->dxn * 4, E, h->eps);
+        gpu_ops_rmsnorm_n(B->x, GL->d_attn_norm, B->xn, E, h->eps, nb);
 
         if (L->is_recr) {
             gpu_prefill_gemv(&GL->wqkv, B->xn, B->qkv_raw, nb);
@@ -188,26 +188,18 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
             gpu_prefill_gemv(&GL->wo, B->out, B->attn, nb);
             PMARK(P_GGEMV);
         }
-        for (int j = 0; j < nb; j++)
-            gpu_ops_add(B->x + (size_t)j * B->dx * 4, B->x + (size_t)j * B->dx * 4,
-                        B->attn + (size_t)j * B->dattn * 4, E);
+        gpu_ops_add(B->x, B->x, B->attn, nb * E);
         PMARK(P_ATTN);
 
-        for (int j = 0; j < nb; j++)
-            gpu_ops_rmsnorm(B->x + (size_t)j * B->dx * 4, GL->d_post_norm,
-                            B->xn + (size_t)j * B->dxn * 4, E, h->eps);
+        gpu_ops_rmsnorm_n(B->x, GL->d_post_norm, B->xn, E, h->eps, nb);
         PMARK(P_NORM);
         gpu_prefill_gemv(&GL->w_ffn_gate, B->xn, B->fg, nb);
         gpu_prefill_gemv(&GL->w_ffn_up, B->xn, B->fu, nb);
         PMARK(P_GGEMV);
-        for (int j = 0; j < nb; j++)
-            gpu_ops_silu_mul(B->fg + (size_t)j * B->dfg * 4,
-                             B->fu + (size_t)j * B->dfu * 4, F);
+        gpu_ops_silu_mul(B->fg, B->fu, nb * F);
         gpu_prefill_gemv(&GL->w_ffn_down, B->fg, B->attn, nb);
         PMARK(P_FFN);
-        for (int j = 0; j < nb; j++)
-            gpu_ops_add(B->x + (size_t)j * B->dx * 4, B->x + (size_t)j * B->dx * 4,
-                        B->attn + (size_t)j * B->dattn * 4, E);
+        gpu_ops_add(B->x, B->x, B->attn, nb * E);
         qw_gpu_stream_layer_end(G, il);
     }
 

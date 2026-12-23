@@ -62,7 +62,7 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb) {
                         CD, nb, (unsigned long long)B->dqr * 4,
                         (unsigned long long)B->dq * 4);
     GP(0);
-    gpu_ops_gdn_prep_n(GL->d_w_alpha, GL->d_w_beta, B->xn, GL->d_dt,
+    gpu_ops_gdn_prep_b(GL->d_w_alpha, GL->d_w_beta, B->xn, GL->d_dt,
                        GL->d_ssm_a, B->decay, B->bt, VH, h->n_embd, nb,
                        (unsigned long long)B->dxn * 4,
                        (unsigned long long)B->ddec * 4);
