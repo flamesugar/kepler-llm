@@ -712,11 +712,94 @@ static int cmd_path(int argc, char **argv, int json) {
     return 0;
 }
 
+static int cmd_suggest(int argc, char **argv, int json) {
+    const char *scope = NULL, *tags = NULL;
+    KlBuf text = {0};
+    int got = 0;
+    for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--json")) json = 1;
+        else if (!strcmp(a, "--scope") || !strcmp(a, "-s")) {
+            if (++i >= argc) { cli_err("suggest: --scope needs a value"); kl_buf_free(&text); return 1; }
+            scope = argv[i];
+        } else if (!strcmp(a, "--tags") || !strcmp(a, "--tag") || !strcmp(a, "-t")) {
+            if (++i >= argc) { cli_err("suggest: --tags needs a value"); kl_buf_free(&text); return 1; }
+            tags = argv[i];
+        } else if (!strcmp(a, "--text") || !strcmp(a, "--query") || !strcmp(a, "-q")) {
+            if (++i >= argc) { cli_err("suggest: --text needs a value"); kl_buf_free(&text); return 1; }
+            if (got++ && kl_buf_c(&text, ' ') != 0) { cli_err("out of memory"); kl_buf_free(&text); return 1; }
+            if (kl_buf_s(&text, argv[i]) != 0) { cli_err("out of memory"); kl_buf_free(&text); return 1; }
+        } else if (!strcmp(a, "-")) {
+            char *data = NULL; size_t len = 0;
+            if (got++ && kl_buf_c(&text, ' ') != 0) { cli_err("out of memory"); kl_buf_free(&text); return 1; }
+            if (read_limited(stdin, 65536, &data, &len,
+                             "suggest: text is too long (limit 65536 bytes)") != 0) {
+                kl_buf_free(&text);
+                return 1;
+            }
+            if (memchr(data, 0, len)) {
+                cli_err("suggest: text contains a NUL byte");
+                free(data); kl_buf_free(&text); return 1;
+            }
+            if (len && kl_buf_add(&text, data, len) != 0) {
+                cli_err("out of memory"); free(data); kl_buf_free(&text); return 1;
+            }
+            free(data);
+        } else if (a[0] == '-' && a[1]) {
+            cli_err("suggest: unknown option: %s", a);
+            kl_buf_free(&text);
+            return 1;
+        } else {
+            if (got++ && kl_buf_c(&text, ' ') != 0) { cli_err("out of memory"); kl_buf_free(&text); return 1; }
+            if (kl_buf_s(&text, a) != 0) { cli_err("out of memory"); kl_buf_free(&text); return 1; }
+        }
+    }
+    if (!got || !text.p || !*text.p) {
+        cli_err("suggest needs TEXT (or `-` to read stdin)");
+        kl_buf_free(&text);
+        return 1;
+    }
+    AgentMemoryCandidate *cands = NULL;
+    int n = 0, rc = 0;
+    char *err = NULL;
+    if (agent_memory_extract(text.p, scope, tags, &cands, &n, &err) != 0) {
+        api_err(err);
+        rc = 1;
+    } else if (json) {
+        fputs("{\"format\":\"kepler-memory-suggest\",\"version\":1,"
+              "\"candidates\":[", stdout);
+        for (int i = 0; i < n; i++) {
+            AgentMemoryCandidate *c = &cands[i];
+            if (i) fputc(',', stdout);
+            fputs("{\"key\":", stdout); json_string(stdout, c->key);
+            fputs(",\"content\":", stdout); json_string(stdout, c->content);
+            fputs(",\"scope\":", stdout); json_string(stdout, c->scope);
+            fputs(",\"tags\":", stdout); json_string(stdout, c->tags);
+            fputs(",\"source\":", stdout); json_string(stdout, c->source);
+            fputc('}', stdout);
+        }
+        fputs("]}\n", stdout);
+    } else if (n == 0) {
+        puts("no memory candidates");
+    } else {
+        for (int i = 0; i < n; i++) {
+            AgentMemoryCandidate *c = &cands[i];
+            printf("- %s: %s (scope %s; tags %s; source %s)\n",
+                   c->key, c->content, c->scope, c->tags, c->source);
+        }
+    }
+    free(err);
+    agent_memory_candidates_free(cands, n);
+    kl_buf_free(&text);
+    return rc;
+}
+
 static void usage(FILE *f) {
     fputs(
         "usage: kepler memory <command> [options]\n"
         "  list [--scope S] [--tag T] [--limit N] [--history] [--json]\n"
         "  search QUERY [--scope S] [--tag T] [--limit N] [--history] [--json]\n"
+        "  suggest TEXT [--scope S] [--tags T] [--json]     TEXT `-` reads stdin\n"
         "  set KEY CONTENT [--scope S] [--tags T] [--ttl N] [--json]\n"
         "  set KEY - [--scope S] [--tags T] [--ttl N]       read CONTENT from stdin\n"
         "  forget KEY [--scope S] [--json]\n"
@@ -727,7 +810,8 @@ static void usage(FILE *f) {
         "  help\n"
         "\n"
         "The memory store is local JSONL (default ~/.local/share/kepler/memory/,\n"
-        "override KEPLER_MEMORY_DIR). `export -o` writes atomically; `import`\n"
+        "override KEPLER_MEMORY_DIR). `suggest` only proposes candidates from\n"
+        "dialogue text and never writes; `export -o` writes atomically; `import`\n"
         "merges unless --replace is given, and --replace/`forget --all` require\n"
         "confirmation or --yes. See docs/kepler-cli.md for the snapshot format.\n",
         f);
@@ -742,6 +826,8 @@ int memory_cmd(int argc, char **argv, int json) {
     if (!strcmp(sub, "search") || !strcmp(sub, "recall") ||
         !strcmp(sub, "find"))
         return cmd_search(argc - 1, argv + 1, json);
+    if (!strcmp(sub, "suggest") || !strcmp(sub, "extract"))
+        return cmd_suggest(argc - 1, argv + 1, json);
     if (!strcmp(sub, "set") || !strcmp(sub, "save") ||
         !strcmp(sub, "edit"))
         return cmd_set(argc - 1, argv + 1, json);

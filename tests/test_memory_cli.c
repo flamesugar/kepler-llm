@@ -818,6 +818,57 @@ int main(void) {
         out = err = NULL;
     }
 
+    {   // suggest: extraction only, no writes, JSON/text/stdin
+        char *sg0[] = { "suggest" };
+        ok(RUN(sg0, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "suggest needs TEXT"),
+           "suggest requires text or stdin");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *sg1[] = { "suggest", "Запомни:", "пицца", "с", "ананасами" };
+        ok(RUN(sg1, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "- fact-") &&
+           has(out, ": пицца с ананасами (scope global; tags auto; source explicit)"),
+           "suggest prints explicit memory candidate without saving");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *sg2[] = { "suggest", "my name is Alice", "--scope", "work",
+                        "--tags", "custom", "--json" };
+        ok(RUN(sg2, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"format\":\"kepler-memory-suggest\"") &&
+           has(out, "\"key\":\"user-name\"") &&
+           has(out, "\"content\":\"my name is Alice\"") &&
+           has(out, "\"scope\":\"work\"") && has(out, "\"tags\":\"custom\"") &&
+           has(out, "\"source\":\"name\""),
+           "suggest --json reports key/content/scope/tags/source");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *sg3[] = { "suggest", "-" };
+        ok(RUN(sg3, 0, "I live in Paris.\n", rc, out, err) == 0 && rc == 0 &&
+           has(out, "- user-location: I live in Paris "
+                    "(scope global; tags auto,profile; source location)"),
+           "suggest TEXT `-` reads dialogue text from stdin");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *sg4[] = { "suggest", "Просто вопрос?" };
+        ok(RUN(sg4, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "no memory candidates\n"),
+           "suggest reports no candidates for a question");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *sg5[] = { "list" };
+        ok(RUN(sg5, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "(memory is empty)\n"),
+           "suggest does not write to the memory store");
+        free(out); free(err);
+        out = err = NULL;
+    }
+
     remove_tree(dir);
     printf("\nmemory_cli: %s (%d failures)\n", fails ? "FAILED" : "passed",
            fails);

@@ -874,11 +874,11 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 42 && plan.n == 20, "tools: agent has 42, plan has 20");
+    check(all.n == 43 && plan.n == 21, "tools: agent has 43, plan has 21");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "session_search", "session_read",
+        "memory_extract", "session_search", "session_read",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window", "clipboard_read"
     };
@@ -3748,6 +3748,55 @@ int main(void) {
                   "memory: forget refuses a malformed store");
             free(mres); mres = NULL;
             unlink(memfile);
+        }
+
+        check(agent_tool_run("memory_extract", "{\"text\":\"  \"}", &mres) == -1 &&
+              has(mres, "needs a non-empty \"text\""),
+              "memory extract: empty text is rejected");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_extract",
+              "{\"text\":\"Запомни, что я предпочитаю чай. Меня зовут Иван. Как меня зовут?\"}",
+              &mres) == 0 &&
+              has(mres, "not saved") && has(mres, "fact-") &&
+              has(mres, ": я предпочитаю чай (scope global; tags auto; source explicit)") &&
+              has(mres, "- user-name: Меня зовут Иван (scope global; tags auto,profile; source name)") &&
+              !has(mres, "Как меня зовут"),
+              "memory extract: explicit fact, profile rule, question skipped");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_extract",
+              "{\"text\":\"remember that my name is Alice\",\"scope\":\"work\",\"tags\":\"custom\"}",
+              &mres) == 0 &&
+              has(mres, ": my name is Alice (scope work; tags custom; source explicit)") &&
+              !has(mres, "user-name"),
+              "memory extract: scope/tags are passed through");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_extract",
+              "{\"text\":\"my name is Alice\",\"scope\":\"work\",\"tags\":\"custom\"}",
+              &mres) == 0 &&
+              has(mres, "- user-name: my name is Alice (scope work; tags custom; source name)"),
+              "memory extract: profile rule respects explicit scope/tags");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_extract",
+              "{\"text\":\"Просто вопрос?\"}", &mres) == 0 &&
+              has(mres, "no memory candidates"),
+              "memory extract: question yields no candidates");
+        free(mres); mres = NULL;
+        check(agent_tool_run("memory_recall", "{}", &mres) == 0 &&
+              has(mres, "(memory is empty)"),
+              "memory extract: never writes to the store");
+        free(mres); mres = NULL;
+        {
+            AgentMemoryCandidate *mc = NULL;
+            int mn = 0;
+            char *me = NULL;
+            check(agent_memory_extract("Я живу в Москве. I prefer green tea.",
+                                       NULL, NULL, &mc, &mn, &me) == 0 &&
+                  mn == 2 && !strcmp(mc[0].key, "user-location") &&
+                  !strcmp(mc[0].tags, "auto,profile") &&
+                  !strcmp(mc[1].key, "user-preference"),
+                  "memory extract: direct API returns profile candidates");
+            free(me);
+            agent_memory_candidates_free(mc, mn);
         }
 
         char *msum = agent_tool_summary("memory_save",

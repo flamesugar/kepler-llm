@@ -3,6 +3,7 @@
 // Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
 #include "agent_tools.h"
+#include "../src/agent_tools_internal.h"
 #include "oneshot.h"
 #include "session_log.h"
 #include "speech_text.h"
@@ -748,6 +749,26 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     }
 
     if (ui_on()) cui_break(g_cui);
+    // Deterministic fact suggestions from the user's turn. Nothing is saved:
+    // the user sees candidates and confirms before memory_save stores them.
+    if (!c->parked && !headless && !c->raw && !g_intr) {
+        const char *off = getenv("KEPLER_MEMORY_EXTRACT");
+        if (!off || strcmp(off, "0") != 0) {
+            AgentMemoryCandidate *mcands = NULL;
+            int mn = 0;
+            char *merr = NULL;
+            if (agent_memory_extract(line, NULL, NULL, &mcands, &mn, &merr) == 0 &&
+                mn > 0) {
+                for (int i = 0; i < mn; i++)
+                    chat_log("[%s: %s (key %s; %s)]\n",
+                             trc("memory suggestion", "подсказка памяти"),
+                             mcands[i].content, mcands[i].key,
+                             trc("confirm to save", "подтвердите, чтобы сохранить"));
+            }
+            free(merr);
+            agent_memory_candidates_free(mcands, mn);
+        }
+    }
     if (!c->parked && (!headless || (out && !out->failed))) {
         print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
     }

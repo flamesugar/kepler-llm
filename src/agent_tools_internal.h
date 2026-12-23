@@ -99,9 +99,23 @@ typedef struct {
     int expired;    // expired snapshot entries skipped
 } AgentMemoryImportStats;
 
+#define AGENT_MEMORY_MAX_CANDIDATES 16
+
+typedef struct {
+    char *key;      // proposed memory key (stable for profile rules/hash)
+    char *content;  // normalized sentence to save as the fact
+    char *scope;    // resolved scope (default "global")
+    char *tags;     // resolved tags (default "auto" / "auto,profile")
+    char *source;   // rule that produced it: explicit/name/location/...
+} AgentMemoryCandidate;
+
 int agent_memory_save(const char *key, const char *content, const char *scope,
                       const char *tags, long long ttl, char **out,
                       char **err);
+int agent_memory_extract(const char *text, const char *scope,
+                         const char *tags, AgentMemoryCandidate **cands,
+                         int *ncands, char **err);
+void agent_memory_candidates_free(AgentMemoryCandidate *cands, int ncands);
 int agent_memory_recall(const char *query, const char *scope, const char *tag,
                         int limit, int history, char **out, char **err);
 int agent_memory_forget(const char *key, const char *scope, int all,

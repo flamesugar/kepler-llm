@@ -628,11 +628,12 @@ int main(void) {
            !strstr(body, "Read a UTF-8 text file"),
            "cloud agent prompt: compact English tool signatures, no verbose schemas");
         ok(body &&
-           count_substr(body, "{\"type\":\"function\",\"function\":{\"name\":\"") == 44 &&
+           count_substr(body, "{\"type\":\"function\",\"function\":{\"name\":\"") == 45 &&
            strstr(body, "\"name\":\"read_file\"") &&
            strstr(body, "\"name\":\"queue_add\"") &&
+           strstr(body, "\"name\":\"memory_extract\"") &&
            strstr(body, "\"name\":\"mouse\""),
-           "cloud agent prompt: gateway declares read/shell plus all 42 compact tools");
+           "cloud agent prompt: gateway declares read/shell plus all 43 compact tools");
         free(body);
     }
 

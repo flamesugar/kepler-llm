@@ -2492,3 +2492,301 @@ int agent_memory_import(const char *json, size_t len, int replace,
     list_free(&imported);
     return rc;
 }
+
+// ---- dialogue fact extraction ---------------------------------------------
+//
+// Deterministic, model-free extraction of durable facts the user explicitly
+// asked to remember ("запомни: ...", "remember that ...") plus a small set
+// of anchored profile statements (name, location, preference, work, ...).
+// Candidates are only suggestions: nothing is written to the store here.
+
+#define MEM_EXTRACT_MAX 16
+#define MEM_EXTRACT_FACT_MAX 1000
+
+typedef struct {
+    const char *prefix;
+    const char *key;
+    const char *source;
+} MemExtractRule;
+
+static const MemExtractRule mem_extract_rules[] = {
+    { "меня зовут",              "user-name",        "name" },
+    { "my name is",              "user-name",        "name" },
+    { "я живу в",                "user-location",    "location" },
+    { "i live in",               "user-location",    "location" },
+    { "я предпочитаю",           "user-preference",  "preference" },
+    { "i prefer",                "user-preference",  "preference" },
+    { "я работаю",               "user-work",        "work" },
+    { "i work",                  "user-work",        "work" },
+    { "я родился в",             "user-birthplace",  "birthplace" },
+    { "я родилась в",            "user-birthplace",  "birthplace" },
+    { "i was born in",           "user-birthplace",  "birthplace" },
+};
+
+static const char *const mem_extract_triggers[] = {
+    "запомни", "запомните", "не забудь", "не забудьте",
+    "remember", "note that", "don't forget", "do not forget",
+};
+
+static unsigned long long mem_fnv1a(const char *s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (unsigned long long)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int mem_word_boundary(unsigned char c) {
+    return c == 0 || isspace(c) || c == ':' || c == ',' || c == '-' ||
+           c == 0xe2 /* UTF-8 dash/— lead byte */ || c == '.' || c == '!';
+}
+
+static void mem_skip_seps(const char **p) {
+    while (**p && (isspace((unsigned char)**p) || **p == ':' || **p == ',' ||
+                   **p == '-' || **p == '.'))
+        (*p)++;
+}
+
+// Trim, collapse whitespace to one space and drop trailing ASCII punctuation.
+// Returns NULL when fewer than two non-space bytes remain or the fact is too
+// long. The result is NUL-terminated and UTF-8 is never cut mid-sequence.
+static char *mem_norm_fact(const char *s, size_t len) {
+    while (len && isspace((unsigned char)*s)) { s++; len--; }
+    while (len && (isspace((unsigned char)s[len - 1]) ||
+                   s[len - 1] == '.' || s[len - 1] == ';' ||
+                   s[len - 1] == ',' || s[len - 1] == '!')) len--;
+    if (!len) return NULL;
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t o = 0, i = 0;
+    int pending = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (isspace(c)) {
+            pending = 1;
+            i++;
+            continue;
+        }
+        if (pending && o > 0) out[o++] = ' ';
+        pending = 0;
+        // Keep the original bytes, but cap the fact length on a UTF-8
+        // boundary so very long sentences do not become memory entries.
+        size_t clen = 1;
+        if (c >= 0xf0 && i + 3 < len) clen = 4;
+        else if (c >= 0xe0 && i + 2 < len) clen = 3;
+        else if (c >= 0xc0 && i + 1 < len) clen = 2;
+        if (o + clen > MEM_EXTRACT_FACT_MAX) break;
+        memcpy(out + o, s + i, clen);
+        o += clen;
+        i += clen;
+    }
+    out[o] = 0;
+    while (o && (out[o - 1] == ' ' || out[o - 1] == '.' || out[o - 1] == ',' ||
+                 out[o - 1] == ';' || out[o - 1] == '!'))
+        out[--o] = 0;
+    if (o < 2) { free(out); return NULL; }
+    return out;
+}
+
+void agent_memory_candidates_free(AgentMemoryCandidate *cands, int ncands) {
+    if (!cands) return;
+    for (int i = 0; i < ncands; i++) {
+        free(cands[i].key);
+        free(cands[i].content);
+        free(cands[i].scope);
+        free(cands[i].tags);
+        free(cands[i].source);
+    }
+    free(cands);
+}
+
+static int mem_cand_add(AgentMemoryCandidate **v, int *n, const char *key,
+                        const char *content, const char *scope,
+                        const char *tags, const char *source) {
+    for (int i = 0; i < *n; i++) {
+        if (strcmp((*v)[i].key, key) == 0) {
+            char *nc = strdup(content);
+            if (!nc) return -1;
+            free((*v)[i].content);
+            (*v)[i].content = nc;
+            return 0;
+        }
+    }
+    if (*n >= MEM_EXTRACT_MAX) return 0;
+    AgentMemoryCandidate *nv = realloc(*v, sizeof **v * (size_t)(*n + 1));
+    if (!nv) return -1;
+    *v = nv;
+    AgentMemoryCandidate *c = &nv[*n];
+    memset(c, 0, sizeof *c);
+    c->key = strdup(key);
+    c->content = strdup(content);
+    c->scope = strdup(scope);
+    c->tags = strdup(tags);
+    c->source = strdup(source);
+    if (!c->key || !c->content || !c->scope || !c->tags || !c->source) {
+        free(c->key); free(c->content); free(c->scope); free(c->tags);
+        free(c->source);
+        memset(c, 0, sizeof *c);
+        return -1;
+    }
+    (*n)++;
+    return 0;
+}
+
+int agent_memory_extract(const char *text, const char *scope_in,
+                         const char *tags_in, AgentMemoryCandidate **cands_out,
+                         int *ncands_out, char **err) {
+    if (cands_out) *cands_out = NULL;
+    if (ncands_out) *ncands_out = 0;
+    if (err) *err = NULL;
+    if (!cands_out || !ncands_out)
+        return mem_err(err, "ERROR: memory_extract needs output pointers.");
+
+    char *scope = dup_trimmed(scope_in ? scope_in : "");
+    if (!scope) return mem_err(err, "ERROR: out of memory.");
+    if (!*scope) { free(scope); scope = strdup("global"); }
+    if (!scope) return mem_err(err, "ERROR: out of memory.");
+    if (strlen(scope) > MEM_MAX_SCOPE || has_control(scope)) {
+        free(scope);
+        return mem_err(err, "ERROR: memory scope is invalid or too long "
+                            "(limit %d bytes).", MEM_MAX_SCOPE);
+    }
+    char *tags_raw = dup_trimmed(tags_in ? tags_in : "");
+    if (!tags_raw) { free(scope); return mem_err(err, "ERROR: out of memory."); }
+    if (strlen(tags_raw) > MEM_MAX_TAGS || has_control(tags_raw)) {
+        free(scope); free(tags_raw);
+        return mem_err(err, "ERROR: memory tags are invalid or too long "
+                            "(limit %d bytes).", MEM_MAX_TAGS);
+    }
+    int tags_given = *tags_raw != 0;
+    if (!tags_given) { free(tags_raw); tags_raw = strdup("auto"); }
+    if (!tags_raw) { free(scope); return mem_err(err, "ERROR: out of memory."); }
+
+    AgentMemoryCandidate *cands = NULL;
+    int ncands = 0;
+    if (text) {
+        const char *p = text;
+        while (*p) {
+            while (*p && (isspace((unsigned char)*p) || *p == '\r' ||
+                          *p == '\n'))
+                p++;
+            if (!*p) break;
+            const char *start = p;
+            int question = 0;
+            while (*p && *p != '\n' && *p != '.' && *p != '!' && *p != '?') {
+                if (*p == ';') break;
+                p++;
+            }
+            const char *end = p;
+            if (*p == '?') question = 1;
+            if (*p) p++;
+            // Trim leading whitespace, quotes and list bullets.
+            while (start < end && (isspace((unsigned char)*start) ||
+                                   *start == '"' || *start == '\'' ||
+                                   *start == '-' || *start == '*')) start++;
+            while (end > start && isspace((unsigned char)end[-1])) end--;
+            if (end - start < 2 || end - start > 4000) continue;
+
+            size_t slen = (size_t)(end - start);
+            char *orig = strndup(start, slen);
+            char *fold = orig ? mem_fold_dup(orig) : NULL;
+            if (!orig || !fold) { free(orig); free(fold); continue; }
+            size_t core = 0;
+            // Drop a leading connective so "и меня зовут ..." still matches.
+            const char *const conn[] = { "и ", "а ", "also ", "and ", "but ",
+                                         "но ", "пожалуйста ", "please " };
+            for (int pass = 0; pass < 2; pass++) {
+                for (size_t k = 0; k < sizeof conn / sizeof conn[0]; k++) {
+                    size_t cl = strlen(conn[k]);
+                    if (strncmp(fold + core, conn[k], cl) == 0) {
+                        core += cl;
+                        break;
+                    }
+                }
+            }
+            const char *fo = fold + core;
+            const char *oa = orig + core;
+            int matched = 0;
+
+            if (!question) {
+                for (size_t k = 0;
+                     k < sizeof mem_extract_triggers / sizeof mem_extract_triggers[0];
+                     k++) {
+                    const char *tr = mem_extract_triggers[k];
+                    size_t tl = strlen(tr);
+                    if (strncmp(fo, tr, tl) != 0) continue;
+                    if (!mem_word_boundary((unsigned char)fo[tl])) continue;
+                    const char *rest = fo + tl;
+                    mem_skip_seps(&rest);
+                    static const char ru_that[] = "что ";
+                    size_t rl = sizeof ru_that - 1;
+                    if (strncmp(rest, ru_that, rl) == 0) rest += rl;
+                    else if (strncmp(rest, "that ", 5) == 0) rest += 5;
+                    while (*rest && isspace((unsigned char)*rest)) rest++;
+                    const char *ob = oa + (rest - fo);
+                    if ((size_t)(orig + slen - ob) > 0) {
+                        char *content = mem_norm_fact(ob,
+                                                      (size_t)(orig + slen - ob));
+                        if (content) {
+                            char key[32];
+                            snprintf(key, sizeof key, "fact-%016llx",
+                                     mem_fnv1a(content));
+                            if (mem_cand_add(&cands, &ncands, key, content,
+                                             scope, tags_raw, "explicit") != 0) {
+                                free(content);
+                                free(orig); free(fold); free(scope);
+                                free(tags_raw);
+                                agent_memory_candidates_free(cands, ncands);
+                                return mem_err(err, "ERROR: out of memory.");
+                            }
+                            free(content);
+                            matched = 1;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (!matched && !question) {
+                for (size_t k = 0;
+                     k < sizeof mem_extract_rules / sizeof mem_extract_rules[0];
+                     k++) {
+                    const MemExtractRule *r = &mem_extract_rules[k];
+                    size_t pl = strlen(r->prefix);
+                    if (strncmp(fo, r->prefix, pl) != 0) continue;
+                    if (!mem_word_boundary((unsigned char)fo[pl])) continue;
+                    const char *rest = fo + pl;
+                    mem_skip_seps(&rest);
+                    if (!*rest) continue;
+                    char *content = mem_norm_fact(orig + core, slen - core);
+                    if (!content) continue;
+                    char *tags_use = tags_raw;
+                    char *tags_alloc = NULL;
+                    if (!tags_given)
+                        tags_alloc = tags_use = strdup("auto,profile");
+                    if (tags_use &&
+                        mem_cand_add(&cands, &ncands, r->key, content, scope,
+                                     tags_use, r->source) != 0) {
+                        free(tags_alloc);
+                        free(content);
+                        free(orig); free(fold); free(scope);
+                        free(tags_raw);
+                        agent_memory_candidates_free(cands, ncands);
+                        return mem_err(err, "ERROR: out of memory.");
+                    }
+                    free(tags_alloc);
+                    free(content);
+                    break;
+                }
+            }
+            free(orig);
+            free(fold);
+        }
+    }
+
+    free(scope);
+    free(tags_raw);
+    *cands_out = cands;
+    *ncands_out = ncands;
+    return 0;
+}

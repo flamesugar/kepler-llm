@@ -138,6 +138,9 @@ static const ChatTool g_agent[] = {
     { "memory_forget",
       "Delete memory by key/scope or all=true (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}" },
+    { "memory_extract",
+      "Suggest memory candidates from text (does not save; show to user).",
+      "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"}},\"required\":[\"text\"]}" },
     { "session_search",
       "Search/list past chat journal records (BM25; scope current/all).",
       "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"since\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"snippet_chars\":{\"type\":\"integer\"}}}" },
@@ -242,7 +245,7 @@ static int tool_read_only(const char *name) {
     static const char *const names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "session_search", "session_read",
+        "memory_extract", "session_search", "session_read",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
         "clipboard_read",
@@ -526,6 +529,17 @@ char *agent_tool_summary(const char *name, const char *args) {
         char *r = kl_asprintf("memory_forget(%s)", ident ? ident : "*");
         free(ident);
         return r;
+    } else if (!strcmp(name, "memory_extract")) {
+        char *text = tool_arg_trimmed_dup(args, "text");
+        char shown[80] = "";
+        if (text) {
+            for (char *p = text; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            snprintf(shown, sizeof shown, "%.60s%s", text,
+                     strlen(text) > 60 ? "..." : "");
+        }
+        free(text);
+        return kl_asprintf("memory_extract(\"%s\")", shown);
     } else if (!strcmp(name, "session_search")) {
         char *query = tool_arg_trimmed_dup(args, "query");
         char *scope = tool_arg_trimmed_dup(args, "scope");
@@ -851,6 +865,10 @@ char *agent_tool_resource(const char *name, const char *args) {
             return strdup("*");
         }
         return tool_mem_ident(args);
+    }
+    if (!strcmp(name, "memory_extract")) {
+        char *text = tool_arg_trimmed_dup(args, "text");
+        return text ? text : strdup("");
     }
     if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
@@ -2048,6 +2066,63 @@ static int tool_memory_recall(const char *args, char **out) {
     return 0;
 }
 
+static int tool_memory_extract(const char *args, char **out) {
+    char *text = agent_arg_dup(args, "text");
+    char *scope = agent_arg_dup(args, "scope");
+    char *tags = agent_arg_dup(args, "tags");
+    int empty = 1;
+    if (text)
+        for (const char *p = text; *p; p++)
+            if (!isspace((unsigned char)*p)) { empty = 0; break; }
+    if (empty) {
+        free(text); free(scope); free(tags);
+        *out = strdup("ERROR: memory_extract needs a non-empty \"text\".");
+        return -1;
+    }
+    AgentMemoryCandidate *cands = NULL;
+    int n = 0;
+    char *err = NULL;
+    int rc = agent_memory_extract(text, scope, tags, &cands, &n, &err);
+    free(text);
+    free(scope);
+    free(tags);
+    if (rc != 0) {
+        if (err) *out = err;
+        else if (!*out) *out = strdup("ERROR: memory_extract failed.");
+        return -1;
+    }
+    free(err);
+    if (n == 0) {
+        *out = strdup("no memory candidates");
+        agent_memory_candidates_free(cands, n);
+        return 0;
+    }
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "memory candidates (not saved; show to the user, then "
+                     "memory_save after confirmation):\n") != 0) {
+        agent_memory_candidates_free(cands, n);
+        *out = strdup("ERROR: out of memory.");
+        return -1;
+    }
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++) {
+        AgentMemoryCandidate *c = &cands[i];
+        char *line = kl_asprintf("- %s: %s (scope %s; tags %s; source %s)\n",
+                                 c->key, c->content, c->scope, c->tags,
+                                 c->source);
+        if (!line || kl_buf_s(&b, line) != 0) ok = 0;
+        free(line);
+    }
+    agent_memory_candidates_free(cands, n);
+    if (!ok) {
+        kl_buf_free(&b);
+        *out = strdup("ERROR: out of memory.");
+        return -1;
+    }
+    *out = b.p ? b.p : strdup("no memory candidates");
+    return 0;
+}
+
 static int tool_memory_forget(const char *args, char **out) {
     char *key = agent_arg_dup(args, "key");
     char *scope = agent_arg_dup(args, "scope");
@@ -3227,6 +3302,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "read_page")) return tool_read_page(args, out);
     if (!strcmp(name, "memory_save")) return tool_memory_save(args, out);
     if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
+    if (!strcmp(name, "memory_extract")) return tool_memory_extract(args, out);
     if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
     if (!strcmp(name, "session_search")) return tool_session_search(args, out);
     if (!strcmp(name, "session_read")) return tool_session_read(args, out);
@@ -3261,7 +3337,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
-                       "memory_save, memory_recall, memory_forget, "
+                       "memory_save, memory_recall, memory_extract, memory_forget, "
                        "session_search, session_read, "
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, "

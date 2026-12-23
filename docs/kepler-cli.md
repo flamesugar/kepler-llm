@@ -44,7 +44,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler config [init|set|path]
 ./tools/kepler models [--json]      # арх., ctx, слои, vision
 ./tools/kepler sessions list|export|delete
-./tools/kepler memory list|search|set|forget|export|import|path
+./tools/kepler memory list|search|suggest|set|forget|export|import|path
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
 ./tools/kepler daemon [--interval DURATION] [--speak]
@@ -417,8 +417,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
@@ -490,7 +490,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
   `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `web_search`, `memory_recall`, `session_search`,
+  `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
   `session_read`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
   `calculate` и `check_command` (только разрешённые read-only проверки) читают и
@@ -697,7 +697,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `sinh`, `cosh`, `tanh`, `pow`, `mod`, `atan2`, `hypot`, `min`, `max`,
   `clamp` (углы в радианах). Деление на ноль, доменные ошибки и мусор в
   выражении возвращают конкретную ошибку. Ресурс политики — выражение.
-- `memory_save`/`memory_recall`/`memory_forget` (встроенная локальная
+- `memory_save`/`memory_recall`/`memory_extract`/`memory_forget` (встроенная локальная
   долговременная память фактов и предпочтений) хранят записи в JSONL
   `$KEPLER_MEMORY_DIR/memory.jsonl` (иначе
   `$XDG_DATA_HOME/kepler/memory/memory.jsonl` или
@@ -747,8 +747,20 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   (авто — для моделей e5). Любая ошибка curl/HTTP/разбора, таймаут или
   повреждённый кеш молча откатывают recall к лексике; `save`/`forget`/
   `import` инвалидируют изменённые записи и чистят удалённые. Экспорт и
-  импорт снимка кеш не включают. Пока нет SQLite/плагинов и автоизвлечения
-  фактов из диалога с показом пользователю.
+  импорт снимка кеш не включают. Детерминированное автоизвлечение фактов:
+  `memory_extract` (без подтверждения, доступен в `plan`) разбирает текст на
+  предложения без модели и предлагает кандидатов для явных просьб
+  «запомни…»/«remember…»/«не забудь…» (ключ `fact-<fnv64>`, теги `auto`) и
+  якорных профильных фраз «меня зовут…»/«my name is…», «я живу в…»/«I live
+  in…», «я предпочитаю…»/«I prefer…», «я работаю…»/«I work…», «я родился
+  в…»/«I was born in…» (ключи `user-*`, теги `auto,profile`); вопросы
+  пропускаются, дубликаты схлопываются, лимит 16 кандидатов. Инструмент
+  только предлагает и ничего не сохраняет: агент показывает кандидатов
+  пользователю и вызывает `memory_save` после подтверждения. В обычном
+  интерактивном чате сильная подсказка (`[подсказка памяти: … (key …;
+  подтвердите, чтобы сохранить)]`) выводится автоматически после хода;
+  `KEPLER_MEMORY_EXTRACT=0` отключает её. Ресурс политики —
+  нормализованный текст. Пока нет SQLite/плагинов.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -798,7 +810,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   для `read_page` — к `tab:<N>`, для `memory_save`/`memory_forget` — к
   `<scope>/<key>` (или `scope:<scope>`/`*` при `all=true`), для
   `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
-  `write_file`/`write_doc`/`write_report`/`read_file` — к пути,
+  `memory_extract` — к нормализованному тексту,
+  для `write_file`/`write_doc`/`write_report`/`read_file` — к пути,
   для `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с
@@ -917,6 +930,7 @@ ID — имя файла без `.jsonl` (`chat-20261216-005851-294601`) или 
 ```sh
 kepler memory list [--scope S] [--tag T] [--limit N] [--history] [--json]
 kepler memory search QUERY [--scope S] [--tag T] [--limit N] [--history] [--json]
+kepler memory suggest TEXT [--scope S] [--tags T] [--json]   # TEXT `-` — stdin
 kepler memory set KEY CONTENT [--scope S] [--tags T] [--ttl SEC] [--json]
 kepler memory set KEY - [--scope S] [--tags T] [--ttl SEC]   # CONTENT из stdin
 kepler memory forget KEY [--scope S] [--json]
@@ -928,7 +942,12 @@ kepler memory path [--json]
 
 `list` выводит записи в формате `memory_recall` (сортировка по scope/key),
 `search` — поиск с ранжированием: лексические совпадения и опциональные
-семантические (`--limit` 1..50, по умолчанию 10), `set` сохраняет/обновляет
+семантические (`--limit` 1..50, по умолчанию 10), `suggest` только предлагает
+кандидатов из текста (`-` читает до 64 КиБ из stdin) и никогда не пишет в
+хранилище: без `--json` строки `- <key>: <content> (scope …; tags …; source
+…)` или `no memory candidates`, с `--json` — `{"format":"kepler-memory-suggest",
+"version":1,"candidates":[{"key","content","scope","tags","source"}]}`;
+`set` сохраняет/обновляет
 запись (CONTENT `-` читает до 4096 байт из
 stdin), `forget` удаляет ключ, область (`--all --scope S`) или всю память.
 `forget --all` и `import --replace` требуют `--yes`; без него в

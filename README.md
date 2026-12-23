@@ -362,7 +362,7 @@ kepler chat model.gguf --ctx auto
 `kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
 модели локальные инструменты: в `agent` это `read_file`, `list_dir`,
 `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`,
-`memory_save`, `memory_recall`, `memory_forget`, `session_search`,
+`memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`,
 `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`,
 `queue_list`, `queue_add`, `queue_cancel`,
 `write_file`, `write_doc`, `write_report`, `run_command`,
@@ -373,7 +373,7 @@ kepler chat model.gguf --ctx auto
 `clipboard_read`, `clipboard_write`, `type_text`, `press_key` и `mouse`; в
 `plan` — только
 чтение: `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`,
-`fetch_url`, `web_search`, `read_page`, `memory_recall`, `session_search`,
+`fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`,
 `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
 `system_info`, `list_processes`,
 `list_windows`, `active_window` и `clipboard_read` (запись, команды и
@@ -494,7 +494,7 @@ FreeSans, Noto Sans и шрифтов в `~/.local/share/fonts`/`~/.fonts`; ес
 `write_doc`, с атомарной записью. Нужно хотя бы одно из
 `content`/`summary`; лимиты — поля до 512 байт, источник до 2048 байт,
 отчёт до 1 МиБ. Требует подтверждения, ресурс политики — путь файла.
-`memory_save`/`memory_recall`/`memory_forget` дают встроенную локальную
+`memory_save`/`memory_recall`/`memory_extract`/`memory_forget` дают встроенную локальную
 долговременную память для фактов и предпочтений: JSONL-файл
 `$KEPLER_MEMORY_DIR/memory.jsonl` (по умолчанию
 `$XDG_DATA_HOME/kepler/memory`, иначе `~/.local/share/kepler/memory`);
@@ -513,8 +513,13 @@ key/tags/scope/content: все слова запроса обязательны,
 удаляет одну запись по `key`+`scope`, все записи области (`all=true` +
 `scope`) или всю память (`all=true`). `memory_save` и `memory_forget`
 требуют подтверждения (ресурс политики — `<scope>/<key>`, для `all=true` —
-`scope:<scope>` или `*`), `memory_recall` только читает. Память локальная и
-редактируемая: обычный JSONL и `kepler memory list|search|set|forget|export|import|path`
+`scope:<scope>` или `*`), `memory_recall` и `memory_extract` только читают.
+`memory_extract` без модели предлагает кандидатов из «запомни…»/«remember…»/
+«не забудь…» и якорных профильных фраз (имя, город, предпочтение, работа,
+место рождения; RU/EN), ничего не сохраняя; в интерактивном чате подсказка
+показывается автоматически после хода (`KEPLER_MEMORY_EXTRACT=0` отключает),
+а сохраняет факт `memory_save` после подтверждения. Память локальная и
+редактируемая: обычный JSONL и `kepler memory list|search|suggest|set|forget|export|import|path`
 (импорт по умолчанию сливает записи, `--replace --yes` заменяет хранилище;
 экспорт/импорт используют канонический JSON-снимок `kepler-memory` v1, см.
 `docs/kepler-cli.md`). Опциональный гибридный поиск включается
@@ -667,7 +672,7 @@ shell; пути `~/...` и `Desktop/...` раскрываются). `volume` ч�
 `xdotool` + `xprop` (list/focus/close; `next`/`prev` честно не
 поддерживаются). `screenshot target=active` снимает активное окно и честно
 сообщает, если доступен только снимок всего экрана; `find_files`,
-`search_text`, `fetch_url`, `web_search`, `memory_recall`, `session_search`,
+`search_text`, `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
 `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
 `active_window`, `list_windows`, `system_info` и
 `list_processes` только читают, а `write_file`, `write_doc`, `write_report`,
@@ -1066,7 +1071,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными

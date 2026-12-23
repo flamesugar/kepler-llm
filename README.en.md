@@ -373,14 +373,14 @@ kepler chat model.gguf --ctx auto
 `kepler chat` starts as a plain conversation. The `agent` and `plan` modes
 give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
 `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
-`memory_recall`, `memory_forget`, `schedule_add`, `schedule_list`,
+`memory_recall`, `memory_extract`, `memory_forget`, `schedule_add`, `schedule_list`,
 `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command` and `calculate`, plus `view_image` and `screenshot` when a
 vision projector is available, and native desktop tools `open`, `volume`, `player`,
 `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
 `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
 `type_text`, `press_key` and `mouse`; `plan` is read-only: `read_file`,
 `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`,
-`web_search`, `read_page`, `memory_recall`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
+`web_search`, `read_page`, `memory_recall`, `memory_extract`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
 `system_info`, `list_processes`, `list_windows`, `active_window` and
 `clipboard_read` (no writes, commands or desktop control). `check_command`
 runs one read-only check without a shell: `git status/log/diff/show` (plus
@@ -497,7 +497,7 @@ native writer as `write_doc` with an atomic write. At least one of
 `content`/`summary` is required; limits are 512 bytes per field, 2048 bytes
 per source and 1 MiB per report. It needs approval; its policy resource is
 the file path.
-`memory_save`/`memory_recall`/`memory_forget` provide built-in local
+`memory_save`/`memory_recall`/`memory_extract`/`memory_forget` provide built-in local
 long-term memory for facts and preferences: a JSONL file at
 `$KEPLER_MEMORY_DIR/memory.jsonl` (default
 `$XDG_DATA_HOME/kepler/memory`, else `~/.local/share/kepler/memory`);
@@ -515,8 +515,13 @@ query term must match and key/tag matches rank higher; it supports `scope`,
 entries in a scope (`all=true` + `scope`) or everything (`all=true`).
 `memory_save` and `memory_forget` need approval (policy resource
 `<scope>/<key>`, or `scope:<scope>` / `*` for `all=true`); `memory_recall`
-is read-only. Memory is local and editable: plain JSONL plus
-`kepler memory list|search|set|forget|export|import|path` (import merges by
+and `memory_extract` are read-only. `memory_extract` deterministically
+suggests candidates without a model from "remember…"/"don't forget…" and
+anchored profile phrases (name, location, preference, work, birthplace;
+RU/EN) and never saves; interactive chat shows a suggestion after a turn
+(`KEPLER_MEMORY_EXTRACT=0` disables it), and `memory_save` stores it after
+confirmation. Memory is local and editable: plain JSONL plus
+`kepler memory list|search|suggest|set|forget|export|import|path` (import merges by
 default, `--replace --yes` replaces the store; export/import use the
 canonical `kepler-memory` v1 JSON snapshot, see `docs/kepler-cli.md`).
 Optional hybrid recall activates automatically when an OpenAI-compatible
@@ -663,7 +668,7 @@ controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
 `cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
 close; `next`/`prev` are honestly unsupported). `screenshot target=active`
 captures the focused window and says so explicitly if only a full-desktop
-capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `active_window`,
+capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `active_window`,
 `list_windows`, `system_info`, `schedule_list`, `queue_list`, `check_command`, `calculate` and `list_processes` are read-only, while
 `write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, `queue_add`, `queue_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
 `kill_process` and `window` ask for approval like writes and commands. Desktop
@@ -1035,7 +1040,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_extract`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
