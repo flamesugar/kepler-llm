@@ -1,14 +1,14 @@
 """Tiled GEMM for quantized weights.
 
 One block computes a BM x BN output tile: BN tokens against BM weight rows.
-Both operands live in shared memory.  Weights are dequantised once per K stage
-into shared and reused by all BN columns; the activation tile is loaded once
-and reused by all BM rows.  Each thread owns a TM x TN micro-tile, so one FMA
-costs 0.5 shared loads instead of one.
+Both operands live in shared memory.  Weights are dequantised once per K=32
+chunk into shared memory in two BK_S=16 halves and reused by all BN columns;
+splitting the shared-memory tile to 16 K-steps halves SMEM from 17,920 B to
+9,472 B while keeping 16-byte + bank-conflict-free +4 padding, doubling
+Kepler sm_30 occupancy from 2 to 4 blocks/SMX (512 -> 1024 threads/SMX).
 
-Geometry is fixed here; the weight encoding is delegated to a format module
-(fmt_q4k.py, fmt_q5k.py, fmt_q6k.py).  A format module only has to emit the
-stage that turns its packed rows into 8 floats in shared memory.
+Each thread owns a TM x TN micro-tile (4x4).  Format modules provide
+`emit_global`, `emit_store_lo`, and `emit_store_hi` (or legacy `emit_store`).
 """
 
 import hashlib
@@ -17,8 +17,6 @@ import sys
 
 from .ptx import Emitter
 
-# `arch.py` lives one directory up; gen_gemm_tile.py puts it on sys.path, but
-# keep the import working when the package is imported from elsewhere.
 try:
     from arch import ptx_version
 except ImportError:  # pragma: no cover
@@ -27,17 +25,17 @@ except ImportError:  # pragma: no cover
 
 BM = 64          # weight rows per block
 BN = 64          # tokens per block
-BK = 32          # K values per stage (one 32-value quant chunk)
+BK = 32          # K values per quant chunk (global load unit)
+BK_S = 16        # K values staged in SMEM per compute sub-stage
 TM = 4           # rows per thread
 TN = 4           # columns per thread
 THREADS = 256
-# Strides are padded by 2 (not 1) so that two adjacent floats are 8-byte
-# aligned: the compute loop then loads two K values with one ld.shared.v2.
-WPAD = BK + 4    # 16-byte aligned (for v4) and odd stride under 8-byte SMEM banks
-XPAD = BN + 4
+# +4 padding keeps 16-byte alignment for v4 and avoids 8-byte SMEM bank conflicts.
+WPAD = BK_S + 4  # 20 floats
+XPAD = BN + 4    # 68 floats
 
-SMEM_W = BM * WPAD * 4
-SMEM_X = BK * XPAD * 4
+SMEM_W = BM * WPAD * 4   # 5,120 B
+SMEM_X = BK_S * XPAD * 4 # 4,352 B (total 9,472 B -> 4 blocks/SMX on sm_30)
 
 
 def emit(fmt, out_path, sm):
@@ -46,7 +44,7 @@ def emit(fmt, out_path, sm):
     e(f".target sm_{sm}")
     e(".address_size 64")
     e("")
-    e(f"// kepler-llm gemm_tile  fmt={fmt.NAME}  {BM}x{BN}x{BK}")
+    e(f"// kepler-llm gemm_tile  fmt={fmt.NAME}  {BM}x{BN}x{BK} (smem_bk={BK_S})")
     e(f"// gen_sha={hashlib.sha256(open(__file__, 'rb').read()).hexdigest()[:16]}")
     e(f".shared .align 16 .b8 xs[{SMEM_W + SMEM_X}];")
     e(".visible .entry gemv(")
@@ -59,9 +57,9 @@ def emit(fmt, out_path, sm):
     e("    .param .u32 k")
     e(")")
     e("{")
-    e("    .reg .u32 %r<64>;")
-    e("    .reg .u64 %rd<32>;")
-    e("    .reg .f32 %f<96>;")
+    e("    .reg .u32 %r<48>;")
+    e("    .reg .u64 %rd<16>;")
+    e("    .reg .f32 %f<64>;")
     e("    .reg .b16 %h<4>;")
     e("    .reg .pred %p<10>;")
     e("")
@@ -82,30 +80,41 @@ def emit(fmt, out_path, sm):
     e(f"    mad.lo.u32 %r8, %r0, {BM}, %r12;")
     e("    min.u32 %r8, %r8, %r24;")          # keep loads in range
     e("    shr.u32 %r10, %r7, 5;")            # nb = K/32
-    e("    shr.u32 %r15, %r9, 1;")            # group >= 2 (for q6k)
+    e("    shr.u32 %r15, %r9, 1;")            # group >= 2 (for q5k/q6k)
+    e("    setp.eq.u32 %p5, %r15, 0;")        # p5: group in lo half (0,1)
+    e("    setp.ne.u32 %p6, %r15, 0;")        # p6: group in hi half (2,3)
     e("")
     e("    ld.param.u64 %rd1, [q_ptr];")
     e("    ld.param.u64 %rd2, [s_ptr];")
     e("    ld.param.u64 %rd7, [mn_ptr];")
     e("    ld.param.u64 %rd3, [x_ptr];")
     e("    ld.param.u64 %rd4, [y_ptr];")
+    e("    mov.u32 %r30, %ctaid.y;")
+    e("    shl.b32 %r30, %r30, 6;")
+    e("    mul.wide.u32 %rd12, %r30, %r7;")
+    e("    shl.b64 %rd12, %rd12, 2;")
+    e("    add.s64 %rd3, %rd3, %rd12;")
+    e("    mul.wide.u32 %rd12, %r30, %r6;")
+    e("    shl.b64 %rd12, %rd12, 2;")
+    e("    add.s64 %rd4, %rd4, %rd12;")
     e("    mov.u32 %r20, xs;")
     e(f"    add.u32 %r21, %r20, {SMEM_W};")
-    e("    mad.lo.u32 %r22, %r12, " + str(WPAD * 4) + ", %r20;")
-    e("    mad.lo.u32 %r40, %r2, " + str(WPAD * 4) + ", %r20;")
+    e(f"    mad.lo.u32 %r22, %r12, {WPAD * 4}, %r20;")
+    e(f"    mad.lo.u32 %r40, %r2, {WPAD * 4}, %r20;")
     e("    shl.b32 %r23, %r5, 2;")
     e("    add.u32 %r41, %r21, %r23;")             # x tile base for this thread's cols
     if fmt.NAME in ("q5k", "q6k"):
-        e("    shl.b32 %r36, %r9, 5;")             # group*8 floats = group*32 bytes
+        e("    and.b32 %r36, %r9, 1;")             # group within 16-value half (0..1)
+        e("    shl.b32 %r36, %r36, 5;")            # *8 floats = *32 bytes
         e("    shl.b32 %r37, %r9, 3;")             # group*8 bytes in q
     else:
         e("    shl.b32 %r36, %r9, 4;")             # group*4 floats = group*16 bytes
         e("    shl.b32 %r37, %r9, 2;")             # group*4 bytes in q
     e("    add.u32 %r36, %r22, %r36;")
-    # Precompute X loader coordinates: 256T = 32 cols x 8 k-groups (v4 global load)
-    e("    shr.u32 %r27, %r1, 3;")                 # col0 = tid / 8 (0..31)
-    e("    and.b32 %r28, %r1, 7;")
-    e("    shl.b32 %r28, %r28, 2;")                # k_off = 0,4,...,28
+    # Precompute X loader coordinates: 256T = 64 cols x 4 k-groups (1 v4 global load per BK_S=16 half)
+    e("    shr.u32 %r27, %r1, 2;")                 # col = tid / 4 (0..63)
+    e("    and.b32 %r28, %r1, 3;")
+    e("    shl.b32 %r28, %r28, 2;")                # k_off = 0,4,8,12
     e(f"    mad.lo.u32 %r42, %r28, {XPAD}, %r27;")
     e("    shl.b32 %r42, %r42, 2;")
     e("    add.u32 %r42, %r21, %r42;")
@@ -115,22 +124,33 @@ def emit(fmt, out_path, sm):
         for j in range(TN):
             e(f"    mov.f32 %f{i * TN + j}, 0f00000000;")
     e("")
-    e("    mov.u32 %r14, 0;")                 # k0
-    e("    shr.u32 %r13, %r7, 5;")           # stages
-    # Prologue: global load + shared store for stage 0
-    _emit_stage_global(e, fmt)
-    fmt.emit_store(e)
+    e("    mov.u32 %r14, 0;")                 # k0 (always multiple of 32)
+    e("    shr.u32 %r13, %r7, 5;")            # chunk count = K / 32
+
+    # Prologue: load chunk 0 (W + X_lo) and stage lo half into SMEM
+    _emit_w_global(e, fmt)
+    _emit_x_global(e, 0)
+    fmt.emit_store_lo(e)
     _emit_x_store(e)
     e("    bar.sync 0;")
-    e("    add.u32 %r14, %r14, " + str(BK) + ";")
+    e(f"    add.u32 %r14, %r14, {BK};")
     e("    add.s32 %r13, %r13, -1;")
     e("    setp.eq.u32 %p4, %r13, 0;")
     e("    @%p4 bra LAST_STAGE;")
     e("STAGE:")
-    _emit_stage_global(e, fmt)
+    # Sub-stage 0 compute overlaps with current chunk's X_hi load (r14 already +32)
+    _emit_x_global(e, -BK_S)
     _emit_compute(e)
     e("    bar.sync 0;")
-    fmt.emit_store(e)
+    fmt.emit_store_hi(e)
+    _emit_x_store(e)
+    e("    bar.sync 0;")
+    # Sub-stage 1 compute overlaps with next chunk's W + X_lo load
+    _emit_w_global(e, fmt)
+    _emit_x_global(e, 0)
+    _emit_compute(e)
+    e("    bar.sync 0;")
+    fmt.emit_store_lo(e)
     _emit_x_store(e)
     e("    bar.sync 0;")
     e(f"    add.u32 %r14, %r14, {BK};")
@@ -138,6 +158,12 @@ def emit(fmt, out_path, sm):
     e("    setp.ne.u32 %p3, %r13, 0;")
     e("    @%p3 bra STAGE;")
     e("LAST_STAGE:")
+    _emit_x_global(e, -BK_S)
+    _emit_compute(e)
+    e("    bar.sync 0;")
+    fmt.emit_store_hi(e)
+    _emit_x_store(e)
+    e("    bar.sync 0;")
     _emit_compute(e)
     e("    bar.sync 0;")
     _emit_store(e)
@@ -147,34 +173,33 @@ def emit(fmt, out_path, sm):
     return out_path
 
 
-def _emit_stage_global(e, fmt):
+def _emit_w_global(e, fmt):
     e("    shr.u32 %r11, %r14, 5;")
     e("    mad.lo.u32 %r11, %r8, %r10, %r11;")
     fmt.emit_global(e)
-    _emit_x_global(e)
 
 
-def _emit_x_global(e):
-    """Issue two v4 global loads per thread for BK x BN activations (k-contiguous)."""
-    e("    add.u32 %r29, %r43, %r14;")
+def _emit_x_global(e, koff):
+    """Issue one v4 global load per thread for BK_S x BN activations (k-contiguous)."""
+    if koff:
+        e(f"    add.u32 %r29, %r43, %r14;")
+        e(f"    add.u32 %r29, %r29, {koff};")
+    else:
+        e("    add.u32 %r29, %r43, %r14;")
     e("    shl.b32 %r29, %r29, 2;")
     e("    cvt.u64.u32 %rd8, %r29;")
     e("    add.s64 %rd8, %rd3, %rd8;")
-    e("    mul.wide.u32 %rd9, %r7, 128;")         # 32 cols * K * 4 bytes
     e("    ld.global.v4.f32 {%f48, %f49, %f50, %f51}, [%rd8];")
-    e("    add.s64 %rd8, %rd8, %rd9;")
-    e("    ld.global.v4.f32 {%f52, %f53, %f54, %f55}, [%rd8];")
 
 
 def _emit_x_store(e):
     for q in range(4):
         e(f"    st.shared.f32 [%r42+{q * XPAD * 4}], %f{48 + q};")
-        e(f"    st.shared.f32 [%r42+{q * XPAD * 4 + 128}], %f{52 + q};")
 
 
 def _emit_compute(e):
     """TM x TN micro-tile, four K steps at a time via ld.shared.v4.f32."""
-    for kb in range(0, BK, 4):
+    for kb in range(0, BK_S, 4):
         for i in range(TM):
             r = [16 + i * 4 + q for q in range(4)]
             e(f"    ld.shared.v4.f32 {{%f{r[0]}, %f{r[1]}, %f{r[2]}, %f{r[3]}}}, "

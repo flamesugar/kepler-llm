@@ -1,7 +1,6 @@
-"""Q4_K stage: 16 packed bytes per 32 weights, with a separate fp16 scale and
-fp16 negated min per 32-value chunk (two arrays, not interleaved).  Byte i holds
-value i in the low nibble and value i+16 in the high nibble, so a thread that
-owns bytes 4g..4g+3 writes values 4g..4g+3 and 4g+16..4g+19.
+"""Q4_K stage: 16 packed bytes per 32 weights, with a packed (scale, min) u32
+per 32-value chunk.  Uses pure-LOP zero-I2F magic-bias unpacking split across
+lo/hi BK_S=16 SMEM phases.
 """
 
 from .ptx import decode_half
@@ -24,24 +23,35 @@ def emit_global(e):
     e("    ld.global.u32 %r33, [%rd6];")
 
 
-def emit_store(e):
+def emit_store_lo(e):
     e("    and.b32 %r34, %r33, 0xffff;")
-    decode_half(e, "%r34", "%f24", {"h": "%h0"})
+    decode_half(e, "%r34", "%f52", {"h": "%h0"})   # scale
     e("    shr.u32 %r34, %r33, 16;")
-    decode_half(e, "%r34", "%f25", {"h": "%h1"})
-    # value = scale*nibble + min
-    for half_idx, bit_off in [(0, 0), (64, 4)]:
-        for i in range(4):
-            if i == 0 and bit_off == 0:
-                e("    mov.u32 %r35, %r31;")
-            else:
-                e(f"    shr.u32 %r35, %r31, {8 * i + bit_off};")
+    decode_half(e, "%r34", "%f53", {"h": "%h1"})   # min
+    e("    fma.rn.f32 %f53, %f52, 0fCB000000, %f53;")  # min - 8388608.0f * scale
+    for i in range(4):
+        if i == 0:
+            e("    and.b32 %r35, %r31, 0xf;")
+        else:
+            e(f"    shr.u32 %r35, %r31, {8 * i};")
             e("    and.b32 %r35, %r35, 0xf;")
-            e(f"    cvt.rn.f32.u32 %f{40 + i}, %r35;")
-            e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f24, %f25;")
-        e(f"    st.shared.v4.f32 [%r36+{half_idx}], {{%f40, %f41, %f42, %f43}};")
+        e("    or.b32 %r35, %r35, 0x4b000000;")
+        e(f"    mov.b32 %f{40 + i}, %r35;")
+        e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
+    e("    st.shared.v4.f32 [%r36], {%f40, %f41, %f42, %f43};")
+
+
+def emit_store_hi(e):
+    for i in range(4):
+        e(f"    shr.u32 %r35, %r31, {8 * i + 4};")
+        e("    and.b32 %r35, %r35, 0xf;")
+        e("    or.b32 %r35, %r35, 0x4b000000;")
+        e(f"    mov.b32 %f{40 + i}, %r35;")
+        e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
+    e("    st.shared.v4.f32 [%r36], {%f40, %f41, %f42, %f43};")
 
 
 def emit_stage(e):
     emit_global(e)
-    emit_store(e)
+    emit_store_lo(e)
+    emit_store_hi(e)

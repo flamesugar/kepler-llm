@@ -1074,14 +1074,18 @@ int gpu_tile_available(qfmt_t f, int soa) {
     return get_tile(f) != NULL;
 }
 
-static int launch_tile(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
+static int launch_tile_gy(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, unsigned gy) {
     CUfunction f = (g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() : get_tile(g->fmt);
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned grid = (unsigned)((g->M + 63) / 64);
-    int r = GD->launch(&g_drv, f, grid, 1, 1, 256, 1, 1, 0, GS->stream, args);
+    int r = GD->launch(&g_drv, f, grid, gy, 1, 256, 1, 1, 0, GS->stream, args);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel tile (%d)", r); return -1; }
     return 0;
+}
+
+static int launch_tile(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
+    return launch_tile_gy(g, xdev, ydev, 1);
 }
 
 int gpu_gemv_tile_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
@@ -1091,9 +1095,9 @@ int gpu_gemv_tile_dev(GpuTensor *g, unsigned long long xdev, unsigned long long 
 
 int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
     errbuf[0] = 0;
-    if (B == 64) {
+    if (B >= 64 && (B % 64) == 0) {
         if ((g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() != NULL : get_tile(g->fmt) != NULL)
-            return launch_tile(g, xdev, ydev);
+            return launch_tile_gy(g, xdev, ydev, (unsigned)(B / 64));
         return -1;   // caller chose the tile width; no silent narrow fallback
     }
     if (B == 1) return gpu_gemv_dev(g, xdev, ydev);

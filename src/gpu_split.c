@@ -12,7 +12,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SPLIT_CHUNK 64
+#define SPLIT_CHUNK 256
+static int split_chunk(void) {
+    static int c = -1;
+    if (c < 0) {
+        const char *v = getenv("KLLM_SPLIT_CHUNK");
+        int n = v ? atoi(v) : 0;
+        c = (n >= 16 && n <= SPLIT_CHUNK) ? n : 64;
+    }
+    return c;
+}
 
 struct GpuSplit {
     const QwModel *m;
@@ -162,7 +171,8 @@ static void *pipe_worker(void *arg) {
     GpuSplit *sp = P->sp;
     int st = a->stage;
     if (qw_gpu_select(sp->g[st])) { pipe_fail(P); return NULL; }
-    int nchunks = (P->n + SPLIT_CHUNK - 1) / SPLIT_CHUNK;
+    int ch = split_chunk();
+    int nchunks = (P->n + ch - 1) / ch;
     int last = st == sp->n_stages - 1;
     for (int c = 0; c < nchunks; c++) {
         int s = c & 1;
@@ -224,7 +234,7 @@ static int gpu_split_prefill_pipe(GpuSplit *sp, const int *tokens, int n, int po
 
     // Pinned host rings make the stage-to-stage DMA cheap; fall back to plain
     // heap buffers when page-locked allocation is unavailable.
-    size_t slot_bytes = (size_t)SPLIT_CHUNK * (size_t)E * sizeof(float);
+    size_t slot_bytes = (size_t)split_chunk() * (size_t)E * sizeof(float);
     if (qw_gpu_select(sp->g[0])) { P.err = 1; goto fail; }
     for (int i = 0; i < ns - 1; i++) {
         for (int s = 0; s < 2; s++) {
@@ -265,7 +275,7 @@ static int gpu_split_prefill_pipe(GpuSplit *sp, const int *tokens, int n, int po
     int done = 0, chunk = 0;
     while (done < n) {
         int nb = n - done;
-        if (nb > SPLIT_CHUNK) nb = SPLIT_CHUNK;
+        if (nb > split_chunk()) nb = split_chunk();
         int s = chunk & 1;
         PipeRing *out = &P.ring[0];
         pthread_mutex_lock(&P.mu);
@@ -309,7 +319,7 @@ fail:
 static int gpu_split_prefill_seq(GpuSplit *sp, const int *tokens, int n, int pos0) {
     const QwModel *m = sp->m;
     for (int done = 0; done < n; ) {
-        int nb = n - done; if (nb > SPLIT_CHUNK) nb = SPLIT_CHUNK;
+        int nb = n - done; if (nb > split_chunk()) nb = split_chunk();
         float *cur = sp->hbuf[0], *nxt = sp->hbuf[1];
         if (qw_forward_gpu_hidden_batch((QwModel *)m, sp->g[0], sp->s[0],
                                         tokens + done, nb, pos0 + done, cur))
@@ -342,7 +352,7 @@ int gpu_split_prefill(GpuSplit *sp, const int *tokens, int n, int pos0) {
     // Pipeline workers run the batched suffix path; a stage that would fall
     // back to per-token steps (or a debug KLLM_PREFILL_NOBATCH run) keeps the
     // sequential handoff so nothing silently changes the arithmetic.
-    int pipe_ok = sp->n_stages > 1 && n > SPLIT_CHUNK &&
+    int pipe_ok = sp->n_stages > 1 && n > split_chunk() &&
                   !(np && *np && atoi(np)) &&
                   !getenv("KLLM_PREFILL_NOBATCH");
     for (int i = 0; i < sp->n_stages && pipe_ok; i++)
@@ -366,7 +376,7 @@ int gpu_split_embed(GpuSplit *sp, const int *tokens, int n, int pos0, float *out
     const int E = sp->n_embd;
     const QwModel *m = sp->m;
     for (int done = 0; done < n; ) {
-        int nb = n - done; if (nb > SPLIT_CHUNK) nb = SPLIT_CHUNK;
+        int nb = n - done; if (nb > split_chunk()) nb = split_chunk();
         float *cur = sp->hbuf[0], *nxt = sp->hbuf[1];
         if (qw_forward_gpu_hidden_batch((QwModel *)m, sp->g[0], sp->s[0],
                                         tokens + done, nb, pos0 + done, cur))

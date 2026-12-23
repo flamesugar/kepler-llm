@@ -3,8 +3,8 @@
 high nibble; values are stored biased by 8, so the dequantised value is
 scale * (nibble - 8).
 
-Unlike Q4_K/Q5_K, the scale array is a plain fp16 list, one entry per
-32-value chunk; gpu_upload does not pack it with a min term.
+Uses pure-LOP zero-I2F magic-bias unpacking (0x4b000000 | nib, fma with scale
+and -8388616.0f * scale) split across lo/hi BK_S=16 SMEM phases.
 """
 
 from .ptx import decode_half
@@ -27,21 +27,33 @@ def emit_global(e):
     e("    ld.global.u16 %r34, [%rd6];")
 
 
-def emit_store(e):
-    decode_half(e, "%r34", "%f24", {"h": "%h0"})
-    for half_idx, bit_off in [(0, 0), (64, 4)]:
-        for i in range(4):
-            if i == 0 and bit_off == 0:
-                e("    mov.u32 %r35, %r31;")
-            else:
-                e(f"    shr.u32 %r35, %r31, {8 * i + bit_off};")
+def emit_store_lo(e):
+    decode_half(e, "%r34", "%f52", {"h": "%h0"})
+    e("    mul.f32 %f53, %f52, 0fCB000008;")   # -8388616.0f * scale
+    for i in range(4):
+        if i == 0:
+            e("    and.b32 %r35, %r31, 0xf;")
+        else:
+            e(f"    shr.u32 %r35, %r31, {8 * i};")
             e("    and.b32 %r35, %r35, 0xf;")
-            e("    add.s32 %r35, %r35, -8;")
-            e(f"    cvt.rn.f32.s32 %f{40 + i}, %r35;")
-            e(f"    mul.f32 %f{40 + i}, %f{40 + i}, %f24;")
-        e(f"    st.shared.v4.f32 [%r36+{half_idx}], {{%f40, %f41, %f42, %f43}};")
+        e("    or.b32 %r35, %r35, 0x4b000000;")
+        e(f"    mov.b32 %f{40 + i}, %r35;")
+        e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
+    e("    st.shared.v4.f32 [%r36], {%f40, %f41, %f42, %f43};")
+
+
+def emit_store_hi(e):
+    # %f52 (scale) and %f53 (-8388616.0f * scale) stay live from emit_store_lo.
+    for i in range(4):
+        e(f"    shr.u32 %r35, %r31, {8 * i + 4};")
+        e("    and.b32 %r35, %r35, 0xf;")
+        e("    or.b32 %r35, %r35, 0x4b000000;")
+        e(f"    mov.b32 %f{40 + i}, %r35;")
+        e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
+    e("    st.shared.v4.f32 [%r36], {%f40, %f41, %f42, %f43};")
 
 
 def emit_stage(e):
     emit_global(e)
-    emit_store(e)
+    emit_store_lo(e)
+    emit_store_hi(e)
